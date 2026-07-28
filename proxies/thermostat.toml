@@ -1,0 +1,67 @@
+name = "thermostat"
+version = 1
+title = "Thermostat"
+category = "environment"
+
+[capabilities]
+has_heat            = { type = "bool", default = true }
+has_cool            = { type = "bool", default = true }
+has_auto            = { type = "bool", default = false, doc = "Dual setpoint auto-changeover" }
+has_fan_control     = { type = "bool", default = true }
+fan_modes           = { type = "string_list", default = ["auto", "on"] }
+has_humidity        = { type = "bool", default = false }
+has_humidity_control = { type = "bool", default = false }
+setpoint_min_c      = { type = "f32",  default = 4.0 }
+setpoint_max_c      = { type = "f32",  default = 35.0 }
+setpoint_step_c     = { type = "f32",  default = 0.5 }
+has_hold            = { type = "bool", default = false, doc = "Can override a schedule until cancelled" }
+stage_count         = { type = "u8",   default = 1 }
+
+[commands.set_mode]
+params.mode = { type = "string", values = ["off", "heat", "cool", "auto"] }
+
+[commands.set_heat_setpoint]
+requires = "has_heat"
+params.celsius = { type = "f32" }
+
+[commands.set_cool_setpoint]
+requires = "has_cool"
+params.celsius = { type = "f32" }
+
+[commands.set_fan_mode]
+requires = "has_fan_control"
+params.mode = { type = "string" }
+
+[commands.set_hold]
+requires = "has_hold"
+params.hold = { type = "bool" }
+
+[notifications.temperature_changed]
+params.celsius = { type = "f32" }
+
+[notifications.humidity_changed]
+requires = "has_humidity"
+params.percent = { type = "f32", min = 0.0, max = 100.0 }
+
+[notifications.mode_changed]
+params.mode = { type = "string" }
+
+[notifications.setpoint_changed]
+params.which   = { type = "string", values = ["heat", "cool"] }
+params.celsius = { type = "f32" }
+
+[notifications.hvac_state_changed]
+doc = "What the equipment is actually doing right now"
+params.state = { type = "string", values = ["idle", "heating", "cooling", "fan"] }
+
+[notifications.online_changed]
+params.online = { type = "bool" }
+
+[state]
+temperature_c  = { type = "f32", from = "celsius" }
+humidity       = { type = "f32", from = "percent" }
+mode           = { type = "string" }
+heat_setpoint_c = { type = "f32" }
+cool_setpoint_c = { type = "f32" }
+hvac_state     = { type = "string", from = "state" }
+online         = { type = "bool" }

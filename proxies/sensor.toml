@@ -1,0 +1,38 @@
+name = "sensor"
+version = 1
+title = "Sensor"
+category = "environment"
+description = """
+A read-only measurement or detection. One binding per measured quantity — a multi-sensor
+declares several bindings of this proxy rather than one binding with several values, so an
+automation can trigger on exactly one thing.
+"""
+
+[capabilities]
+kind = { type = "string", default = "generic", doc = "temperature | humidity | motion | occupancy | door | window | water | smoke | co | lux | air_quality | power | generic" }
+unit = { type = "string", default = "", doc = "Display unit; empty for boolean sensors" }
+is_boolean   = { type = "bool", default = false, doc = "Reports detected/clear rather than a number" }
+value_min    = { type = "f32",  default = 0.0 }
+value_max    = { type = "f32",  default = 0.0 }
+has_battery  = { type = "bool", default = false }
+auto_clear_seconds = { type = "u32", default = 0, doc = "Boolean sensors: how long until it self-clears. 0 = it reports its own clear." }
+
+[notifications.value_changed]
+params.value = { type = "f32" }
+
+[notifications.detected_changed]
+requires = "is_boolean"
+params.detected = { type = "bool" }
+
+[notifications.battery_changed]
+requires = "has_battery"
+params.percent = { type = "u8", min = 0, max = 100 }
+
+[notifications.online_changed]
+params.online = { type = "bool" }
+
+[state]
+value    = { type = "f32" }
+detected = { type = "bool" }
+battery  = { type = "u8", from = "percent" }
+online   = { type = "bool" }

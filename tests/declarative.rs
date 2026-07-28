@@ -1,0 +1,187 @@
+//! The declarative runtime: template rendering, control invocation, follow rules, IR codes.
+
+use junod::driver::declarative::{render, subst};
+use junod::driver::{Args, Declarative, DriverModule, HostCall, Instance};
+use serde_json::{Value, json};
+
+fn args(pairs: &[(&str, Value)]) -> Args {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+}
+
+#[test]
+fn templates_hit_the_formats_serial_protocols_want() {
+    let a = args(&[
+        ("input", json!(3)),
+        ("level", json!(7)),
+        ("temp", json!(21.567)),
+        ("name", json!("Kitchen")),
+    ]);
+    assert_eq!(render("SOURCE {input:02X}\r", &a).unwrap(), "SOURCE 03\r");
+    assert_eq!(render("VOL{level:03d}\r", &a).unwrap(), "VOL007\r");
+    assert_eq!(render("T{temp:.1f}", &a).unwrap(), "T21.6");
+    assert_eq!(render("hi {name}", &a).unwrap(), "hi Kitchen");
+    assert_eq!(render("{{literal}", &a).unwrap(), "{literal}");
+    assert_eq!(render("{input}", &a).unwrap(), "3");
+
+    assert!(render("{missing}", &a).is_err());
+    assert!(render("{input", &a).is_err(), "unterminated brace");
+    assert!(render("{name:02X}", &a).is_err(), "a string is not hex-able");
+}
+
+#[test]
+fn placeholder_args_keep_their_type() {
+    let a = args(&[("ms", json!(500))]);
+    assert_eq!(subst(&json!("{ms}"), &a).unwrap(), json!(500));
+    assert_eq!(subst(&json!("t={ms}"), &a).unwrap(), json!("t=500"));
+    assert_eq!(subst(&json!(250), &a).unwrap(), json!(250));
+
+    let note = args(&[("closed", json!(true))]);
+    assert_eq!(subst(&json!("$closed"), &note).unwrap(), json!(true));
+    assert!(subst(&json!("$nope"), &note).is_err());
+}
+
+const FIREPLACE: &str = r#"
+command.on     = { control = 1, invoke = "close" }
+command.off    = { control = 1, invoke = "open" }
+command.toggle = { control = 1, invoke = "toggle" }
+
+[[follow]]
+control = 1
+on      = "relay_changed"
+notify  = "switch_changed"
+args    = { on = "$closed" }
+"#;
+
+#[test]
+fn the_fireplace_from_the_docs_works() {
+    let d = Declarative::parse(FIREPLACE, 1).unwrap();
+    let mut inst = Instance::new(1);
+
+    assert_eq!(
+        d.on_command(&mut inst, 1, "on", &Args::new()),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "close".into(),
+            args: Args::new()
+        }]
+    );
+
+    // The relay reports back; we mirror it as our own switch state.
+    assert_eq!(
+        d.on_event(&mut inst, 1, "relay_changed", &args(&[("closed", json!(true))])),
+        vec![HostCall::Notify {
+            proxy: 1,
+            name: "switch_changed".into(),
+            args: args(&[("on", json!(true))])
+        }]
+    );
+
+    // A notification from a control connection we do not follow is ignored.
+    assert!(d.on_event(&mut inst, 9, "relay_changed", &Args::new()).is_empty());
+    // An unmapped command warns rather than failing silently.
+    assert!(matches!(
+        d.on_command(&mut inst, 1, "set_auto_off", &Args::new()).as_slice(),
+        [HostCall::Log { .. }]
+    ));
+}
+
+#[test]
+fn a_pulse_command_carries_its_literal_args() {
+    let d = Declarative::parse(
+        r#"command.open_gate = { control = 1, invoke = "pulse", args = { ms = 500 } }"#,
+        1,
+    )
+    .unwrap();
+    let mut inst = Instance::new(1);
+    assert_eq!(
+        d.on_command(&mut inst, 1, "open_gate", &Args::new()),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "pulse".into(),
+            args: args(&[("ms", json!(500))])
+        }]
+    );
+}
+
+#[test]
+fn ir_codes_resolve_by_name() {
+    let d = Declarative::parse(
+        r#"
+command.volume_up = { control = 2, invoke = "send", args = { code = "VOL_UP" } }
+
+[ir]
+format = "pronto"
+codes.VOL_UP = "0000 006D 0020 0000"
+"#,
+        1,
+    )
+    .unwrap();
+    let mut inst = Instance::new(1);
+    assert_eq!(
+        d.on_command(&mut inst, 1, "volume_up", &Args::new()),
+        vec![HostCall::Invoke {
+            control: 2,
+            cmd: "send".into(),
+            args: args(&[("code", json!("0000 006D 0020 0000"))])
+        }]
+    );
+}
+
+#[test]
+fn serial_drivers_configure_their_port_on_bind() {
+    let d = Declarative::parse(
+        r#"
+command.on = { control = 1, invoke = "write", args = { data = "PWR ON" } }
+
+[transport]
+kind = "serial"
+baud = 9600
+databits = 8
+parity = "none"
+"#,
+        1,
+    )
+    .unwrap();
+    let mut inst = Instance::new(1);
+    let calls = d.on_bind(&mut inst);
+    assert_eq!(
+        calls,
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "configure".into(),
+            args: args(&[
+                ("baud", json!(9600)),
+                ("databits", json!(8)),
+                ("parity", json!("none")),
+            ])
+        }]
+    );
+}
+
+#[test]
+fn unimplemented_features_are_reported_not_silent() {
+    let d = Declarative::parse(
+        r#"
+command.on = { tx = "PWR ON\r" }
+[poll.power]
+tx = "PWR?\r"
+every_ms = 5000
+"#,
+        1,
+    )
+    .unwrap();
+    assert_eq!(d.unsupported().len(), 1);
+}
+
+#[test]
+fn tx_commands_emit_bytes() {
+    let d = Declarative::parse(r#"command.set_input = { tx = "SOURCE {input:02X}\r" }"#, 1).unwrap();
+    let mut inst = Instance::new(1);
+    assert_eq!(
+        d.on_command(&mut inst, 1, "set_input", &args(&[("input", json!(3))])),
+        vec![HostCall::Tx {
+            control: 1,
+            data: b"SOURCE 03\r".to_vec()
+        }]
+    );
+}

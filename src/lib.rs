@@ -1,0 +1,48 @@
+//! Juno automation core.
+//!
+//! # How the pieces fit
+//!
+//! ```text
+//!   proxies/*.toml ──> ProxyRegistry ──┐
+//!                                       ├──> Resolved (what THIS driver can do)
+//!   manifest.toml  ──> Manifest ───────┘            │
+//!                                                    │
+//!   Project (rooms, devices, bindings, wiring) ──────┼──> Runtime ──> Event
+//!                                                    │
+//!   DriverModule (declarative / python / wasm) ──────┘
+//! ```
+//!
+//! - [`proxy`] defines device *classes*. One contract per class, shared by every driver.
+//! - [`manifest`] is what a driver package declares about itself.
+//! - [`project`] is the installed system: devices, bindings, wiring, rooms. Pure data.
+//! - [`driver`] is the host side of a driver, and the runtimes that implement it.
+//! - [`runtime`] dispatches commands and routes control connections between drivers.
+//! - [`ai`] is the assistant's tool surface — ~10 tools over the proxy contracts, and the
+//!   room digests that keep a local model's context small.
+//! - [`registry`] is the driver *catalog* — distribution, provenance, updates. Distinct
+//!   from [`proxy::ProxyRegistry`], which is device-class contracts.
+//! - [`docgen`] renders the proxy contracts into the public docs.
+//!
+//! Two invariants hold everything together:
+//!
+//! 1. **Nothing outside [`driver`] speaks a device protocol.** Commands cross the proxy
+//!    boundary or they do not happen.
+//! 2. **A driver is loaded once, not once per device.** Per-device state lives in
+//!    [`driver::Instance`].
+
+pub mod ai;
+pub mod api;
+pub mod docgen;
+pub mod driver;
+pub mod manifest;
+pub mod project;
+pub mod proxy;
+pub mod registry;
+pub mod runtime;
+
+pub use driver::{DriverModule, HostCall, Instance};
+pub use manifest::Manifest;
+pub use project::Project;
+pub use registry::Index;
+pub use proxy::{Proxy, ProxyRegistry, Resolved};
+pub use runtime::{Event, Runtime};
