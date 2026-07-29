@@ -1,3 +1,5 @@
+import { parse, stringify } from "yaml";
+
 /** The automation document — the one thing the editor, the assistant and a text file all
  *  write. These types mirror `core/src/automation.rs` exactly, including its key names
  *  (`trigger`, `condition`, `action`), so what the canvas builds is what gets stored.
@@ -17,7 +19,14 @@ export type Cmp = "eq" | "ne" | "gt" | "gte" | "lt" | "lte";
 
 export type Condition =
   | { kind: "state"; binding: number; key: string; op?: Cmp; value: unknown }
-  | { kind: "time_range"; after: string; before: string };
+  | { kind: "time_range"; after: string; before: string }
+  /** Groups nest, so a rule can say "A, and either B or C" without a second rule. */
+  | { kind: "all"; of: Condition[] }
+  | { kind: "any"; of: Condition[] }
+  | { kind: "not"; of: Condition };
+
+export const isGroup = (c: Condition): c is { kind: "all" | "any"; of: Condition[] } =>
+  c.kind === "all" || c.kind === "any";
 
 export type Action =
   | { kind: "device"; binding: number; command: string; args?: Record<string, unknown> }
@@ -50,52 +59,64 @@ export function fromServer(d: Doc): Doc {
   return rule;
 }
 
-const pad = (depth: number) => "  ".repeat(depth);
-
-/** JSON objects reach the browser alphabetised, which reads badly — `to` before `kind`. Emit
- *  the document's own order instead, so what is shown matches what is written by hand. */
+/** JSON objects reach the browser alphabetised, which reads badly — `to` before `kind`. The
+ *  document has its own order, and the editor writes it that way whether it came from the
+ *  canvas or off the wire. */
 const KEY_ORDER = [
   "kind", "id", "name", "enabled", "binding", "room", "key", "op", "to", "value",
-  "at", "days", "after", "before", "command", "args",
+  "at", "days", "after", "before", "command", "args", "of",
   "trigger", "condition", "action", "created_by",
 ];
-const rank = (k: string) => {
-  const i = KEY_ORDER.indexOf(k);
-  return i < 0 ? KEY_ORDER.length : i;
-};
 
-/** Quote only what YAML would otherwise read as something else. */
-function scalar(v: unknown): string {
-  if (typeof v !== "string") return JSON.stringify(v);
-  const plain = /^[A-Za-z_][\w .:/-]*$/.test(v) &&
-    !["true", "false", "null", "yes", "no", "on", "off"].includes(v.toLowerCase());
-  return plain ? v : JSON.stringify(v);
+function ordered(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(ordered);
+  if (!v || typeof v !== "object") return v;
+  const rank = (k: string) => {
+    const i = KEY_ORDER.indexOf(k);
+    return i < 0 ? KEY_ORDER.length : i;
+  };
+  return Object.fromEntries(
+    Object.entries(v)
+      .filter(([, x]) => x !== undefined)
+      .sort(([a], [b]) => rank(a) - rank(b))
+      .map(([k, x]) => [k, ordered(x)]),
+  );
 }
 
-const empty = (v: object) => (Array.isArray(v) ? v.length === 0 : Object.keys(v).length === 0);
+export const toYaml = (v: unknown): string =>
+  stringify(ordered(v), { lineWidth: 0, nullStr: "null" });
 
-function lines(v: unknown, depth: number): string[] {
-  if (Array.isArray(v)) {
-    return v.flatMap((item) => {
-      const [first, ...rest] = lines(item, depth + 1);
-      return [pad(depth) + "- " + first.trimStart(), ...rest];
-    });
+/** Read the editor's code pane back. Returns the problem rather than throwing, because a
+ *  half-typed document is the normal state of a text editor, not an error. */
+export function fromYaml(src: string): { doc?: Doc; error?: string } {
+  let raw: unknown;
+  try {
+    raw = parse(src);
+  } catch (e) {
+    return { error: e instanceof Error ? e.message.split("\n")[0] : String(e) };
   }
-  if (v && typeof v === "object") {
-    return Object.entries(v).sort(([a], [b]) => rank(a) - rank(b)).flatMap(([k, x]) => {
-      if (x === undefined) return [];
-      if (x && typeof x === "object") {
-        return empty(x)
-          ? [pad(depth) + k + ": " + (Array.isArray(x) ? "[]" : "{}")]
-          : [pad(depth) + k + ":", ...lines(x, depth + 1)];
-      }
-      return [pad(depth) + k + ": " + scalar(x)];
-    });
+  if (!raw || typeof raw !== "object") return { error: "a rule is a block of keys" };
+  const d = raw as Partial<Doc>;
+  // Only the shape the engine needs is checked here; the controller does the real validation
+  // against the device contracts, and says so in the same words for every author.
+  for (const list of ["trigger", "condition", "action"] as const) {
+    if (d[list] !== undefined && !Array.isArray(d[list])) {
+      return { error: `${list} must be a list` };
+    }
   }
-  return [pad(depth) + scalar(v)];
+  if (typeof d.name !== "string") return { error: "name must be text" };
+  return {
+    doc: {
+      ...d,
+      name: d.name,
+      enabled: d.enabled ?? true,
+      trigger: d.trigger ?? [],
+      condition: d.condition ?? [],
+      action: d.action ?? [],
+      created_by: d.created_by ?? "ui",
+    },
+  };
 }
-
-export const toYaml = (v: unknown): string => lines(v, 0).join("\n") + "\n";
 
 /** One parameter of a command, read back out of the signature the controller renders:
  *  `set_level(level=0-100,ramp_ms?)`. The contract is the source of truth for what a

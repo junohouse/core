@@ -112,6 +112,22 @@ fn normalize(s: &str) -> String {
         .collect()
 }
 
+/// XML text back to the characters a person would say.
+///
+/// The names come out of an ECP document, so a channel called "ABC News: Live & Breaking
+/// News" arrives as `Live &amp; Breaking News`. Left escaped it becomes an allowed value on
+/// `launch_app`, and the assistant has to spell out `&amp;` to launch it — which it will
+/// not, so the channel is simply unreachable by voice.
+fn unescape(s: &str) -> String {
+    // `&amp;` last, or `&amp;lt;` would turn into `<`.
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 /// Pull `<app id="12" ...>Netflix</app>` entries out of an ECP response.
 ///
 /// A dependency-free scan rather than an XML parser: the document is a flat list of one
@@ -133,9 +149,9 @@ pub fn parse_apps(xml: &str) -> Vec<(String, String)> {
         if close < open {
             continue;
         }
-        let name = chunk[open + 1..close].trim();
+        let name = unescape(chunk[open + 1..close].trim());
         if !id.is_empty() && !name.is_empty() {
-            out.push((id.to_string(), name.to_string()));
+            out.push((id.to_string(), name));
         }
     }
     out

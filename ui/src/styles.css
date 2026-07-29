@@ -128,6 +128,19 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .rule-node:active { cursor:grabbing; }
 .tw-row[draggable="true"] { cursor:grab; }
 
+/* A logic block: a condition that holds other conditions. */
+.group-node { display:block; padding:8px 10px 10px; background:#ffffff08; }
+.group-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; }
+.group-node .zone-list { padding-left:14px; border-left:1px solid var(--line); }
+
+/* Build or Code — the same document, two pairs of hands. */
+.segmented { display:inline-flex; border:1px solid var(--line); border-radius:7px;
+             overflow:hidden; }
+.segmented button { font:inherit; background:#262932; color:var(--dim); border:0;
+                    padding:6px 12px; cursor:pointer; display:flex; align-items:center; gap:5px; }
+.segmented button + button { border-left:1px solid var(--line); }
+.segmented button.on { background:var(--accent); color:#04060c; font-weight:600; }
+
 /* Where the thing you are dragging will land. Zero net height, so the rows beneath do not
    shuffle under the pointer while the line moves between them. */
 .zone-list { min-height:6px; }

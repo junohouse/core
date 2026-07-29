@@ -39,6 +39,20 @@ name = "Bulb"
 capabilities = { dimmer = true, supports_cct = true, cct_min = 2200, cct_max = 4000 }
 "#;
 
+const STAT: &str = r#"
+[driver]
+id = "test.stat"
+name = "Thermostat"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "thermostat"
+name = "Thermostat"
+capabilities = { has_heat = true, has_cool = true }
+"#;
+
 const PLAYER: &str = r#"
 [driver]
 id = "test.player"
@@ -53,9 +67,29 @@ name = "Player"
 capabilities = { has_apps = true }
 "#;
 
+/// A thermostat that says what its own display shows, the way the ecobee driver does.
+struct Wall;
+impl DriverModule for Wall {
+    fn on_command(&self, _: &mut Instance, _: u32, _: &str, _: &Args) -> Vec<HostCall> {
+        Vec::new()
+    }
+
+    fn on_event(&self, _: &mut Instance, _: u32, _: &str, args: &Args) -> Vec<HostCall> {
+        vec![HostCall::SetState {
+            proxy: 1,
+            key: "display_unit".into(),
+            value: args.get("unit").cloned().unwrap_or(json!("°F")),
+        }]
+    }
+}
+
 fn runtime(manifest: &str) -> Runtime {
+    runtime_of(manifest, Arc::new(Echo))
+}
+
+fn runtime_of(manifest: &str, driver: Arc<dyn DriverModule>) -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
-    rt.load_driver(Manifest::parse(manifest).unwrap(), Arc::new(Echo))
+    rt.load_driver(Manifest::parse(manifest).unwrap(), driver)
         .unwrap();
     rt
 }
@@ -126,6 +160,48 @@ fn values_the_device_reported_beat_the_ones_in_the_contract() {
         .unwrap();
     assert_eq!(after.values, vec!["Netflix".to_string(), "iPlayer".to_string()]);
     assert!(ai::signature(&rt, media, "launch_app").contains("app=Netflix|iPlayer"));
+}
+
+#[test]
+fn a_thermostat_is_written_in_the_unit_it_is_read_in() {
+    // The room card says "72°F". If the command next to it still asks for Celsius, the
+    // assistant sends 72 and the house tries to reach 161°F — so the unit the device
+    // displays has to be the unit the tool surface offers, and the conversion happens here
+    // rather than in an 8B model's head.
+    let mut rt = runtime_of(STAT, Arc::new(Wall));
+    let dev = rt.add_device("test.stat", "Hall Thermostat").unwrap();
+    let stat = rt.project.binding_of(dev, 1).unwrap();
+
+    let celsius = ai::params(&rt, stat, "set_heat_setpoint")
+        .into_iter()
+        .find(|p| p.name == "celsius");
+    assert!(celsius.is_some(), "a thermostat that has not said otherwise speaks Celsius");
+
+    // The thermostat reports what is on its face.
+    rt.deliver(
+        dev,
+        "read",
+        &[("unit".to_string(), json!("°F"))].into_iter().collect(),
+    )
+    .unwrap();
+
+    let f = ai::params(&rt, stat, "set_heat_setpoint")
+        .into_iter()
+        .find(|p| p.name == "fahrenheit")
+        .expect("a thermostat showing °F must take °F");
+    // 4–35°C, the contract's range, in the unit the wall shows.
+    assert_eq!((f.min.unwrap().round(), f.max.unwrap().round()), (39.0, 95.0));
+    assert!(ai::signature(&rt, stat, "set_heat_setpoint").contains("fahrenheit="));
+
+    // …and it converts on the way down, because the wire is Celsius everywhere.
+    let args: junod::driver::Args = [("fahrenheit".to_string(), json!(72))].into_iter().collect();
+    let wire = ai::to_wire_units(&args);
+    assert!(wire.get("fahrenheit").is_none(), "the driver would reject an unknown param");
+    assert!((wire["celsius"].as_f64().unwrap() - 22.22).abs() < 0.01, "{wire:?}");
+
+    // A device already speaking Celsius is left exactly as it is.
+    let plain: junod::driver::Args = [("celsius".to_string(), json!(21.5))].into_iter().collect();
+    assert_eq!(ai::to_wire_units(&plain), plain);
 }
 
 #[test]

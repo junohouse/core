@@ -2,7 +2,7 @@
  *  person and, later, the assistant will read back — if it is malformed nobody notices until
  *  they try to use it. */
 import assert from "node:assert/strict";
-import { fromServer, parseSignature, toYaml, type Doc } from "./doc.ts";
+import { fromServer, fromYaml, parseSignature, toYaml, type Doc } from "./doc.ts";
 
 const rule: Doc = {
   name: "Motion light",
@@ -24,8 +24,8 @@ trigger:
     to: true
 condition:
   - kind: time_range
-    after: "22:00"
-    before: "06:00"
+    after: 22:00
+    before: 06:00
 action:
   - kind: device
     binding: 22
@@ -36,6 +36,9 @@ created_by: ui
 `,
 );
 
+// The code pane is the same document: what it shows must read back as what it was given.
+assert.deepEqual(fromYaml(toYaml(rule)).doc, rule);
+
 // A rule read back from the controller arrives alphabetised and carrying its run history.
 // It must still show as the document a person would write.
 assert.equal(
@@ -43,36 +46,24 @@ assert.equal(
   "id: 1\n" + toYaml(rule),
 );
 
-// A scheduled rule: the times stay strings, and a comparison reads in the document's order.
-assert.equal(
-  toYaml({
-    name: "Wake",
-    trigger: [{ kind: "time", at: "07:00", days: [1, 2, 3, 4, 5] }],
-    condition: [{ kind: "state", binding: 20, key: "temperature_c", op: "lt", value: 19 }],
-  }),
-  `name: Wake
-trigger:
-  - kind: time
-    at: "07:00"
-    days:
-      - 1
-      - 2
-      - 3
-      - 4
-      - 5
-condition:
-  - kind: state
-    binding: 20
-    key: temperature_c
-    op: lt
-    value: 19
-`,
-);
+// Nested groups, and a rule that says "A, and either B or C".
+const nested: Doc = {
+  name: "Evening",
+  enabled: true,
+  trigger: [{ kind: "time", at: "18:00", days: [1, 2, 3, 4, 5] }],
+  condition: [{ kind: "any", of: [
+    { kind: "state", binding: 20, key: "temperature_c", op: "lt", value: 19 },
+    { kind: "not", of: { kind: "state", binding: 5, key: "on", value: true } },
+  ] }],
+  action: [{ kind: "room", room: 1, command: "all_lights_off" }],
+  created_by: "ui",
+};
+assert.deepEqual(fromYaml(toYaml(nested)).doc, nested);
 
-// An empty rule still has to render as valid YAML, or the pane is broken while you build.
-assert.equal(toYaml({ trigger: [], args: {} }), "args: {}\ntrigger: []\n");
-// `on` and `off` are YAML booleans; a command named `off` must survive the round trip.
-assert.equal(toYaml({ command: "off" }), 'command: "off"\n');
+// A half-typed document is the normal state of a text editor: report it, do not throw.
+assert.match(fromYaml("name: [oops").error ?? "", /./);
+assert.equal(fromYaml("trigger: not-a-list\nname: x").error, "trigger must be a list");
+assert.equal(fromYaml("enabled: true").error, "name must be text");
 
 assert.deepEqual(parseSignature("on"), []);
 assert.deepEqual(parseSignature("set_level(level=0-100,ramp_ms?)"), [

@@ -228,7 +228,12 @@ fn route(
         ("GET", "/prompt") => {
             let rt = rt.lock().unwrap();
             let room = param("room").and_then(|r| ai::resolve_room(&rt.project, &r).ok());
-            json!({ "prompt": ai::system_prompt(&rt, room) })
+            // `daypart` comes from the caller because the caller is the one with a real
+            // local clock — core's own wall time is a fixed offset that is wrong twice a
+            // year (see `automation::tz_offset`). It is matched against a fixed set rather
+            // than interpolated, so a query string can never write the prompt.
+            let daypart = param("daypart").as_deref().and_then(ai::Daypart::named);
+            json!({ "prompt": ai::system_prompt(&rt, room, daypart) })
         }
 
         ("POST", "/call") => {
@@ -1059,11 +1064,18 @@ fn project_json(rt: &Runtime) -> Value {
                         // rather than snapping there on first drag.
                         "values": rt.state_of(b.id).cloned().unwrap_or_default(),
                         // What this device can be triggered on: the state keys its contract
-                        // declares, and the notifications it actually emits.
+                        // declares, and the notifications it actually emits. Each carries the
+                        // name a person uses for it — nobody should have to read
+                        // `level_changed` to build a rule.
                         "states": proxy.map(|p| p.state.iter().map(|(k, f)| json!({
-                            "key": k, "type": f.ty,
+                            "key": k, "type": f.ty, "title": f.label(k),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
-                        "events": contract.map(|c| c.notifications.clone()).unwrap_or_default(),
+                        "events": contract.map(|c| c.notifications.iter().map(|n| json!({
+                            "name": n,
+                            "title": proxy.and_then(|p| p.notifications.get(n))
+                                .map(|sig| sig.label(n))
+                                .unwrap_or_else(|| crate::proxy::schema::humanize(n)),
+                        })).collect::<Vec<_>>()).unwrap_or_default(),
                         // Name, a rendered signature, and the same parameters structured.
                         // The configurator builds its controls from `params` — a slider needs
                         // the range, and a channel list needs the values — so that a proxy
@@ -1073,6 +1085,9 @@ fn project_json(rt: &Runtime) -> Value {
                             "name": cmd,
                             "signature": ai::signature(rt, b.id, cmd),
                             "params": ai::params(rt, b.id, cmd),
+                            "title": proxy.and_then(|p| p.commands.get(cmd))
+                                .map(|sig| sig.label(cmd))
+                                .unwrap_or_else(|| crate::proxy::schema::humanize(cmd)),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         "room": rt.project.rooms.iter()
                             .find(|r| r.bindings.contains(&b.id))

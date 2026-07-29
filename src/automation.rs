@@ -115,6 +115,13 @@ pub enum Condition {
     /// Between two times of day, `HH:MM`. Wraps midnight, because "after 10pm" usually means
     /// "until morning".
     TimeRange { after: String, before: String },
+    /// Every one of these must hold. The top-level list is already an `all`; this exists so a
+    /// rule can say "A, and either B or C" without a second rule.
+    All { #[serde(default)] of: Vec<Condition> },
+    /// Any one of these is enough.
+    Any { #[serde(default)] of: Vec<Condition> },
+    /// The opposite of what is inside it.
+    Not { of: Box<Condition> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -399,6 +406,11 @@ impl Runtime {
                 .and_then(|s| s.get(key))
                 .is_some_and(|v| op.holds(v, value)),
             Condition::TimeRange { after, before } => in_range(minutes_now(), after, before),
+            // An empty group holds: "all of nothing" is true, and a rule is not blocked by a
+            // box someone has not filled in yet.
+            Condition::All { of } => of.iter().all(|c| self.holds(c)),
+            Condition::Any { of } => of.is_empty() || of.iter().any(|c| self.holds(c)),
+            Condition::Not { of } => !self.holds(of),
         }
     }
 
@@ -587,11 +599,20 @@ pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
         Action::Device { binding, .. } => bindings.contains(binding),
         Action::Room { .. } => false,
     });
-    let condition = a.conditions.iter().any(|c| match c {
+    let condition = a.conditions.iter().any(|c| mentions_condition(c, bindings));
+    trigger || action || condition
+}
+
+/// Conditions nest, so this recurses into `all`/`any`/`not` groups.
+fn mentions_condition(c: &Condition, bindings: &[BindingId]) -> bool {
+    match c {
         Condition::State { binding, .. } => bindings.contains(binding),
         Condition::TimeRange { .. } => false,
-    });
-    trigger || action || condition
+        Condition::All { of } | Condition::Any { of } => {
+            of.iter().any(|x| mentions_condition(x, bindings))
+        }
+        Condition::Not { of } => mentions_condition(of, bindings),
+    }
 }
 
 pub fn now_iso() -> String {
@@ -714,7 +735,10 @@ impl DraftAutomation {
                 actions.push(Action::Device {
                     binding,
                     command: a.command.clone(),
-                    args: a.args.clone(),
+                    // A rule is written in the words someone spoke — "set it to seventy" on
+                    // a Fahrenheit thermostat — and stored for months. Convert now, or it
+                    // misbehaves the first night it fires and nobody is awake to hear why.
+                    args: crate::ai::to_wire_units(&a.args),
                 });
             }
         }

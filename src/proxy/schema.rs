@@ -98,6 +98,10 @@ impl Param {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signature {
+    /// What a person calls this — "Turn off", "Brightness changed". The wire name stays
+    /// `off`; nobody building a rule should have to read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub doc: String,
     /// Name of a `bool` capability. Absent from a resolved contract unless the driver
@@ -112,6 +116,9 @@ pub struct Signature {
 pub struct StateField {
     #[serde(rename = "type")]
     pub ty: ValueType,
+    /// What a person calls this value — "Brightness" rather than `level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub doc: String,
     /// Notification parameter that feeds this state key, when the two are not named the same.
@@ -123,7 +130,29 @@ pub struct StateField {
     pub from: Option<String>,
 }
 
+/// `level_changed` → `Level changed`. What a name nobody has titled should read as, so a
+/// contract that has not been gone through yet is still legible in the editor.
+pub fn humanize(name: &str) -> String {
+    let mut out = name.replace('_', " ");
+    if out.is_ascii() && !out.is_empty() {
+        out[..1].make_ascii_uppercase();
+    }
+    out
+}
+
+impl Signature {
+    /// What to show a person for this command or notification.
+    pub fn label(&self, name: &str) -> String {
+        self.title.clone().unwrap_or_else(|| humanize(name))
+    }
+}
+
 impl StateField {
+    /// What to show a person for this value.
+    pub fn label(&self, key: &str) -> String {
+        self.title.clone().unwrap_or_else(|| humanize(key))
+    }
+
     /// The notification parameter to read for this state key.
     pub fn source<'a>(&'a self, key: &'a str) -> &'a str {
         self.from.as_deref().unwrap_or(key)

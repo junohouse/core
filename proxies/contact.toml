@@ -18,6 +18,7 @@ requires = "has_debounce"
 params.ms = { type = "u32", min = 0, max = 10000 }
 
 [notifications.contact_changed]
+title = "Opened or closed"
 params.closed = { type = "bool" }
 
 [notifications.voltage_changed]
@@ -28,6 +29,6 @@ params.mv = { type = "u32" }
 params.online = { type = "bool" }
 
 [state]
-closed = { type = "bool" }
+closed = { title = "Closed", type = "bool" }
 mv     = { type = "u32" }
 online = { type = "bool" }

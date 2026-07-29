@@ -12,13 +12,16 @@ supports_auto_lock = { type = "bool", default = false }
 has_jam_detection = { type = "bool", default = false }
 
 [commands.lock]
+title = "Lock"
 [commands.unlock]
+title = "Unlock"
 
 [commands.set_auto_lock]
 requires = "supports_auto_lock"
 params.seconds = { type = "u32", min = 0, max = 3600 }
 
 [notifications.lock_changed]
+title = "Locked or unlocked"
 params.locked = { type = "bool" }
 params.source = { type = "string", optional = true, values = ["manual", "remote", "code", "auto", "unknown"] }
 params.user   = { type = "string", optional = true }
@@ -27,6 +30,7 @@ params.user   = { type = "string", optional = true }
 requires = "has_jam_detection"
 
 [notifications.battery_changed]
+title = "Battery changed"
 requires = "has_battery"
 params.percent = { type = "u8", min = 0, max = 100 }
 
@@ -34,6 +38,6 @@ params.percent = { type = "u8", min = 0, max = 100 }
 params.online = { type = "bool" }
 
 [state]
-locked  = { type = "bool" }
-battery = { type = "u8", from = "percent" }
+locked  = { title = "Locked", type = "bool" }
+battery = { title = "Battery", type = "u8", from = "percent" }
 online  = { type = "bool" }

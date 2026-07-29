@@ -48,6 +48,16 @@ impl Runtime {
             "listen" => self.select_source(room, args, Signal::Audio),
             "off" => Ok(self.shut_down(room)),
             "all_lights_off" => Ok(self.lights_off(room)),
+            "launch_app" => self.launch_app(room, args),
+            "all_lights_on" => {
+                // Default to full. "Dimly" is the caller's word, not this engine's guess.
+                let level = args
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .map(|l| l.min(100) as u8)
+                    .unwrap_or(100);
+                Ok(self.lights(room, Some(level)))
+            }
             "set_volume" | "volume_up" | "volume_down" | "set_mute" => {
                 self.volume(room, command, args)
             }
@@ -217,6 +227,92 @@ impl Runtime {
     }
 
     fn lights_off(&mut self, room: RoomId) -> Outcome {
+        self.lights(room, None)
+    }
+
+    /// Put something on in a room without knowing which box plays it.
+    ///
+    /// "Netflix in the bedroom" is a room-level thought, and making it a room-level command
+    /// is the difference between one call and a look-up followed by a device name. The
+    /// assistant reaches for this shape on its own; the surface may as well have it.
+    fn launch_app(&mut self, room: RoomId, args: &Args) -> Result<Outcome, String> {
+        let app = args
+            .get("app")
+            .and_then(Value::as_str)
+            .ok_or("launch_app needs an app")?
+            .to_string();
+
+        let bindings: Vec<BindingId> = self
+            .project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default();
+
+        // ponytail: first player that can do it. A room with two boxes needs the person to
+        // say which, and that is a device_command — not a guess made here.
+        let target = bindings
+            .into_iter()
+            .find(|b| {
+                self.project
+                    .binding(*b)
+                    .is_some_and(|x| x.proxy_type == "media_player")
+                    && self.contract_of(*b).is_some_and(|c| c.supports("launch_app"))
+            })
+            .ok_or_else(|| {
+                // A dead end that names the way out. The assistant asked the wrong room —
+                // usually the room the conversation was about rather than the room with the
+                // television in it — and this is what lets it fix that in one more call
+                // instead of giving up mid-sentence.
+                let elsewhere: Vec<&str> = self
+                    .project
+                    .rooms
+                    .iter()
+                    .filter(|r| {
+                        r.bindings.iter().any(|b| {
+                            self.project
+                                .binding(*b)
+                                .is_some_and(|x| x.proxy_type == "media_player")
+                        })
+                    })
+                    .map(|r| r.title.as_str())
+                    .collect();
+                if elsewhere.is_empty() {
+                    "nothing in this house can play that".to_string()
+                } else {
+                    format!(
+                        "nothing in this room can play that. Rooms that can: {}",
+                        elsewhere.join(", ")
+                    )
+                }
+            })?;
+
+        let name = self
+            .project
+            .binding(target)
+            .map(|b| b.name.clone())
+            .unwrap_or_default();
+        let mut call = Args::new();
+        call.insert("app".into(), Value::from(app.clone()));
+
+        match self.command(target, "launch_app", &call) {
+            Ok(events) => Ok(Outcome {
+                steps: vec![format!("{name}: {app}")],
+                events,
+                ..Outcome::default()
+            }),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Every light in a room, together. `level` of `None` is off; `Some(n)` is on at `n`
+    /// percent, or plain `on` for a light that does not dim.
+    ///
+    /// A room's lights are a thing people speak about as one — "light the kitchen", "lights
+    /// out downstairs" — and without this the assistant has to learn the room's device names
+    /// first and then issue one call per lamp, which is two round trips to do what the room
+    /// already knows. It is also the difference between lighting a room and lighting
+    /// whichever lamp happened to be listed first.
+    fn lights(&mut self, room: RoomId, level: Option<u8>) -> Outcome {
         let mut outcome = Outcome::default();
         let bindings: Vec<BindingId> = self
             .project
@@ -232,9 +328,25 @@ impl Runtime {
                 continue;
             }
             let name = binding.name.clone();
-            match self.command(b, "off", &Args::new()) {
+            let dims = self
+                .contract_of(b)
+                .is_some_and(|c| c.supports("set_level"));
+
+            let (command, args, said) = match level {
+                None => ("off", Args::new(), "off".to_string()),
+                // A switch has no level, and asking one for 30% is a refusal rather than a
+                // light coming on. On is the honest approximation.
+                Some(pct) if dims => (
+                    "set_level",
+                    [("level".to_string(), Value::from(pct))].into_iter().collect(),
+                    format!("{pct}%"),
+                ),
+                Some(_) => ("on", Args::new(), "on".to_string()),
+            };
+
+            match self.command(b, command, &args) {
                 Ok(events) => {
-                    outcome.steps.push(format!("{name}: off"));
+                    outcome.steps.push(format!("{name}: {said}"));
                     outcome.events.extend(events);
                 }
                 Err(e) => outcome.problems.push(e.to_string()),

@@ -17,6 +17,8 @@ export type Param = {
 
 export type Command = {
   name: string;
+  /** What a person calls it — "Set brightness" for `set_level`. From the proxy contract. */
+  title: string;
   /** `set_level(level=0-100,ramp_ms?)` — empty parens mean it takes nothing. */
   signature: string;
   params: Param[];
@@ -32,9 +34,9 @@ export type Binding = {
   values: Record<string, unknown>;
   commands: Command[];
   /** State keys this device reports — what a rule can trigger on or test. */
-  states: { key: string; type: string }[];
+  states: { key: string; type: string; title: string }[];
   /** Notifications it emits — a button press, rather than a value that changed. */
-  events: string[];
+  events: { name: string; title: string }[];
   room: string | null;
 };
 

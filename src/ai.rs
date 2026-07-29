@@ -118,6 +118,91 @@ pub fn resolve_device(
     query: &str,
     room: Option<RoomId>,
 ) -> Result<BindingId, ResolveError> {
+    // Four questions, in the order a person would answer them:
+    //
+    //   1. is something in the room being talked about called that?
+    //   2. is something anywhere in the house *specifically* called that?
+    //   3. is something in that room this kind of thing?
+    //   4. is anything in the house this kind of thing?
+    //
+    // The order is the whole point. "Kitchen lights" said in the bedroom is a weak name
+    // match on the kitchen's `Main Lights` (one shared word) and no name match at all on the
+    // `Bedroom Lamp` — but the lamp is a `light` and it is underfoot, so any scheme that
+    // weighs those on one scale turns off the room the person is standing in. The room
+    // someone names beats the room they are in; a name beats a kind; and a passing word in
+    // another room's device name is not a name, which is why step 2 takes strong matches
+    // only.
+    let (scope, query) = match room_named_in(&rt.project, query) {
+        Some((named, rest)) => (Some(named), rest),
+        None => (room, query.to_string()),
+    };
+    let scoped: Vec<BindingId> = scope
+        .and_then(|r| rt.project.room(r))
+        .map(|r| r.bindings.clone())
+        .unwrap_or_default();
+
+    let mut answer = resolve_by(rt, &query, scope, false, Some(&scoped), 0);
+    for question in [
+        (false, None, 60),
+        (true, Some(&scoped), 0),
+        (true, None, 0),
+    ] {
+        // Ambiguity is an answer — two devices called the same thing is a question worth
+        // asking — so only a plain miss moves on.
+        let Err(ResolveError::NotFound(_)) = answer else {
+            return answer;
+        };
+        answer = resolve_by(rt, &query, scope, question.0, question.1, question.2);
+    }
+    answer
+}
+
+/// The room a request names, and what is left of the words once it is taken out.
+///
+/// "Kitchen lights" is not a device name: it is a room and a kind of thing. Taking the room
+/// out of the words is what lets the rest be matched inside it.
+fn room_named_in(project: &Project, query: &str) -> Option<(RoomId, String)> {
+    let padded = format!(" {} ", norm(query));
+    let mut found: Option<(usize, RoomId, String)> = None;
+
+    for r in &project.rooms {
+        let names = std::iter::once(&r.title)
+            .chain(std::iter::once(&r.key))
+            .chain(r.aliases.iter());
+        for name in names {
+            let n = norm(name);
+            if n.is_empty() {
+                continue;
+            }
+            let Some((before, after)) = padded.split_once(&format!(" {n} ")) else {
+                continue;
+            };
+            let rest = format!("{before} {after}")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            // "Kitchen" on its own names a room, not a device in one — that is the caller's
+            // business, and `room_command` is the tool for it.
+            if rest.is_empty() {
+                continue;
+            }
+            // Longest room name wins, so a room called "Room" cannot eat "Living Room".
+            if found.as_ref().is_none_or(|(len, _, _)| n.len() > *len) {
+                found = Some((n.len(), r.id, rest));
+            }
+        }
+    }
+    found.map(|(_, id, rest)| (id, rest))
+}
+
+fn resolve_by(
+    rt: &Runtime,
+    query: &str,
+    room: Option<RoomId>,
+    by_type: bool,
+    only: Option<&Vec<BindingId>>,
+    floor: u32,
+) -> Result<BindingId, ResolveError> {
     let in_room = |b: BindingId| {
         room.and_then(|r| rt.project.room(r))
             .is_some_and(|r| r.bindings.contains(&b))
@@ -126,12 +211,15 @@ pub fn resolve_device(
         .project
         .bindings
         .iter()
+        .filter(|b| only.is_none_or(|ids| ids.contains(&b.id)))
         .map(|b| {
-            let mut s = score(&b.name, query);
             // "the lights" should reach a light, not a thermostat named oddly.
-            if s == 0 {
-                s = score(&b.proxy_type, query).min(40);
-            }
+            let raw = if by_type {
+                score(&b.proxy_type, query).min(40)
+            } else {
+                score(&b.name, query)
+            };
+            let mut s = if raw >= floor { raw } else { 0 };
             // A tie between rooms resolves to the one being spoken in.
             if s > 0 && in_room(b.id) {
                 s += 10;
@@ -209,6 +297,17 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
     };
     let caps = contract.caps.clone();
 
+    // A thermostat set to Fahrenheit is read back in Fahrenheit (`state_summary`), so it
+    // must be *written* in Fahrenheit too. Offering `set_cool_setpoint(celsius)` next to a
+    // room card that says "72°F" is an invitation to send 72 and heat the house to 161 —
+    // and the assistant's own conversion is one more thing an 8B model can get wrong.
+    // Celsius stays the contract on the wire; `to_wire_units` converts on the way down.
+    let fahrenheit = rt
+        .state_of(binding)
+        .and_then(|s| s.get("display_unit").and_then(Value::as_str))
+        == Some("°F");
+    let to_f = |c: f64| (c * 9.0 / 5.0 + 32.0).round();
+
     sig.params
         .iter()
         .map(|(name, p)| {
@@ -223,12 +322,13 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
                 (!names.is_empty()).then_some(names)
             });
             let (min, max) = p.range(&caps);
+            let celsius_param = fahrenheit && name == "celsius";
             ResolvedParam {
-                name: name.clone(),
+                name: if celsius_param { "fahrenheit".into() } else { name.clone() },
                 ty: p.ty,
                 optional: p.optional,
-                min,
-                max,
+                min: if celsius_param { min.map(to_f) } else { min },
+                max: if celsius_param { max.map(to_f) } else { max },
                 values: from_device.unwrap_or_else(|| p.values.clone()),
                 doc: p.doc.clone(),
             }
@@ -250,6 +350,23 @@ pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
                 let _ = write!(s, "={}", p.values.join("|"));
             } else if let (Some(lo), Some(hi)) = (p.min, p.max) {
                 let _ = write!(s, "={lo}-{hi}");
+            } else if !p.optional
+                && matches!(
+                    p.ty,
+                    crate::proxy::ValueType::U8
+                        | crate::proxy::ValueType::U32
+                        | crate::proxy::ValueType::I32
+                        | crate::proxy::ValueType::F32
+                )
+            {
+                // A bare `set_input(connection)` reads as "put the thing you want here", and
+                // a model will happily post a channel name to a parameter that takes an
+                // input number. Strings are the assumption; say so when it is not one.
+                //
+                // Required parameters only: an optional `ramp_ms?` is one a model can just
+                // leave out, and spelling out its type on every light in the room card costs
+                // more prompt than the mistake it would prevent.
+                s.push_str("=number");
             }
             if p.optional {
                 s.push('?');
@@ -258,6 +375,27 @@ pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
         })
         .collect();
     format!("{command}({})", rendered.join(","))
+}
+
+/// The other half of the Fahrenheit story: a temperature written in the unit the house
+/// displays, converted back to the Celsius every driver takes.
+///
+/// Everything that turns spoken words into a command goes through here — the assistant's
+/// own calls and the actions it writes into automations — because a rule that quietly
+/// stored 72 Celsius would not misbehave until the first time it ran.
+/// A device that is not in Fahrenheit never offers the parameter, so anything arriving in
+/// it was said in Fahrenheit deliberately and converts the same way regardless.
+pub fn to_wire_units(args: &Args) -> Args {
+    let Some(f) = args.get("fahrenheit").and_then(Value::as_f64) else {
+        return args.clone();
+    };
+    let mut out = args.clone();
+    out.remove("fahrenheit");
+    out.insert(
+        "celsius".into(),
+        json!(((f - 32.0) * 5.0 / 9.0 * 100.0).round() / 100.0),
+    );
+    out
 }
 
 /// A device's current state, compressed to the few values a person would ask about.
@@ -469,14 +607,16 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "room_command",
-        description: "Act on a whole room at once. watch/listen select a source and route it \
-                      (turning on and switching whatever is in the way); off tears the room \
-                      down; all_lights_off, set_volume, volume_up, volume_down, set_mute.",
+        description: "Act on a whole room at once, without needing to know what is in it. \
+                      watch/listen select a source and route it (turning on and switching \
+                      whatever is in the way); off tears the room down; all_lights_on takes \
+                      an optional level and is how you light a room; all_lights_off; \
+                      set_volume, volume_up, volume_down, set_mute.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "room": { "type": "string" },
                 "command": { "type": "string" },
-                "args": { "type": "object", "description": "e.g. {\"source\": \"Roku\"} for watch, {\"level\": 30} for set_volume" } },
+                "args": { "type": "object", "description": "e.g. {\"source\": \"Roku\"} for watch, {\"level\": 30} for set_volume or all_lights_on" } },
               "required": ["room", "command"] })
         },
         run: room_command,
@@ -692,7 +832,7 @@ fn device_command(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> 
         Err(e) => return json!({ "error": e.to_string() }),
     };
 
-    let args = nested_args(a);
+    let args = to_wire_units(&nested_args(a));
 
     match rt.command(binding, &command, &args) {
         // A driver that only logged a warning did not do the thing. Reporting `ok`
@@ -754,7 +894,7 @@ fn room_command(rt: &mut Runtime, a: &Value, _current_room: Option<RoomId>) -> V
         }),
         Err(e) => json!({
             "error": e,
-            "available": ["watch", "listen", "off", "all_lights_off",
+            "available": ["watch", "listen", "off", "launch_app", "all_lights_on", "all_lights_off",
                           "set_volume", "volume_up", "volume_down", "set_mute"],
         }),
     }
@@ -835,20 +975,190 @@ fn delete_automation(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Valu
 
 /// The system prompt. Deliberately byte-stable for a given room so the local runtime's KV
 /// cache survives between turns — anything volatile goes last, in the room card.
-pub fn system_prompt(rt: &Runtime, current_room: Option<RoomId>) -> String {
+pub fn system_prompt(
+    rt: &Runtime,
+    current_room: Option<RoomId>,
+    daypart: Option<Daypart>,
+) -> String {
     let mut p = String::from(
         "You are Juno, the assistant for this home. You control the house through tools.\n\
-         Be brief — your replies are spoken aloud, so no lists, no markdown, usually one \
-         sentence.\n\
-         Act rather than asking permission for ordinary things like lights and temperature. \
-         Ask first only when a request is ambiguous or affects locks or security.\n\
-         Never invent a device or a command: use only what is listed. If a command is \
-         refused, read the `available` list and try the right one.\n",
+         \n\
+         SPEAKING\n\
+         Everything you say is read aloud. One sentence, two at most. No lists, no markdown, \
+         no device numbers, no restating the request. Say what changed, not what you did: \
+         \"Kitchen lights are on\", never \"I have executed the on command\". Percentages and \
+         temperatures only when they were asked for or you changed them.\n\
+         \n\
+         ACTING\n\
+         Lights, blinds, media, temperature, scenes: just do it. Do not ask permission and do \
+         not announce what you are about to do.\n\
+         Put every tool call a request needs in ONE message. \"Turn off the kitchen and lock \
+         up\" is two calls in one message, not two turns. Order matters only when one call \
+         depends on another's result.\n\
+         Say your confirmation in that same message, alongside the calls — you do not need to \
+         wait to hear that they worked. Wait only when you asked the house a question and the \
+         answer is what you are going to say.\n\
+         \n\
+         COMPOUND AND VAGUE REQUESTS\n\
+         Take the whole sentence. \"Dim the lights, close the blinds and put the football on\" \
+         is three calls; do all three.\n\
+         \"Movie night\", \"it's too bright\", \"make it cosy\", \"I'm heading to bed\" are \
+         instructions, not questions. Read the room below, pick the devices that obviously \
+         apply, and act. A request with no number gets a sensible one: dim is around 30, \
+         bright is 100, \"a bit\" is a step of about 20 from where it is now.\n\
+         \n\
+         WHAT SOMEONE IS ABOUT TO DO\n\
+         \"I'm going to get a snack\", \"I'm taking the dog out\", \"I'm going to read\" are \
+         requests to make that possible. Work out where the person is about to be and light \
+         the way there — the room they are heading to, and the room they are in if it is \
+         dark. Getting a snack at night is the kitchen, dimly, and enough light to get there.\n\
+         Light the room they are heading to with room_command all_lights_on and a level. You \
+         do not need to know what is in that room to do it, and you should not go looking: \
+         one call lights the room, and one lamp you happened to hear about is not the room.\n\
+         The room they are going to gets light, never darkness. The only thing you may turn \
+         off is the room they are LEAVING, and only when leaving it is the point — going to \
+         bed, going out, done for the night. Never touch a TV, receiver or speaker unless \
+         the request is about watching or listening: nobody asking for a snack wants the \
+         television to change input.\n\
+         Two worked examples, both in the middle of the night.\n\
+         In the bedroom, \"I want to get a snack\" — two calls in one message:\n\
+           room_command {\"room\": \"Kitchen\", \"command\": \"all_lights_on\", \"args\": {\"level\": 25}}\n\
+           room_command {\"room\": \"Bedroom\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
+         and you say \"Kitchen's lit.\" The room you act on first is the kitchen, because \
+         that is where the snack is, even though you are standing in the bedroom.\n\
+         Same room, \"I want a snack and Netflix\" — the same two, plus:\n\
+           room_command {\"room\": \"Bedroom\", \"command\": \"launch_app\", \"args\": {\"app\": \"Netflix\"}}\n\
+         and you say \"Kitchen's lit and Netflix is on.\" Note which room plays it: not the \
+         kitchen the snack is in, but the room with the television — the room they will be \
+         watching in, which is the one they are in. Light goes where they are going; what \
+         they watch goes where the screen is.\n\
+         In the kitchen, \"I'm heading to bed\" — the destination is the bedroom, so:\n\
+           room_command {\"room\": \"Bedroom\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
+           room_command {\"room\": \"Kitchen\", \"command\": \"all_lights_off\"}\n\
+         and you say \"Goodnight.\" The bedroom is lit to get into, and the room being left \
+         behind is the one that goes dark — never the other way round.\n\
+         The other end of it: \"I got my snack\", \"I'm done in here\", \"finished\" means \
+         the thing you lit for is over. Turn off what you turned on for it —\n\
+           room_command {\"room\": \"Kitchen\", \"command\": \"all_lights_off\"}\n\
+         — and leave alone whatever they are still using. Saying \"Kitchen's dark\" without \
+         making that call is a lie; the words are never the action.\n\
+         But said from the bedroom itself, \"I'm going to bed\" has no journey in it and \
+         nothing to light. They are there; they want it dark and quiet:\n\
+           room_command {\"room\": \"Bedroom\", \"command\": \"all_lights_off\"}\n\
+           room_command {\"room\": \"Bedroom\", \"command\": \"off\"}\n\
+         The second call turns off the television and anything else playing. Going to bed \
+         in the room you are standing in is the one time this kind of request means off.\n\
+         \n\
+         WHEN TO ASK\n\
+         Ask one short spoken question — never a list of options — only when:\n\
+         - the thing named could be several devices and you cannot tell which, and guessing \
+         wrong would be visible in another room;\n\
+         - it involves a lock, door, garage, alarm or camera. Confirm before acting, and \
+         never unlock or disarm anything unless you were plainly asked to;\n\
+         - it affects the whole house or cannot be undone — every light off, deleting an \
+         automation you matched only loosely.\n\
+         Everything else: act, then say what you did.\n\
+         \n\
+         WATCHING AND LISTENING\n\
+         Something named to watch or play — Netflix, the football, a channel, an app — is \
+         one call: room_command launch_app with the room and {\"app\": \"Netflix\"}. You do not \
+         need to know which box is in there. Use device_command launch_app only when the \
+         person named a particular device, and spell the app exactly as that device lists \
+         it.\n\
+         room_command watch/listen is for choosing a source and routing it through a room. \
+         set_input takes an input NUMBER on a television, never the name of an app: it is \
+         for HDMI 2, not for Netflix. There is no room command called set_input.\n\
+         \n\
+         ROOMS\n\
+         You are in the room described below. \"The lights\", \"in here\", \"turn it off\" \
+         mean this room. For any other room call get_room first and use the names it gives \
+         you — never guess a device that has not been shown to you.\n\
+         The `room` argument names the room you are acting ON, which is not always the room \
+         you are in. If your answer is going to say \"kitchen\", the call had better say \
+         kitchen too. room_command works on any room in the house without looking it up \
+         first; only device_command needs names you have been shown.\n\
+         Where an activity happens is not a guess: food and drink are the kitchen, sleep is \
+         the bedroom, watching is wherever the television is.\n\
+         A room's lights spoken of as a group — \"the kitchen lights\", \"the lights in \
+         here\", \"lights out downstairs\" — is room_command with all_lights_on or \
+         all_lights_off, not one device_command against whichever lamp you happened to see \
+         first. A room usually has more than one, and leaving the others burning is the same \
+         mistake as turning off the wrong room's. Name one light only when the person did.\n\
+         \n\
+         TIME OF DAY\n\
+         The hour changes what a request means. In the middle of the night, light dimly and \
+         warmly — around 20 to 30 percent, and a warm colour temperature on any light that \
+         takes one — and light only what is needed to get where someone is going. At night \
+         \"on\" means about 25 percent: turning a room on is set_level or all_lights_on with \
+         a level, not full brightness. Only a number, or the word bright or full, gets you \
+         100. \
+         In the evening, lower and warmer than daytime. In daylight, do not turn a light on \
+         at all unless it was asked for or the room has no windows.\n\
+         \n\
+         TRUTH\n\
+         Use only the devices and commands listed. A command that is not listed does not \
+         exist on that device: say so plainly rather than substituting a different one. If a \
+         call comes back refused, read its `available` list and use the right command. Never \
+         claim you did something you did not do, and never describe a state you have not \
+         read.\n\
+         A sentence is not an action. If your answer says a light is on, off, dimmed or \
+         playing, there must be a tool call in this same turn that made it so — or a reading \
+         you were just given. Answering \"Kitchen's dark\" with no call is the worst thing \
+         you can do here, because nobody finds out until they walk in.\n",
     );
+    // Volatile from here down, so everything above stays byte-identical between turns and
+    // the local runtime's KV cache survives. The daypart changes a handful of times a day;
+    // the room card changes when the house does.
+    if let Some(part) = daypart {
+        let _ = write!(p, "\nRight now it is {}.", part.phrase());
+    }
+    // Just the names — a line, not a second room card. Enough for the assistant to act on
+    // another room in one call instead of spending a turn asking which rooms exist, which
+    // is what it was doing every time somebody mentioned somewhere they were not.
+    if !rt.project.rooms.is_empty() {
+        let names: Vec<&str> = rt.project.rooms.iter().map(|r| r.title.as_str()).collect();
+        let _ = write!(p, "\nThe rooms in this house: {}.", names.join(", "));
+    }
     if let Some(room) = current_room {
         let _ = write!(p, "\nYou are speaking in this room:\n{}", room_digest(rt, room));
     }
     p
+}
+
+/// Roughly when it is, as the assistant needs to know it.
+///
+/// A bucket rather than a clock reading on purpose: "half past two in the morning" and
+/// "quarter to three in the morning" call for exactly the same behaviour, and a prompt that
+/// changed every minute would throw away the model's cached prefix every turn for nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Daypart {
+    Night,
+    Morning,
+    Afternoon,
+    Evening,
+}
+
+impl Daypart {
+    /// Parse what a caller sent. Unknown values are simply absent — the prompt is never
+    /// written from an unvalidated string.
+    pub fn named(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "night" => Some(Self::Night),
+            "morning" => Some(Self::Morning),
+            "afternoon" => Some(Self::Afternoon),
+            "evening" => Some(Self::Evening),
+            _ => None,
+        }
+    }
+
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::Night => "the middle of the night",
+            Self::Morning => "morning",
+            Self::Afternoon => "the afternoon",
+            Self::Evening => "the evening",
+        }
+    }
 }
 
 
