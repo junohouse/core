@@ -84,6 +84,7 @@ params.online = { type = "bool" }
 transport = { type = "string", from = "state" }
 app       = { type = "string", doc = "Application currently in the foreground" }
 apps      = { type = "string_list", doc = "Installed applications, as read from the device" }
+app_icons = { type = "string_list", doc = "Artwork for `apps`, one per entry, same order" }
 title     = { type = "string" }
 artist    = { type = "string" }
 online    = { type = "bool" }
@@ -102,3 +103,7 @@ params.app = { type = "string" }
 doc = "The installed application list, read from the device."
 requires = "has_apps"
 params.apps = { type = "string_list" }
+params.app_icons = { type = "string_list", optional = true, doc = """
+One artwork URL per entry in `apps`, same order, empty string where the device has none. A
+control surface draws the channel the way its owner recognises it — by its logo, not its name.
+""" }

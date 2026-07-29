@@ -546,12 +546,18 @@ mod setup {
     }
 
     impl Candidate2 {
-        /// Every ecobee puts its model in `md`: `ecobee3`, `ecobee3 lite`, `ecobee4`,
-        /// `Smart Thermostat`, `EB-STATE5-01`. Matching on the manufacturer prefix covers the
-        /// lot without a list that goes stale the next time they ship one.
+        /// What an ecobee puts in `md` is not its marketing name and not the part number on
+        /// the box. A real Smart Thermostat on the bench announces `ECB701`; the product pages
+        /// would have you match `ecobee…` or `EB-STATE…`, and neither hits. Older units do
+        /// report `ecobee3`/`ecobee4`, so all three prefixes stay.
+        ///
+        /// ponytail: prefixes, not a model table. `ecb` is short enough to collide with some
+        /// unrelated vendor eventually, and a false positive costs only a pre-filled address
+        /// the installer still reads before typing a code. A false negative hides the very
+        /// thermostat someone is trying to add, which is how this was found.
         fn is_ecobee(&self) -> bool {
             let m = self.model.to_lowercase();
-            m.starts_with("ecobee") || m.starts_with("eb-")
+            m.starts_with("ecobee") || m.starts_with("eb-") || m.starts_with("ecb")
         }
     }
 

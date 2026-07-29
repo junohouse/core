@@ -48,8 +48,18 @@ enum Cmd {
     },
     /// Inspect a .junodrv without installing it.
     Inspect { package: PathBuf },
-    /// Run the core. Not implemented yet.
-    Run,
+    /// Run the controller: install the driver packages, restore the saved house, serve the
+    /// API and the configurator.
+    Run {
+        #[arg(long, default_value = "127.0.0.1:7420")]
+        addr: String,
+        /// Where the house is kept. Three SQLite files land here — see ARCHITECTURE.md §7.
+        #[arg(long, default_value = "data")]
+        data: PathBuf,
+        /// Driver packages to install at start.
+        #[arg(long, default_value = "dist")]
+        drivers: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -222,7 +232,59 @@ fn main() -> Result<()> {
             }
         }
 
-        Cmd::Run => bail!("not implemented — see ARCHITECTURE.md §3"),
+        Cmd::Run {
+            addr,
+            data,
+            drivers,
+        } => {
+            use junod::{Runtime, store::Store};
+            use std::sync::{Arc, Mutex};
+
+            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let store = Store::open(&data)
+                .with_context(|| format!("opening the house at {}", data.display()))?;
+
+            let mut rt = Runtime::new(reg);
+            // Plugins are unpacked beside the house rather than into a temp directory: a
+            // driver's code should not vanish because the machine rebooted and /tmp was
+            // cleared, leaving a saved project referring to drivers that are gone.
+            rt.set_plugin_dir(data.join("plugins"));
+
+            // Drivers first — `restore` refuses a project whose drivers are missing, and it is
+            // right to, so they have to be in place before the house is read back.
+            if drivers.is_dir() {
+                let (loaded, failed) = rt.install_dir(&drivers, "package");
+                for problem in &failed {
+                    eprintln!("driver package failed to load: {problem}");
+                }
+                println!("{} driver package(s) from {}", loaded.len(), drivers.display());
+            } else {
+                eprintln!("no driver packages at {} — nothing to drive", drivers.display());
+            }
+
+            for problem in rt.restore(&store)? {
+                eprintln!("restoring: {problem}");
+            }
+            let devices = rt.project.devices.len();
+            if devices > 0 {
+                // Ask everything where it stands rather than trusting saved state: the house
+                // kept running while the controller was down.
+                let _ = rt.bind_all();
+            }
+
+            println!(
+                "Juno on http://{addr}  —  {} rooms, {devices} devices, house at {}",
+                rt.project.rooms.len(),
+                data.display()
+            );
+            println!("  Configurator  http://{addr}/ui");
+            println!("  Dashboard     http://{addr}/");
+
+            let rt = Arc::new(Mutex::new(rt));
+            let store = Arc::new(Mutex::new(store));
+            // Carry out whatever `bind_all` queued before the first request arrives.
+            junod::api::serve_with(rt, &addr, Some(store))?;
+        }
     }
     Ok(())
 }

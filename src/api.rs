@@ -32,7 +32,24 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+/// Serve without writing anything down. The demo house is rebuilt from code each start, so
+/// there is nothing worth keeping; a real controller uses [`serve_with`].
 pub fn serve(rt: Arc<Mutex<Runtime>>, addr: &str) -> std::io::Result<()> {
+    serve_with(rt, addr, None)
+}
+
+/// Serve, persisting after anything that changes the house.
+///
+/// The store matters more than it looks. A device's properties are where a driver keeps what
+/// it was issued at setup — a Caséta client certificate, a HomeKit long-term key. Losing those
+/// is not "re-run the wizard": the accessory still believes it is paired, and on HomeKit,
+/// which allows exactly one controller, the only way back is a factory reset of the
+/// accessory. So a controller that can pair must be a controller that can save.
+pub fn serve_with(
+    rt: Arc<Mutex<Runtime>>,
+    addr: &str,
+    store: Option<Arc<Mutex<crate::store::Store>>>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let io: Arc<Mutex<crate::io::Io>> = Arc::new(Mutex::new(crate::io::Io::new()));
 
@@ -59,9 +76,10 @@ pub fn serve(rt: Arc<Mutex<Runtime>>, addr: &str) -> std::io::Result<()> {
         let Ok(stream) = stream else { continue };
         let rt = Arc::clone(&rt);
         let io = Arc::clone(&io);
+        let store = store.clone();
         // A panic while handling one request must not take the house down with it.
         std::thread::spawn(move || {
-            if let Err(e) = handle(stream, rt, io) {
+            if let Err(e) = handle(stream, rt, io, store) {
                 eprintln!("api: {e}");
             }
         });
@@ -73,6 +91,7 @@ fn handle(
     mut stream: TcpStream,
     rt: Arc<Mutex<Runtime>>,
     io: Arc<Mutex<crate::io::Io>>,
+    store: Option<Arc<Mutex<crate::store::Store>>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -150,6 +169,19 @@ fn handle(
             for problem in io.pump(&mut rt) {
                 eprintln!("io: {problem}");
             }
+        }
+    }
+
+    // Write down anything that changed the house. Only non-GET requests can, so a dashboard
+    // polling `/snapshot` four times a second costs nothing. Saving *after* the pump matters:
+    // adopting a device runs its `on_bind`, and what that reads back is part of what should
+    // survive a restart.
+    if method != "GET" && let Some(store) = &store {
+        let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+        if let Err(e) = rt.save(&store) {
+            // Losing a pairing key silently is the failure this whole path exists to avoid,
+            // so it is said out loud even though the request itself succeeded.
+            eprintln!("could not save the project — changes will not survive a restart: {e:#}");
         }
     }
 
@@ -829,10 +861,21 @@ fn snapshot(rt: &Runtime) -> Value {
                     });
                     Some(json!({
                         "id": binding.id,
+                        // The device behind it. A Roku TV is one box with two bindings — a
+                        // remote that drives both has no other way to know they are one thing.
+                        "device": binding.device,
                         "name": binding.name,
                         "kind": binding.proxy_type,
                         "state": ai::state_summary(rt, *b),
                         "active": active,
+                        // The state as the device reported it. `state` above is a sentence for
+                        // a person; a UI drawing a dimmer or a channel grid needs the numbers
+                        // and the lists behind it.
+                        "raw": state,
+                        // What this binding will actually accept — a control surface should
+                        // offer a volume slider only where there is one.
+                        "commands": rt.contract_of(*b).map(|c| c.commands.clone())
+                            .unwrap_or_default(),
                     }))
                 })
                 .collect();

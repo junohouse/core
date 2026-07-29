@@ -92,6 +92,26 @@ fn a_newer_model_code_is_still_recognised_as_an_ecobee() {
 }
 
 #[test]
+fn the_model_string_a_real_thermostat_actually_announces_is_recognised() {
+    // Taken off the wire, not off a product page: a Smart Thermostat advertising over
+    // `_hap._tcp` reports `md=ECB701`. Matching the marketing name (`ecobee…`) or the part
+    // number on the box (`EB-STATE…`) misses it, and the wizard then refuses to pre-fill the
+    // one device the installer is standing in front of.
+    let Some(mut rt) = rt_with_hap_driver() else { return };
+    let seed = json!({ "mdns_candidates": [
+        announced("My ecobee", "10.0.0.69", 38399, "ECB701", false)
+    ]});
+
+    let (body, fields) = form(&mut rt, seed);
+    assert_eq!(default_of(&fields, "Address"), Some(json!("10.0.0.69")));
+    assert_eq!(default_of(&fields, "Port"), Some(json!(38399)));
+    assert!(
+        !body.contains("did not identify"),
+        "a real ecobee must not be reported as unrecognised: {body}"
+    );
+}
+
+#[test]
 fn a_thermostat_already_in_apple_home_says_so_before_the_code_is_typed() {
     // HomeKit allows one controller. Finding this out after typing the code, from a raw
     // pairing error, is a bad afternoon.
