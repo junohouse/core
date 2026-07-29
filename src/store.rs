@@ -410,13 +410,16 @@ impl Runtime {
         // Instances are created from the restored project, not from `add_device`.
         for device in self.project.devices.iter().map(|d| d.id).collect::<Vec<_>>() {
             let mut inst = crate::driver::Instance::new(device);
-            if let Some(d) = self.project.device(device) {
-                inst.properties = d.properties.clone();
-            }
             if let Some(s) = scratch.get(&device) {
                 inst.scratch = s.clone();
             }
             self.put_instance(device, inst);
+            // *Resolved* properties, not the device's own. A Hue bulb keeps only its light id;
+            // the bridge address and application key live on the bridge and are inherited.
+            // Copying `d.properties` restored a child that had forgotten how to reach its
+            // bridge — every hop behind one came back after a restart saying to set the address
+            // that was, in fact, already set.
+            self.refresh_properties(device);
         }
 
         self.set_state(state);

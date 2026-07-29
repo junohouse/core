@@ -1,0 +1,256 @@
+//! Stopping and starting the controller.
+//!
+//! The house keeps running while the controller is down, so a restart has to come back able to
+//! drive everything it could drive before. The subtle half is devices behind a bridge: a Hue
+//! bulb knows its own light id and nothing else, and the address and application key it needs
+//! belong to the bridge. Restore it from its own properties alone and it comes back insisting
+//! you set an address that has been set all along.
+
+use junod::driver::host::HttpRequest;
+use junod::driver::{Args, DriverModule, HostCall, Instance};
+use junod::runtime::Event;
+use junod::store::Store;
+use junod::{Manifest, ProxyRegistry, Runtime};
+use serde_json::json;
+use std::sync::Arc;
+
+/// Behaves like a real hop behind a bridge: it can do nothing without the bridge's address and
+/// key, and says so rather than failing silently.
+struct Bulb;
+impl DriverModule for Bulb {
+    fn on_command(&self, inst: &mut Instance, _: u32, cmd: &str, _: &Args) -> Vec<HostCall> {
+        let (Some(address), Some(key), Some(id)) = (
+            inst.property("Bridge address").as_str().map(str::to_string),
+            inst.property("Application key").as_str().map(str::to_string),
+            inst.property("Light id").as_str().map(str::to_string),
+        ) else {
+            return vec![HostCall::warn(
+                "hue: set Bridge address and Light id on this device first",
+            )];
+        };
+        vec![HostCall::Http(HttpRequest::new(
+            "PUT",
+            format!("https://{address}/clip/v2/resource/light/{id}?key={key}&cmd={cmd}"),
+        ))]
+    }
+}
+
+struct Bridge;
+impl DriverModule for Bridge {
+    fn on_command(&self, _: &mut Instance, _: u32, _: &str, _: &Args) -> Vec<HostCall> {
+        Vec::new()
+    }
+}
+
+const BRIDGE: &str = r#"
+[driver]
+id = "test.bridge"
+name = "Bridge"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "bridge"
+name = "Bridge"
+"#;
+
+const BULB: &str = r#"
+[driver]
+id = "test.bulb"
+name = "Bulb"
+version = "1.0.0"
+runtime = "wasm"
+parent = "test.bridge"
+
+[[proxy]]
+id = 1
+type = "light"
+name = "Bulb"
+capabilities = { dimmer = true }
+"#;
+
+fn controller() -> Runtime {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(Manifest::parse(BRIDGE).unwrap(), Arc::new(Bridge))
+        .unwrap();
+    rt.load_driver(Manifest::parse(BULB).unwrap(), Arc::new(Bulb))
+        .unwrap();
+    rt
+}
+
+/// A bridge holding the credentials, with one bulb behind it — the Hue and Caséta shape.
+fn paired(rt: &mut Runtime) -> (u32, u32) {
+    let bridge = rt.add_device("test.bridge", "Hue Bridge").unwrap();
+    rt.set_property(bridge, "Bridge address", json!("10.0.0.27"));
+    rt.set_property(bridge, "Application key", json!("s3cret"));
+
+    let bulb = rt.add_device("test.bulb", "Reading Light").unwrap();
+    rt.set_property(bulb, "Light id", json!("abc-123"));
+    rt.set_parent(bulb, bridge).unwrap();
+    (bridge, bulb)
+}
+
+fn urls(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Http { request, .. } => Some(request.url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn warnings(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log { level, msg, .. } if level == "warn" => Some(msg.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_device_behind_a_bridge_can_still_reach_it_after_a_restart() {
+    // The reported bug: stop the controller, start it again, and every Hue and Caséta device
+    // asks to be configured. Ecobee survived because nothing it needs lives on a parent.
+    let store = Store::memory().unwrap();
+    let mut before = controller();
+    let (_, bulb) = paired(&mut before);
+    let light = before.project.binding_of(bulb, 1).unwrap();
+    before.save(&store).unwrap();
+
+    // Everything the process held is gone; only the store crosses the restart.
+    let mut after = controller();
+    let problems = after.restore(&store).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let events = after.command(light, "on", &Args::new()).unwrap();
+    assert!(
+        warnings(&events).is_empty(),
+        "came back asking to be set up: {:?}",
+        warnings(&events)
+    );
+    assert_eq!(
+        urls(&events),
+        ["https://10.0.0.27/clip/v2/resource/light/abc-123?key=s3cret&cmd=on"],
+        "the inherited address and key did not survive the restart"
+    );
+}
+
+#[test]
+fn the_restored_instance_carries_what_it_inherits_not_just_its_own() {
+    let store = Store::memory().unwrap();
+    let mut before = controller();
+    let (_, bulb) = paired(&mut before);
+    before.save(&store).unwrap();
+
+    let mut after = controller();
+    after.restore(&store).unwrap();
+
+    let inst = after.instance(bulb).expect("the bulb came back");
+    assert_eq!(inst.property("Light id"), &json!("abc-123"), "its own");
+    assert_eq!(inst.property("Bridge address"), &json!("10.0.0.27"), "the bridge's");
+    assert_eq!(inst.property("Application key"), &json!("s3cret"), "the bridge's");
+    // The project itself must still record only what the device owns, or editing the bridge
+    // would stop reaching the children that copied it.
+    let stored = after.project.device(bulb).unwrap();
+    assert!(!stored.properties.contains_key("Bridge address"), "inherited was copied down");
+}
+
+#[test]
+fn changing_the_bridge_after_a_restart_still_reaches_everything_behind_it() {
+    // A bridge that gets a new DHCP lease is the ordinary case. One edit on the bridge has to
+    // move every device behind it, restart or no restart.
+    let store = Store::memory().unwrap();
+    let mut before = controller();
+    let (bridge, bulb) = paired(&mut before);
+    before.save(&store).unwrap();
+
+    let mut after = controller();
+    after.restore(&store).unwrap();
+    after.set_property(bridge, "Bridge address", json!("10.0.0.99"));
+
+    let light = after.project.binding_of(bulb, 1).unwrap();
+    let events = after.command(light, "on", &Args::new()).unwrap();
+    assert_eq!(
+        urls(&events),
+        ["https://10.0.0.99/clip/v2/resource/light/abc-123?key=s3cret&cmd=on"]
+    );
+}
+
+#[test]
+fn a_device_with_no_parent_is_unaffected() {
+    // Ecobee's shape, and the reason the bug looked selective rather than total.
+    let store = Store::memory().unwrap();
+    let mut before = controller();
+    let dev = before.add_device("test.bulb", "Standalone").unwrap();
+    before.set_property(dev, "Bridge address", json!("10.0.0.50"));
+    before.set_property(dev, "Application key", json!("own-key"));
+    before.set_property(dev, "Light id", json!("solo"));
+    before.save(&store).unwrap();
+
+    let mut after = controller();
+    after.restore(&store).unwrap();
+
+    let light = after.project.binding_of(dev, 1).unwrap();
+    let events = after.command(light, "on", &Args::new()).unwrap();
+    assert_eq!(
+        urls(&events),
+        ["https://10.0.0.50/clip/v2/resource/light/solo?key=own-key&cmd=on"]
+    );
+}
+
+#[test]
+fn what_a_driver_was_issued_at_pairing_survives_a_restart() {
+    // Scratch is the other half of the credentials — a Caséta certificate, a HomeKit
+    // long-term key. Losing it means a factory reset of the accessory, not a re-run wizard.
+    struct Keeps;
+    impl DriverModule for Keeps {
+        fn on_command(&self, inst: &mut Instance, _: u32, _: &str, _: &Args) -> Vec<HostCall> {
+            inst.scratch.insert("cert".into(), json!("-----BEGIN"));
+            Vec::new()
+        }
+    }
+    // A `light`, not the `bridge` proxy: a bridge contract has no `on`, so the command would
+    // be refused before the driver ever ran and the test would prove nothing.
+    let store = Store::memory().unwrap();
+    let mut before = Runtime::new(ProxyRegistry::bundled().unwrap());
+    before
+        .load_driver(Manifest::parse(BULB).unwrap(), Arc::new(Keeps))
+        .unwrap();
+    let dev = before.add_device("test.bulb", "Caseta Dimmer").unwrap();
+    let b = before.project.binding_of(dev, 1).unwrap();
+    before.command(b, "on", &Args::new()).expect("the driver ran");
+    assert!(before.instance(dev).unwrap().scratch.contains_key("cert"), "fixture");
+    before.save(&store).unwrap();
+
+    let mut after = Runtime::new(ProxyRegistry::bundled().unwrap());
+    after
+        .load_driver(Manifest::parse(BULB).unwrap(), Arc::new(Keeps))
+        .unwrap();
+    after.restore(&store).unwrap();
+
+    assert_eq!(
+        after.instance(dev).unwrap().scratch.get("cert"),
+        Some(&json!("-----BEGIN"))
+    );
+}
+
+#[test]
+fn restoring_reports_a_driver_that_is_no_longer_installed() {
+    // The devices stay — their credentials are the expensive part — but somebody has to be
+    // told, or the house silently does nothing.
+    let store = Store::memory().unwrap();
+    let mut before = controller();
+    paired(&mut before);
+    before.save(&store).unwrap();
+
+    let mut bare = Runtime::new(ProxyRegistry::bundled().unwrap());
+    let problems = bare.restore(&store).unwrap();
+
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems.iter().any(|p| p.contains("Reading Light")), "{problems:?}");
+    assert_eq!(bare.project.devices.len(), 2, "devices were dropped");
+}
