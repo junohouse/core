@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Driver, type Project, type Session } from "./api";
+import { api, type Driver, type PickRow, type Project, type Session } from "./api";
 
 // Runs whatever a driver's setup flow returns.
 ///
@@ -73,11 +73,11 @@ export function SetupWizard({ driver, room: presetRoom, project, browseDevice, o
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   if (!session) {
     return (
       <>
-        <h1>{driver.name}</h1>
-        <p className="lede">{err ?? "Starting…"}</p>
+        <p className="lede">{err ?? "Looking…"}</p>
         {added && (
           <div className="card">
             <h3>Added<span className="tag on">done</span></h3>
@@ -97,11 +97,9 @@ export function SetupWizard({ driver, room: presetRoom, project, browseDevice, o
   const step = session.step;
   return (
     <>
-      <h1>{project.drivers.find((d) => d.driver_id === session.driver_id)?.name ?? session.driver_id}</h1>
-      <p className="lede">Setup</p>
-      {err && <p className="err">{err}</p>}
-
-      <div className="card">
+      {err && <p className="err" style={{ marginTop: 0 }}>{err}</p>}
+      <div className="card" style={{ marginBottom: 0, border: 0, padding: 0,
+                                     background: "transparent" }}>
         {step.step === "instruct" && (
           <>
             <h3>{step.title}</h3>
@@ -153,6 +151,11 @@ export function SetupWizard({ driver, room: presetRoom, project, browseDevice, o
               <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>
+        )}
+
+        {step.step === "pick" && (
+          <PickTable step={step} busy={busy}
+                     onPick={(value) => advance({ [step.field]: value })} />
         )}
 
         {step.step === "wait" && (
@@ -229,3 +232,66 @@ export function SetupWizard({ driver, room: presetRoom, project, browseDevice, o
   );
 }
 
+
+
+/** One row per thing found. A table because two bridges are told apart by their address and
+ *  model, and a dropdown can only show one line. */
+function PickTable({ step, busy, onPick }: {
+  step: { title: string; body: string; columns: string[]; rows: PickRow[];
+          field: string; manual: { name: string; label: string; help: string } | null };
+  busy: boolean;
+  onPick: (value: string) => void;
+}) {
+  const [manual, setManual] = useState("");
+  const [typing, setTyping] = useState(false);
+
+  return (
+    <>
+      <h3>{step.title}</h3>
+      {step.body && <p style={{ marginBottom: 12 }}>{step.body}</p>}
+
+      <table className="pick">
+        <thead>
+          <tr>{step.columns.map((c) => <th key={c}>{c}</th>)}<th /></tr>
+        </thead>
+        <tbody>
+          {step.rows.map((r) => (
+            <tr key={r.value}>
+              {r.cells.map((cell, i) => (
+                <td key={i}>
+                  {cell}
+                  {i === 0 && r.note && <div className="note">{r.note}</div>}
+                </td>
+              ))}
+              <td style={{ textAlign: "right" }}>
+                <button className="act primary" disabled={busy}
+                        onClick={() => onPick(r.value)}>Use</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      {step.manual && (
+        <div style={{ marginTop: 14 }}>
+          {typing ? (
+            <div className="row">
+              <input autoFocus style={{ width: 220 }} value={manual}
+                     placeholder={step.manual.help}
+                     onChange={(e) => setManual(e.target.value)}
+                     onKeyDown={(e) => e.key === "Enter" && manual && onPick(manual)} />
+              <button className="act" disabled={busy || !manual}
+                      onClick={() => onPick(manual)}>Use this</button>
+            </div>
+          ) : (
+            // Multicast is blocked on plenty of networks, so answering by hand cannot be a
+            // dead end.
+            <button className="act" onClick={() => setTyping(true)}>
+              Not listed? Enter an address
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}

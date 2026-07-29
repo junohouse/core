@@ -2,7 +2,7 @@
  *  person and, later, the assistant will read back — if it is malformed nobody notices until
  *  they try to use it. */
 import assert from "node:assert/strict";
-import { parseSignature, toYaml, type Doc } from "./doc.ts";
+import { fromServer, parseSignature, toYaml, type Doc } from "./doc.ts";
 
 const rule: Doc = {
   name: "Motion light",
@@ -36,8 +36,15 @@ created_by: ui
 `,
 );
 
+// A rule read back from the controller arrives alphabetised and carrying its run history.
+// It must still show as the document a person would write.
+assert.equal(
+  toYaml(fromServer({ ...rule, id: 1, runs: 3, last_run: "day1 00:00Z" } as Doc)),
+  "id: 1\n" + toYaml(rule),
+);
+
 // An empty rule still has to render as valid YAML, or the pane is broken while you build.
-assert.equal(toYaml({ trigger: [], args: {} }), "trigger: []\nargs: {}\n");
+assert.equal(toYaml({ trigger: [], args: {} }), "args: {}\ntrigger: []\n");
 // `on` and `off` are YAML booleans; a command named `off` must survive the round trip.
 assert.equal(toYaml({ command: "off" }), 'command: "off"\n');
 

@@ -12,7 +12,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: Object.fromEntries(
-      ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/simulate", "/health"]
+      ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/automation",
+       "/simulate", "/health"]
         .map((p) => [p, { target: "http://127.0.0.1:7420", changeOrigin: true }]),
     ),
   },

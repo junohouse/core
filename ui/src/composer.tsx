@@ -50,6 +50,7 @@ export function SystemDesign({ project, refresh }: {
   const [sel, setSel] = useState<Sel>({ kind: "project" });
   const [open, setOpen] = useState<Set<number>>(new Set(project.rooms.map((r) => r.id)));
   const [dropRoom, setDropRoom] = useState<number | null>(null);
+  const [openBridges, setOpenBridges] = useState(true);
   const [wizard, setWizard] =
     useState<{ driver: Driver; room: string; browse?: number } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
@@ -62,7 +63,13 @@ export function SystemDesign({ project, refresh }: {
 
   const roomOf = (d: Device) =>
     project.rooms.find((r) => d.bindings.some((b) => r.bindings.includes(b.id)));
-  const unplaced = project.devices.filter((d) => !roomOf(d));
+
+  // A bridge is infrastructure, not furniture. It lives in a cupboard and serves the whole
+  // house, so filing it under one room says something untrue about where its lights are.
+  const isBridge = (d: Device) => d.bindings.some((b) => b.kind === "bridge");
+  const bridges = project.devices.filter(isBridge);
+  const inRooms = (d: Device) => !isBridge(d) && !!roomOf(d);
+  const unplaced = project.devices.filter((d) => !isBridge(d) && !roomOf(d));
 
   function toggle(id: number) {
     const next = new Set(open);
@@ -87,19 +94,6 @@ export function SystemDesign({ project, refresh }: {
   async function moveDevice(deviceId: number, room: Room) {
     const r = await api.setDeviceRoom(deviceId, room.title);
     if (r.error) setErr(r.error); else refresh();
-  }
-
-  if (wizard) {
-    return (
-      <div className="panel" style={{ borderRight: 0 }}>
-        <div className="panel-body" style={{ padding: "22px 26px" }}>
-          <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
-                       browseDevice={wizard.browse}
-                       onDone={() => { setWizard(null); refresh(); }}
-                       onCancel={() => setWizard(null)} />
-        </div>
-      </div>
-    );
   }
 
   function menuItems(): MenuItem[] {
@@ -208,8 +202,28 @@ export function SystemDesign({ project, refresh }: {
               <span className="tw-meta">{project.devices.length}</span>
             </div>
 
+            {bridges.length > 0 && (
+              <>
+                <div className="tw-row" style={{ paddingLeft: 14 }}
+                     role="treeitem" tabIndex={0} aria-expanded={openBridges}
+                     onKeyDown={(e) => activate(e, () => setOpenBridges(!openBridges))}
+                     onClick={() => setOpenBridges(!openBridges)}>
+                  <span className="tw-tw">{openBridges ? "▾" : "▸"}</span>
+                  <span className="tw-ic"><Router size={14} strokeWidth={1.8} /></span>
+                  <span className="tw-label">Bridges</span>
+                  <span className="tw-meta">{bridges.length}</span>
+                </div>
+                {openBridges && bridges.map((d) => (
+                  <DeviceNode key={d.id} device={d} project={project} depth={1}
+                              sel={sel} setSel={setSel} onMenu={menu.show} />
+                ))}
+              </>
+            )}
+
             {project.rooms.map((room) => {
-              const devices = project.devices.filter((d) => roomOf(d)?.id === room.id);
+              const devices = project.devices.filter(
+                (d) => inRooms(d) && roomOf(d)?.id === room.id,
+              );
               const isOpen = open.has(room.id);
               return (
                 <div key={room.id}>
@@ -305,14 +319,38 @@ export function SystemDesign({ project, refresh }: {
         <ContextMenu x={menu.open.x} y={menu.open.y} items={menuItems()}
                      onClose={menu.close} />
       )}
+
+      {/* Setting a device up is a dialog over the project, not a replacement for it —
+          losing sight of the tree while adding to it is disorienting. */}
+      {wizard && (
+        <div className="scrim" onMouseDown={() => setWizard(null)}>
+          <div className="modal" onMouseDown={(e) => e.stopPropagation()} role="dialog"
+               aria-modal="true" aria-label={`Set up ${wizard.driver.name}`}>
+            <div className="modal-head">
+              <h2>{wizard.driver.name}</h2>
+              <span className="sub">
+                {wizard.browse !== undefined ? "add devices" : `into ${wizard.room}`}
+              </span>
+              <button aria-label="Close" onClick={() => setWizard(null)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
+                           browseDevice={wizard.browse}
+                           onDone={() => { setWizard(null); refresh(); }}
+                           onCancel={() => setWizard(null)} />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function DeviceNode({ device, project, depth, sel, setSel, onMenu }: {
+function DeviceNode({ device, project, depth, sel, setSel, onMenu, showRoom }: {
   device: Device; project: Project; depth: number;
   sel: Sel; setSel: (s: Sel) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "device"; device: Device }) => void;
+  showRoom?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const live = device.bindings.some((b) => b.state !== "off" && b.state !== "—");
@@ -341,7 +379,9 @@ function DeviceNode({ device, project, depth, sel, setSel, onMenu }: {
         </span>
         <span className="tw-label">{device.name}</span>
         <span className="tw-meta">
-          {device.bindings.map((b) => b.state).filter((s) => s !== "—")[0] ?? ""}
+          {showRoom
+            ? device.bindings.map((b) => b.room).find(Boolean) ?? "no room"
+            : device.bindings.map((b) => b.state).filter((s) => s !== "—")[0] ?? ""}
         </span>
       </div>
 
@@ -353,9 +393,11 @@ function DeviceNode({ device, project, depth, sel, setSel, onMenu }: {
           <span className="tw-meta">{b.kind}</span>
         </div>
       ))}
+      {/* Under a bridge, show what is behind it — with the room each one ended up in, since
+          that is the question you ask while looking at a bridge. */}
       {open && children.map((c) => (
         <DeviceNode key={c.id} device={c} project={project} depth={depth + 1}
-                    sel={sel} setSel={setSel} onMenu={onMenu} />
+                    sel={sel} setSel={setSel} onMenu={onMenu} showRoom />
       ))}
     </>
   );

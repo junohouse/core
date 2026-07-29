@@ -72,9 +72,13 @@ export type Automation = {
 
 /** One screen of a driver's setup flow. The configurator renders these without knowing
  *  anything about the vendor — that is the whole point. */
+export type PickRow = { value: string; cells: string[]; note: string };
+
 export type SetupStep =
   | { step: "instruct"; title: string; body: string; continue_label: string }
   | { step: "form"; title: string; body: string; fields: SetupField[] }
+  | { step: "pick"; title: string; body: string; columns: string[]; rows: PickRow[];
+      field: string; manual: SetupField | null }
   | { step: "choose"; title: string; body: string; options: Candidate[]; multiple: boolean }
   | { step: "wait"; title: string; body: string; retry_ms: number }
   | { step: "done"; devices: Candidate[] }

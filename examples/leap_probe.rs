@@ -16,7 +16,6 @@
 use junod::driver::host::HttpRequest;
 use junod::io::Http;
 use serde_json::{Value, json};
-use std::io::Write;
 
 fn state_file() -> std::path::PathBuf {
     std::env::var("LEAP_PROBE_STATE")
@@ -47,49 +46,56 @@ fn discover_address() -> Option<String> {
     Some(first.address)
 }
 
-/// Keypair, a CSR asking the bridge to sign it, and a self-signed cert over that *same* key —
-/// tried after a bare CSR-only handshake got `UnknownCA`: some bridges appear to expect the
-/// TLS session's own client cert to be the not-yet-signed identity, not nothing.
-fn generate_csr() -> (String, String, String) {
+/// The per-installation keypair and CSR — what the bridge is asked to sign. Distinct from the
+/// fixed `LAP_CERT_PEM`/`LAP_KEY_PEM` identity below, which is what gets the connection in the
+/// door in the first place.
+fn generate_csr() -> (String, String) {
     let key_pair = rcgen::KeyPair::generate().expect("generate keypair");
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
     params.distinguished_name.push(rcgen::DnType::CommonName, "juno-probe");
-    let csr = params.clone().serialize_request(&key_pair).expect("build csr");
-    let self_signed = params.self_signed(&key_pair).expect("self-sign");
-    (key_pair.serialize_pem(), csr.pem().expect("csr pem"), self_signed.pem())
+    let csr = params.serialize_request(&key_pair).expect("build csr");
+    (key_pair.serialize_pem(), csr.pem().expect("csr pem"))
 }
+
+// Lutron's own published pairing identity — every third-party LEAP client presents this same
+// certificate to get in the door before it has one of its own. Not a secret; see
+// drivers/packages/lutron-leap/src/lap_identity.rs for where this came from.
+const LAP_CERT_PEM: &str = include_str!("../../drivers/packages/lutron-leap/src/lap_cert.pem");
+const LAP_KEY_PEM: &str = include_str!("../../drivers/packages/lutron-leap/src/lap_key.pem");
 
 fn show(label: &str, req: &HttpRequest) {
     println!("--> {label}\n{}", req.body.as_deref().unwrap_or(""));
 }
 
 fn pair(addr: &str) {
-    let (key_pem, csr_pem, self_signed_pem) = generate_csr();
-
-    print!("Press and release the button on the bridge, then press Enter here... ");
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).ok();
+    let (key_pem, csr_pem) = generate_csr();
 
     let body = json!({
-        "CommuniqueType": "CreateRequest",
-        "Header": { "Url": "/pair" },
+        "Header": {
+            "RequestType": "Execute",
+            "Url": "/pair",
+            "ClientTag": "get-cert",
+        },
         "Body": {
             "CommandType": "CSR",
             "Parameters": {
                 "CSR": csr_pem,
                 "DisplayName": "Juno probe",
-                "DeviceUid": "000000000000-0000-0000-0000-000000000000",
+                "DeviceUID": "000000000000",
                 "Role": "Admin",
             },
         },
     });
     let req = HttpRequest::new("POST", format!("leaps://{addr}:8083/pair"))
-        .header("x-client-cert", &self_signed_pem)
-        .header("x-client-key", &key_pem)
+        .header("x-client-cert", LAP_CERT_PEM)
+        .header("x-client-key", LAP_KEY_PEM)
         .json(body.to_string());
-    show("POST /pair (self-signed client cert over the same key as the CSR)", &req);
+    show("POST /pair", &req);
+    println!(
+        "connecting and waiting up to 30s for the bridge to confirm a button press — press \
+         and release the button on the bridge NOW..."
+    );
 
     match Http::request(&req) {
         Ok(resp) => {
@@ -103,10 +109,8 @@ fn pair(addr: &str) {
                     println!("paired.");
                 }
                 _ => println!(
-                    "no certificate in that reply — see the raw JSON above. Either the \
-                     button wasn't pressed in time, or the field names the driver expects \
-                     (Body.SigningResult.Certificate / .RootCertificate) don't match this \
-                     firmware."
+                    "no certificate in that reply — see the raw JSON above. The field names \
+                     the driver expects are Body.SigningResult.Certificate / .RootCertificate."
                 ),
             }
         }

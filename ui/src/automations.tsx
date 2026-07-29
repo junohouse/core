@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from "react";
-import { api, type Automation, type Binding, type Project, type Room } from "./api";
+import { Clock, PanelsTopLeft } from "lucide-react";
+import { api, type Automation, type Binding, type Device, type Project, type Room } from "./api";
+import { classIcon } from "./composer";
 import {
-  emptyDoc, parseSignature, toYaml,
+  emptyDoc, fromServer, parseSignature, toYaml,
   type Action, type Condition, type Doc, type Trigger,
 } from "./doc";
 
@@ -46,10 +48,11 @@ export function AutomationsPane({ project, refresh }: { project: Project; refres
         <div>
           <h1>Automations</h1>
           <p className="lede" style={{ marginBottom: 0 }}>
-            Drag a device into <b>When</b> to start a rule, then into <b>Then</b> to program
-            what happens. One document for this editor, the assistant and a text file — every
-            action is checked against the same device contracts, so a rule that cannot run
-            cannot be saved.
+            Everything in the house is on the right, with what each device reports and what it
+            can be told to do underneath. Drag a report into <b>When</b> to start a rule and a
+            command into <b>Then</b> to program what happens. One document for this editor, the
+            assistant and a text file — every action is checked against the same device
+            contracts, so a rule that cannot run cannot be saved.
           </p>
         </div>
         <button className="act primary" onClick={() => { setErr(null); setDoc(doc ? null : emptyDoc()); }}>
@@ -82,7 +85,7 @@ export function AutomationsPane({ project, refresh }: { project: Project; refres
                 <button className="act" onClick={() => toggle(a)}>
                   {a.enabled ? "Disable" : "Enable"}
                 </button>
-                <button className="act" onClick={() => { setErr(null); setDoc(a.doc); }}>Edit</button>
+                <button className="act" onClick={() => { setErr(null); setDoc(fromServer(a.doc)); }}>Edit</button>
                 <button className="act danger" onClick={() => remove(a)}>Delete</button>
               </span>
             </h3>
@@ -105,58 +108,81 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
 }) {
   const [over, setOver] = useState<Zone | null>(null);
   const [busy, setBusy] = useState(false);
-  const [filter, setFilter] = useState("");
 
   const bindings = project.devices.flatMap((d) => d.bindings);
   const bindingOf = (id: number) => bindings.find((b) => b.id === id);
+  // Bindings are named for what they do ("Occupancy"), which is ambiguous across a house
+  // until you say which device it belongs to.
+  const deviceOf = (b: Binding) => project.devices.find((d) => d.bindings.includes(b));
   const roomOf = (id: number) => project.rooms.find((r) => r.id === id);
   const roomCommands = project.proxies.find((p) => p.name === "room")?.commands ?? [];
 
   const items: Item[] = [
     ...bindings.map((b): Item => ({
-      drag: `binding:${b.id}`, label: b.name, sub: `${b.kind}${b.room ? ` · ${b.room}` : ""}`,
+      drag: `binding:${b.id}`, label: b.name,
+      sub: [deviceOf(b)?.name, b.kind, b.room].filter(Boolean).join(" · "),
     })),
     ...project.rooms.map((r): Item => ({
       drag: `room:${r.id}`, label: r.title, sub: `room · ${r.bindings.length} devices`,
     })),
     { drag: "time", label: "Time window", sub: "only between two times" },
   ];
-  const shown = items.filter((i) =>
-    (i.label + i.sub).toLowerCase().includes(filter.toLowerCase()));
 
-  /** One place decides what a dropped thing becomes, so the palette's keyboard fallback and
-   *  the drag both go through it. */
+  /** One place decides what a dropped thing becomes, so the tree, the whole-device drag and
+   *  the keyboard fallback all go through it.
+   *
+   *  Payloads are `<what>:<id>[:<name>]` — a leaf of the tree names exactly which state,
+   *  event or command it is, while a device or room row leaves that to the node's dropdowns. */
   function add(zone: Zone, payload: string) {
     onError(null);
-    const id = Number(payload.split(":")[1]);
-    const b = payload.startsWith("binding:") ? bindingOf(id) : undefined;
-    const r = payload.startsWith("room:") ? roomOf(id) : undefined;
+    const [what, rawId, name = ""] = payload.split(":");
+    const id = Number(rawId);
+    const b = what === "binding" || what === "state" || what === "event" || what === "cmd"
+      ? bindingOf(id) : undefined;
+    const r = what === "room" || what === "roomcmd" ? roomOf(id) : undefined;
+    // The value a trigger or condition defaults to: `true` reads as "detected", "on", "locked".
+    // Anything numeric has no sensible default, and no value means "whenever it changes".
+    const value = (key: string) => typeOf(b, key) === "bool" ? true : undefined;
 
     if (zone === "when") {
-      if (!b) return onError("A rule starts with a device changing. Rooms and time windows go in If.");
-      const key = defaultKey(b);
-      return setDoc({ ...doc, trigger: [...doc.trigger, { kind: "state", binding: b.id, key, to: true }] });
+      if (what === "cmd") return onError(`\`${name}\` is something a device does, not something it reports — drop it in Then.`);
+      if (!b) return onError("A rule starts with a device reporting something. Rooms and time windows go in If.");
+      if (what === "event") {
+        return setDoc({ ...doc, trigger: [...doc.trigger, { kind: "event", binding: b.id, name }] });
+      }
+      const key = name || defaultKey(b);
+      return setDoc({
+        ...doc,
+        trigger: [...doc.trigger, { kind: "state", binding: b.id, key, to: value(key) }],
+      });
     }
     if (zone === "if") {
-      if (payload === "time") {
+      if (what === "time") {
         return setDoc({
           ...doc,
           condition: [...doc.condition, { kind: "time_range", after: "22:00", before: "06:00" }],
         });
       }
-      if (!b) return onError("A condition tests a device's state, or a time window.");
+      // An event is a moment, not a state — there is nothing to still be true later.
+      if (what === "event") return onError(`\`${name}\` happens and is over; a condition tests a state that lasts.`);
+      if (what === "cmd" || !b) return onError("A condition tests a device's state, or a time window.");
+      const key = name || defaultKey(b);
       return setDoc({
         ...doc,
-        condition: [...doc.condition, { kind: "state", binding: b.id, key: defaultKey(b), equals: true }],
+        // A number has to be typed in; only a boolean has an obvious value to test for.
+        condition: [...doc.condition, { kind: "state", binding: b.id, key, equals: value(key) ?? "" }],
       });
     }
+    if (what === "state" || what === "event") {
+      return onError(`\`${name}\` is something the house reports, not something it can do — drop it in When.`);
+    }
     if (b) {
-      const command = b.commands[0]?.name;
+      const command = name || b.commands[0]?.name;
       if (!command) return onError(`${b.name} takes no commands, so nothing can be done to it.`);
       return setDoc({ ...doc, action: [...doc.action, { kind: "device", binding: b.id, command }] });
     }
     if (r) {
-      const command = roomCommands[0];
+      const command = name || roomCommands[0];
       if (!command) return onError("The room contract declares no commands.");
       return setDoc({ ...doc, action: [...doc.action, { kind: "room", room: r.id, command }] });
     }
@@ -184,7 +210,9 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
         <select className="spread" value="" style={{ padding: "3px 6px" }}
                 onChange={(e) => { add(id, e.target.value); e.target.value = ""; }}>
           <option value="">Add…</option>
-          {items.map((i) => <option key={i.drag} value={i.drag}>{i.label}</option>)}
+          {items.map((i) => (
+            <option key={i.drag} value={i.drag}>{i.label} — {i.sub}</option>
+          ))}
         </select>
       </div>
       {body}
@@ -194,7 +222,7 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
   const empty = <p className="empty" style={{ margin: "6px 0 0", fontSize: 13 }}>Drop something here.</p>;
 
   return (
-    <div className="scaffold" style={{ marginTop: 16 }}>
+    <div className="scaffold" style={{ marginTop: 16, gridTemplateColumns: "1fr 300px" }}>
       <div>
         <div className="row" style={{ marginBottom: 12 }}>
           <input style={{ flex: 1, minWidth: 220 }} value={doc.name} placeholder="Rule name"
@@ -240,21 +268,144 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
         </div>
       </div>
 
-      <aside>
-        <h2 style={{ marginTop: 4 }}>Palette</h2>
-        <input style={{ width: "100%", marginBottom: 10 }} placeholder="Filter"
-               value={filter} onChange={(e) => setFilter(e.target.value)} />
-        {shown.map((i) => (
-          <div key={i.drag} className="palette" draggable
-               onDragStart={(e) => e.dataTransfer.setData("text/plain", i.drag)}
-               title="Drag into When, If or Then">
-            <div className="palette-name">{i.label}</div>
-            <div style={{ color: "var(--dim)", fontSize: 12 }}>{i.sub}</div>
-          </div>
-        ))}
-        {shown.length === 0 && <p className="empty">Nothing matches.</p>}
+      {/* The tree is taller than the canvas and you drag out of it constantly, so it scrolls
+          on its own rather than dragging the whole page around. */}
+      <aside style={{ position: "sticky", top: 0, maxHeight: "calc(100vh - 96px)",
+                      overflowY: "auto" }}>
+        <h2 style={{ marginTop: 4 }}>System</h2>
+        <p style={{ color: "var(--dim)", fontSize: 12, margin: "0 0 8px" }}>
+          What each device reports, and what it can be told to do. Drag a line into a zone.
+        </p>
+        <DeviceTree project={project} />
       </aside>
     </div>
+  );
+}
+
+/** The house as a tree, the same shape as System Design: rooms, the devices in them, and
+ *  under each device everything it reports and everything it can be told to do. Every line is
+ *  draggable — the leaves say exactly which state, event or command they are, so dropping one
+ *  builds the rule directly rather than leaving you to pick it again from a dropdown. */
+function DeviceTree({ project }: { project: Project }) {
+  const [filter, setFilter] = useState("");
+  const [toggled, setToggled] = useState<Set<string>>(new Set());
+  const q = filter.trim().toLowerCase();
+
+  // Rooms start open, devices closed: the list of what is in the house, then the detail of one
+  // device when you ask for it. Filtering opens everything, or matches would stay hidden.
+  const isOpen = (id: string) =>
+    q !== "" || (toggled.has(id) !== id.startsWith("room:"));
+  const toggle = (id: string) => setToggled((prev) => {
+    const next = new Set(prev);
+    next.has(id) ? next.delete(id) : next.add(id);
+    return next;
+  });
+
+  const roomOf = (d: Device) =>
+    project.rooms.find((r) => d.bindings.some((b) => r.bindings.includes(b.id)));
+
+  const leaves = (b: Binding): Item[] => [
+    ...b.states.map((s): Item => ({ drag: `state:${b.id}:${s.key}`, label: s.key, sub: s.type })),
+    ...b.events.map((n): Item => ({ drag: `event:${b.id}:${n}`, label: n, sub: "event" })),
+    ...b.commands.map((c): Item => ({
+      drag: `cmd:${b.id}:${c.name}`, label: c.name,
+      sub: c.signature.includes("(") ? c.signature.slice(c.signature.indexOf("(")) : "do",
+    })),
+  ];
+  const hit = (s: string) => s.toLowerCase().includes(q);
+  const shown = (b: Binding) => q === "" ? leaves(b) : leaves(b).filter((l) => hit(l.label));
+  // A device stays in a filtered tree if it matches itself or anything under it.
+  const keep = (d: Device) => q === "" || hit(d.name)
+    || d.bindings.some((b) => hit(b.name) || shown(b).length > 0);
+
+  const unplaced = project.devices.filter((d) => !roomOf(d)).filter(keep);
+
+  const branch = (d: Device) => (
+    <DeviceBranch key={d.id} device={d} open={isOpen(`dev:${d.id}`)}
+                  onToggle={() => toggle(`dev:${d.id}`)} shown={shown} />
+  );
+
+  return (
+    <>
+      <input style={{ width: "100%", marginBottom: 8 }} placeholder="Filter"
+             value={filter} onChange={(e) => setFilter(e.target.value)} />
+      <div className="tw">
+        {project.rooms.map((room) => {
+          const devices = project.devices.filter((d) => roomOf(d)?.id === room.id).filter(keep);
+          if (q !== "" && devices.length === 0 && !hit(room.title)) return null;
+          const open = isOpen(`room:${room.id}`);
+          return (
+            <div key={room.id}>
+              <Row depth={0} open={open} onToggle={() => toggle(`room:${room.id}`)}
+                   drag={`room:${room.id}`}
+                   icon={<PanelsTopLeft size={13} strokeWidth={1.8} />}
+                   label={room.title} meta={`${devices.length}`} />
+              {open && devices.map(branch)}
+            </div>
+          );
+        })}
+
+        {unplaced.length > 0 && (
+          <>
+            <Row depth={0} icon={<PanelsTopLeft size={13} strokeWidth={1.8} />}
+                 label="Not in a room" meta={`${unplaced.length}`} />
+            {unplaced.map(branch)}
+          </>
+        )}
+
+        <Row depth={0} drag="time" icon={<Clock size={13} strokeWidth={1.8} />}
+             label="Time window" meta="condition" />
+      </div>
+    </>
+  );
+}
+
+type RowProps = {
+  depth: number; icon: ReactNode; label: string; meta: string;
+  drag?: string; open?: boolean; onToggle?: () => void;
+};
+
+function Row({ depth, icon, label, meta, drag, open, onToggle }: RowProps) {
+  return (
+    <div className="tw-row" style={{ paddingLeft: 4 + depth * 14 }}
+         draggable={drag !== undefined}
+         title={drag ? "Drag into When, If or Then" : undefined}
+         onDragStart={(e) => drag && e.dataTransfer.setData("text/plain", drag)}
+         onClick={onToggle}>
+      <span className="tw-tw">{open === undefined ? "" : open ? "▾" : "▸"}</span>
+      <span className="tw-ic">{icon}</span>
+      <span className="tw-label">{label}</span>
+      <span className="tw-meta">{meta}</span>
+    </div>
+  );
+}
+
+/** One device: its bindings when it has more than one, and their leaves. */
+function DeviceBranch({ device, open, onToggle, shown }: {
+  device: Device; open: boolean; onToggle: () => void; shown: (b: Binding) => Item[];
+}) {
+  const single = device.bindings.length === 1;
+  return (
+    <>
+      <Row depth={1} open={open} onToggle={onToggle}
+           drag={single ? `binding:${device.bindings[0].id}` : undefined}
+           icon={classIcon(device.bindings[0]?.kind ?? "", 13)}
+           label={device.name}
+           meta={device.bindings.map((b) => b.state).filter((s) => s !== "—")[0] ?? ""} />
+      {open && device.bindings.map((b) => (
+        <div key={b.id}>
+          {!single && (
+            <Row depth={2} drag={`binding:${b.id}`} icon={classIcon(b.kind, 12)}
+                 label={b.name} meta={b.kind} />
+          )}
+          {shown(b).map((l) => (
+            <Row key={l.drag} depth={single ? 2 : 3} drag={l.drag}
+                 icon={<span style={{ color: "var(--dim)" }}>·</span>}
+                 label={l.label} meta={l.sub} />
+          ))}
+        </div>
+      ))}
+    </>
   );
 }
 
@@ -287,7 +438,10 @@ function TriggerNode({ trigger, binding, onChange, onRemove }: {
       {trigger.kind === "state" ? (
         <>
           <select value={trigger.key}
-                  onChange={(e) => onChange({ ...trigger, key: e.target.value, to: true })}>
+                  onChange={(e) => onChange({
+                    ...trigger, key: e.target.value,
+                    to: typeOf(binding, e.target.value) === "bool" ? true : undefined,
+                  })}>
             {(binding?.states ?? [{ key: trigger.key, type: "bool" }]).map((s) => (
               <option key={s.key} value={s.key}>{s.key}</option>
             ))}
@@ -326,14 +480,19 @@ function ConditionNode({ condition, binding, onChange, onRemove }: {
     <Node onRemove={onRemove}>
       <b>{binding?.name ?? `device ${condition.binding}`}</b>
       <select value={condition.key}
-              onChange={(e) => onChange({ ...condition, key: e.target.value, equals: true })}>
+              onChange={(e) => onChange({
+                ...condition, key: e.target.value,
+                equals: typeOf(binding, e.target.value) === "bool" ? true : "",
+              })}>
         {(binding?.states ?? [{ key: condition.key, type: "bool" }]).map((s) => (
           <option key={s.key} value={s.key}>{s.key}</option>
         ))}
       </select>
       <span style={{ color: "var(--dim)" }}>is</span>
+      {/* A condition has to test something; an empty box is a half-typed value, not "any". */}
       <ValueInput type={typeOf(binding, condition.key)} value={condition.equals}
-                  onChange={(v) => onChange({ ...condition, equals: v })} />
+                  placeholder="value"
+                  onChange={(v) => onChange({ ...condition, equals: v ?? "" })} />
     </Node>
   );
 }
@@ -390,8 +549,8 @@ function setArg(args: Record<string, unknown> | undefined, name: string, raw: st
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-function ValueInput({ type, value, onChange }: {
-  type: string; value: unknown; onChange: (v: unknown) => void;
+function ValueInput({ type, value, onChange, placeholder = "any" }: {
+  type: string; value: unknown; onChange: (v: unknown) => void; placeholder?: string;
 }) {
   if (type === "bool") {
     return (
@@ -402,9 +561,14 @@ function ValueInput({ type, value, onChange }: {
     );
   }
   const numeric = type !== "string" && type !== "string_list";
+  // Empty means no particular value — for a trigger that is "whenever it changes", which is
+  // what the engine does with a missing `to`.
   return (
-    <input style={{ width: 90 }} type={numeric ? "number" : "text"}
+    <input style={{ width: 90 }} type={numeric ? "number" : "text"} placeholder={placeholder}
            value={value === undefined || value === null ? "" : String(value)}
-           onChange={(e) => onChange(numeric ? Number(e.target.value) : e.target.value)} />
+           onChange={(e) => onChange(
+             e.target.value === "" ? undefined
+               : numeric ? Number(e.target.value) : e.target.value,
+           )} />
   );
 }

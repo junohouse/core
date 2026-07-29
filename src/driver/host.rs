@@ -275,6 +275,18 @@ fn yes() -> bool {
     true
 }
 
+/// One row of a [`SetupStep::Pick`] table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickRow {
+    /// What comes back as the answer when this row is chosen.
+    pub value: String,
+    /// One per column, in order.
+    pub cells: Vec<String>,
+    /// Shown under the row — why this one might not be the right choice.
+    #[serde(default)]
+    pub note: String,
+}
+
 /// A device a driver found and is offering to set up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
@@ -314,6 +326,22 @@ pub enum SetupStep {
         #[serde(default)]
         body: String,
         fields: Vec<Field>,
+    },
+    /// Choose one row from a table — several things were found and they differ in ways a
+    /// dropdown cannot show. A table can carry a name, an address and a model side by side,
+    /// which is what someone needs to tell two bridges apart.
+    Pick {
+        title: String,
+        #[serde(default)]
+        body: String,
+        columns: Vec<String>,
+        rows: Vec<PickRow>,
+        /// The input key the chosen row's `value` is returned under.
+        field: String,
+        /// A way to answer by hand when the right thing is not listed. Multicast is blocked
+        /// on plenty of networks, so this is not optional in practice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manual: Option<Field>,
     },
     /// Offer what was found.
     Choose {

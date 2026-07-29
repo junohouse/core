@@ -38,7 +38,25 @@ export const emptyDoc = (): Doc => ({
   created_by: "ui",
 });
 
+/** History is recorded against a rule but is not part of it. The controller keeps the run
+ *  count when it replaces one, so reopening a rule should not carry it back. */
+export function fromServer(d: Doc): Doc {
+  const { runs, last_run, ...rule } = d as Doc & { runs?: number; last_run?: string | null };
+  return rule;
+}
+
 const pad = (depth: number) => "  ".repeat(depth);
+
+/** JSON objects reach the browser alphabetised, which reads badly — `to` before `kind`. Emit
+ *  the document's own order instead, so what is shown matches what is written by hand. */
+const KEY_ORDER = [
+  "kind", "id", "name", "enabled", "binding", "room", "key", "to", "equals",
+  "after", "before", "command", "args", "trigger", "condition", "action", "created_by",
+];
+const rank = (k: string) => {
+  const i = KEY_ORDER.indexOf(k);
+  return i < 0 ? KEY_ORDER.length : i;
+};
 
 /** Quote only what YAML would otherwise read as something else. */
 function scalar(v: unknown): string {
@@ -58,7 +76,7 @@ function lines(v: unknown, depth: number): string[] {
     });
   }
   if (v && typeof v === "object") {
-    return Object.entries(v).flatMap(([k, x]) => {
+    return Object.entries(v).sort(([a], [b]) => rank(a) - rank(b)).flatMap(([k, x]) => {
       if (x === undefined) return [];
       if (x && typeof x === "object") {
         return empty(x)

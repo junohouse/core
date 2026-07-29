@@ -199,21 +199,35 @@ impl Http {
         tls.write_all(line.as_bytes())
             .map_err(|e| format!("writing to {host_port}: {e}"))?;
 
-        // One JSON object, possibly split across a few reads. The bridge does not close the
-        // connection after answering, so waiting for EOF (as a normal HTTPS response does)
-        // would just hang until the timeout.
+        // One JSON object per line, but not necessarily just one line — a bridge answers
+        // `/device` with an unsolicited `SubscribeResponse` or two ahead of the actual
+        // `ReadResponse`, real hardware confirmed this. `discovery::parse` wants a single
+        // JSON value, so this has to pick out the one that is actually the answer rather than
+        // handing back the whole multi-object blob (which fails to parse as anything and gets
+        // wrapped as an opaque string, silently hiding the real reply behind it) — the same
+        // thing `pylutron-caseta`'s own read loop does: keep reading past acks it did not ask
+        // for. The bridge does not close the connection after answering, so waiting for EOF
+        // (as a normal HTTPS response does) would just hang until the timeout.
         let mut buf = String::new();
+        let mut answer: Option<String> = None;
         let deadline = std::time::Instant::now() + READ_TIMEOUT;
         while std::time::Instant::now() < deadline {
             buf.push_str(&tls.read_available(Duration::from_millis(500)));
-            if serde_json::from_str::<Value>(buf.trim()).is_ok() {
+            for candidate in buf.lines() {
+                let Ok(v) = serde_json::from_str::<Value>(candidate.trim()) else { continue };
+                if v.get("CommuniqueType").and_then(Value::as_str) != Some("SubscribeResponse") {
+                    answer = Some(candidate.to_string());
+                }
+            }
+            if answer.is_some() {
                 break;
             }
         }
-        if buf.trim().is_empty() {
+        let body = answer.unwrap_or(buf);
+        if body.trim().is_empty() {
             return Err(format!("{host_port}: no reply"));
         }
-        Ok(HttpResponse { status: 200, body: buf })
+        Ok(HttpResponse { status: 200, body })
     }
 }
 
@@ -740,6 +754,47 @@ mod tests {
         let resp = Http::request(&req).unwrap();
         assert_eq!(resp.body.trim(), "{\"paired\":true}");
         let _ = cert_pem;
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leap_skips_subscribe_acks_ahead_of_the_real_answer() {
+        // Exactly what a real Caséta bridge sent back for a `/device` read during live
+        // testing: two unsolicited `SubscribeResponse` acks arrive on the same connection
+        // before the actual `ReadResponse` — a single JSON value the previous implementation
+        // assumed, and would have silently swallowed the answer for.
+        crypto_provider();
+        let (cert_pem, key_pem, cert_der) = self_signed();
+        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
+        let (listener, port) = listen();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = stream;
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).unwrap();
+            tls.write_all(
+                b"{\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"StatusCode\":\"204 NoContent\"}}\n\
+                  {\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"StatusCode\":\"204 NoContent\"}}\n\
+                  {\"CommuniqueType\":\"ReadResponse\",\"Body\":{\"Devices\":[{\"Name\":\"Kitchen\"}]}}\n",
+            )
+            .unwrap();
+        });
+
+        let req = HttpRequest::new("POST", format!("leaps://127.0.0.1:{port}/device"))
+            .header("x-client-cert", &cert_pem)
+            .header("x-client-key", &key_pem)
+            .json(json!({ "CommuniqueType": "ReadRequest" }).to_string());
+        let resp = Http::request(&req).unwrap();
+        let parsed: Value = serde_json::from_str(resp.body.trim()).expect("a single JSON value");
+        assert_eq!(parsed["CommuniqueType"], "ReadResponse");
+        assert_eq!(parsed["Body"]["Devices"][0]["Name"], "Kitchen");
         server.join().unwrap();
     }
 
