@@ -176,7 +176,7 @@ pub fn resolve_device(
 // ---------------------------------------------------------------------------------------
 
 /// A command as the model sees it: a name and its argument ranges. No prose.
-fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
+pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
     let Some(proxy) = rt
         .contract_of(binding)
         .and_then(|c| rt.proxies.get(&c.proxy_type))

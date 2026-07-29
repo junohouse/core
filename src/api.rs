@@ -12,6 +12,9 @@
 //!   GET  /prompt?room=...       the system prompt for a room
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"..."}
 //!   GET  /                      the live dashboard
+//!   GET  /ui                    the React configurator
+//!   GET  /project               everything the configurator draws
+//!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   GET  /snapshot              rooms, devices, automations — what the dashboard polls
 //!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
@@ -74,6 +77,22 @@ fn handle(mut stream: TcpStream, rt: Arc<Mutex<Runtime>>) -> std::io::Result<()>
             (k == key).then(|| percent_decode(v))
         })
     };
+
+    // The configurator is a built React app. It is served from disk rather than embedded so
+    // it can be rebuilt without recompiling the controller; JUNO_UI points at the build.
+    if method == "GET" && let Some(served) = serve_ui(path) {
+        let (body, mime) = served;
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )?;
+        stream.write_all(&body)?;
+        return stream.flush();
+    }
 
     if method == "GET" && (path == "/" || path == "/index.html") {
         let page = crate::dashboard::HTML;
@@ -201,8 +220,107 @@ fn route(
             }
         }
 
+        ("GET", "/drivers") => {
+            let rt = rt.lock().unwrap();
+            json!({ "drivers": rt.available_drivers() })
+        }
+
+        // Install a package already on the controller — what the configurator calls after an
+        // upload lands, and what a registry download uses.
+        ("POST", "/drivers/install") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(path) = req.get("path").and_then(Value::as_str) else {
+                return json!({ "error": "path is required" });
+            };
+            let origin = req.get("origin").and_then(Value::as_str).unwrap_or("sideloaded");
+            let mut rt = rt.lock().unwrap();
+            match rt.install_package(std::path::Path::new(path), origin) {
+                Ok(id) => json!({ "ok": true, "driver_id": id }),
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            }
+        }
+
+        ("POST", "/drivers/remove") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            match rt.remove_driver(id) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // The configurator's view: everything it needs to draw the tree in one request.
+        ("GET", "/project") => {
+            let rt = rt.lock().unwrap();
+            project_json(&rt)
+        }
+
+        ("POST", "/room") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(title) = req.get("title").and_then(Value::as_str) else {
+                return json!({ "error": "title is required" });
+            };
+            let key = req
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| title.to_lowercase().replace(' ', "_"));
+            let mut rt = rt.lock().unwrap();
+            let id = rt.project.add_room(&key, title);
+            json!({ "ok": true, "room": id })
+        }
+
         _ => json!({ "error": format!("no route for {method} {path}") }),
     }
+}
+
+/// Serve the built configurator, when there is one. `/ui` is its root; `/ui/...` its assets.
+fn serve_ui(path: &str) -> Option<(Vec<u8>, &'static str)> {
+    let rest = path.strip_prefix("/ui")?;
+    let root = std::env::var("JUNO_UI").unwrap_or_else(|_| {
+        format!("{}/ui/dist", env!("CARGO_MANIFEST_DIR"))
+    });
+    let root = std::path::Path::new(&root);
+    if !root.is_dir() {
+        return None;
+    }
+
+    let rel = rest.trim_start_matches('/');
+    // A single-page app: anything that is not a real file is the app itself.
+    let candidate = root.join(if rel.is_empty() { "index.html" } else { rel });
+    let file = if candidate.is_file() {
+        candidate
+    } else {
+        root.join("index.html")
+    };
+
+    // Refuse to serve outside the build directory, whatever the request says.
+    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
+        return None;
+    };
+    if !file.starts_with(&root) {
+        return None;
+    }
+
+    let mime = match file.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    };
+    std::fs::read(file).ok().map(|b| (b, mime))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -303,5 +421,78 @@ fn snapshot(rt: &Runtime) -> Value {
         "device_count": rt.project.devices.len(),
         "automations": automations_json(rt),
         "sensors": sensors,
+    })
+}
+
+
+/// Everything the configurator draws, in one request. It polls; one round trip beats five.
+fn project_json(rt: &Runtime) -> Value {
+    let devices: Vec<Value> = rt
+        .project
+        .devices
+        .iter()
+        .map(|d| {
+            let bindings: Vec<Value> = rt
+                .project
+                .bindings_of(d.id)
+                .map(|b| {
+                    let contract = rt.contract_of(b.id);
+                    json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "kind": b.proxy_type,
+                        "state": ai::state_summary(rt, b.id),
+                        // Name plus signature, so the configurator can offer a plain button
+                        // for a command that takes nothing and a form for one that does not.
+                        "commands": contract.map(|c| c.commands.iter().map(|cmd| json!({
+                            "name": cmd,
+                            "signature": ai::signature(rt, b.id, cmd),
+                        })).collect::<Vec<_>>()).unwrap_or_default(),
+                        "room": rt.project.rooms.iter()
+                            .find(|r| r.bindings.contains(&b.id))
+                            .map(|r| r.title.clone()),
+                    })
+                })
+                .collect();
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "driver_id": d.driver_id,
+                "properties": d.properties,
+                "bindings": bindings,
+            })
+        })
+        .collect();
+
+    let rooms: Vec<Value> = rt
+        .project
+        .rooms
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "key": r.key,
+                "title": r.title,
+                "floor": r.floor,
+                "aliases": r.aliases,
+                "description": r.context.description,
+                "notes": r.context.notes,
+                "bindings": r.bindings,
+            })
+        })
+        .collect();
+
+    json!({
+        "rooms": rooms,
+        "devices": devices,
+        "drivers": rt.available_drivers(),
+        "automations": automations_json(rt),
+        "discovered": crate::discovery::pending(rt).iter().map(|f| json!({
+            "found": f.name, "kind": f.kind, "address": f.address, "driver": f.driver_id,
+        })).collect::<Vec<_>>(),
+        "proxies": rt.proxies.iter().map(|p| json!({
+            "name": p.name, "title": p.title, "category": p.category,
+            "commands": p.commands.keys().collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
     })
 }

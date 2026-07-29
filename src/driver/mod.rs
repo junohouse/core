@@ -9,6 +9,10 @@
 
 pub mod declarative;
 pub mod host;
+pub mod package;
+pub mod plugin;
 
 pub use declarative::Declarative;
+pub use package::{Available, Package};
+pub use plugin::Plugin;
 pub use host::{Args, DeviceId, DriverModule, HostCall, Instance};

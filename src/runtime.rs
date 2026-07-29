@@ -96,6 +96,9 @@ struct LoadedDriver {
     module: Arc<dyn DriverModule>,
     /// Resolved contract per declared proxy, computed once at load.
     contracts: BTreeMap<LocalId, Resolved>,
+    /// `built-in`, `package`, or `sideloaded` — shown beside the driver in the configurator.
+    origin: String,
+    readme: Option<String>,
 }
 
 pub struct Runtime {
@@ -111,6 +114,7 @@ pub struct Runtime {
     pub(crate) rooms: BTreeMap<crate::project::RoomId, Args>,
     pub(crate) automations: Vec<crate::automation::Automation>,
     pub(crate) next_automation: u32,
+    plugin_dir: std::path::PathBuf,
 }
 
 impl Runtime {
@@ -124,6 +128,7 @@ impl Runtime {
             rooms: BTreeMap::new(),
             automations: Vec::new(),
             next_automation: 0,
+            plugin_dir: std::env::temp_dir().join("juno-plugins"),
         }
     }
 
@@ -138,6 +143,21 @@ impl Runtime {
         if !errs.is_empty() {
             return Err(errs);
         }
+        self.load_driver_from(manifest, module, "built-in", None)
+    }
+
+    /// Load a driver, recording where it came from.
+    pub fn load_driver_from(
+        &mut self,
+        manifest: Manifest,
+        module: Arc<dyn DriverModule>,
+        origin: &str,
+        readme: Option<String>,
+    ) -> Result<Vec<String>, Vec<String>> {
+        let errs = manifest.validate(&self.proxies);
+        if !errs.is_empty() {
+            return Err(errs);
+        }
         let contracts = manifest.resolve_all(&self.proxies)?;
         let warnings = module.unsupported();
         self.drivers.insert(
@@ -146,9 +166,120 @@ impl Runtime {
                 manifest,
                 module,
                 contracts,
+                origin: origin.to_string(),
+                readme,
             },
         );
         Ok(warnings)
+    }
+
+    /// Install a `.junodrv`: validate it, load its code, and add it to the available list.
+    ///
+    /// The manifest is checked against the proxy contracts *before* any driver code runs, so
+    /// a bad package is refused without ever executing.
+    pub fn install_package(
+        &mut self,
+        path: &std::path::Path,
+        origin: &str,
+    ) -> anyhow::Result<String> {
+        let pkg = crate::driver::Package::open(path, &self.proxies)?;
+        let id = pkg.manifest.driver.id.clone();
+
+        // A native plugin has to exist on disk to be loaded, so keep the extracted copy
+        // somewhere stable rather than a temp file that vanishes under us.
+        let dir = self.plugin_dir.join(&id);
+        let module: Arc<dyn DriverModule> = match pkg.manifest.driver.runtime {
+            crate::manifest::Runtime::Declarative => {
+                let spec = String::from_utf8_lossy(&pkg.payload).to_string();
+                let primary = pkg.manifest.primary_proxy().unwrap_or(1);
+                Arc::new(
+                    crate::driver::Declarative::parse(&spec, primary)
+                        .map_err(|e| anyhow::anyhow!("commands.toml: {e}"))?,
+                )
+            }
+            _ => Arc::new(crate::driver::Plugin::from_bytes(
+                &pkg.payload,
+                &pkg.payload_name,
+                &dir,
+            )?),
+        };
+
+        self.load_driver_from(pkg.manifest, module, origin, pkg.readme)
+            .map_err(|e| anyhow::anyhow!("{}", e.join("; ")))?;
+        Ok(id)
+    }
+
+    /// Where extracted plugin payloads live. Set before installing packages.
+    pub fn set_plugin_dir(&mut self, dir: std::path::PathBuf) {
+        self.plugin_dir = dir;
+    }
+
+    /// Install every `.junodrv` in a directory. Returns what loaded and what did not.
+    pub fn install_dir(
+        &mut self,
+        dir: &std::path::Path,
+        origin: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let (mut loaded, mut failed) = (Vec::new(), Vec::new());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return (loaded, failed);
+        };
+        let mut paths: Vec<_> = entries
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "junodrv"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            match self.install_package(&path, origin) {
+                Ok(id) => loaded.push(id),
+                Err(e) => failed.push(format!("{}: {e}", path.display())),
+            }
+        }
+        (loaded, failed)
+    }
+
+    /// Every driver this controller can use — the list the configurator adds devices from.
+    pub fn available_drivers(&self) -> Vec<crate::driver::Available> {
+        self.drivers
+            .values()
+            .map(|d| crate::driver::Available {
+                driver_id: d.manifest.driver.id.clone(),
+                name: d.manifest.driver.name.clone(),
+                manufacturer: d.manifest.driver.manufacturer.clone(),
+                version: d.manifest.driver.version.clone(),
+                runtime: format!("{:?}", d.manifest.driver.runtime).to_lowercase(),
+                proxies: d.manifest.proxy.iter().map(|p| p.ty.clone()).collect(),
+                origin: d.origin.clone(),
+                devices: self
+                    .project
+                    .devices
+                    .iter()
+                    .filter(|x| x.driver_id == d.manifest.driver.id)
+                    .count(),
+                readme: d.readme.clone(),
+            })
+            .collect()
+    }
+
+    /// Remove a driver. Refused while devices still use it — otherwise the project would
+    /// reference something that no longer exists.
+    pub fn remove_driver(&mut self, driver_id: &str) -> Result<(), String> {
+        let in_use = self
+            .project
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == driver_id)
+            .count();
+        if in_use > 0 {
+            return Err(format!(
+                "{in_use} device(s) still use `{driver_id}` — remove them first"
+            ));
+        }
+        match self.drivers.remove(driver_id) {
+            Some(_) => Ok(()),
+            None => Err(format!("`{driver_id}` is not installed")),
+        }
     }
 
     /// Add a device running an already-loaded driver.
@@ -254,6 +385,24 @@ impl Runtime {
 
     pub fn instance(&self, device: DeviceId) -> Option<&Instance> {
         self.instances.get(&device)
+    }
+
+    /// Restore hooks. Loading a saved project rebuilds these directly rather than replaying
+    /// `add_device`, which would allocate fresh ids and lose every binding reference.
+    pub(crate) fn put_instance(&mut self, device: DeviceId, inst: Instance) {
+        self.instances.insert(device, inst);
+    }
+
+    pub(crate) fn set_state(&mut self, state: BTreeMap<BindingId, Args>) {
+        self.state = state;
+    }
+
+    pub(crate) fn put_automation(&mut self, a: crate::automation::Automation) {
+        self.automations.push(a);
+    }
+
+    pub(crate) fn bump_automation_counter(&mut self, seen: u32) {
+        self.next_automation = self.next_automation.max(seen);
     }
 
     pub fn state_of(&self, binding: BindingId) -> Option<&Args> {

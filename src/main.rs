@@ -36,6 +36,18 @@ enum Cmd {
     },
     /// Check a registry index.json: schema, and that every proxy it advertises exists here.
     ValidateIndex { index: PathBuf },
+    /// Build a .junodrv from a driver directory: manifest.toml plus its compiled file.
+    Pack {
+        /// Directory holding manifest.toml.
+        dir: PathBuf,
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+        /// Copy the compiled library from a cargo target directory first.
+        #[arg(long)]
+        from_target: bool,
+    },
+    /// Inspect a .junodrv without installing it.
+    Inspect { package: PathBuf },
     /// Run the core. Not implemented yet.
     Run,
 }
@@ -125,6 +137,67 @@ fn main() -> Result<()> {
             }
             println!("{} drivers OK", idx.drivers.len());
         }
+        Cmd::Pack {
+            dir,
+            out,
+            from_target,
+        } => {
+            if from_target {
+                // The compiled driver lives wherever cargo put it; the package wants it
+                // beside the manifest under a predictable name.
+                let release = dir.join("target/release");
+                let found = std::fs::read_dir(&release)
+                    .with_context(|| format!("no build in {}", release.display()))?
+                    .filter_map(std::result::Result::ok)
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.extension().is_some_and(|x| {
+                            x == "dylib" || x == "so" || x == "dll"
+                        })
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no compiled driver in {} — cargo build --release first",
+                                        release.display())
+                    })?;
+                let ext = found.extension().unwrap().to_string_lossy().to_string();
+                std::fs::copy(&found, dir.join(format!("driver.{ext}")))?;
+            }
+
+            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let path = junod::driver::Package::build(&dir, &out)?;
+            // Building is not enough: read it back the way core will, so a broken package
+            // fails here rather than on someone's controller.
+            let pkg = junod::driver::Package::open(&path, &reg)?;
+            println!(
+                "{} v{} -> {}  ({}, {} proxies)",
+                pkg.manifest.driver.id,
+                pkg.manifest.driver.version,
+                path.display(),
+                pkg.payload_name,
+                pkg.manifest.proxy.len()
+            );
+        }
+
+        Cmd::Inspect { package } => {
+            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let pkg = junod::driver::Package::open(&package, &reg)?;
+            let m = &pkg.manifest;
+            println!("{} v{}", m.driver.id, m.driver.version);
+            println!("  name        {}", m.driver.name);
+            println!("  manufacturer{:>1} {}", "", m.driver.manufacturer);
+            println!("  runtime     {:?}", m.driver.runtime);
+            println!("  payload     {} ({} bytes)", pkg.payload_name, pkg.payload.len());
+            for p in &m.proxy {
+                println!("  proxy {}     {}", p.id, p.ty);
+            }
+            for c in &m.control {
+                println!("  needs       {:?} — {}", c.kind, c.name);
+            }
+            for p in &m.property {
+                println!("  property    {}", p.name);
+            }
+        }
+
         Cmd::Run => bail!("not implemented — see ARCHITECTURE.md §3"),
     }
     Ok(())

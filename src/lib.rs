@@ -24,6 +24,7 @@
 //! - [`automation`] is the rule engine — one format for the UI, the assistant, and a text
 //!   editor.
 //! - [`room`] is room-level control: watch, listen, off, volume — resolved through [`path`].
+//! - [`store`] persists the project, state, and history — three SQLite files.
 //! - [`registry`] is the driver *catalog* — distribution, provenance, updates. Distinct
 //!   from [`proxy::ProxyRegistry`], which is device-class contracts.
 //! - [`docgen`] renders the proxy contracts into the public docs.
@@ -49,6 +50,7 @@ pub mod proxy;
 pub mod registry;
 pub mod room;
 pub mod runtime;
+pub mod store;
 
 pub use driver::{DriverModule, HostCall, Instance};
 pub use manifest::Manifest;
