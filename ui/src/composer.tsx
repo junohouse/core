@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { api, type Device, type Driver, type Project, type Room } from "./api";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
+import { Controls } from "./controls";
 import { SetupWizard } from "./setup";
 
 /** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
@@ -52,9 +53,17 @@ export function SystemDesign({ project, refresh }: {
   const [dropRoom, setDropRoom] = useState<number | null>(null);
   const [openBridges, setOpenBridges] = useState(true);
   const [wizard, setWizard] =
-    useState<{ driver: Driver; room: string; browse?: number } | null>(null);
+    useState<{ driver: Driver; room: string; browse?: number; roomFixed?: boolean } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // Multi-selection, for removing a run of devices in one go. Kept apart from `sel` — that
+  // one drives the properties pane, which can only ever show one thing.
+  const [marked, setMarked] = useState<Set<number>>(new Set());
+  const [anchor, setAnchor] = useState<number | null>(null);
+  // Expansion lives up here rather than inside each row so the order of the rows on screen
+  // can be computed. A shift-range that guessed at it would select devices that are not
+  // between the two you clicked — and then delete them.
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const menu = useContextMenu<
     | { kind: "room"; room: Room }
     | { kind: "device"; device: Device }
@@ -77,6 +86,12 @@ export function SystemDesign({ project, refresh }: {
     setOpen(next);
   }
 
+  function expandDevice(id: number) {
+    const next = new Set(expanded);
+    next.has(id) ? next.delete(id) : next.add(id);
+    setExpanded(next);
+  }
+
   async function addTo(driverId: string, room: Room | null) {
     setErr(null);
     const driver = project.drivers.find((d) => d.driver_id === driverId);
@@ -88,12 +103,80 @@ export function SystemDesign({ project, refresh }: {
       return;
     }
     if (!room) { setErr("Pick a room first."); return; }
-    setWizard({ driver, room: room.title });
+    // Dropped onto a room, or added to the selected one. Either way the room is settled and
+    // the wizard should not ask for it again on the last screen.
+    setWizard({ driver, room: room.title, roomFixed: true });
   }
 
   async function moveDevice(deviceId: number, room: Room) {
     const r = await api.setDeviceRoom(deviceId, room.title);
     if (r.error) setErr(r.error); else refresh();
+  }
+
+  /** Device rows in the order they appear, which is what a shift-range has to run over. */
+  function visibleDevices(): number[] {
+    const out: number[] = [];
+    const walk = (d: Device) => {
+      out.push(d.id);
+      if (expanded.has(d.id)) {
+        project.devices.filter((c) => d.children.includes(c.id)).forEach(walk);
+      }
+    };
+    if (openBridges) bridges.forEach(walk);
+    for (const room of project.rooms) {
+      if (!open.has(room.id)) continue;
+      project.devices.filter((d) => inRooms(d) && roomOf(d)?.id === room.id).forEach(walk);
+    }
+    unplaced.forEach(walk);
+    return out;
+  }
+
+  /** Plain click selects one. Shift extends from the last one clicked; ctrl/cmd adds or
+   *  removes a single row without disturbing the rest. */
+  function pickDevice(id: number, e: React.MouseEvent | React.KeyboardEvent) {
+    setSel({ kind: "device", id });
+    if (e.shiftKey && anchor !== null && anchor !== id) {
+      const order = visibleDevices();
+      const a = order.indexOf(anchor);
+      const b = order.indexOf(id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        setMarked(new Set(order.slice(lo, hi + 1)));
+        return;
+      }
+    }
+    if (e.metaKey || e.ctrlKey) {
+      const next = new Set(marked);
+      next.has(id) ? next.delete(id) : next.add(id);
+      setMarked(next);
+      setAnchor(id);
+      return;
+    }
+    setMarked(new Set());
+    setAnchor(id);
+  }
+
+  async function removeMarked() {
+    const ids = [...marked];
+    if (ids.length === 0) return;
+    const named = ids
+      .map((id) => project.devices.find((d) => d.id === id)?.name ?? String(id));
+    if (!confirm(`Remove ${ids.length} devices?\n\n${named.join("\n")}`)) return;
+
+    // Children first: core refuses to remove a bridge while anything is still behind it, so
+    // removing a bridge and its bulbs together only works in that order.
+    const depth = (id: number) =>
+      project.devices.find((d) => d.id === id)?.children.length ?? 0;
+    const failed: string[] = [];
+    for (const id of ids.sort((a, b) => depth(a) - depth(b))) {
+      const r = await api.removeDevice(id);
+      if (r.error) failed.push(`${project.devices.find((d) => d.id === id)?.name}: ${r.error}`);
+    }
+    setMarked(new Set());
+    setAnchor(null);
+    setSel({ kind: "project" });
+    setErr(failed.length ? failed.join("; ") : null);
+    refresh();
   }
 
   function menuItems(): MenuItem[] {
@@ -119,6 +202,15 @@ export function SystemDesign({ project, refresh }: {
             if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
             await api.removeRoom(room.id); refresh();
           } },
+      ];
+    }
+
+    // A right-click inside a multi-selection is about the selection, not the row under the
+    // cursor. Offering "Rename…" for eight devices would be a lie.
+    if (target.kind === "device" && marked.size > 1 && marked.has(target.device.id)) {
+      return [
+        { label: `Remove ${marked.size} devices`, icon: <Trash2 size={14} />, danger: true,
+          onSelect: removeMarked },
       ];
     }
 
@@ -191,7 +283,13 @@ export function SystemDesign({ project, refresh }: {
           }}>Add room</button>
         </div>
         <div className="panel-body">
-          <div className="tw" role="tree" aria-label="System">
+          <div className="tw" role="tree" aria-label="System" tabIndex={-1}
+               onKeyDown={(e) => {
+                 if (e.key !== "Delete" && e.key !== "Backspace") return;
+                 if (marked.size === 0) return;
+                 e.preventDefault();
+                 removeMarked();
+               }}>
             <div className={"tw-row" + (sel.kind === "project" ? " sel" : "")}
                  role="treeitem" tabIndex={0} aria-selected={sel.kind === "project"}
                  onKeyDown={(e) => activate(e, () => setSel({ kind: "project" }))}
@@ -215,7 +313,9 @@ export function SystemDesign({ project, refresh }: {
                 </div>
                 {openBridges && bridges.map((d) => (
                   <DeviceNode key={d.id} device={d} project={project} depth={1}
-                              sel={sel} setSel={setSel} onMenu={menu.show} />
+                              sel={sel} marked={marked} expanded={expanded}
+                              onExpand={expandDevice} onPick={pickDevice}
+                              onMenu={menu.show} />
                 ))}
               </>
             )}
@@ -260,7 +360,9 @@ export function SystemDesign({ project, refresh }: {
 
                   {isOpen && devices.map((d) => (
                     <DeviceNode key={d.id} device={d} project={project} depth={1}
-                                sel={sel} setSel={setSel} onMenu={menu.show} />
+                                sel={sel} marked={marked} expanded={expanded}
+                                onExpand={expandDevice} onPick={pickDevice}
+                                onMenu={menu.show} />
                   ))}
                 </div>
               );
@@ -276,7 +378,9 @@ export function SystemDesign({ project, refresh }: {
                 </div>
                 {unplaced.map((d) => (
                   <DeviceNode key={d.id} device={d} project={project} depth={1}
-                              sel={sel} setSel={setSel} onMenu={menu.show} />
+                              sel={sel} marked={marked} expanded={expanded}
+                              onExpand={expandDevice} onPick={pickDevice}
+                              onMenu={menu.show} />
                 ))}
               </>
             )}
@@ -335,7 +439,7 @@ export function SystemDesign({ project, refresh }: {
             </div>
             <div className="modal-body">
               <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
-                           browseDevice={wizard.browse}
+                           roomFixed={wizard.roomFixed} browseDevice={wizard.browse}
                            onDone={() => { setWizard(null); refresh(); }}
                            onCancel={() => setWizard(null)} />
             </div>
@@ -346,32 +450,39 @@ export function SystemDesign({ project, refresh }: {
   );
 }
 
-function DeviceNode({ device, project, depth, sel, setSel, onMenu, showRoom }: {
+function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, onPick,
+                      onMenu, showRoom }: {
   device: Device; project: Project; depth: number;
-  sel: Sel; setSel: (s: Sel) => void;
+  sel: Sel; marked: Set<number>;
+  expanded: Set<number>; onExpand: (id: number) => void;
+  onPick: (id: number, e: React.MouseEvent | React.KeyboardEvent) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "device"; device: Device }) => void;
   showRoom?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const open = expanded.has(device.id);
   const live = device.bindings.some((b) => b.state !== "off" && b.state !== "—");
   const isBridge = device.children.length > 0;
   const children = project.devices.filter((d) => device.children.includes(d.id));
 
   return (
     <>
-      <div className={"tw-row" + (sel.kind === "device" && sel.id === device.id ? " sel" : "")}
+      <div className={"tw-row"
+             + (sel.kind === "device" && sel.id === device.id ? " sel" : "")
+             + (marked.has(device.id) ? " marked" : "")}
            style={{ paddingLeft: 14 + depth * 16 }}
            draggable
            role="treeitem" tabIndex={0}
            aria-selected={sel.kind === "device" && sel.id === device.id}
            onDragStart={(e) => e.dataTransfer.setData("text/plain", `device:${device.id}`)}
-           onKeyDown={(e) => activate(e, () => setSel({ kind: "device", id: device.id }))}
+           onKeyDown={(e) => activate(e, () => onPick(device.id, e))}
            onContextMenu={(e) => {
-             setSel({ kind: "device", id: device.id });
+             // Right-clicking outside the selection acts on that row instead, the way a file
+             // manager does; inside it, the whole selection stands.
+             if (!marked.has(device.id)) onPick(device.id, e);
              onMenu(e, { kind: "device", device });
            }}
-           onClick={() => setSel({ kind: "device", id: device.id })}>
-        <span className="tw-tw" onClick={(e) => { e.stopPropagation(); setOpen(!open); }}>
+           onClick={(e) => onPick(device.id, e)}>
+        <span className="tw-tw" onClick={(e) => { e.stopPropagation(); onExpand(device.id); }}>
           {device.bindings.length > 1 || isBridge ? (open ? "▾" : "▸") : ""}
         </span>
         <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
@@ -397,7 +508,8 @@ function DeviceNode({ device, project, depth, sel, setSel, onMenu, showRoom }: {
           that is the question you ask while looking at a bridge. */}
       {open && children.map((c) => (
         <DeviceNode key={c.id} device={c} project={project} depth={depth + 1}
-                    sel={sel} setSel={setSel} onMenu={onMenu} showRoom />
+                    sel={sel} marked={marked} expanded={expanded} onExpand={onExpand}
+                    onPick={onPick} onMenu={onMenu} showRoom />
       ))}
     </>
   );
@@ -643,25 +755,18 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
         )}
 
         {tab === "controls" && (
-          <table className="pg">
-            <thead><tr><th>Control</th><th>State</th></tr></thead>
-            <tbody>
-              {device.bindings.map((b) => (
-                <tr key={b.id}>
-                  <td className="k">{b.name}<br />
-                    <span style={{ fontSize: 11, opacity: .7 }}>{b.kind}</span></td>
-                  <td className="v">
-                    <div className="ro">
-                      {b.state}
-                      <div style={{ marginTop: 6, fontSize: 11.5, lineHeight: 1.7 }}>
-                        {b.commands.map((c) => c.signature).join("  ·  ") || "read only"}
-                      </div>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <>
+            {device.bindings.map((b) => (
+              <div key={b.id} className="ctl-block">
+                <div className="section" style={{ marginTop: 0 }}>
+                  {classIcon(b.kind, 13)} {b.name}
+                  <span className="tag">{b.kind}</span>
+                  <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
+                </div>
+                <Controls binding={b} refresh={refresh} />
+              </div>
+            ))}
+          </>
         )}
 
         {tab === "info" && (

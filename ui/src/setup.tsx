@@ -5,8 +5,14 @@ import { api, type Driver, type PickRow, type Project, type Session } from "./ap
 ///
 // Knows nothing about Hue, Lutron, or anything else — it renders steps and sends the answers
 // back. A driver that wants a link button pressed says so; this just draws it.
-export function SetupWizard({ driver, room: presetRoom, project, browseDevice, onDone, onCancel }: {
+export function SetupWizard({ driver, room: presetRoom, roomFixed, project, browseDevice,
+                              onDone, onCancel }: {
   driver: Driver; room: string; project: Project;
+  /** The room was chosen deliberately — dropped onto it, or added to the selected one — so
+   *  asking again at the end is a question that has already been answered. Browsing a bridge
+   *  is the other case: its lights are scattered across the house and nothing has been said
+   *  about where these ones go, so there the picker stays. */
+  roomFixed?: boolean;
   /** Set when browsing a bridge that already exists rather than pairing a new one. */
   browseDevice?: number;
   onDone: () => void; onCancel: () => void;
@@ -203,15 +209,19 @@ export function SetupWizard({ driver, room: presetRoom, project, browseDevice, o
             {step.devices.map((d, i) => (
               <p key={i}>{d.label} — <span style={{ color: "var(--dim)" }}>{d.verified}</span></p>
             ))}
-            <div className="field" style={{ marginTop: 14 }}>
-              <label>Room</label>
-              <select value={room} onChange={(e) => setRoom(e.target.value)}>
-                <option value="">{project.rooms[0]?.title ?? "make a room first"}</option>
-                {project.rooms.map((r) => <option key={r.id} value={r.title}>{r.title}</option>)}
-              </select>
-            </div>
-            <div className="row">
-              <button className="act primary" disabled={busy} onClick={adopt}>Add to Juno</button>
+            {!roomFixed && (
+              <div className="field" style={{ marginTop: 14 }}>
+                <label>Room</label>
+                <select value={room} onChange={(e) => setRoom(e.target.value)}>
+                  <option value="">{project.rooms[0]?.title ?? "make a room first"}</option>
+                  {project.rooms.map((r) => <option key={r.id} value={r.title}>{r.title}</option>)}
+                </select>
+              </div>
+            )}
+            <div className="row" style={{ marginTop: roomFixed ? 14 : 0 }}>
+              <button className="act primary" disabled={busy} onClick={adopt}>
+                {roomFixed ? `Add to ${room}` : "Add to Juno"}
+              </button>
               <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>

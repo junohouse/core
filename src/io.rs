@@ -133,6 +133,68 @@ impl Http {
         Ok(HttpResponse { status, body })
     }
 
+    /// Fetch something that is not text: artwork, a thumbnail, an icon.
+    ///
+    /// [`Http::request`] exists for drivers, which parse what they get as a string — running a
+    /// PNG through `from_utf8_lossy` replaces every byte it dislikes and hands back rubble. So
+    /// this is the same conversation on the same socket, kept as bytes, and it deliberately
+    /// speaks only plain HTTP: the things that serve artwork are devices on the LAN, and the
+    /// callers that need TLS, LEAP, or HomeKit are drivers, which use `request`.
+    pub fn fetch_binary(url: &str) -> Result<(u16, String, Vec<u8>), String> {
+        let rest = url
+            .trim()
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("`{url}` is not an http:// URL"))?;
+        let (host_port, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
+                (h, p.parse::<u16>().unwrap_or(80))
+            }
+            _ => (host_port, 80),
+        };
+
+        let mut stream = connect_tcp(host, port)?;
+        stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
+        stream.set_write_timeout(Some(READ_TIMEOUT)).ok();
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .map_err(|e| format!("writing to {host_port}: {e}"))?;
+
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("reading from {host_port}: {e}"))?;
+
+        // Split on the byte sequence, not on a decoded string — everything after it is binary.
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| format!("{host_port} sent no headers"))?;
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let body = raw[split + 4..].to_vec();
+
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mime = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-type").then(|| v.trim().to_string())
+            })
+            .unwrap_or_else(|| "application/octet-stream".into());
+
+        Ok((status, mime, body))
+    }
+
     /// A Caséta LEAP bridge does not speak HTTP at all — it is raw TLS carrying one JSON
     /// object per line. `SetupStep::Fetch` only knows how to ask for a URL, so a `leap://`
     /// (unauthenticated) or `leaps://` (mutual TLS) pseudo-URL is the signal to take this path

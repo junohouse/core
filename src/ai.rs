@@ -175,38 +175,80 @@ pub fn resolve_device(
 // Digests — what the model actually reads
 // ---------------------------------------------------------------------------------------
 
-/// A command as the model sees it: a name and its argument ranges. No prose.
-pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
-    let Some(proxy) = rt
-        .contract_of(binding)
-        .and_then(|c| rt.proxies.get(&c.proxy_type))
+/// One parameter of one command, resolved for one device.
+///
+/// The contract states what is true of the class; a device narrows it. `kelvin` spans
+/// 1000-10000 across all lights but a given bulb declares `cct_min`/`cct_max`, and a Roku's
+/// channels are not knowable until the box has been asked. Both the model's view and the
+/// configurator's controls have to be built from the narrowed version or they offer something
+/// the hardware will refuse.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedParam {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: crate::proxy::ValueType,
+    pub optional: bool,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// Allowed values, whether fixed in the contract or read off the device.
+    pub values: Vec<String>,
+    pub doc: String,
+}
+
+/// Every parameter of a command, narrowed to what this device will actually accept.
+pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedParam> {
+    let Some(contract) = rt.contract_of(binding) else {
+        return Vec::new();
+    };
+    let Some(sig) = rt
+        .proxies
+        .get(&contract.proxy_type)
+        .and_then(|p| p.commands.get(command))
     else {
-        return command.to_string();
+        return Vec::new();
     };
-    let Some(sig) = proxy.commands.get(command) else {
-        return command.to_string();
-    };
-    let caps = rt.contract_of(binding).map(|c| c.caps.clone()).unwrap_or_default();
-    if sig.params.is_empty() {
-        return command.to_string();
-    }
-    let params: Vec<String> = sig
-        .params
+    let caps = contract.caps.clone();
+
+    sig.params
         .iter()
         .map(|(name, p)| {
-            let mut s = name.clone();
-            if let Some(key) = &p.values_from
-                && let Some(found) = rt
-                    .state_of(binding)
-                    .and_then(|st| st.get(key))
-                    .and_then(Value::as_array)
-                && !found.is_empty()
-            {
-                let names: Vec<&str> = found.iter().filter_map(Value::as_str).collect();
-                let _ = write!(s, "={}", names.join("|"));
-            } else if !p.values.is_empty() {
+            // Values discovered from the device beat the ones written into the contract:
+            // the contract cannot know what channels this Roku has installed.
+            let from_device = p.values_from.as_ref().and_then(|key| {
+                let found = rt.state_of(binding)?.get(key)?.as_array()?.clone();
+                let names: Vec<String> = found
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                (!names.is_empty()).then_some(names)
+            });
+            let (min, max) = p.range(&caps);
+            ResolvedParam {
+                name: name.clone(),
+                ty: p.ty,
+                optional: p.optional,
+                min,
+                max,
+                values: from_device.unwrap_or_else(|| p.values.clone()),
+                doc: p.doc.clone(),
+            }
+        })
+        .collect()
+}
+
+/// A command as the model sees it: a name and its argument ranges. No prose.
+pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
+    let resolved = params(rt, binding, command);
+    if resolved.is_empty() {
+        return command.to_string();
+    }
+    let rendered: Vec<String> = resolved
+        .iter()
+        .map(|p| {
+            let mut s = p.name.clone();
+            if !p.values.is_empty() {
                 let _ = write!(s, "={}", p.values.join("|"));
-            } else if let (Some(lo), Some(hi)) = p.range(&caps) {
+            } else if let (Some(lo), Some(hi)) = (p.min, p.max) {
                 let _ = write!(s, "={lo}-{hi}");
             }
             if p.optional {
@@ -215,7 +257,7 @@ pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
             s
         })
         .collect();
-    format!("{command}({})", params.join(","))
+    format!("{command}({})", rendered.join(","))
 }
 
 /// A device's current state, compressed to the few values a person would ask about.

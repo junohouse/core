@@ -206,3 +206,46 @@ fn mcp_says_it_has_no_stream_rather_than_hanging() {
     let (status, _) = request(port, "GET", "/mcp", None);
     assert_eq!(status, 405, "a client waiting on an SSE stream we never open is worse");
 }
+
+/// A stand-in device that answers one request with whatever bytes it is given.
+fn serve_once(payload: Vec<u8>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else { return };
+        let mut discard = [0u8; 1024];
+        let _ = sock.read(&mut discard);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        let _ = sock.write_all(head.as_bytes());
+        let _ = sock.write_all(&payload);
+    });
+    port
+}
+
+#[test]
+fn artwork_comes_back_byte_for_byte() {
+    // The whole reason `fetch_binary` exists. The driver-facing fetch decodes the body as a
+    // string, and `from_utf8_lossy` quietly replaces every byte that is not valid UTF-8 with
+    // U+FFFD — which for a JPEG is most of them. Nothing about the image looks wrong until
+    // you try to open it, so the check is that the bytes are the same bytes.
+    let image: Vec<u8> = (0u8..=255).chain([0, 0, 0xFF, 0xD8, 0xFF]).collect();
+    let port = serve_once(image.clone());
+
+    let (status, mime, body) =
+        junod::io::Http::fetch_binary(&format!("http://127.0.0.1:{port}/query/icon/12"))
+            .expect("the device answers");
+
+    assert_eq!(status, 200);
+    assert_eq!(mime, "image/jpeg");
+    assert_eq!(body, image, "the picture must survive the round trip intact");
+}
+
+#[test]
+fn asking_for_artwork_that_is_not_there_is_a_404_not_a_hang() {
+    let port = start();
+    let (status, _) = request(port, "GET", "/artwork?binding=999&i=0", None);
+    assert_eq!(status, 404);
+}

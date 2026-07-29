@@ -52,6 +52,51 @@ pub enum Trigger {
         binding: BindingId,
         name: String,
     },
+    /// A time of day, `HH:MM`. Nothing in the house has to happen for this to fire, so it is
+    /// driven by [`Runtime::tick_schedules`] rather than by an event.
+    Time {
+        at: String,
+        /// Days it runs on, `0` Sunday to `6` Saturday. Empty means every day.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        days: Vec<u8>,
+    },
+}
+
+/// How a condition compares. Equality is what most rules want; a thermostat is the reason the
+/// rest exist, since `temperature_c == 21.5` is a coin toss.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Cmp {
+    #[default]
+    Eq,
+    Ne,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl Cmp {
+    /// Whether `left <op> right` holds. Ordering only means something for numbers; anything
+    /// else compares equal or not, because "is this string greater" is a bug, not a question.
+    fn holds(self, left: &Value, right: &Value) -> bool {
+        match self {
+            Cmp::Eq => left == right,
+            Cmp::Ne => left != right,
+            _ => {
+                let (Some(l), Some(r)) = (left.as_f64(), right.as_f64()) else {
+                    return false;
+                };
+                match self {
+                    Cmp::Gt => l > r,
+                    Cmp::Gte => l >= r,
+                    Cmp::Lt => l < r,
+                    Cmp::Lte => l <= r,
+                    Cmp::Eq | Cmp::Ne => unreachable!(),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -61,7 +106,11 @@ pub enum Condition {
     State {
         binding: BindingId,
         key: String,
-        equals: Value,
+        #[serde(default)]
+        op: Cmp,
+        /// Rules written before comparisons existed say `equals`, and still load.
+        #[serde(alias = "equals")]
+        value: Value,
     },
     /// Between two times of day, `HH:MM`. Wraps midnight, because "after 10pm" usually means
     /// "until morning".
@@ -123,13 +172,40 @@ impl Automation {
     }
 }
 
-/// Current wall-clock minutes since midnight. Split out so the time condition is testable.
-fn minutes_now() -> u32 {
+/// Minutes to add to UTC to get this house's wall clock.
+///
+/// ponytail: `JUNO_TZ_OFFSET` (minutes, e.g. `-300`), read once. std has no local-time API and
+/// a real timezone database is a dependency and a data file; a fixed offset is wrong twice a
+/// year in DST countries. The knob exists because "at 22:00" has to mean the clock on the wall
+/// — swap this for a tz crate when someone is bitten by the March change.
+fn tz_offset() -> i64 {
+    use std::sync::OnceLock;
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::env::var("JUNO_TZ_OFFSET")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Local seconds since the epoch — UTC shifted onto the wall clock.
+fn local_now() -> i64 {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    ((secs % 86_400) / 60) as u32
+    secs + tz_offset() * 60
+}
+
+/// Current wall-clock minutes since midnight. Split out so the time condition is testable.
+fn minutes_now() -> u32 {
+    ((local_now().rem_euclid(86_400)) / 60) as u32
+}
+
+/// Day of the week, `0` Sunday to `6` Saturday. The epoch was a Thursday.
+fn weekday(local_secs: i64) -> u8 {
+    ((local_secs.div_euclid(86_400) + 4).rem_euclid(7)) as u8
 }
 
 fn parse_hhmm(s: &str) -> Option<u32> {
@@ -228,6 +304,16 @@ impl Runtime {
         for t in &a.triggers {
             let binding = match t {
                 Trigger::State { binding, .. } | Trigger::Event { binding, .. } => *binding,
+                Trigger::Time { at, days } => {
+                    // A schedule that cannot be read is a rule that silently never runs.
+                    if parse_hhmm(at).is_none_or(|m| m >= 24 * 60) {
+                        problems.push(format!("`{at}` is not a time of day — use HH:MM"));
+                    }
+                    if let Some(d) = days.iter().find(|d| **d > 6) {
+                        problems.push(format!("`{d}` is not a day — 0 is Sunday, 6 is Saturday"));
+                    }
+                    continue;
+                }
             };
             if self.project.binding(binding).is_none() {
                 problems.push(format!("trigger refers to unknown device {binding}"));
@@ -296,11 +382,12 @@ impl Runtime {
             Condition::State {
                 binding,
                 key,
-                equals,
+                op,
+                value,
             } => self
                 .state_of(*binding)
                 .and_then(|s| s.get(key))
-                .is_some_and(|v| v == equals),
+                .is_some_and(|v| op.holds(v, value)),
             Condition::TimeRange { after, before } => in_range(minutes_now(), after, before),
         }
     }

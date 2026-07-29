@@ -2,17 +2,34 @@
 
 import type { Doc } from "./doc";
 
+/** One argument, already narrowed to what this device accepts: a bulb's real kelvin range,
+ *  a Roku's actual channels. Controls are built from these, so they cannot offer something
+ *  the hardware will refuse. */
+export type Param = {
+  name: string;
+  type: "bool" | "u8" | "u32" | "i32" | "f32" | "string" | "string_list" | "bytes";
+  optional: boolean;
+  min: number | null;
+  max: number | null;
+  values: string[];
+  doc: string;
+};
+
 export type Command = {
   name: string;
   /** `set_level(level=0-100,ramp_ms?)` — empty parens mean it takes nothing. */
   signature: string;
+  params: Param[];
 };
 
 export type Binding = {
   id: number;
   name: string;
   kind: string;
+  /** Prose for a person: `on 70%`. */
   state: string;
+  /** The values behind that prose, so a control can start where the device is. */
+  values: Record<string, unknown>;
   commands: Command[];
   /** State keys this device reports — what a rule can trigger on or test. */
   states: { key: string; type: string }[];

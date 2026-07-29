@@ -19,6 +19,7 @@
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
 //!   GET  /snapshot              rooms, devices, automations — what the dashboard polls
+//!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
 //!
@@ -157,6 +158,11 @@ fn handle(
     // array — so it cannot go through `route`, which always answers with one JSON object.
     if path == "/mcp" {
         return crate::mcp::serve(&mut stream, &method, &rt, &io, &param, &body);
+    }
+
+    // Artwork answers with an image, not JSON, so it cannot go through `route` either.
+    if method == "GET" && path == "/artwork" {
+        return serve_artwork(&mut stream, &rt, &param);
     }
 
     let response = route(&rt, &method, path, &param, &body);
@@ -761,6 +767,71 @@ pub(crate) fn write_status(
     stream.flush()
 }
 
+/// Which picture `GET /artwork?binding=..&i=..` means, or `None` if that is not a picture.
+///
+/// The index is into the binding's own `app_icons` — a `media_player` contract state, not
+/// anything Roku-shaped. A driver that knows where its artwork lives reports the URLs; this
+/// is the only place they are dereferenced, and a client can only ask for one *by position*
+/// in a list the device itself supplied. That is deliberate: an endpoint that fetched a URL
+/// the caller handed it would be an open proxy into the LAN, pointed at anything.
+pub fn artwork_url(rt: &Runtime, binding: u32, index: usize) -> Option<String> {
+    let url = rt
+        .state_of(binding)?
+        .get("app_icons")?
+        .as_array()?
+        .get(index)?
+        .as_str()?
+        .trim()
+        .to_string();
+    // Drivers report artwork on the device; nothing here should be reaching the internet, and
+    // an empty entry means "this one has no picture" — an HDMI input, a bare tuner.
+    (!url.is_empty() && url.starts_with("http://")).then_some(url)
+}
+
+/// Serve one piece of artwork, fetched by the controller.
+///
+/// The point of it being here at all: the browser is not necessarily on the same network as
+/// the device, and it should not need to be. Core can already reach everything it controls,
+/// so it fetches the picture and hands it on. Nothing about this is Roku-specific — any
+/// `media_player` that reports `app_icons` is served the same way.
+fn serve_artwork(
+    stream: &mut TcpStream,
+    rt: &Arc<Mutex<Runtime>>,
+    param: &dyn Fn(&str) -> Option<String>,
+) -> std::io::Result<()> {
+    let binding = param("binding").and_then(|b| b.parse::<u32>().ok());
+    let index = param("i").and_then(|i| i.parse::<usize>().ok()).unwrap_or(0);
+
+    // Resolve under the lock, fetch outside it. Holding the runtime across a network call
+    // would stop the whole house every time a slow device is asked for a picture.
+    let url = binding.and_then(|b| artwork_url(&rt.lock().unwrap(), b, index));
+    let Some(url) = url else {
+        return write_status(stream, 404, "Not Found", b"no artwork there", "text/plain");
+    };
+
+    match crate::io::Http::fetch_binary(&url) {
+        Ok((200, mime, bytes)) => {
+            // A channel logo changes about as often as the channel is renamed. Let the browser
+            // keep it, so opening a remote is one request rather than twenty.
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                 Cache-Control: public, max-age=86400\r\n\
+                 Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                bytes.len()
+            )?;
+            stream.write_all(&bytes)?;
+            stream.flush()
+        }
+        Ok((status, _, _)) => {
+            let msg = format!("device answered {status}");
+            write_status(stream, 502, "Bad Gateway", msg.as_bytes(), "text/plain")
+        }
+        Err(e) => write_status(stream, 502, "Bad Gateway", e.as_bytes(), "text/plain"),
+    }
+}
+
 /// Serve the built configurator, when there is one. `/ui` is its root; `/ui/...` its assets.
 fn serve_ui(path: &str) -> Option<(Vec<u8>, &'static str)> {
     let rest = path.strip_prefix("/ui")?;
@@ -935,17 +1006,25 @@ fn project_json(rt: &Runtime) -> Value {
                         "name": b.name,
                         "kind": b.proxy_type,
                         "state": ai::state_summary(rt, b.id),
+                        // The summary is prose for a person to read; the controls need the
+                        // numbers behind it, so a slider opens where the load actually sits
+                        // rather than snapping there on first drag.
+                        "values": rt.state_of(b.id).cloned().unwrap_or_default(),
                         // What this device can be triggered on: the state keys its contract
                         // declares, and the notifications it actually emits.
                         "states": proxy.map(|p| p.state.iter().map(|(k, f)| json!({
                             "key": k, "type": f.ty,
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         "events": contract.map(|c| c.notifications.clone()).unwrap_or_default(),
-                        // Name plus signature, so the configurator can offer a plain button
-                        // for a command that takes nothing and a form for one that does not.
+                        // Name, a rendered signature, and the same parameters structured.
+                        // The configurator builds its controls from `params` — a slider needs
+                        // the range, and a channel list needs the values — so that a proxy
+                        // gets a usable control surface the day it is written, without anyone
+                        // hand-writing a panel per device class.
                         "commands": contract.map(|c| c.commands.iter().map(|cmd| json!({
                             "name": cmd,
                             "signature": ai::signature(rt, b.id, cmd),
+                            "params": ai::params(rt, b.id, cmd),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         "room": rt.project.rooms.iter()
                             .find(|r| r.bindings.contains(&b.id))
