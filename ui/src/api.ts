@@ -1,5 +1,7 @@
 /** Everything the configurator knows about the controller. */
 
+import type { Doc } from "./doc";
+
 export type Command = {
   name: string;
   /** `set_level(level=0-100,ramp_ms?)` — empty parens mean it takes nothing. */
@@ -12,6 +14,10 @@ export type Binding = {
   kind: string;
   state: string;
   commands: Command[];
+  /** State keys this device reports — what a rule can trigger on or test. */
+  states: { key: string; type: string }[];
+  /** Notifications it emits — a button press, rather than a value that changed. */
+  events: string[];
   room: string | null;
 };
 
@@ -60,6 +66,8 @@ export type Automation = {
   runs: number;
   last_run: string | null;
   created_by: string;
+  /** The rule as stored. Reopening one in the editor loads this, not a rendering of it. */
+  doc: Doc;
 };
 
 /** One screen of a driver's setup flow. The configurator renders these without knowing
@@ -119,6 +127,14 @@ export const api = {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name, arguments: args, room }),
+    }),
+
+  /** Save a rule. A `doc` carrying an id replaces that rule; without one it is new. */
+  saveAutomation: (doc: Doc) =>
+    json<{ ok?: boolean; automation?: number; error?: string }>("/automation", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(doc),
     }),
 
   installDriver: (path: string) =>

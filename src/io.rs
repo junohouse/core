@@ -135,13 +135,18 @@ impl Http {
 
     /// A Caséta LEAP bridge does not speak HTTP at all — it is raw TLS carrying one JSON
     /// object per line. `SetupStep::Fetch` only knows how to ask for a URL, so a `leap://`
-    /// (unauthenticated — pairing, since that is how a client gets a certificate in the first
-    /// place) or `leaps://` (mutual TLS, everything after) pseudo-URL is the signal to take
-    /// this path instead of framing an HTTP/1.1 request nothing on the other end understands.
-    /// A `leaps://` request carries its client certificate and key as the `x-client-cert` /
+    /// (unauthenticated) or `leaps://` (mutual TLS) pseudo-URL is the signal to take this path
+    /// instead of framing an HTTP/1.1 request nothing on the other end understands. A
+    /// `leaps://` request carries its client certificate and key as the `x-client-cert` /
     /// `x-client-key` headers — this call never leaves the process, so there is no wire for
     /// that to leak onto.
+    ///
+    /// A `/pair` URL gets one more step first: on real hardware, sending the CSR before the
+    /// bridge has pushed its own confirmation that the button was physically pressed is
+    /// answered with a handshake-level rejection, not a polite "not yet" — so this waits for
+    /// that push and only then writes anything.
     fn request_leap(host_port: &str, req: &HttpRequest, mutual: bool) -> Result<HttpResponse, String> {
+        let is_pairing = host_port.contains("/pair");
         // LEAP's own routing lives in the JSON body's `Header.Url`, not out here — a
         // pseudo-URL still carries a `/path` by convention, and it has to be dropped before
         // the port is parsed or `host:port/pair` reads its port as "54321/pair".
@@ -164,8 +169,31 @@ impl Http {
             let key = get("x-client-key").ok_or("leaps:// request missing a client key")?;
             Tls::connect_mutual(stream, host, cert, key)?
         } else {
-            Tls::connect_leap(stream, host)?
+            Tls::connect(stream, host)?
         };
+
+        if is_pairing {
+            let deadline = std::time::Instant::now() + PAIRING_PUSH_TIMEOUT;
+            let mut buf = String::new();
+            let mut pressed = false;
+            while std::time::Instant::now() < deadline {
+                buf.push_str(&tls.read_available(Duration::from_millis(500)));
+                pressed = buf.lines().any(|line| {
+                    serde_json::from_str::<Value>(line.trim())
+                        .ok()
+                        .and_then(|v| v.pointer("/Body/Status/Permissions").cloned())
+                        .and_then(|p| p.as_array().cloned())
+                        .is_some_and(|p| p.iter().any(|x| x.as_str() == Some("PhysicalAccess")))
+                });
+                if pressed {
+                    break;
+                }
+            }
+            if !pressed {
+                return Err("the bridge did not confirm a button press in time".into());
+            }
+        }
+
         let mut line = req.body.as_deref().unwrap_or("{}").trim_end().to_string();
         line.push('\n');
         tls.write_all(line.as_bytes())
@@ -188,6 +216,12 @@ impl Http {
         Ok(HttpResponse { status: 200, body: buf })
     }
 }
+
+/// How long a pairing connection waits for the bridge to confirm its button was pressed.
+/// Bounded well under `pylutron-caseta`'s 180s: this runs while the setup flow holds the
+/// `Runtime` lock, so a long wait here stalls every other request in the house, not just this
+/// one. The installer is told to press the button right when they continue, not in advance.
+const PAIRING_PUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn dechunk(body: &str) -> String {
     let mut out = String::new();
@@ -588,18 +622,6 @@ fn parse_client_identity(
     Ok((certs, key))
 }
 
-/// A throwaway, unverified certificate — content is irrelevant, only its presence matters.
-/// Some bridges' embedded TLS stacks send an optional `CertificateRequest` even on their
-/// unauthenticated pairing port, and choke on the empty `Certificate` message a normal
-/// no-client-auth handshake sends back (a real Caséta Smart Bridge does this — confirmed
-/// against hardware, not a guess). Presenting anything at all satisfies it.
-fn ephemeral_identity()
--> (Vec<rustls_pki_types::CertificateDer<'static>>, rustls_pki_types::PrivateKeyDer<'static>) {
-    let ck = rcgen::generate_simple_self_signed(vec!["juno".to_string()]).expect("self-signed cert");
-    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
-    (vec![ck.cert.der().clone()], rustls_pki_types::PrivateKeyDer::Pkcs8(key))
-}
-
 fn server_name(host: &str) -> Result<rustls_pki_types::ServerName<'static>, String> {
     // A bare IP is not a DNS name; rustls needs it presented as an IP server name.
     rustls_pki_types::ServerName::try_from(host.to_string())
@@ -609,18 +631,6 @@ fn server_name(host: &str) -> Result<rustls_pki_types::ServerName<'static>, Stri
 impl Tls {
     pub fn connect(socket: TcpStream, host: &str) -> Result<Tls, String> {
         let config = verified_builder(crypto_provider(), host)?.with_no_client_auth();
-        let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
-            .map_err(|e| format!("TLS setup failed: {e}"))?;
-        Ok(Tls { connection, socket })
-    }
-
-    /// A pairing-port connection: TLS with *a* client certificate presented, but not one
-    /// anybody will check the identity of — see [`ephemeral_identity`].
-    pub fn connect_leap(socket: TcpStream, host: &str) -> Result<Tls, String> {
-        let (certs, key) = ephemeral_identity();
-        let config = verified_builder(crypto_provider(), host)?
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| format!("client certificate rejected: {e}"))?;
         let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
             .map_err(|e| format!("TLS setup failed: {e}"))?;
         Ok(Tls { connection, socket })
