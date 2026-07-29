@@ -44,6 +44,7 @@ pub fn serve(
     method: &str,
     rt: &Arc<Mutex<Runtime>>,
     io: &Arc<Mutex<crate::io::Io>>,
+    store: Option<&Arc<Mutex<crate::store::Store>>>,
     param: &dyn Fn(&str) -> Option<String>,
     body: &[u8],
 ) -> std::io::Result<()> {
@@ -85,16 +86,18 @@ pub fn serve(
         }
     }
 
-    // Whatever the tools queued has to reach the wire before we answer, or a client that
-    // turns a light on and immediately reads the room sees the old value.
-    {
-        let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
-        if rt.outbox_len() > 0 {
-            for problem in io.pump(&mut rt) {
-                eprintln!("io: {problem}");
-            }
-        }
-    }
+    // Carry out what the tools queued, and write down anything they changed. This handler
+    // frames its own response and so returns before `api::handle` would have done either —
+    // which is how a device paired over MCP ends up paired only until the next restart.
+    //
+    // Only `tools/call` can change the house; the handshake and `tools/list` cannot, and a
+    // client polling those should not be rewriting config.db. Asked of the *request* rather
+    // than the result: a call that changed nothing costs one redundant save, while a call
+    // wrongly judged harmless costs a pairing key.
+    let acted = messages
+        .iter()
+        .any(|m| m.get("method").and_then(Value::as_str) == Some("tools/call"));
+    crate::api::settle(rt, io, store, acted);
 
     // Every message was a notification — there is genuinely nothing to say back, and an
     // empty object is not "nothing" to a strict client.

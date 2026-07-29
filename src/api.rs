@@ -154,36 +154,17 @@ fn handle(
     }
 
     // MCP frames its own responses — a notification gets no body at all, and a batch gets an
-    // array — so it cannot go through `route`, which always answers with one JSON object.
+    // array — so it cannot go through `route`, which always answers with one JSON object. It
+    // settles for itself too, which is why `store` goes with it.
     if path == "/mcp" {
-        return crate::mcp::serve(&mut stream, &method, &rt, &io, &param, &body);
+        return crate::mcp::serve(&mut stream, &method, &rt, &io, store.as_ref(), &param, &body);
     }
 
     let response = route(&rt, &method, path, &param, &body);
 
-    // Carry out whatever that request asked the house to do, before answering — so a caller
-    // that turns a light on and immediately reads the state sees the truth.
-    {
-        let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
-        if rt.outbox_len() > 0 {
-            for problem in io.pump(&mut rt) {
-                eprintln!("io: {problem}");
-            }
-        }
-    }
-
-    // Write down anything that changed the house. Only non-GET requests can, so a dashboard
-    // polling `/snapshot` four times a second costs nothing. Saving *after* the pump matters:
-    // adopting a device runs its `on_bind`, and what that reads back is part of what should
-    // survive a restart.
-    if method != "GET" && let Some(store) = &store {
-        let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
-        if let Err(e) = rt.save(&store) {
-            // Losing a pairing key silently is the failure this whole path exists to avoid,
-            // so it is said out loud even though the request itself succeeded.
-            eprintln!("could not save the project — changes will not survive a restart: {e:#}");
-        }
-    }
+    // Only a non-GET can have changed anything, so a dashboard polling `/snapshot` four times
+    // a second costs nothing.
+    settle(&rt, &io, store.as_ref(), method != "GET");
 
     let payload = response.to_string();
     write!(
@@ -724,6 +705,41 @@ fn route(
         }
 
         _ => json!({ "error": format!("no route for {method} {path}") }),
+    }
+}
+
+/// Carry out what a request queued, then write down anything it changed.
+///
+/// Both halves are easy to forget from a handler that frames its own response, and both fail
+/// quietly. Without the pump, a caller that turns a light on and reads it straight back sees
+/// the old value. Without the save, a device paired through that handler stays paired only
+/// until the next restart — and on HomeKit, which allows one controller, the way back from a
+/// lost long-term key is a factory reset of the accessory.
+///
+/// The order matters: adopting a device runs its `on_bind`, and what that reads back is part
+/// of what should survive.
+pub(crate) fn settle(
+    rt: &Arc<Mutex<Runtime>>,
+    io: &Arc<Mutex<crate::io::Io>>,
+    store: Option<&Arc<Mutex<crate::store::Store>>>,
+    persist: bool,
+) {
+    {
+        let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
+        if rt.outbox_len() > 0 {
+            for problem in io.pump(&mut rt) {
+                eprintln!("io: {problem}");
+            }
+        }
+    }
+
+    if persist && let Some(store) = store {
+        let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+        if let Err(e) = rt.save(&store) {
+            // Losing a pairing key silently is the failure this whole path exists to avoid,
+            // so it is said out loud even though the request itself succeeded.
+            eprintln!("could not save the project — changes will not survive a restart: {e:#}");
+        }
     }
 }
 
