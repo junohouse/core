@@ -4,3 +4,17 @@ node_modules/
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Build output. `junod pack --from-target` drops a compiled driver beside its manifest on the
+# way into a .junodrv; committing it means every driver build is a 1.5 MB binary diff, and a
+# checkout on another platform gets a library it cannot load.
+drivers/*/driver.dylib
+drivers/*/driver.so
+drivers/*/driver.dll
+
+# Packaged drivers are built from source, not tracked.
+/dist
+
+# Private keys the LEAP pairing generates. These are credentials for a bridge on someone's
+# home network and must never end up in a repo.
+drivers/*/src/lap_key.pem
