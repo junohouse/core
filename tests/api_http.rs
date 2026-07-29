@@ -9,6 +9,7 @@
 use junod::api;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
+use junod::store::Store;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,6 +17,10 @@ use std::sync::{Arc, Mutex};
 
 /// Start core on a free port and return it.
 fn start() -> u16 {
+    start_with(None)
+}
+
+fn start_with(store: Option<Arc<Mutex<Store>>>) -> u16 {
     // Ask the OS for a free port, then hand that number to the server. There is a gap between
     // the two, which is a race a test can live with and a production service cannot — hence
     // it staying here rather than becoming an API.
@@ -29,7 +34,7 @@ fn start() -> u16 {
         ProxyRegistry::bundled().expect("bundled proxies load"),
     )));
     std::thread::spawn(move || {
-        let _ = api::serve(rt, &format!("127.0.0.1:{port}"));
+        let _ = api::serve_with(rt, &format!("127.0.0.1:{port}"), store);
     });
 
     // Wait for the listener rather than sleeping a guessed interval.
@@ -198,6 +203,38 @@ fn mcp_mirrors_the_shape_it_was_sent() {
     let replies = mixed.as_array().unwrap();
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0]["id"], 7);
+}
+
+/// A tool call over MCP has to be written down like any other. It frames its own response and
+/// so returns before the normal save, which is exactly how a device paired over MCP ends up
+/// paired only until the next restart — and on HomeKit the way back from a lost long-term key
+/// is a factory reset of the accessory.
+#[test]
+fn a_tool_call_over_mcp_is_saved() {
+    let store = Arc::new(Mutex::new(Store::memory().expect("an in-memory store")));
+    let port = start_with(Some(Arc::clone(&store)));
+
+    // Reading is not changing. A client polling the tool list should not be rewriting config.
+    post_json(
+        port,
+        "/mcp",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    );
+    assert!(
+        store.lock().unwrap().load_project().unwrap().is_none(),
+        "listing tools must not write the project"
+    );
+
+    post_json(
+        port,
+        "/mcp",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "list_rooms", "arguments": {} } }),
+    );
+    assert!(
+        store.lock().unwrap().load_project().unwrap().is_some(),
+        "a tools/call must reach the store"
+    );
 }
 
 #[test]
