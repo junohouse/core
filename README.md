@@ -22,7 +22,8 @@ Ten tools over the proxy contracts, defined once in [`src/ai.rs`](src/ai.rs) as 
 name, description, schema, and handler in one value. Everything else is a rendering of that
 list, so a tool cannot be advertised with nothing behind it.
 
-Two ways to reach it, both served by [`src/api.rs`](src/api.rs):
+Two ways to reach it — [`src/api.rs`](src/api.rs) owns the listener, [`src/mcp.rs`](src/mcp.rs)
+the Model Context Protocol:
 
 ```bash
 curl localhost:7420/tools                                     # OpenAI function-calling shape

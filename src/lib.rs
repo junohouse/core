@@ -19,6 +19,8 @@
 //! - [`runtime`] dispatches commands and routes control connections between drivers.
 //! - [`ai`] is the assistant's tool surface — ~10 tools over the proxy contracts, and the
 //!   room digests that keep a local model's context small.
+//! - [`mcp`] serves that same surface as the Model Context Protocol, for clients that are
+//!   not the `ai` repo.
 //! - [`path`] solves AV routes: source to room, through whatever is in the way.
 //! - [`discovery`] runs each driver's own setup flow and adopts what it confirms.
 //! - [`io`] is the wire — where an HTTP or TCP intention becomes packets.
@@ -47,6 +49,7 @@ pub mod driver;
 pub mod hap;
 pub mod io;
 pub mod manifest;
+pub mod mcp;
 pub mod mdns;
 pub mod path;
 pub mod project;

@@ -5,7 +5,7 @@
 //! handshake, the listing, and the distinction between a tool that refused and a request that
 //! was malformed.
 
-use junod::api::mcp_dispatch;
+use junod::mcp::dispatch;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ fn core() -> Arc<Mutex<Runtime>> {
 }
 
 fn ask(rt: &Arc<Mutex<Runtime>>, method: &str, params: Value) -> Value {
-    mcp_dispatch(
+    dispatch(
         rt,
         &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
         None,
@@ -47,7 +47,7 @@ fn the_handshake_names_the_server_and_its_tools() {
 #[test]
 fn a_notification_gets_no_reply() {
     let rt = core();
-    let sent = mcp_dispatch(
+    let sent = dispatch(
         &rt,
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         None,

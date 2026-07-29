@@ -12,7 +12,7 @@
 //!   GET  /prompt?room=...       the system prompt for a room
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
-//!   POST /mcp                   Model Context Protocol, JSON-RPC 2.0 over HTTP
+//!   POST /mcp                   Model Context Protocol — see [`crate::mcp`]
 //!   GET  /                      the live dashboard
 //!   GET  /ui                    the React configurator
 //!   GET  /project               everything the configurator draws
@@ -137,7 +137,7 @@ fn handle(
     // MCP frames its own responses — a notification gets no body at all, and a batch gets an
     // array — so it cannot go through `route`, which always answers with one JSON object.
     if path == "/mcp" {
-        return serve_mcp(&mut stream, &method, &rt, &io, &param, &body);
+        return crate::mcp::serve(&mut stream, &method, &rt, &io, &param, &body);
     }
 
     let response = route(&rt, &method, path, &param, &body);
@@ -690,174 +690,22 @@ fn route(
 }
 
 // ---------------------------------------------------------------------------------------
-// MCP
+// Response framing
 // ---------------------------------------------------------------------------------------
 //
-// The same ten tools, spoken as the Model Context Protocol, so a client that already knows
-// MCP — Claude, an SDK agent, an IDE — points at `http://controller:7420/mcp` and has the
-// house, with no Juno-specific integration in between. `ai` does not need this (it has
-// `/tools` and `/calls`, which are cheaper), but everything that is not `ai` does, and the
-// alternative is a shim per client.
-//
-// Stateless on purpose: no session ids, no SSE stream, JSON in and JSON out. The spec allows
-// it, and a controller whose job is to stay up should not be holding conversation state for
-// something that may never come back.
+// `route` answers every request the same way: 200, one JSON object. These are for the
+// handlers that cannot — today that is [`crate::mcp`], which has to answer a notification
+// with no body at all and a batch with an array.
 
-/// The revision of MCP this speaks, stated at `initialize`.
-const MCP_VERSION: &str = "2025-06-18";
-
-fn serve_mcp(
+pub(crate) fn write_json(
     stream: &mut TcpStream,
-    method: &str,
-    rt: &Arc<Mutex<Runtime>>,
-    io: &Arc<Mutex<crate::io::Io>>,
-    param: &dyn Fn(&str) -> Option<String>,
-    body: &[u8],
+    status: u16,
+    payload: &str,
 ) -> std::io::Result<()> {
-    // Browser-hosted clients preflight before they will POST anything.
-    if method == "OPTIONS" {
-        write!(
-            stream,
-            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n\
-             Access-Control-Allow-Methods: POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: content-type, mcp-protocol-version\r\n\
-             Content-Length: 0\r\nConnection: close\r\n\r\n"
-        )?;
-        return stream.flush();
-    }
-
-    // A GET here means the client wants a server-opened SSE stream. We have nothing to push
-    // that it did not ask for, and saying so plainly is what the spec asks of a server that
-    // does not offer one.
-    if method != "POST" {
-        return write_status(stream, 405, "Method Not Allowed", b"", "text/plain");
-    }
-
-    let Ok(incoming) = serde_json::from_slice::<Value>(body) else {
-        let e = rpc_error(Value::Null, -32700, "parse error");
-        return write_json(stream, 200, &e.to_string());
-    };
-
-    // The room the client speaks for, configured once in its URL: /mcp?room=kitchen.
-    let default_room = param("room");
-
-    // A JSON-RPC payload is one message or a batch of them; the reply mirrors the shape.
-    let batch = incoming.as_array().cloned();
-    let messages = batch.clone().unwrap_or_else(|| vec![incoming]);
-
-    let mut replies = Vec::new();
-    for message in &messages {
-        if let Some(reply) = mcp_dispatch(rt, message, default_room.as_deref()) {
-            replies.push(reply);
-        }
-    }
-
-    // Whatever the tools queued has to reach the wire before we answer, or a client that
-    // turns a light on and immediately reads the room sees the old value.
-    {
-        let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
-        if rt.outbox_len() > 0 {
-            for problem in io.pump(&mut rt) {
-                eprintln!("io: {problem}");
-            }
-        }
-    }
-
-    // Every message was a notification — there is genuinely nothing to say back, and an
-    // empty object is not "nothing" to a strict client.
-    if replies.is_empty() {
-        return write_status(stream, 202, "Accepted", b"", "text/plain");
-    }
-
-    let payload = if batch.is_some() {
-        Value::Array(replies).to_string()
-    } else {
-        replies.remove(0).to_string()
-    };
-    write_json(stream, 200, &payload)
-}
-
-/// One JSON-RPC message in, one reply out — or `None` for a notification, which by
-/// definition gets no reply.
-///
-/// Public because it is the whole protocol: everything around it is socket framing, and a
-/// test that has to open a socket to check `tools/list` is a test nobody keeps running.
-pub fn mcp_dispatch(
-    rt: &Arc<Mutex<Runtime>>,
-    message: &Value,
-    default_room: Option<&str>,
-) -> Option<Value> {
-    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-    // No `id` means a notification. `initialized` is the one that matters and it wants
-    // silence, not an ack.
-    let id = message.get("id").cloned()?;
-    let params = message.get("params").cloned().unwrap_or(json!({}));
-
-    let result = match method {
-        // The client states the revision it wants; we state the one we speak, and it decides
-        // whether to continue. Echoing its number back would be a lie about what this serves.
-        "initialize" => {
-            json!({
-                "protocolVersion": MCP_VERSION,
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "juno-core", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Control this house: rooms, devices, and rules. Only the \
-                                 commands a device actually reports are valid — read a room \
-                                 before acting in it.",
-            })
-        }
-
-        "ping" => json!({}),
-
-        "tools/list" => json!({ "tools": ai::mcp_tools() }),
-
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            if ai::tool(name).is_none() {
-                return Some(rpc_error(id, -32602, &format!("no such tool `{name}`")));
-            }
-            let call = ai::ToolCall {
-                name: name.to_string(),
-                arguments: params.get("arguments").cloned().unwrap_or(json!({})),
-            };
-
-            let mut rt = rt.lock().unwrap();
-            let room = params
-                .get("room")
-                .and_then(Value::as_str)
-                .or(default_room)
-                .and_then(|r| ai::resolve_room(&rt.project, r).ok());
-            let outcome = ai::execute(&mut rt, &call, room);
-
-            // A tool that refused is a *result*, not a protocol error — the model is meant
-            // to read it and try again. Only a malformed request earns an RPC error.
-            json!({
-                "content": [{ "type": "text", "text": outcome.to_string() }],
-                "structuredContent": outcome,
-                "isError": ai::failed(&outcome),
-            })
-        }
-
-        // Declared unsupported in `initialize`, but clients probe anyway; an empty list is a
-        // kinder answer than an error.
-        "resources/list" => json!({ "resources": [] }),
-        "prompts/list" => json!({ "prompts": [] }),
-
-        other => return Some(rpc_error(id, -32601, &format!("no method `{other}`"))),
-    };
-
-    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-}
-
-fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-}
-
-fn write_json(stream: &mut TcpStream, status: u16, payload: &str) -> std::io::Result<()> {
     write_status(stream, status, "OK", payload.as_bytes(), "application/json")
 }
 
-fn write_status(
+pub(crate) fn write_status(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,

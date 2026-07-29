@@ -450,7 +450,7 @@ three separate grabs of the runtime lock, with the house half-changed in between
 fails. Results come back in order and carry their own name, because the caller has to pair
 each with a `tool_call_id`.
 
-`/mcp` is the same ten tools spoken as MCP, so a client that already knows the protocol —
+`/mcp` (`src/mcp.rs`) is the same ten tools spoken as MCP, so a client that already knows it —
 Claude, an SDK agent, an IDE — points at `http://controller:7420/mcp` and has the house with
 no Juno-specific integration in between. Stateless: no session ids, no SSE stream, JSON in
 and JSON out. A tool that *refuses* comes back as a result with `isError`, not an RPC error —
