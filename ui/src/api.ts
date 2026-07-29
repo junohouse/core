@@ -252,6 +252,16 @@ export const api = {
       body: JSON.stringify({ room }),
     }),
 
+  /** The whole house as one file. Fetched as text rather than parsed: it is being saved,
+   *  not read, and re-serialising it would only risk changing it on the way through. */
+  exportProject: () => fetch("/export").then((r) => r.text()),
+
+  importProject: (doc: string) =>
+    json<{ ok?: boolean; error?: string; rooms?: number; devices?: number;
+           problems?: string[] }>("/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: doc,
+    }),
+
   simulate: (device: number, sensor_id: string, detected: boolean) =>
     json<Record<string, unknown>>("/simulate", {
       method: "POST",

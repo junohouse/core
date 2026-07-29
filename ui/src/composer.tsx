@@ -401,7 +401,7 @@ export function SystemDesign({ project, refresh }: {
                                   setWizard({ driver, room: selectedRoom?.title
                                     ?? project.rooms[0]?.title ?? "", browse: d })}
                                 onGone={() => setSel({ kind: "project" })} />
-            : <ProjectProperties project={project} />}
+            : <ProjectProperties project={project} refresh={refresh} />}
       </div>
 
       {/* ---- items ----------------------------------------------------------------- */}
@@ -557,7 +557,7 @@ function ItemsBrowser({ project, picked, setPicked, onMenu }: {
   );
 }
 
-function ProjectProperties({ project }: { project: Project }) {
+function ProjectProperties({ project, refresh }: { project: Project; refresh: () => void }) {
   return (
     <>
       <div className="crumbs"><b>Project</b></div>
@@ -575,7 +575,81 @@ function ProjectProperties({ project }: { project: Project }) {
           Select a room or a device on the left. Drag a driver from Items onto a room to add
           one, or select both and press Add.
         </p>
+
+        <div className="section">Project file</div>
+        <ProjectFile project={project} refresh={refresh} />
       </div>
+    </>
+  );
+}
+
+/** Take the whole house away in one file, and put it back.
+ *
+ *  This is the backup an installer takes before touching a working system, and the thing that
+ *  moves a project onto replacement hardware. */
+function ProjectFile({ project, refresh }: { project: Project; refresh: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function save() {
+    setBusy(true); setErr(null); setMsg(null);
+    try {
+      const doc = await api.exportProject();
+      const stamp = new Date().toISOString().slice(0, 10);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([doc], { type: "application/json" }));
+      a.download = `juno-${stamp}.junoproj`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      setMsg(`Saved ${project.devices.length} devices and ${project.rooms.length} rooms.`);
+    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+  }
+
+  async function load(file: File) {
+    // Importing replaces everything. There is no undo short of the file they hopefully took
+    // first, so the count of what is about to be lost goes in the question.
+    if (!confirm(
+      `Replace this project with ${file.name}?\n\n` +
+      `${project.rooms.length} rooms, ${project.devices.length} devices and ` +
+      `${project.automations.length} automations here now will be discarded.`
+    )) return;
+
+    setBusy(true); setErr(null); setMsg(null);
+    try {
+      const r = await api.importProject(await file.text());
+      if (r.error) { setErr(r.error); return; }
+      setMsg(`Imported ${r.devices ?? 0} devices into ${r.rooms ?? 0} rooms.`);
+      // Drivers this controller has not got. The devices are still here — installing the
+      // driver is what fixes them — so this is a to-do, not a failure.
+      if (r.problems?.length) {
+        setErr(`Install these drivers to finish: ${r.problems.join("; ")}`);
+      }
+      refresh();
+    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+  }
+
+  return (
+    <>
+      <p className="hint">
+        Everything: rooms, devices, wiring, rules — and the keys and certificates your bridges
+        issued, which no wizard can re-issue. Keep the file somewhere you would keep a password.
+      </p>
+      <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
+        <button className="act primary" disabled={busy} onClick={save}>Export…</button>
+        <label className="act" style={{ cursor: busy ? "default" : "pointer" }}>
+          Import…
+          <input type="file" accept=".junoproj,.json" hidden disabled={busy}
+                 onChange={(e) => {
+                   const f = e.target.files?.[0];
+                   // Cleared so choosing the same file twice fires again.
+                   e.target.value = "";
+                   if (f) load(f);
+                 }} />
+        </label>
+      </div>
+      {msg && <p className="hint" style={{ color: "var(--on)" }}>{msg}</p>}
+      {err && <p className="err" style={{ padding: "0 14px 12px" }}>{err}</p>}
     </>
   );
 }

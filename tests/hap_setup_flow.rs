@@ -29,37 +29,68 @@ fn announced(name: &str, address: &str, port: u16, model: &str, paired: bool) ->
     })
 }
 
-fn form(rt: &mut Runtime, seed: Value) -> (String, Vec<junod::driver::host::Field>) {
-    let session = rt.setup_start_with("ecobee.hap.thermostat", seed).unwrap();
-    match session.step {
+/// The screen a fresh flow lands on, for the given mDNS seed.
+fn step(rt: &mut Runtime, seed: Value) -> SetupStep {
+    rt.setup_start_with("ecobee.hap.thermostat", seed).unwrap().step
+}
+
+fn as_form(step: SetupStep) -> (String, Vec<junod::driver::host::Field>) {
+    match step {
         SetupStep::Form { body, fields, .. } => (body, fields),
         other => panic!("expected a Form, got {other:?}"),
     }
 }
 
-fn default_of(fields: &[junod::driver::host::Field], name: &str) -> Option<Value> {
-    fields.iter().find(|f| f.name == name)?.default.clone()
+fn as_instruct(step: SetupStep) -> (String, String) {
+    match step {
+        SetupStep::Instruct { title, body, .. } => (title, body),
+        other => panic!("expected an Instruct, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_only_thing_asked_for_is_the_setup_code() {
+    // Address and port used to be fields. They are not answerable: a HomeKit accessory picks a
+    // new port every pairing window, so anything typed is stale on submit, and a typed address
+    // only ever lets someone pair the wrong accessory.
+    let Some(mut rt) = rt_with_hap_driver() else { return };
+    let seed = json!({ "mdns_candidates": [
+        announced("My ecobee", "10.0.0.69", 40937, "ECB701", false)
+    ]});
+
+    let (body, fields) = as_form(step(&mut rt, seed));
+    assert_eq!(fields.len(), 1, "{fields:#?}");
+    assert_eq!(fields[0].name, "Setup code");
+    assert!(fields[0].required);
+    assert_eq!(fields[0].kind, "password", "a setup code is a secret, not a label");
+    // The address is still shown, so the installer can see which thermostat is meant.
+    assert!(body.contains("10.0.0.69"), "{body}");
+}
+
+#[test]
+fn with_nothing_announcing_it_says_how_to_make_it_announce() {
+    // The failure this replaced: a form asking for an address, which cannot help, when the
+    // real problem is that the thermostat is not advertising at all.
+    let Some(mut rt) = rt_with_hap_driver() else { return };
+    let (title, body) = as_instruct(step(&mut rt, Value::Null));
+    assert!(title.to_lowercase().contains("pairing mode"), "{title}");
+    assert!(body.contains("Settings › HomeKit"), "{body}");
 }
 
 #[test]
 fn another_vendors_homekit_accessory_is_not_offered_as_the_thermostat() {
     // The real failure this was found by: a Caséta Smart Bridge answers `_hap._tcp` too, and
-    // was being pre-filled as the address to pair an ecobee driver against.
+    // was being pre-filled as the thermostat to pair against.
     let Some(mut rt) = rt_with_hap_driver() else { return };
     let seed = json!({ "mdns_candidates": [
         announced("Smart Bridge 2", "10.0.0.102", 4548, "Smart Bridge 2", false)
     ]});
 
-    let (body, fields) = form(&mut rt, seed);
-    assert_eq!(
-        default_of(&fields, "Address"),
-        None,
-        "a Lutron bridge must not be the default address for an ecobee"
-    );
-    assert!(
-        body.contains("did not identify"),
-        "the wizard should say what it found is unrecognised: {body}"
-    );
+    let (_, body) = as_instruct(step(&mut rt, seed));
+    assert!(body.contains("not an ecobee"), "{body}");
+    // Naming what did answer is useful; offering it as the thing to pair is not, and there is
+    // no field here that could carry it through.
+    assert!(body.contains("Smart Bridge 2"), "{body}");
 }
 
 #[test]
@@ -71,11 +102,11 @@ fn the_ecobee_is_picked_out_from_everything_else_answering() {
         announced("Shapes", "10.0.0.55", 5100, "NL42", false),
     ]});
 
-    let (body, fields) = form(&mut rt, seed);
-    assert_eq!(default_of(&fields, "Address"), Some(json!("10.0.0.77")));
-    assert_eq!(default_of(&fields, "Port"), Some(json!(51826)));
-    assert!(body.contains("ecobee"), "{body}");
-    assert!(!body.contains("10.0.0.102"), "the Lutron bridge is not offered: {body}");
+    let (body, fields) = as_form(step(&mut rt, seed));
+    assert_eq!(fields.len(), 1, "only the code is ever asked for");
+    assert!(body.contains("10.0.0.77"), "the ecobee is the one targeted: {body}");
+    assert!(!body.contains("10.0.0.102"), "the Lutron bridge is not: {body}");
+    assert!(!body.contains("10.0.0.55"), "nor the Nanoleaf: {body}");
 }
 
 #[test]
@@ -87,28 +118,24 @@ fn a_newer_model_code_is_still_recognised_as_an_ecobee() {
         announced("ecobee Smart", "10.0.0.90", 51827, "EB-STATE5-01", false)
     ]});
 
-    let (_, fields) = form(&mut rt, seed);
-    assert_eq!(default_of(&fields, "Address"), Some(json!("10.0.0.90")));
+    let (body, _) = as_form(step(&mut rt, seed));
+    assert!(body.contains("10.0.0.90"), "{body}");
 }
 
 #[test]
 fn the_model_string_a_real_thermostat_actually_announces_is_recognised() {
     // Taken off the wire, not off a product page: a Smart Thermostat advertising over
     // `_hap._tcp` reports `md=ECB701`. Matching the marketing name (`ecobee…`) or the part
-    // number on the box (`EB-STATE…`) misses it, and the wizard then refuses to pre-fill the
-    // one device the installer is standing in front of.
+    // number on the box (`EB-STATE…`) misses it, and the wizard then sends the installer off
+    // to put a thermostat into a pairing mode it is already in.
     let Some(mut rt) = rt_with_hap_driver() else { return };
     let seed = json!({ "mdns_candidates": [
         announced("My ecobee", "10.0.0.69", 38399, "ECB701", false)
     ]});
 
-    let (body, fields) = form(&mut rt, seed);
-    assert_eq!(default_of(&fields, "Address"), Some(json!("10.0.0.69")));
-    assert_eq!(default_of(&fields, "Port"), Some(json!(38399)));
-    assert!(
-        !body.contains("did not identify"),
-        "a real ecobee must not be reported as unrecognised: {body}"
-    );
+    let (body, fields) = as_form(step(&mut rt, seed));
+    assert_eq!(fields.len(), 1);
+    assert!(body.contains("10.0.0.69"), "{body}");
 }
 
 #[test]
@@ -120,21 +147,9 @@ fn a_thermostat_already_in_apple_home_says_so_before_the_code_is_typed() {
         announced("ecobee", "10.0.0.77", 51826, "ecobee3 lite", true)
     ]});
 
-    let (body, _) = form(&mut rt, seed);
-    assert!(
-        body.contains("already paired") && body.contains("Apple Home"),
-        "{body}"
-    );
-}
-
-#[test]
-fn with_nothing_on_the_network_it_still_asks_rather_than_giving_up() {
-    let Some(mut rt) = rt_with_hap_driver() else { return };
-    let (body, fields) = form(&mut rt, Value::Null);
-
-    assert_eq!(default_of(&fields, "Address"), None);
-    assert!(fields.iter().any(|f| f.name == "Setup code" && f.required));
-    assert!(body.contains("Settings › HomeKit"), "{body}");
+    let (title, body) = as_instruct(step(&mut rt, seed));
+    assert!(title.to_lowercase().contains("already paired"), "{title}");
+    assert!(body.contains("reset the pairing") || body.contains("remove"), "{body}");
 }
 
 #[test]
