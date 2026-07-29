@@ -54,8 +54,15 @@ impl ProxyRegistry {
     }
 
     /// The contracts shipped with this build.
+    ///
+    /// `JUNO_PROXIES` overrides the location. Without it this is the compile-time source
+    /// path, which is right for tests and for `cargo run`, and wrong for anything packaged —
+    /// a container would otherwise have to recreate the build machine's directory layout.
     pub fn bundled() -> anyhow::Result<Self> {
-        ProxyRegistry::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("proxies"))
+        match std::env::var("JUNO_PROXIES") {
+            Ok(dir) => ProxyRegistry::load_dir(Path::new(&dir)),
+            Err(_) => ProxyRegistry::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("proxies")),
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&Proxy> {

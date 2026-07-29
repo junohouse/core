@@ -71,6 +71,10 @@ pub struct Param {
     /// proxy's. Otherwise we advertise a range the hardware silently clamps.
     pub min_cap: Option<String>,
     pub max_cap: Option<String>,
+    /// State key holding this parameter's valid values, when they are discovered from the
+    /// device rather than fixed in the contract. A Roku's installed apps are not knowable
+    /// when the proxy is written, but the assistant still has to be told what it can ask for.
+    pub values_from: Option<String>,
     #[serde(default)]
     pub doc: String,
 }

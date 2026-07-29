@@ -165,7 +165,16 @@ fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
         .iter()
         .map(|(name, p)| {
             let mut s = name.clone();
-            if !p.values.is_empty() {
+            if let Some(key) = &p.values_from
+                && let Some(found) = rt
+                    .state_of(binding)
+                    .and_then(|st| st.get(key))
+                    .and_then(Value::as_array)
+                && !found.is_empty()
+            {
+                let names: Vec<&str> = found.iter().filter_map(Value::as_str).collect();
+                let _ = write!(s, "={}", names.join("|"));
+            } else if !p.values.is_empty() {
                 let _ = write!(s, "={}", p.values.join("|"));
             } else if let (Some(lo), Some(hi)) = p.range(&caps) {
                 let _ = write!(s, "={lo}-{hi}");
@@ -217,6 +226,14 @@ fn state_summary(rt: &Runtime, binding: BindingId) -> String {
             }
             if let Some(v) = get("value").and_then(Value::as_f64) {
                 parts.push(format!("{v}"));
+            }
+        }
+        "media_player" => {
+            if let Some(app) = get("app").and_then(Value::as_str) {
+                parts.push(app.into());
+            }
+            if let Some(tr) = get("transport").and_then(Value::as_str) {
+                parts.push(tr.into());
             }
         }
         "lock" => {
@@ -430,11 +447,28 @@ pub fn execute(rt: &mut Runtime, call: &ToolCall, current_room: Option<RoomId>) 
                 .unwrap_or_default();
 
             match rt.command(binding, &command, &args) {
-                Ok(_) => json!({
-                    "ok": true,
-                    "device": rt.project.binding(binding).map(|b| b.name.clone()),
-                    "state": state_summary(rt, binding),
-                }),
+                // A driver that only logged a warning did not do the thing. Reporting `ok`
+                // here is how an assistant ends up cheerfully confirming nothing happened.
+                Ok(events) => {
+                    let refused: Vec<&str> = events
+                        .iter()
+                        .filter_map(|e| match e {
+                            crate::runtime::Event::Log { level, msg, .. } if level == "warn" => {
+                                Some(msg.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !refused.is_empty() {
+                        json!({ "error": refused.join("; ") })
+                    } else {
+                        json!({
+                            "ok": true,
+                            "device": rt.project.binding(binding).map(|b| b.name.clone()),
+                            "state": state_summary(rt, binding),
+                        })
+                    }
+                }
                 // The contract refused it. Telling the model what IS available turns a dead
                 // end into a retry that works.
                 Err(e) => json!({

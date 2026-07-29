@@ -19,6 +19,7 @@
 //! - [`runtime`] dispatches commands and routes control connections between drivers.
 //! - [`ai`] is the assistant's tool surface — ~10 tools over the proxy contracts, and the
 //!   room digests that keep a local model's context small.
+//! - [`path`] solves AV routes: source to room, through whatever is in the way.
 //! - [`registry`] is the driver *catalog* — distribution, provenance, updates. Distinct
 //!   from [`proxy::ProxyRegistry`], which is device-class contracts.
 //! - [`docgen`] renders the proxy contracts into the public docs.
@@ -35,6 +36,7 @@ pub mod api;
 pub mod docgen;
 pub mod driver;
 pub mod manifest;
+pub mod path;
 pub mod project;
 pub mod proxy;
 pub mod registry;
