@@ -11,6 +11,8 @@
 //!   GET  /tools                 tool definitions, OpenAI function-calling shape
 //!   GET  /prompt?room=...       the system prompt for a room
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"..."}
+//!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
+//!   POST /mcp                   Model Context Protocol — see [`crate::mcp`]
 //!   GET  /                      the live dashboard
 //!   GET  /ui                    the React configurator
 //!   GET  /project               everything the configurator draws
@@ -132,6 +134,12 @@ fn handle(
         return stream.flush();
     }
 
+    // MCP frames its own responses — a notification gets no body at all, and a batch gets an
+    // array — so it cannot go through `route`, which always answers with one JSON object.
+    if path == "/mcp" {
+        return crate::mcp::serve(&mut stream, &method, &rt, &io, &param, &body);
+    }
+
     let response = route(&rt, &method, path, &param, &body);
 
     // Carry out whatever that request asked the house to do, before answering — so a caller
@@ -217,6 +225,50 @@ fn route(
                 arguments: req.get("arguments").cloned().unwrap_or(json!({})),
             };
             ai::execute(&mut rt, &call, room)
+        }
+
+        // A model that decides to dim three lights emits three tool calls in *one* message.
+        // Sending them one at a time is three round trips and three separate grabs of the
+        // runtime lock, with the house half-changed in between if one fails. Take them
+        // together: same order, same lock, one answer.
+        ("POST", "/calls") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            // Accept a bare array too — it is what anyone writes first.
+            let calls = req
+                .get("calls")
+                .or(Some(&req))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if calls.is_empty() {
+                return json!({ "error": "calls must be a non-empty array" });
+            }
+
+            let mut rt = rt.lock().unwrap();
+            let room = req
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|r| ai::resolve_room(&rt.project, r).ok());
+
+            let results: Vec<Value> = calls
+                .iter()
+                .map(|c| {
+                    let Some(name) = c.get("name").and_then(Value::as_str) else {
+                        return json!({ "error": "each call needs a name" });
+                    };
+                    let call = ai::ToolCall {
+                        name: name.to_string(),
+                        arguments: c.get("arguments").cloned().unwrap_or(json!({})),
+                    };
+                    // Carry the name back. The caller has to pair each result with the
+                    // `tool_call_id` the model gave it, and position alone is a bug waiting
+                    // for the first time someone filters this list.
+                    json!({ "name": name, "result": ai::execute(&mut rt, &call, room) })
+                })
+                .collect();
+            json!({ "results": results })
         }
 
         ("GET", "/snapshot") => {
@@ -641,6 +693,40 @@ fn route(
 
         _ => json!({ "error": format!("no route for {method} {path}") }),
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Response framing
+// ---------------------------------------------------------------------------------------
+//
+// `route` answers every request the same way: 200, one JSON object. These are for the
+// handlers that cannot — today that is [`crate::mcp`], which has to answer a notification
+// with no body at all and a batch with an array.
+
+pub(crate) fn write_json(
+    stream: &mut TcpStream,
+    status: u16,
+    payload: &str,
+) -> std::io::Result<()> {
+    write_status(stream, status, "OK", payload.as_bytes(), "application/json")
+}
+
+pub(crate) fn write_status(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    mime: &str,
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\n\
+         Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
 }
 
 /// Serve the built configurator, when there is one. `/ui` is its root; `/ui/...` its assets.

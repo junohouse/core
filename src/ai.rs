@@ -349,97 +349,182 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
 }
 
 // ---------------------------------------------------------------------------------------
-// Tools
+// Tools — the registry
 // ---------------------------------------------------------------------------------------
+
+/// One tool: what the model is told about it, and what actually runs.
+///
+/// Definition and handler sit in the same value on purpose. They used to be a JSON literal
+/// and a `match` arm several hundred lines apart, which is a shape that drifts — a renamed
+/// parameter, or a tool advertised with no arm behind it, reads as the model hallucinating
+/// and is invisible until someone speaks the sentence that hits it.
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// JSON Schema for the arguments object. A function rather than a constant because
+    /// `json!` is not const; it is called once per listing, not per turn.
+    pub schema: fn() -> Value,
+    pub run: Handler,
+}
+
+/// `current_room` is the room the request came from — the speaker's location, or the app's
+/// current room — and is what makes "turn on the lights" unambiguous.
+pub type Handler = fn(&mut Runtime, &Value, Option<RoomId>) -> Value;
+
+/// Every tool the assistant has. This list *is* the AI surface — there is nowhere else to
+/// look, and nothing else to keep in step.
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "list_rooms",
+        description: "List every room in the house with its aliases.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: list_rooms,
+    },
+    Tool {
+        name: "get_room",
+        description: "Devices, state, and available commands for one room. Use before acting \
+                      in a room other than the current one.",
+        schema: || {
+            json!({ "type": "object",
+                "properties": { "room": { "type": "string", "description": "Room name or alias" } },
+                "required": ["room"] })
+        },
+        run: get_room,
+    },
+    Tool {
+        name: "device_command",
+        description: "Run a command on one device. Only commands listed for that device are valid.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "device": { "type": "string", "description": "Device name, or its [id] from a room listing" },
+                "command": { "type": "string" },
+                "args": { "type": "object", "description": "Command arguments, e.g. {\"level\": 40}" },
+                "room": { "type": "string", "description": "Room to disambiguate within. Defaults to the current room." } },
+              "required": ["device", "command"] })
+        },
+        run: device_command,
+    },
+    Tool {
+        name: "room_command",
+        description: "Act on a whole room at once. watch/listen select a source and route it \
+                      (turning on and switching whatever is in the way); off tears the room \
+                      down; all_lights_off, set_volume, volume_up, volume_down, set_mute.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "room": { "type": "string" },
+                "command": { "type": "string" },
+                "args": { "type": "object", "description": "e.g. {\"source\": \"Roku\"} for watch, {\"level\": 30} for set_volume" } },
+              "required": ["room", "command"] })
+        },
+        run: room_command,
+    },
+    Tool {
+        name: "discover",
+        description: "Find devices on the network that are not set up yet. Use before adopting anything.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: discover,
+    },
+    Tool {
+        name: "adopt",
+        description: "Set up a discovered device and put it in a room. Use the exact `found` \
+                      name from discover.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "found": { "type": "string", "description": "Name from the discover list" },
+                "room": { "type": "string" },
+                "name": { "type": "string", "description": "What the household will call it, e.g. 'Reading Light'" } },
+              "required": ["found", "room"] })
+        },
+        run: adopt,
+    },
+    Tool {
+        name: "create_automation",
+        description: "Write a rule: when a device changes, do something. Say the device in \
+                      words; names are resolved for you.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string" },
+                "when_device": { "type": "string", "description": "Device whose change starts it, e.g. 'Bedroom Sensor'" },
+                "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
+                "when_becomes": { "description": "Value it must become. Defaults to true." },
+                "only_between": { "type": "array", "items": { "type": "string" },
+                                  "description": "Optional [\"22:00\", \"06:00\"] window" },
+                "then": { "type": "array", "description": "Actions to run",
+                  "items": { "type": "object", "properties": {
+                      "device": { "type": "string" },
+                      "command": { "type": "string" },
+                      "args": { "type": "object" },
+                      "is_room": { "type": "boolean" } },
+                    "required": ["device", "command"] } } },
+              "required": ["name", "when_device", "then"] })
+        },
+        run: create_automation,
+    },
+    Tool {
+        name: "list_automations",
+        description: "Every rule, with whether it is on and when it last ran.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: list_automations,
+    },
+    Tool {
+        name: "delete_automation",
+        description: "Remove a rule by name or id.",
+        schema: || {
+            json!({ "type": "object",
+                "properties": { "automation": { "type": "string" } },
+                "required": ["automation"] })
+        },
+        run: delete_automation,
+    },
+    Tool {
+        name: "list_devices",
+        description: "Find devices across the house, optionally filtered by room or by kind \
+                      (light, thermostat, sensor, lock).",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "room": { "type": "string" },
+                "kind": { "type": "string" } } })
+        },
+        run: list_devices,
+    },
+];
+
+pub fn tool(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|t| t.name == name)
+}
 
 /// The tool definitions handed to the model, in the OpenAI function-calling shape that every
 /// local runtime (llama.cpp, vLLM, Ollama) understands.
 pub fn tools() -> Value {
-    json!([
-      { "type": "function", "function": {
-        "name": "list_rooms",
-        "description": "List every room in the house with its aliases.",
-        "parameters": { "type": "object", "properties": {} } } },
+    Value::Array(
+        TOOLS
+            .iter()
+            .map(|t| {
+                json!({ "type": "function", "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": (t.schema)(),
+                } })
+            })
+            .collect(),
+    )
+}
 
-      { "type": "function", "function": {
-        "name": "get_room",
-        "description": "Devices, state, and available commands for one room. Use before acting in a room other than the current one.",
-        "parameters": { "type": "object",
-          "properties": { "room": { "type": "string", "description": "Room name or alias" } },
-          "required": ["room"] } } },
-
-      { "type": "function", "function": {
-        "name": "device_command",
-        "description": "Run a command on one device. Only commands listed for that device are valid.",
-        "parameters": { "type": "object", "properties": {
-            "device": { "type": "string", "description": "Device name, or its [id] from a room listing" },
-            "command": { "type": "string" },
-            "args": { "type": "object", "description": "Command arguments, e.g. {\"level\": 40}" },
-            "room": { "type": "string", "description": "Room to disambiguate within. Defaults to the current room." } },
-          "required": ["device", "command"] } } },
-
-      { "type": "function", "function": {
-        "name": "room_command",
-        "description": "Act on a whole room at once. watch/listen select a source and route it (turning on and switching whatever is in the way); off tears the room down; all_lights_off, set_volume, volume_up, volume_down, set_mute.",
-        "parameters": { "type": "object", "properties": {
-            "room": { "type": "string" },
-            "command": { "type": "string" },
-            "args": { "type": "object", "description": "e.g. {\"source\": \"Roku\"} for watch, {\"level\": 30} for set_volume" } },
-          "required": ["room", "command"] } } },
-
-      { "type": "function", "function": {
-        "name": "discover",
-        "description": "Find devices on the network that are not set up yet. Use before adopting anything.",
-        "parameters": { "type": "object", "properties": {} } } },
-
-      { "type": "function", "function": {
-        "name": "adopt",
-        "description": "Set up a discovered device and put it in a room. Use the exact `found` name from discover.",
-        "parameters": { "type": "object", "properties": {
-            "found": { "type": "string", "description": "Name from the discover list" },
-            "room": { "type": "string" },
-            "name": { "type": "string", "description": "What the household will call it, e.g. 'Reading Light'" } },
-          "required": ["found", "room"] } } },
-
-      { "type": "function", "function": {
-        "name": "create_automation",
-        "description": "Write a rule: when a device changes, do something. Say the device in words; names are resolved for you.",
-        "parameters": { "type": "object", "properties": {
-            "name": { "type": "string" },
-            "when_device": { "type": "string", "description": "Device whose change starts it, e.g. 'Bedroom Sensor'" },
-            "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
-            "when_becomes": { "description": "Value it must become. Defaults to true." },
-            "only_between": { "type": "array", "items": { "type": "string" },
-                              "description": "Optional [\"22:00\", \"06:00\"] window" },
-            "then": { "type": "array", "description": "Actions to run",
-              "items": { "type": "object", "properties": {
-                  "device": { "type": "string" },
-                  "command": { "type": "string" },
-                  "args": { "type": "object" },
-                  "is_room": { "type": "boolean" } },
-                "required": ["device", "command"] } } },
-          "required": ["name", "when_device", "then"] } } },
-
-      { "type": "function", "function": {
-        "name": "list_automations",
-        "description": "Every rule, with whether it is on and when it last ran.",
-        "parameters": { "type": "object", "properties": {} } } },
-
-      { "type": "function", "function": {
-        "name": "delete_automation",
-        "description": "Remove a rule by name or id.",
-        "parameters": { "type": "object",
-          "properties": { "automation": { "type": "string" } },
-          "required": ["automation"] } } },
-
-      { "type": "function", "function": {
-        "name": "list_devices",
-        "description": "Find devices across the house, optionally filtered by room or by kind (light, thermostat, sensor, lock).",
-        "parameters": { "type": "object", "properties": {
-            "room": { "type": "string" },
-            "kind": { "type": "string" } } } }
-      }
-    ])
+/// The same tools in MCP's shape. One registry, two renderings — the difference between the
+/// protocols is a key name, not a second definition to maintain.
+pub fn mcp_tools() -> Value {
+    Value::Array(
+        TOOLS
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": (t.schema)(),
+                })
+            })
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -449,213 +534,237 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-/// Run a tool call. `current_room` is the room the request came from — the speaker's
-/// location, or the app's current room — and is what makes "turn on the lights" unambiguous.
+/// Run a tool call.
 pub fn execute(rt: &mut Runtime, call: &ToolCall, current_room: Option<RoomId>) -> Value {
-    let a = &call.arguments;
-    let str_arg = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+    match tool(&call.name) {
+        Some(t) => (t.run)(rt, &call.arguments, current_room),
+        None => json!({ "error": format!("no such tool `{}`", call.name) }),
+    }
+}
 
-    match call.name.as_str() {
-        "list_rooms" => json!({
-            "rooms": rt.project.rooms.iter().map(|r| json!({
-                "room": r.title,
-                "aliases": r.aliases,
-                "devices": r.bindings.len(),
-            })).collect::<Vec<_>>()
-        }),
+/// Whether a result is a refusal. Every handler reports failure the same way — a top-level
+/// `error` — so callers that need to know (MCP's `isError`, the batch endpoint) ask here
+/// rather than each inventing its own guess.
+pub fn failed(result: &Value) -> bool {
+    result.get("error").is_some()
+}
 
-        "get_room" => {
-            let Some(q) = str_arg("room") else {
-                return json!({ "error": "no room given" });
-            };
-            match resolve_room(&rt.project, &q) {
-                Err(e) => json!({ "error": e.to_string() }),
-                Ok(id) => json!({ "room": room_digest(rt, id) }),
-            }
-        }
+// ---------------------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------------------
 
-        "list_devices" => {
-            let room = str_arg("room").and_then(|q| resolve_room(&rt.project, &q).ok());
-            let kind = str_arg("kind");
-            let devices: Vec<Value> = rt
-                .project
-                .bindings
+fn str_arg(a: &Value, key: &str) -> Option<String> {
+    a.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The `args` sub-object of a command call, as the driver layer wants it.
+fn nested_args(a: &Value) -> Args {
+    a.get("args")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+fn list_rooms(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+    json!({
+        "rooms": rt.project.rooms.iter().map(|r| json!({
+            "room": r.title,
+            "aliases": r.aliases,
+            "devices": r.bindings.len(),
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn get_room(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
+    let Some(q) = str_arg(a, "room") else {
+        return json!({ "error": "no room given" });
+    };
+    match resolve_room(&rt.project, &q) {
+        Err(e) => json!({ "error": e.to_string() }),
+        Ok(id) => json!({ "room": room_digest(rt, id) }),
+    }
+}
+
+fn list_devices(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
+    let room = str_arg(a, "room").and_then(|q| resolve_room(&rt.project, &q).ok());
+    let kind = str_arg(a, "kind");
+    let devices: Vec<Value> = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|b| kind.as_ref().is_none_or(|k| &b.proxy_type == k))
+        .filter(|b| {
+            room.and_then(|r| rt.project.room(r))
+                .is_none_or(|r| r.bindings.contains(&b.id))
+        })
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "name": b.name,
+                "kind": b.proxy_type,
+                "state": state_summary(rt, b.id),
+            })
+        })
+        .collect();
+    json!({ "devices": devices })
+}
+
+fn device_command(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> Value {
+    let (Some(device), Some(command)) = (str_arg(a, "device"), str_arg(a, "command")) else {
+        return json!({ "error": "device and command are both required" });
+    };
+    let room = str_arg(a, "room")
+        .and_then(|q| resolve_room(&rt.project, &q).ok())
+        .or(current_room);
+
+    // A bare [id] from a listing resolves directly; anything else is a name.
+    let binding = match device.trim().parse::<BindingId>() {
+        Ok(id) if rt.project.binding(id).is_some() => Ok(id),
+        _ => resolve_device(rt, &device, room),
+    };
+    let binding = match binding {
+        Ok(b) => b,
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+
+    let args = nested_args(a);
+
+    match rt.command(binding, &command, &args) {
+        // A driver that only logged a warning did not do the thing. Reporting `ok`
+        // here is how an assistant ends up cheerfully confirming nothing happened.
+        Ok(events) => {
+            let refused: Vec<&str> = events
                 .iter()
-                .filter(|b| kind.as_ref().is_none_or(|k| &b.proxy_type == k))
-                .filter(|b| {
-                    room.and_then(|r| rt.project.room(r))
-                        .is_none_or(|r| r.bindings.contains(&b.id))
-                })
-                .map(|b| {
-                    json!({
-                        "id": b.id,
-                        "name": b.name,
-                        "kind": b.proxy_type,
-                        "state": state_summary(rt, b.id),
-                    })
+                .filter_map(|e| match e {
+                    crate::runtime::Event::Log { level, msg, .. } if level == "warn" => {
+                        Some(msg.as_str())
+                    }
+                    _ => None,
                 })
                 .collect();
-            json!({ "devices": devices })
-        }
-
-        "device_command" => {
-            let (Some(device), Some(command)) = (str_arg("device"), str_arg("command")) else {
-                return json!({ "error": "device and command are both required" });
-            };
-            let room = str_arg("room")
-                .and_then(|q| resolve_room(&rt.project, &q).ok())
-                .or(current_room);
-
-            // A bare [id] from a listing resolves directly; anything else is a name.
-            let binding = match device.trim().parse::<BindingId>() {
-                Ok(id) if rt.project.binding(id).is_some() => Ok(id),
-                _ => resolve_device(rt, &device, room),
-            };
-            let binding = match binding {
-                Ok(b) => b,
-                Err(e) => return json!({ "error": e.to_string() }),
-            };
-
-            let args: Args = a
-                .get("args")
-                .and_then(Value::as_object)
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                .unwrap_or_default();
-
-            match rt.command(binding, &command, &args) {
-                // A driver that only logged a warning did not do the thing. Reporting `ok`
-                // here is how an assistant ends up cheerfully confirming nothing happened.
-                Ok(events) => {
-                    let refused: Vec<&str> = events
-                        .iter()
-                        .filter_map(|e| match e {
-                            crate::runtime::Event::Log { level, msg, .. } if level == "warn" => {
-                                Some(msg.as_str())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if !refused.is_empty() {
-                        json!({ "error": refused.join("; ") })
-                    } else {
-                        json!({
-                            "ok": true,
-                            "device": rt.project.binding(binding).map(|b| b.name.clone()),
-                            "state": state_summary(rt, binding),
-                        })
-                    }
-                }
-                // The contract refused it. Telling the model what IS available turns a dead
-                // end into a retry that works.
-                Err(e) => json!({
-                    "error": e.to_string(),
-                    "available": rt.contract_of(binding).map(|c| c.commands.clone()),
-                }),
-            }
-        }
-
-        "room_command" => {
-            let (Some(room_q), Some(command)) = (str_arg("room"), str_arg("command")) else {
-                return json!({ "error": "room and command are both required" });
-            };
-            let Ok(room) = resolve_room(&rt.project, &room_q) else {
-                return json!({ "error": format!("no room matching `{room_q}`") });
-            };
-
-            let mut call_args: Args = a
-                .get("args")
-                .and_then(Value::as_object)
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                .unwrap_or_default();
-
-            // `watch`/`listen` name a source in words; the room engine works in bindings.
-            if let Some(Value::String(said)) = call_args.get("source").cloned() {
-                match resolve_device(rt, &said, Some(room)) {
-                    Ok(b) => {
-                        call_args.insert("source".into(), json!(b));
-                    }
-                    Err(e) => return json!({ "error": e.to_string() }),
-                }
-            }
-
-            match rt.room_command(room, &command, &call_args) {
-                Ok(outcome) => json!({
+            if !refused.is_empty() {
+                json!({ "error": refused.join("; ") })
+            } else {
+                json!({
                     "ok": true,
-                    "did": outcome.steps,
-                    "problems": outcome.problems,
-                }),
-                Err(e) => json!({
-                    "error": e,
-                    "available": ["watch", "listen", "off", "all_lights_off",
-                                  "set_volume", "volume_up", "volume_down", "set_mute"],
-                }),
+                    "device": rt.project.binding(binding).map(|b| b.name.clone()),
+                    "state": state_summary(rt, binding),
+                })
             }
         }
-
-        // Setup is a conversation with the driver, which can need a link button pressed or
-        // an id typed in — more than a voice turn can carry. Point at the configurator rather
-        // than pretending a device appeared.
-        "discover" => {
-            let drivers = rt.discoverable();
-            json!({
-                "drivers": drivers.iter().map(|(id, name)| json!({
-                    "driver_id": id, "name": name,
-                })).collect::<Vec<_>>(),
-                "note": "Finding and pairing hardware runs each driver's own setup flow — \
-                         open the configurator to run one.",
-            })
-        }
-
-        "adopt" => json!({
-            "error": "setting a device up runs its driver's setup flow, which may need a \
-                      button pressed on the hardware. Open the configurator.",
+        // The contract refused it. Telling the model what IS available turns a dead
+        // end into a retry that works.
+        Err(e) => json!({
+            "error": e.to_string(),
+            "available": rt.contract_of(binding).map(|c| c.commands.clone()),
         }),
+    }
+}
 
-        "create_automation" => {
-            let draft: crate::automation::DraftAutomation =
-                match serde_json::from_value(a.clone()) {
-                    Ok(d) => d,
-                    Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
-                };
-            let compiled = match draft.compile(rt, current_room) {
-                Ok(c) => c,
-                Err(e) => return json!({ "error": e }),
-            };
-            let summary = describe(rt, &compiled);
-            match rt.add_automation(compiled) {
-                Ok(id) => json!({ "ok": true, "automation": id, "summary": summary }),
-                // Every action was checked against the proxy contracts, so this says exactly
-                // what is wrong while the person who asked is still listening.
-                Err(problems) => json!({ "error": problems.join("; ") }),
+fn room_command(rt: &mut Runtime, a: &Value, _current_room: Option<RoomId>) -> Value {
+    let (Some(room_q), Some(command)) = (str_arg(a, "room"), str_arg(a, "command")) else {
+        return json!({ "error": "room and command are both required" });
+    };
+    let Ok(room) = resolve_room(&rt.project, &room_q) else {
+        return json!({ "error": format!("no room matching `{room_q}`") });
+    };
+
+    let mut call_args = nested_args(a);
+
+    // `watch`/`listen` name a source in words; the room engine works in bindings.
+    if let Some(Value::String(said)) = call_args.get("source").cloned() {
+        match resolve_device(rt, &said, Some(room)) {
+            Ok(b) => {
+                call_args.insert("source".into(), json!(b));
             }
+            Err(e) => return json!({ "error": e.to_string() }),
         }
+    }
 
-        "list_automations" => json!({
-            "automations": rt.automations().iter().map(|au| json!({
-                "id": au.id,
-                "name": au.name,
-                "enabled": au.enabled,
-                "summary": describe(rt, au),
-                "runs": au.runs,
-                "last_run": au.last_run,
-            })).collect::<Vec<_>>()
+    match rt.room_command(room, &command, &call_args) {
+        Ok(outcome) => json!({
+            "ok": true,
+            "did": outcome.steps,
+            "problems": outcome.problems,
         }),
+        Err(e) => json!({
+            "error": e,
+            "available": ["watch", "listen", "off", "all_lights_off",
+                          "set_volume", "volume_up", "volume_down", "set_mute"],
+        }),
+    }
+}
 
-        "delete_automation" => {
-            let Some(q) = str_arg("automation") else {
-                return json!({ "error": "which automation?" });
-            };
-            let id = q.trim().parse::<u32>().ok().filter(|i| rt.automation(*i).is_some())
-                .or_else(|| rt.automations().iter()
-                    .find(|au| score(&au.name, &q) >= 60)
-                    .map(|au| au.id));
-            match id {
-                Some(id) if rt.remove_automation(id) => json!({ "ok": true, "removed": id }),
-                _ => json!({ "error": format!("no automation matching `{q}`") }),
-            }
-        }
+// Setup is a conversation with the driver, which can need a link button pressed or an id
+// typed in — more than a voice turn can carry. Point at the configurator rather than
+// pretending a device appeared.
+fn discover(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+    let drivers = rt.discoverable();
+    json!({
+        "drivers": drivers.iter().map(|(id, name)| json!({
+            "driver_id": id, "name": name,
+        })).collect::<Vec<_>>(),
+        "note": "Finding and pairing hardware runs each driver's own setup flow — \
+                 open the configurator to run one.",
+    })
+}
 
-        other => json!({ "error": format!("no such tool `{other}`") }),
+fn adopt(_rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+    json!({
+        "error": "setting a device up runs its driver's setup flow, which may need a \
+                  button pressed on the hardware. Open the configurator.",
+    })
+}
+
+fn create_automation(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> Value {
+    let draft: crate::automation::DraftAutomation = match serde_json::from_value(a.clone()) {
+        Ok(d) => d,
+        Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
+    };
+    let compiled = match draft.compile(rt, current_room) {
+        Ok(c) => c,
+        Err(e) => return json!({ "error": e }),
+    };
+    let summary = describe(rt, &compiled);
+    match rt.add_automation(compiled) {
+        Ok(id) => json!({ "ok": true, "automation": id, "summary": summary }),
+        // Every action was checked against the proxy contracts, so this says exactly
+        // what is wrong while the person who asked is still listening.
+        Err(problems) => json!({ "error": problems.join("; ") }),
+    }
+}
+
+fn list_automations(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+    json!({
+        "automations": rt.automations().iter().map(|au| json!({
+            "id": au.id,
+            "name": au.name,
+            "enabled": au.enabled,
+            "summary": describe(rt, au),
+            "runs": au.runs,
+            "last_run": au.last_run,
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn delete_automation(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
+    let Some(q) = str_arg(a, "automation") else {
+        return json!({ "error": "which automation?" });
+    };
+    let id = q
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|i| rt.automation(*i).is_some())
+        .or_else(|| {
+            rt.automations()
+                .iter()
+                .find(|au| score(&au.name, &q) >= 60)
+                .map(|au| au.id)
+        });
+    match id {
+        Some(id) if rt.remove_automation(id) => json!({ "ok": true, "removed": id }),
+        _ => json!({ "error": format!("no automation matching `{q}`") }),
     }
 }
 

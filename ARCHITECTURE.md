@@ -430,6 +430,35 @@ create_automation(spec) / list / delete / toggle
 query_history(...)                          → aggregates only, never rows
 ```
 
+**One registry, not a list and a `match`.** Each tool is a single `ai::Tool` — name,
+description, JSON Schema, and the handler, in one value. `tools()` and `mcp_tools()` are
+*renderings* of that list, and `execute` dispatches through it, so a tool cannot be
+advertised with nothing behind it and a schema cannot drift from what its handler reads.
+Both failure modes look, from outside, exactly like the model hallucinating, and both used
+to be invisible until someone said the sentence that reached them.
+
+### Two ways in
+
+| | For | Shape |
+| --- | --- | --- |
+| `GET /tools` + `POST /calls` | `ai` | OpenAI function-calling; the cheap path |
+| `POST /mcp` | everything that is not `ai` | Model Context Protocol, JSON-RPC 2.0 |
+
+`/calls` takes a whole round's tool calls at once. A model that decides to dim three lights
+emits three calls in *one* message; sending them one at a time is three round trips and
+three separate grabs of the runtime lock, with the house half-changed in between if one
+fails. Results come back in order and carry their own name, because the caller has to pair
+each with a `tool_call_id`.
+
+`/mcp` (`src/mcp.rs`) is the same ten tools spoken as MCP, so a client that already knows it —
+Claude, an SDK agent, an IDE — points at `http://controller:7420/mcp` and has the house with
+no Juno-specific integration in between. Stateless: no session ids, no SSE stream, JSON in
+and JSON out. A tool that *refuses* comes back as a result with `isError`, not an RPC error —
+the model is meant to read it and retry; only a malformed request earns an error, and
+collapsing the two turns a recoverable "no such device" into a dropped connection.
+
+`ai` does not use MCP. It has the leaner path, and the token budget above is the reason.
+
 ### Token budget
 
 The model is local, so context is the scarce resource and every design choice below exists
