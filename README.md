@@ -16,6 +16,31 @@ cargo run -- validate-driver path/to/manifest.toml   # used by the driver releas
 cargo run -- validate-index  ../registry/index.json  # used by the registry CI
 ```
 
+## The AI surface
+
+Ten tools over the proxy contracts, defined once in [`src/ai.rs`](src/ai.rs) as `ai::TOOLS` —
+name, description, schema, and handler in one value. Everything else is a rendering of that
+list, so a tool cannot be advertised with nothing behind it.
+
+Two ways to reach it, both served by [`src/api.rs`](src/api.rs):
+
+```bash
+curl localhost:7420/tools                                     # OpenAI function-calling shape
+curl localhost:7420/calls -d '{"room":"kitchen","calls":[
+      {"name":"device_command","arguments":{"device":"lamp","command":"off"}},
+      {"name":"room_command","arguments":{"room":"kitchen","command":"off"}}]}'
+```
+
+```bash
+curl localhost:7420/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+`/calls` runs a whole round of the model's tool calls in one request. `/mcp` is the Model
+Context Protocol, so any MCP client can drive the house directly — point it at
+`http://<controller>:7420/mcp?room=kitchen`, where `room` is the room it speaks for.
+
+See [ARCHITECTURE.md §9](ARCHITECTURE.md) for why the surface is this small.
+
 ## Where the docs live
 
 Public developer docs are the sibling **[docs](../docs)** repo, not this one — core is closed,
