@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
   Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
@@ -591,6 +591,7 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const file = useRef<HTMLInputElement>(null);
 
   async function save() {
     setBusy(true); setErr(null); setMsg(null);
@@ -637,16 +638,18 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
       </p>
       <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
         <button className="act primary" disabled={busy} onClick={save}>Export…</button>
-        <label className="act" style={{ cursor: busy ? "default" : "pointer" }}>
+        {/* A real button rather than a styled `label`, which the global label rule would
+            turn back into a form caption. */}
+        <button className="act" disabled={busy} onClick={() => file.current?.click()}>
           Import…
-          <input type="file" accept=".junoproj,.json" hidden disabled={busy}
-                 onChange={(e) => {
-                   const f = e.target.files?.[0];
-                   // Cleared so choosing the same file twice fires again.
-                   e.target.value = "";
-                   if (f) load(f);
-                 }} />
-        </label>
+        </button>
+        <input ref={file} type="file" accept=".junoproj,.json" hidden
+               onChange={(e) => {
+                 const f = e.target.files?.[0];
+                 // Cleared so choosing the same file twice fires again.
+                 e.target.value = "";
+                 if (f) load(f);
+               }} />
       </div>
       {msg && <p className="hint" style={{ color: "var(--on)" }}>{msg}</p>}
       {err && <p className="err" style={{ padding: "0 14px 12px" }}>{err}</p>}
