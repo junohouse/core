@@ -11,5 +11,7 @@
     "skipLibCheck": true,
     "isolatedModules": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  // Runs under node (`npm run check`), not in the browser build.
+  "exclude": ["src/doc.check.ts"]
 }

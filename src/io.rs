@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn leap_pairing_round_trips_json_over_unauthenticated_tls() {
+    fn leap_round_trips_json_over_unauthenticated_tls() {
         crypto_provider(); // installs a default if the process has none yet
         let (cert_pem, key_pem, cert_der) = self_signed();
         let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
@@ -732,10 +732,51 @@ mod tests {
             tls.write_all(b"{\"paired\":true}\n").unwrap();
         });
 
-        let req = HttpRequest::new("POST", format!("leap://127.0.0.1:{port}/pair"))
+        // Deliberately not a `/pair` URL — that path now waits for a button-press push before
+        // writing anything, which is covered by its own test below. This one is just proving
+        // the generic write-JSON/read-JSON round trip works.
+        let req = HttpRequest::new("POST", format!("leap://127.0.0.1:{port}/status"))
             .json(json!({ "CommandType": "CSR" }).to_string());
         let resp = Http::request(&req).unwrap();
         assert_eq!(resp.body.trim(), "{\"paired\":true}");
+        let _ = cert_pem;
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leap_pairing_waits_for_the_button_press_push_before_sending_the_csr() {
+        crypto_provider();
+        let (cert_pem, key_pem, cert_der) = self_signed();
+        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
+        let (listener, port) = listen();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = stream;
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+
+            // The real bridge pushes this unprompted, before the client sends anything — a
+            // client that writes its CSR request first (as this driver originally did) never
+            // gets this far on real hardware.
+            tls.write_all(b"{\"Body\":{\"Status\":{\"Permissions\":[\"PhysicalAccess\"]}}}\n")
+                .unwrap();
+
+            let mut buf = [0u8; 1024];
+            let n = tls.read(&mut buf).unwrap();
+            let received: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(received["Body"]["CommandType"], "CSR");
+            tls.write_all(b"{\"Body\":{\"SigningResult\":{\"Certificate\":\"c\"}}}\n").unwrap();
+        });
+
+        let req = HttpRequest::new("POST", format!("leap://127.0.0.1:{port}/pair"))
+            .json(json!({ "Body": { "CommandType": "CSR" } }).to_string());
+        let resp = Http::request(&req).unwrap();
+        assert!(resp.body.contains("SigningResult"), "{}", resp.body);
         let _ = cert_pem;
         server.join().unwrap();
     }

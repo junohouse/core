@@ -66,6 +66,28 @@ pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
     }
     let _ = daemon.shutdown();
 
-    found.dedup_by(|a, b| a.address == b.address);
-    found
+    dedupe(found)
+}
+
+/// One entry per service, with the most useful address.
+///
+/// A responder answers on every interface it has, so the same bridge arrives several times —
+/// once per address, including loopback when it is on this machine. Showing a picker with
+/// three copies of one bridge, two of them unreachable from anywhere else, is worse than
+/// showing one.
+fn dedupe(found: Vec<Found>) -> Vec<Found> {
+    let routable = |a: &str| {
+        !a.starts_with("127.") && !a.starts_with("169.254.") && a != "0.0.0.0"
+    };
+    let mut best: BTreeMap<String, Found> = BTreeMap::new();
+    for f in found {
+        match best.get(&f.name) {
+            // Prefer an address something else on the network could actually reach.
+            Some(kept) if routable(&kept.address) || !routable(&f.address) => {}
+            _ => {
+                best.insert(f.name.clone(), f);
+            }
+        }
+    }
+    best.into_values().collect()
 }

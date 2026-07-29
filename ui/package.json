@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "check": "node src/doc.check.ts"
   },
   "dependencies": {
     "lucide-react": "^1.27.0",

@@ -53,7 +53,11 @@ impl Runtime {
         if types.is_empty() {
             return Value::Null;
         }
-        let found = crate::mdns::scan(&types, std::time::Duration::from_secs(2));
+        // Two seconds is not enough: browsing finds the service, and resolving it into an
+        // address is a second exchange. A real Hue bridge routinely takes three. This runs
+        // once when someone opens the wizard, so the wait is affordable and a miss is not —
+        // it sends them off to find an IP address by hand.
+        let found = crate::mdns::scan(&types, std::time::Duration::from_secs(5));
         if found.is_empty() {
             return Value::Null;
         }

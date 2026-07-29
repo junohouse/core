@@ -117,6 +117,14 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .device-row.sel { background:#ffffff14; border-color:var(--accent); }
 .device-row:active { cursor:grabbing; }
 
+/* One row of a rule: what it acts on, then the fields that shape it. */
+.rule-node { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:7px 9px;
+             border:1px solid var(--line); border-radius:8px; margin-bottom:6px;
+             background:var(--bg); }
+.rule-node select, .rule-node input { padding:3px 7px; }
+.yaml { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+        margin:0; color:var(--dim); overflow-x:auto; white-space:pre; }
+
 .palette { border:1px solid var(--line); border-radius:9px; padding:10px 12px; margin-bottom:8px;
            background:var(--side); cursor:grab; }
 .palette:hover { border-color:var(--accent); }

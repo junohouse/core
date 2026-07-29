@@ -53,9 +53,8 @@ fn an_address_moves_to_a_button_press_prompt() {
         .setup_advance(session, &common::args(&[("Bridge address", "10.0.0.5".into())]))
         .unwrap();
     match session.step {
-        SetupStep::Instruct { title, body, .. } => {
-            assert!(title.to_lowercase().contains("button"), "{title}");
-            assert!(!body.is_empty());
+        SetupStep::Instruct { body, .. } => {
+            assert!(body.to_lowercase().contains("button"), "{body}");
         }
         other => panic!("expected an Instruct to press the bridge's button, got {other:?}"),
     }

@@ -146,30 +146,35 @@ fn main() -> Result<()> {
                 // Cargo puts the artefact in the crate's own `target/` when it is standalone,
                 // and in the workspace's when it is a member. Look in both rather than making
                 // the caller know which.
+                // Look in both the crate's own target and the workspace's, and take the
+                // *newest*. Taking the first hit silently shipped a stale binary for hours:
+                // a leftover per-crate `target/` from before the workspace shadowed the
+                // build that had actually just run.
                 let mut searched = Vec::new();
-                let mut found = None;
-                for candidate in [dir.join("target/release"), workspace_release(&dir)] {
-                    searched.push(candidate.display().to_string());
-                    let Ok(entries) = std::fs::read_dir(&candidate) else {
+                let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+                for dir_to_search in [dir.join("target/release"), workspace_release(&dir)] {
+                    searched.push(dir_to_search.display().to_string());
+                    let Ok(entries) = std::fs::read_dir(&dir_to_search) else {
                         continue;
                     };
-                    found = entries
-                        .filter_map(std::result::Result::ok)
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.extension()
-                                .is_some_and(|x| x == "dylib" || x == "so" || x == "dll")
-                        })
-                        // Several drivers share a workspace target, so take the one whose
-                        // name matches this package rather than whichever sorts first.
-                        .find(|p| {
-                            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-                            matches_package(&stem, &dir)
-                        });
-                    if found.is_some() {
-                        break;
+                    for entry in entries.filter_map(std::result::Result::ok) {
+                        let path = entry.path();
+                        let is_lib = path
+                            .extension()
+                            .is_some_and(|x| x == "dylib" || x == "so" || x == "dll");
+                        // Several drivers share one workspace target, so match on name.
+                        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                        if is_lib && matches_package(&stem, &dir) {
+                            let when = entry
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(std::time::UNIX_EPOCH);
+                            candidates.push((when, path));
+                        }
                     }
                 }
+                candidates.sort_by_key(|(when, _)| *when);
+                let found = candidates.pop().map(|(_, p)| p);
                 let found = found.ok_or_else(|| {
                     anyhow::anyhow!(
                         "no compiled driver for {} — run `cargo build --release` first \

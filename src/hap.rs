@@ -26,10 +26,12 @@
 //! - **`K` is `H(S)`, not `S`.** Every HKDF below keys off the hash of the premaster secret.
 //!
 //! ponytail: a `hap://` request runs a full Pair Verify handshake, makes one request, and
-//! closes — no session is kept. That is two extra round trips and ~1ms of curve work per poll,
-//! against a thermostat polled every few minutes, and it means this fits `Http::request`'s
-//! one-shot shape with no new plumbing. It also means no event push: state arrives when polled.
-//! Cache verified sessions in `Io` beside `Line` when something needs sub-second reaction.
+//! closes — no session is kept. That fits `Http::request`'s one-shot shape with no new
+//! plumbing, and for one thermostat it is two extra round trips per poll, which is nothing.
+//! The cost is per *device*, though, and every bridged room sensor polls for itself, so a
+//! thermostat with five sensors is six handshakes a cycle rather than one. Cache verified
+//! sessions in `Io` beside `Line` when that starts to matter, or when something needs the
+//! event push a held-open session would also give (state only arrives when polled today).
 
 use crate::driver::host::HttpRequest;
 use crate::io::{HttpResponse, READ_TIMEOUT, connect_tcp};

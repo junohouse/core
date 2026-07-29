@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type Project } from "./api";
-import { AutomationsPane, DriversPane } from "./panes";
+import { AutomationsPane } from "./automations";
+import { DriversPane } from "./panes";
 import { SystemDesign } from "./composer";
 
 type View = "design" | "automations" | "drivers";
