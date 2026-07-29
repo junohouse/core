@@ -156,3 +156,23 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 .ctl-val { min-width:44px; font-variant-numeric:tabular-nums; font-size:12px;
            color:var(--dim); }
 .ctl input[type=range] { width:170px; accent-color:var(--accent); }
+
+/* The d-pad. A cross, because that is the shape of the thing on the coffee table. */
+.dpad { display:grid; grid-template-columns:repeat(3, 44px); grid-auto-rows:36px; gap:4px; }
+.dpad-key { background:var(--btn, #2a2f3a); color:inherit; border:1px solid var(--line);
+            border-radius:6px; cursor:pointer; font-size:12px; }
+.dpad-key:hover:not(:disabled) { background:#3a4150; }
+.dpad-key.mid { font-weight:600; background:#2a4d80; border-color:#3a6198; }
+.dpad-key:disabled { opacity:.5; cursor:default; }
+
+/* Channel tiles. People find Netflix by its logo, not by reading a list. */
+.tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(88px, 1fr));
+         gap:8px; max-width:560px; }
+.tile { display:flex; flex-direction:column; align-items:center; gap:4px; padding:6px;
+        background:#ffffff08; border:1px solid var(--line); border-radius:8px;
+        cursor:pointer; color:inherit; font-size:11px; text-align:center; }
+.tile:hover:not(:disabled) { background:#ffffff14; border-color:var(--accent); }
+.tile.on { border-color:var(--accent); background:#6ea8ff22; }
+.tile:disabled { opacity:.6; cursor:default; }
+.tile img { width:100%; height:46px; object-fit:contain; border-radius:4px; }
+.tile span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }

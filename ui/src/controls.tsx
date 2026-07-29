@@ -42,10 +42,18 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
     return <p className="hint">This one only reports; it takes no commands.</p>;
   }
 
-  // Bare commands read as a row of buttons — on, off, toggle, play, pause. Anything with
-  // parameters gets a row of its own, because it needs somewhere to put them.
-  const bare = binding.commands.filter((c) => c.params.length === 0);
-  const withArgs = binding.commands.filter((c) => c.params.length > 0);
+  // A few classes earn a purpose-built surface: a d-pad is a cross, not a dropdown, and a
+  // channel is something you recognise by its logo. Those commands are claimed here and drawn
+  // properly; everything else still goes through the generic path, which is what keeps a
+  // newly written proxy controllable without anyone touching this file.
+  const special = binding.kind === "media_player"
+    ? <MediaPlayer binding={binding} busy={busy} send={send} />
+    : null;
+  const claimed = special ? CLAIMED[binding.kind] ?? [] : [];
+
+  const rest = binding.commands.filter((c) => !claimed.includes(c.name));
+  const bare = rest.filter((c) => c.params.length === 0);
+  const withArgs = rest.filter((c) => c.params.length > 0);
 
   return (
     <div className="ctl">
@@ -62,6 +70,8 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
         </div>
       )}
 
+      {special}
+
       {withArgs.map((c) => (
         <CommandControl key={c.name} command={c} binding={binding}
                         busy={busy === c.name} onSend={(a) => send(c.name, a)} />
@@ -69,6 +79,92 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
     </div>
   );
 }
+
+/** Commands a bespoke surface draws itself, so the generic renderer leaves them alone. */
+const CLAIMED: Record<string, string[]> = {
+  media_player: ["dpad", "launch_app"],
+};
+
+/** Where each d-pad key sits on a three-by-three cross.
+ *
+ *  Only the keys the device's own contract declares are drawn — a player without `info` gets
+ *  no `info` button rather than a dead one. */
+const DPAD: (string | null)[] = [
+  null, "up", null,
+  "left", "select", "right",
+  null, "down", null,
+];
+
+function MediaPlayer({ binding, busy, send }: {
+  binding: Binding; busy: string | null;
+  send: (command: string, args?: Record<string, unknown>) => void;
+}) {
+  const dpad = binding.commands.find((c) => c.name === "dpad");
+  const keys = dpad?.params.find((p) => p.name === "key")?.values ?? [];
+  const launch = binding.commands.find((c) => c.name === "launch_app");
+  const apps = (binding.values.apps as string[] | undefined) ?? [];
+  const icons = (binding.values.app_icons as string[] | undefined) ?? [];
+  const playing = binding.values.app as string | undefined;
+
+  return (
+    <>
+      {keys.length > 0 && (
+        <div className="ctl-cmd">
+          <label>Navigation</label>
+          <div className="dpad">
+            {DPAD.map((k, i) =>
+              k && keys.includes(k) ? (
+                <button key={i} className={"dpad-key" + (k === "select" ? " mid" : "")}
+                        disabled={busy === "dpad"} title={k}
+                        onClick={() => send("dpad", { key: k })}>
+                  {k === "select" ? "OK" : ARROW[k] ?? k}
+                </button>
+              ) : (
+                <span key={i} />
+              ),
+            )}
+          </div>
+          {/* The keys that are not part of the cross — back, home, info — sit under it. */}
+          <div className="ctl-row wrap">
+            {keys.filter((k) => !DPAD.includes(k)).map((k) => (
+              <button key={k} className="act" disabled={busy === "dpad"}
+                      onClick={() => send("dpad", { key: k })}>
+                {label(k)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {launch && apps.length > 0 && (
+        <div className="ctl-cmd">
+          <label>Channels</label>
+          <div className="tiles">
+            {apps.map((app, i) => (
+              <button key={app} className={"tile" + (app === playing ? " on" : "")}
+                      disabled={busy === "launch_app"} title={app}
+                      onClick={() => send("launch_app", { app })}>
+                {/* The artwork comes off the box itself, proxied by core because the device
+                    is on the LAN and the browser may not be. A channel with none — an HDMI
+                    input — falls back to its name, and so does one whose fetch fails. */}
+                {icons[i] ? (
+                  <img src={`/artwork?binding=${binding.id}&i=${i}`} alt=""
+                       loading="lazy"
+                       onError={(e) => { e.currentTarget.style.display = "none"; }} />
+                ) : null}
+                <span>{app}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+const ARROW: Record<string, string> = {
+  up: "▲", down: "▼", left: "◀", right: "▶",
+};
 
 /** The commands worth reaching for first. Everything else is a plain button. */
 function primary(name: string) {
@@ -169,8 +265,10 @@ function Widget({ param, binding, busy, value, onCommit }: {
     );
   }
 
-  if (NUMERIC.includes(param.type) && param.min !== null && param.max !== null
-      && param.max - param.min <= 1000) {
+  // Stated bounds mean a slider. A parameter with none — `ramp_ms`, which is a u32 spanning
+  // the whole type — gets a box to type in, because a slider across four billion values is
+  // not a control.
+  if (NUMERIC.includes(param.type) && param.min !== null && param.max !== null) {
     return <Slider param={param} busy={busy}
                    live={typeof live === "number" ? live : undefined}
                    value={typeof value === "number" ? value : undefined}
