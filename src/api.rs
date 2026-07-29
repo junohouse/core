@@ -20,6 +20,7 @@
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
+//!   POST /device                add a device running an already-loaded driver
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
 //!   GET  /snapshot              rooms, devices, automations — what the dashboard polls
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
@@ -622,6 +623,40 @@ fn route(
             // deleted would be a strange thing for a floorplan to do.
             rt.project.floorplan.forget_room(id);
             json!({ "ok": true })
+        }
+
+        // Add a device running a driver that is already loaded, optionally straight into a
+        // room. Adoption normally goes through the driver's own setup flow — it has hardware
+        // to find and credentials to be issued. A virtual device has neither, and without
+        // this there is no way to put one anywhere, which makes the dummy devices in
+        // [`crate::demo`] unreachable by anything but a seeded house.
+        ("POST", "/device") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let name = req.get("name").and_then(Value::as_str).unwrap_or(driver);
+            let device = match rt.add_device(driver, name) {
+                Ok(d) => d,
+                Err(e) => return json!({ "error": e }),
+            };
+
+            let bindings: Vec<u32> = rt.project.bindings_of(device).map(|b| b.id).collect();
+            if let Some(room_q) = req.get("room").and_then(Value::as_str) {
+                let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
+                    return json!({ "error": format!("no room matching `{room_q}`") });
+                };
+                for b in &bindings {
+                    rt.project.assign(room, *b);
+                }
+            }
+            // Ask it where it stands, so it does not sit as a blank tile until somebody
+            // presses something.
+            let _ = rt.bind_device(device);
+            json!({ "ok": true, "device": device, "bindings": bindings })
         }
 
         ("POST", "/device/rename") => {

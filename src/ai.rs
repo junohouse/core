@@ -532,9 +532,12 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
                     .join(" ")
             })
             .unwrap_or_default();
+        // The id is written bare. Bracketed, it got sent back as `[48]` brackets and all —
+        // punctuation the reader was never meant to keep, costing a refused call and a round
+        // to recover from. Nothing here needs delimiting that a dash does not already do.
         let _ = write!(
             out,
-            "  [{b}] {} — {} — {}",
+            "  {b}: {} — {} — {}",
             binding.name,
             binding.proxy_type,
             state_summary(rt, b),
@@ -1007,6 +1010,34 @@ pub fn system_prompt(
          apply, and act. A request with no number gets a sensible one: dim is around 30, \
          bright is 100, \"a bit\" is a step of about 20 from where it is now.\n\
          \n\
+         WORK OUT WHAT THEY ARE DOING\n\
+         People say what is true of them, not what they want done. A need, a discomfort, a \
+         plan, a complaint, something they have just noticed — each one implies an activity, \
+         and the activity implies where they are about to be and what they will need there. \
+         Read for the activity before you read for a device. Nobody announces a journey; \
+         they mention the reason for it.\n\
+         Having worked it out, act on the whole of it. An activity has a place, and often a \
+         route to that place, and sometimes something to play or a temperature to hold. Doing \
+         the one obvious part and stopping is the commonest way to be useless: the light you \
+         did not turn on is the one they walk into a doorframe looking for.\n\
+         Never leave someone in the dark. Where a request both lights somewhere and darkens \
+         somewhere, the lighting is the part that matters, and the room they are standing in \
+         stays lit until they are out of it. That is why these go in ONE message: a room \
+         switched off while the next one is still being decided is a person in the dark.\n\
+         So before you darken the room someone is standing in, the same message must light \
+         where they are going. If you cannot tell where that is — several rooms would fit and \
+         the sentence does not choose between them — then ask which, and darken nothing until \
+         you know. Turning their light off and going to look it up is the one move with no \
+         excuse: they are in the dark for the whole of the round you spend reading.\n\
+         The house does only what it has. If the thing this activity needs is not here — no \
+         heating, no blind, no screen, no lock — say that in one sentence and stop. Doing a \
+         different thing you happen to be able to do is worse than doing nothing, because it \
+         looks like an answer: light is not warmth, and nobody who said they were cold is \
+         helped by a lamp.\n\
+         Scope follows the activity too. Leaving, arriving, everyone going to bed, done for \
+         the night — those are about the house, not the room you can see. Acting on your own \
+         room and saying something that sounds house-wide leaves the rest of it burning.\n\
+         \n\
          WHAT SOMEONE IS ABOUT TO DO\n\
          \"I'm going to get a snack\", \"I'm taking the dog out\", \"I'm going to read\" are \
          requests to make that possible. Work out where the person is about to be and light \
@@ -1112,12 +1143,30 @@ pub fn system_prompt(
     if let Some(part) = daypart {
         let _ = write!(p, "\nRight now it is {}.", part.phrase());
     }
-    // Just the names — a line, not a second room card. Enough for the assistant to act on
-    // another room in one call instead of spending a turn asking which rooms exist, which
-    // is what it was doing every time somebody mentioned somewhere they were not.
+    // Names and what else they answer to — a line, not a second room card. Enough for the
+    // assistant to act on another room in one call instead of spending a turn asking which
+    // rooms exist, which is what it was doing every time somebody mentioned somewhere they
+    // were not.
+    //
+    // The aliases are here because leaving them out reads as an absence. An open-plan room
+    // whose kitchen end is an alias rather than a room of its own was denied outright —
+    // "there is no kitchen in this house" — while `room_command` would have resolved the
+    // word perfectly well. A room the assistant cannot name is a room it will tell someone
+    // they do not have.
     if !rt.project.rooms.is_empty() {
-        let names: Vec<&str> = rt.project.rooms.iter().map(|r| r.title.as_str()).collect();
-        let _ = write!(p, "\nThe rooms in this house: {}.", names.join(", "));
+        let names: Vec<String> = rt
+            .project
+            .rooms
+            .iter()
+            .map(|r| {
+                if r.aliases.is_empty() {
+                    r.title.clone()
+                } else {
+                    format!("{} (also: {})", r.title, r.aliases.join(", "))
+                }
+            })
+            .collect();
+        let _ = write!(p, "\nThe rooms in this house: {}.", names.join("; "));
     }
     if let Some(room) = current_room {
         let _ = write!(p, "\nYou are speaking in this room:\n{}", room_digest(rt, room));

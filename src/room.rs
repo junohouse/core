@@ -183,12 +183,20 @@ impl Runtime {
             let Some(contract) = self.contract_of(b) else {
                 continue;
             };
-            if !contract.supports("off") {
+            // A source has no power to cut. `media_player` declares no `off` at all — it
+            // plays, pauses and stops — so testing only for `off` skipped it silently and
+            // "turn the room off" darkened the television while the streamer carried on
+            // behind it. Whatever the contract's word for stopping is, use that one.
+            let stop = if contract.supports("off") {
+                "off"
+            } else if contract.supports("stop") {
+                "stop"
+            } else {
                 continue;
-            }
-            match self.command(b, "off", &Args::new()) {
+            };
+            match self.command(b, stop, &Args::new()) {
                 Ok(events) => {
-                    outcome.steps.push(format!("{name}: off"));
+                    outcome.steps.push(format!("{name}: {stop}"));
                     outcome.events.extend(events);
                 }
                 Err(e) => outcome.problems.push(e.to_string()),
