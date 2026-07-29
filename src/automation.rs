@@ -1,0 +1,550 @@
+//! The automation engine.
+//!
+//! **One format, three authors** — the drag-and-drop UI, the assistant, and a person with a
+//! text editor. The moment the AI gets its own representation, the UI cannot show what the AI
+//! wrote, and "just ask it to automate your house" stops being true.
+//!
+//! ```toml
+//! name = "Motion light"
+//! enabled = true
+//!
+//! [[trigger]]
+//! kind = "state"
+//! binding = 18
+//! key = "detected"
+//! to = true
+//!
+//! [[action]]
+//! kind = "device"
+//! binding = 22
+//! command = "on"
+//! ```
+//!
+//! Actions are validated against the same proxy contracts as everything else, so **the
+//! assistant cannot author a command a device cannot execute** — a malformed automation fails
+//! when it is written, in front of the person who asked for it, not at 2am.
+
+use crate::driver::Args;
+use crate::project::{BindingId, RoomId};
+use crate::runtime::{Event, Runtime};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// An automation whose actions re-trigger it is a loop. Run the chain a bounded number of
+/// times and stop; a house that flickers is worse than one that misses a rule.
+const MAX_CHAIN: u32 = 4;
+
+pub type AutomationId = u32;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Trigger {
+    /// A state value changed — the common case, and what a motion sensor produces.
+    State {
+        binding: BindingId,
+        key: String,
+        /// Only fire when it becomes this. Absent means any change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<Value>,
+    },
+    /// A notification, whether or not it changed state — a button press.
+    Event {
+        binding: BindingId,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Condition {
+    /// Another device must currently be in a given state.
+    State {
+        binding: BindingId,
+        key: String,
+        equals: Value,
+    },
+    /// Between two times of day, `HH:MM`. Wraps midnight, because "after 10pm" usually means
+    /// "until morning".
+    TimeRange { after: String, before: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Action {
+    Device {
+        binding: BindingId,
+        command: String,
+        #[serde(default)]
+        args: Args,
+    },
+    Room {
+        room: RoomId,
+        command: String,
+        #[serde(default)]
+        args: Args,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Automation {
+    #[serde(default)]
+    pub id: AutomationId,
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, rename = "trigger")]
+    pub triggers: Vec<Trigger>,
+    #[serde(default, rename = "condition")]
+    pub conditions: Vec<Condition>,
+    #[serde(default, rename = "action")]
+    pub actions: Vec<Action>,
+    /// Who wrote it: `ai`, `ui`, or `file`. Shown in the editor so nobody wonders where a
+    /// rule came from.
+    #[serde(default)]
+    pub created_by: String,
+    /// How many times it has run, and when it last did.
+    #[serde(default)]
+    pub runs: u64,
+    #[serde(default)]
+    pub last_run: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Automation {
+    pub fn parse(src: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(src)
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string_pretty(self).unwrap_or_default()
+    }
+}
+
+/// Current wall-clock minutes since midnight. Split out so the time condition is testable.
+fn minutes_now() -> u32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ((secs % 86_400) / 60) as u32
+}
+
+fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    Some(h.trim().parse::<u32>().ok()? * 60 + m.trim().parse::<u32>().ok()?)
+}
+
+fn in_range(now: u32, after: &str, before: &str) -> bool {
+    let (Some(a), Some(b)) = (parse_hhmm(after), parse_hhmm(before)) else {
+        return true; // an unparseable window should not silently disable a rule
+    };
+    if a <= b { now >= a && now < b } else { now >= a || now < b }
+}
+
+/// What happened when the engine ran. Surfaced to the UI so a person can see their rule fire.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Fired {
+    pub automation: AutomationId,
+    pub name: String,
+    pub actions: Vec<String>,
+    pub problems: Vec<String>,
+}
+
+impl Runtime {
+    pub fn automations(&self) -> &[Automation] {
+        &self.automations
+    }
+
+    pub fn automation(&self, id: AutomationId) -> Option<&Automation> {
+        self.automations.iter().find(|a| a.id == id)
+    }
+
+    /// Add an automation, checking every action against the proxy contracts first.
+    pub fn add_automation(&mut self, mut a: Automation) -> Result<AutomationId, Vec<String>> {
+        let problems = self.check_automation(&a);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        self.next_automation += 1;
+        a.id = self.next_automation;
+        let id = a.id;
+        self.automations.push(a);
+        Ok(id)
+    }
+
+    pub fn remove_automation(&mut self, id: AutomationId) -> bool {
+        let before = self.automations.len();
+        self.automations.retain(|a| a.id != id);
+        self.automations.len() != before
+    }
+
+    pub fn set_automation_enabled(&mut self, id: AutomationId, enabled: bool) -> bool {
+        match self.automations.iter_mut().find(|a| a.id == id) {
+            Some(a) => {
+                a.enabled = enabled;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Everything wrong with an automation, before it is ever stored.
+    pub fn check_automation(&self, a: &Automation) -> Vec<String> {
+        let mut problems = Vec::new();
+        if a.name.trim().is_empty() {
+            problems.push("an automation needs a name".into());
+        }
+        if a.triggers.is_empty() {
+            problems.push("an automation with no trigger would never run".into());
+        }
+        if a.actions.is_empty() {
+            problems.push("an automation with no action would do nothing".into());
+        }
+
+        for t in &a.triggers {
+            let binding = match t {
+                Trigger::State { binding, .. } | Trigger::Event { binding, .. } => *binding,
+            };
+            if self.project.binding(binding).is_none() {
+                problems.push(format!("trigger refers to unknown device {binding}"));
+            }
+        }
+
+        for action in &a.actions {
+            match action {
+                Action::Device {
+                    binding,
+                    command,
+                    args,
+                } => {
+                    let Some(contract) = self.contract_of(*binding) else {
+                        problems.push(format!("action refers to unknown device {binding}"));
+                        continue;
+                    };
+                    let Some(proxy) = self.proxies.get(&contract.proxy_type) else {
+                        continue;
+                    };
+                    // The same gate a voice command crosses. An automation the assistant
+                    // wrote cannot ask for something the hardware will refuse.
+                    if let Err(e) = proxy.validate_call(contract, command, args) {
+                        let name = self
+                            .project
+                            .binding(*binding)
+                            .map(|b| b.name.clone())
+                            .unwrap_or_default();
+                        problems.push(format!("{name}: {e}"));
+                    }
+                }
+                Action::Room { room, .. } => {
+                    if self.project.room(*room).is_none() {
+                        problems.push(format!("action refers to unknown room {room}"));
+                    }
+                }
+            }
+        }
+        problems
+    }
+
+    fn matches(&self, trigger: &Trigger, event: &Event) -> bool {
+        match (trigger, event) {
+            (
+                Trigger::State { binding, key, to },
+                Event::State {
+                    binding: b,
+                    key: k,
+                    value,
+                },
+            ) => binding == b && key == k && to.as_ref().is_none_or(|want| want == value),
+            (
+                Trigger::Event { binding, name },
+                Event::Notification {
+                    binding: b,
+                    name: n,
+                    ..
+                },
+            ) => binding == b && name == n,
+            _ => false,
+        }
+    }
+
+    fn holds(&self, condition: &Condition) -> bool {
+        match condition {
+            Condition::State {
+                binding,
+                key,
+                equals,
+            } => self
+                .state_of(*binding)
+                .and_then(|s| s.get(key))
+                .is_some_and(|v| v == equals),
+            Condition::TimeRange { after, before } => in_range(minutes_now(), after, before),
+        }
+    }
+
+    /// Run every automation triggered by `events`, and by anything those automations cause.
+    ///
+    /// Called by [`Runtime::command`]'s caller rather than inside it, so a device command and
+    /// the rules it sets off stay distinguishable — the UI shows "you did this, and then that
+    /// happened".
+    pub fn fire(&mut self, events: &[Event]) -> Vec<Fired> {
+        let mut fired = Vec::new();
+        let mut pending: Vec<Event> = events.to_vec();
+
+        for _ in 0..MAX_CHAIN {
+            if pending.is_empty() {
+                break;
+            }
+            let mut next_round = Vec::new();
+
+            let candidates: Vec<AutomationId> = self
+                .automations
+                .iter()
+                .filter(|a| a.enabled)
+                .filter(|a| {
+                    a.triggers
+                        .iter()
+                        .any(|t| pending.iter().any(|e| self.matches(t, e)))
+                })
+                .map(|a| a.id)
+                .collect();
+
+            pending.clear();
+
+            for id in candidates {
+                let Some(a) = self.automation(id).cloned() else {
+                    continue;
+                };
+                if !a.conditions.iter().all(|c| self.holds(c)) {
+                    continue;
+                }
+
+                let mut record = Fired {
+                    automation: id,
+                    name: a.name.clone(),
+                    actions: Vec::new(),
+                    problems: Vec::new(),
+                };
+
+                for action in &a.actions {
+                    match action {
+                        Action::Device {
+                            binding,
+                            command,
+                            args,
+                        } => {
+                            let name = self
+                                .project
+                                .binding(*binding)
+                                .map(|b| b.name.clone())
+                                .unwrap_or_default();
+                            match self.command(*binding, command, args) {
+                                Ok(evts) => {
+                                    record.actions.push(format!("{name}: {command}"));
+                                    next_round.extend(evts);
+                                }
+                                Err(e) => record.problems.push(format!("{name}: {e}")),
+                            }
+                        }
+                        Action::Room {
+                            room,
+                            command,
+                            args,
+                        } => {
+                            let name = self
+                                .project
+                                .room(*room)
+                                .map(|r| r.title.clone())
+                                .unwrap_or_default();
+                            match self.room_command(*room, command, args) {
+                                Ok(outcome) => {
+                                    record.actions.push(format!("{name}: {command}"));
+                                    next_round.extend(outcome.events);
+                                    record.problems.extend(outcome.problems);
+                                }
+                                Err(e) => record.problems.push(format!("{name}: {e}")),
+                            }
+                        }
+                    }
+                }
+
+                if let Some(stored) = self.automations.iter_mut().find(|x| x.id == id) {
+                    stored.runs += 1;
+                    stored.last_run = Some(now_iso());
+                }
+                fired.push(record);
+            }
+
+            pending = next_round;
+        }
+        fired
+    }
+
+    /// Issue a command and run whatever it sets off. What a keypad, the UI, and the assistant
+    /// all actually want.
+    pub fn command_and_fire(
+        &mut self,
+        binding: BindingId,
+        cmd: &str,
+        args: &Args,
+    ) -> Result<(Vec<Event>, Vec<Fired>), crate::runtime::DispatchError> {
+        let events = self.command(binding, cmd, args)?;
+        let fired = self.fire(&events);
+        Ok((events, fired))
+    }
+
+    /// Feed the outside world in, and run whatever it sets off. This is the path a motion
+    /// sensor's report takes.
+    pub fn deliver_and_fire(
+        &mut self,
+        device: crate::driver::DeviceId,
+        note: &str,
+        args: &Args,
+    ) -> Result<(Vec<Event>, Vec<Fired>), crate::runtime::DispatchError> {
+        let events = self.deliver(device, note, args)?;
+        let fired = self.fire(&events);
+        Ok((events, fired))
+    }
+}
+
+pub fn now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Enough for display and ordering without pulling in a date library.
+    let days = secs / 86_400;
+    let (h, m, s) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
+    format!("day{days} {h:02}:{m:02}:{s:02}Z")
+}
+
+/// A friendlier shape for the assistant to emit, compiled into the real format.
+///
+/// A local 8B model writing nested tagged unions gets it wrong often enough to matter; naming
+/// devices in words and letting core resolve them is far more reliable.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DraftAutomation {
+    pub name: String,
+    /// Device whose change starts it.
+    pub when_device: String,
+    /// State key — `detected`, `level`, `on`.
+    #[serde(default)]
+    pub when_key: Option<String>,
+    /// Value it must become.
+    #[serde(default)]
+    pub when_becomes: Option<Value>,
+    #[serde(default)]
+    pub only_between: Option<(String, String)>,
+    pub then: Vec<DraftAction>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DraftAction {
+    /// A device name, or a room name when `is_room` is set.
+    pub device: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Args,
+    #[serde(default)]
+    pub is_room: bool,
+}
+
+impl DraftAutomation {
+    /// Resolve names to bindings and pick a sensible default trigger key.
+    pub fn compile(
+        &self,
+        rt: &Runtime,
+        room: Option<RoomId>,
+    ) -> Result<Automation, String> {
+        let trigger_binding = crate::ai::resolve_device(rt, &self.when_device, room)
+            .map_err(|e| e.to_string())?;
+
+        // "when the motion sensor is triggered" does not name a state key. Infer it from what
+        // the device actually reports rather than making the model guess.
+        let key = match &self.when_key {
+            Some(k) => k.clone(),
+            None => {
+                let kind = rt
+                    .project
+                    .binding(trigger_binding)
+                    .map(|b| b.proxy_type.clone())
+                    .unwrap_or_default();
+                match kind.as_str() {
+                    "sensor" => "detected",
+                    "light" | "switch" => "on",
+                    "lock" => "locked",
+                    "contact" => "closed",
+                    _ => "on",
+                }
+                .to_string()
+            }
+        };
+        let to = self.when_becomes.clone().or(Some(json!(true)));
+
+        let mut actions = Vec::new();
+        for a in &self.then {
+            if a.is_room {
+                let room_id = crate::ai::resolve_room(&rt.project, &a.device)
+                    .map_err(|e| e.to_string())?;
+                actions.push(Action::Room {
+                    room: room_id,
+                    command: a.command.clone(),
+                    args: a.args.clone(),
+                });
+            } else {
+                let binding = crate::ai::resolve_device(rt, &a.device, room)
+                    .map_err(|e| e.to_string())?;
+                actions.push(Action::Device {
+                    binding,
+                    command: a.command.clone(),
+                    args: a.args.clone(),
+                });
+            }
+        }
+
+        let conditions = self
+            .only_between
+            .as_ref()
+            .map(|(after, before)| {
+                vec![Condition::TimeRange {
+                    after: after.clone(),
+                    before: before.clone(),
+                }]
+            })
+            .unwrap_or_default();
+
+        Ok(Automation {
+            id: 0,
+            name: self.name.clone(),
+            enabled: true,
+            triggers: vec![Trigger::State {
+                binding: trigger_binding,
+                key,
+                to,
+            }],
+            conditions,
+            actions,
+            created_by: "ai".into(),
+            runs: 0,
+            last_run: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::in_range;
+
+    #[test]
+    fn a_window_that_wraps_midnight_still_works() {
+        // "after 10pm" almost always means "until morning".
+        assert!(in_range(23 * 60, "22:00", "06:00"));
+        assert!(in_range(2 * 60, "22:00", "06:00"));
+        assert!(!in_range(12 * 60, "22:00", "06:00"));
+        // And a normal daytime window.
+        assert!(in_range(12 * 60, "09:00", "17:00"));
+        assert!(!in_range(20 * 60, "09:00", "17:00"));
+    }
+}

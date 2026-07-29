@@ -11,6 +11,9 @@
 //!   GET  /tools                 tool definitions, OpenAI function-calling shape
 //!   GET  /prompt?room=...       the system prompt for a room
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"..."}
+//!   GET  /                      the live dashboard
+//!   GET  /snapshot              rooms, devices, automations — what the dashboard polls
+//!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
 //!
 //! ponytail: one thread per connection, no TLS, no auth. It is a LAN service on a trusted
@@ -71,6 +74,17 @@ fn handle(mut stream: TcpStream, rt: Arc<Mutex<Runtime>>) -> std::io::Result<()>
             (k == key).then(|| percent_decode(v))
         })
     };
+
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        let page = crate::dashboard::HTML;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        )?;
+        return stream.flush();
+    }
 
     let response = route(&rt, &method, path, &param, &body);
     let payload = response.to_string();
@@ -147,6 +161,46 @@ fn route(
             ai::execute(&mut rt, &call, room)
         }
 
+        ("GET", "/snapshot") => {
+            let rt = rt.lock().unwrap();
+            snapshot(&rt)
+        }
+
+        ("GET", "/automations") => {
+            let rt = rt.lock().unwrap();
+            json!({ "automations": automations_json(&rt) })
+        }
+
+        // Make a sensor report something, so a rule can be demonstrated without waiting for
+        // someone to physically walk into a room.
+        ("POST", "/simulate") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            let sensor_id = req
+                .get("sensor_id")
+                .and_then(Value::as_str)
+                .unwrap_or("rs:200");
+            let detected = req.get("detected").and_then(Value::as_bool).unwrap_or(true);
+
+            let mut args = crate::driver::Args::new();
+            args.insert(
+                "body".into(),
+                json!({ "thermostatList": [{ "remoteSensors": [
+                    { "id": sensor_id, "capability": [
+                        { "type": "occupancy", "value": detected.to_string() } ] }]}]}),
+            );
+
+            let mut rt = rt.lock().unwrap();
+            match rt.deliver_and_fire(device as u32, "http_response", &args) {
+                Ok((_, fired)) => json!({ "ok": true, "fired": fired }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
         _ => json!({ "error": format!("no route for {method} {path}") }),
     }
 }
@@ -167,4 +221,87 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+
+fn automations_json(rt: &Runtime) -> Vec<Value> {
+    rt.automations()
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "name": a.name,
+                "enabled": a.enabled,
+                "summary": ai::describe(rt, a),
+                "runs": a.runs,
+                "last_run": a.last_run,
+                "created_by": a.created_by,
+            })
+        })
+        .collect()
+}
+
+/// Everything the dashboard draws, in one request.
+fn snapshot(rt: &Runtime) -> Value {
+    let rooms: Vec<Value> = rt
+        .project
+        .rooms
+        .iter()
+        .map(|r| {
+            let devices: Vec<Value> = r
+                .bindings
+                .iter()
+                .filter_map(|b| {
+                    let binding = rt.project.binding(*b)?;
+                    let state = rt.state_of(*b);
+                    // "Active" is what makes the dot light up: on, or detecting something.
+                    let active = state.is_some_and(|s| {
+                        s.get("on").and_then(Value::as_bool).unwrap_or(false)
+                            || s.get("detected").and_then(Value::as_bool).unwrap_or(false)
+                            || s.get("level").and_then(Value::as_u64).unwrap_or(0) > 0
+                    });
+                    Some(json!({
+                        "id": binding.id,
+                        "name": binding.name,
+                        "kind": binding.proxy_type,
+                        "state": ai::state_summary(rt, *b),
+                        "active": active,
+                    }))
+                })
+                .collect();
+            json!({ "id": r.id, "title": r.title, "devices": devices })
+        })
+        .collect();
+
+    // Occupancy sensors get a button on the dashboard, so a rule can be shown firing.
+    let sensors: Vec<Value> = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|b| b.proxy_type == "sensor")
+        .filter(|b| {
+            rt.contract_of(b.id)
+                .is_some_and(|c| c.cap("kind") == "occupancy")
+        })
+        .filter_map(|b| {
+            let sensor_id = rt
+                .instance(b.device)?
+                .properties
+                .get("Sensor id")
+                .and_then(Value::as_str)
+                .unwrap_or("rs:100");
+            Some(json!({
+                "device": b.device,
+                "sensor_id": sensor_id,
+                "name": b.name,
+            }))
+        })
+        .collect();
+
+    json!({
+        "rooms": rooms,
+        "device_count": rt.project.devices.len(),
+        "automations": automations_json(rt),
+        "sensors": sensors,
+    })
 }

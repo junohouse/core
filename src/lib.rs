@@ -20,6 +20,10 @@
 //! - [`ai`] is the assistant's tool surface — ~10 tools over the proxy contracts, and the
 //!   room digests that keep a local model's context small.
 //! - [`path`] solves AV routes: source to room, through whatever is in the way.
+//! - [`discovery`] finds devices and adopts them into rooms.
+//! - [`automation`] is the rule engine — one format for the UI, the assistant, and a text
+//!   editor.
+//! - [`room`] is room-level control: watch, listen, off, volume — resolved through [`path`].
 //! - [`registry`] is the driver *catalog* — distribution, provenance, updates. Distinct
 //!   from [`proxy::ProxyRegistry`], which is device-class contracts.
 //! - [`docgen`] renders the proxy contracts into the public docs.
@@ -33,6 +37,9 @@
 
 pub mod ai;
 pub mod api;
+pub mod automation;
+pub mod dashboard;
+pub mod discovery;
 pub mod docgen;
 pub mod driver;
 pub mod manifest;
@@ -40,6 +47,7 @@ pub mod path;
 pub mod project;
 pub mod proxy;
 pub mod registry;
+pub mod room;
 pub mod runtime;
 
 pub use driver::{DriverModule, HostCall, Instance};

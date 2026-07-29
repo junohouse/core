@@ -22,6 +22,7 @@
 //! - History never enters context raw — see `query_history`, which answers in aggregates.
 
 use crate::driver::Args;
+use crate::driver::DeviceId;
 use crate::project::{BindingId, Project, RoomId};
 use crate::runtime::Runtime;
 use serde::{Deserialize, Serialize};
@@ -121,7 +122,7 @@ pub fn resolve_device(
         room.and_then(|r| rt.project.room(r))
             .is_some_and(|r| r.bindings.contains(&b))
     };
-    let candidates = rt
+    let candidates: Vec<(u32, String, BindingId)> = rt
         .project
         .bindings
         .iter()
@@ -138,6 +139,35 @@ pub fn resolve_device(
             (s, format!("{} ({})", b.name, b.proxy_type), b.id)
         })
         .collect();
+
+    // A multi-proxy device ties with itself: "Bedroom Sensor" matches both its Occupancy and
+    // its Temperature binding. That is not a real ambiguity — the person named the device, so
+    // give them what the device primarily *is*. Ambiguity between different devices still
+    // asks, which is the case that matters.
+    let top = candidates.iter().map(|(s, _, _)| *s).max().unwrap_or(0);
+    if top > 0 {
+        let winners: Vec<BindingId> = candidates
+            .iter()
+            .filter(|(s, _, _)| *s == top)
+            .map(|(_, _, b)| *b)
+            .collect();
+        let devices: Vec<DeviceId> = winners
+            .iter()
+            .filter_map(|b| rt.project.binding(*b).map(|x| x.device))
+            .collect();
+        if winners.len() > 1 && devices.windows(2).all(|w| w[0] == w[1]) {
+            let device = devices[0];
+            let primary = rt.manifest_of(device).and_then(|m| m.primary_proxy());
+            if let Some(local) = primary
+                && let Some(b) = rt.project.binding_of(device, local)
+                && winners.contains(&b)
+            {
+                return Ok(b);
+            }
+            return Ok(winners[0]);
+        }
+    }
+
     best(query, candidates)
 }
 
@@ -189,9 +219,10 @@ fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
 }
 
 /// A device's current state, compressed to the few values a person would ask about.
-fn state_summary(rt: &Runtime, binding: BindingId) -> String {
+pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
+    // A device that has not reported yet is not broken — it just has not been read.
     let Some(state) = rt.state_of(binding) else {
-        return "unknown".into();
+        return "—".into();
     };
     let b = rt.project.binding(binding);
     let kind = b.map(|b| b.proxy_type.as_str()).unwrap_or("");
@@ -248,7 +279,7 @@ fn state_summary(rt: &Runtime, binding: BindingId) -> String {
         }
     }
     if parts.is_empty() {
-        "unknown".into()
+        "—".into()
     } else {
         parts.join(" ")
     }
@@ -349,12 +380,57 @@ pub fn tools() -> Value {
 
       { "type": "function", "function": {
         "name": "room_command",
-        "description": "Act on a whole room at once: all_lights_off, activate_scene, set_volume, watch, listen, off.",
+        "description": "Act on a whole room at once. watch/listen select a source and route it (turning on and switching whatever is in the way); off tears the room down; all_lights_off, set_volume, volume_up, volume_down, set_mute.",
         "parameters": { "type": "object", "properties": {
             "room": { "type": "string" },
             "command": { "type": "string" },
-            "args": { "type": "object" } },
+            "args": { "type": "object", "description": "e.g. {\"source\": \"Roku\"} for watch, {\"level\": 30} for set_volume" } },
           "required": ["room", "command"] } } },
+
+      { "type": "function", "function": {
+        "name": "discover",
+        "description": "Find devices on the network that are not set up yet. Use before adopting anything.",
+        "parameters": { "type": "object", "properties": {} } } },
+
+      { "type": "function", "function": {
+        "name": "adopt",
+        "description": "Set up a discovered device and put it in a room. Use the exact `found` name from discover.",
+        "parameters": { "type": "object", "properties": {
+            "found": { "type": "string", "description": "Name from the discover list" },
+            "room": { "type": "string" },
+            "name": { "type": "string", "description": "What the household will call it, e.g. 'Reading Light'" } },
+          "required": ["found", "room"] } } },
+
+      { "type": "function", "function": {
+        "name": "create_automation",
+        "description": "Write a rule: when a device changes, do something. Say the device in words; names are resolved for you.",
+        "parameters": { "type": "object", "properties": {
+            "name": { "type": "string" },
+            "when_device": { "type": "string", "description": "Device whose change starts it, e.g. 'Bedroom Sensor'" },
+            "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
+            "when_becomes": { "description": "Value it must become. Defaults to true." },
+            "only_between": { "type": "array", "items": { "type": "string" },
+                              "description": "Optional [\"22:00\", \"06:00\"] window" },
+            "then": { "type": "array", "description": "Actions to run",
+              "items": { "type": "object", "properties": {
+                  "device": { "type": "string" },
+                  "command": { "type": "string" },
+                  "args": { "type": "object" },
+                  "is_room": { "type": "boolean" } },
+                "required": ["device", "command"] } } },
+          "required": ["name", "when_device", "then"] } } },
+
+      { "type": "function", "function": {
+        "name": "list_automations",
+        "description": "Every rule, with whether it is on and when it last ran.",
+        "parameters": { "type": "object", "properties": {} } } },
+
+      { "type": "function", "function": {
+        "name": "delete_automation",
+        "description": "Remove a rule by name or id.",
+        "parameters": { "type": "object",
+          "properties": { "automation": { "type": "string" } },
+          "required": ["automation"] } } },
 
       { "type": "function", "function": {
         "name": "list_devices",
@@ -486,34 +562,110 @@ pub fn execute(rt: &mut Runtime, call: &ToolCall, current_room: Option<RoomId>) 
                 return json!({ "error": format!("no room matching `{room_q}`") });
             };
 
-            // Rooms are not backed by a driver, so the few commands that are really "do this
-            // to everything in here" are executed by fanning out.
-            match command.as_str() {
-                "all_lights_off" | "off" => {
-                    let lights: Vec<BindingId> = rt
-                        .project
-                        .room(room)
-                        .map(|r| r.bindings.clone())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|b| {
-                            rt.project
-                                .binding(*b)
-                                .is_some_and(|b| b.proxy_type == "light" || b.proxy_type == "switch")
-                        })
-                        .collect();
-                    let mut done = 0;
-                    for b in &lights {
-                        if rt.command(*b, "off", &Args::new()).is_ok() {
-                            done += 1;
-                        }
+            let mut call_args: Args = a
+                .get("args")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+
+            // `watch`/`listen` name a source in words; the room engine works in bindings.
+            if let Some(Value::String(said)) = call_args.get("source").cloned() {
+                match resolve_device(rt, &said, Some(room)) {
+                    Ok(b) => {
+                        call_args.insert("source".into(), json!(b));
                     }
-                    json!({ "ok": true, "turned_off": done })
+                    Err(e) => return json!({ "error": e.to_string() }),
                 }
-                other => json!({
-                    "error": format!("room command `{other}` is not available yet"),
-                    "available": ["all_lights_off", "off"],
+            }
+
+            match rt.room_command(room, &command, &call_args) {
+                Ok(outcome) => json!({
+                    "ok": true,
+                    "did": outcome.steps,
+                    "problems": outcome.problems,
                 }),
+                Err(e) => json!({
+                    "error": e,
+                    "available": ["watch", "listen", "off", "all_lights_off",
+                                  "set_volume", "volume_up", "volume_down", "set_mute"],
+                }),
+            }
+        }
+
+        "discover" => {
+            let found = crate::discovery::pending(rt);
+            json!({
+                "found": found.iter().map(|d| json!({
+                    "found": d.name,
+                    "kind": d.kind,
+                    "address": d.address,
+                    "driver": d.driver_id,
+                })).collect::<Vec<_>>(),
+                "note": if found.is_empty() { "everything found has already been set up" }
+                        else { "adopt these with the `adopt` tool" },
+            })
+        }
+
+        "adopt" => {
+            let (Some(found), Some(room_q)) = (str_arg("found"), str_arg("room")) else {
+                return json!({ "error": "found and room are both required" });
+            };
+            let room = match resolve_room(&rt.project, &room_q) {
+                Ok(r) => r,
+                Err(e) => return json!({ "error": e.to_string() }),
+            };
+            match crate::discovery::adopt(rt, &found, room, str_arg("name").as_deref()) {
+                Ok(report) => json!({
+                    "ok": true,
+                    "device": report.name,
+                    "room": rt.project.room(room).map(|r| r.title.clone()),
+                    "controls": report.bindings,
+                }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        "create_automation" => {
+            let draft: crate::automation::DraftAutomation =
+                match serde_json::from_value(a.clone()) {
+                    Ok(d) => d,
+                    Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
+                };
+            let compiled = match draft.compile(rt, current_room) {
+                Ok(c) => c,
+                Err(e) => return json!({ "error": e }),
+            };
+            let summary = describe(rt, &compiled);
+            match rt.add_automation(compiled) {
+                Ok(id) => json!({ "ok": true, "automation": id, "summary": summary }),
+                // Every action was checked against the proxy contracts, so this says exactly
+                // what is wrong while the person who asked is still listening.
+                Err(problems) => json!({ "error": problems.join("; ") }),
+            }
+        }
+
+        "list_automations" => json!({
+            "automations": rt.automations().iter().map(|au| json!({
+                "id": au.id,
+                "name": au.name,
+                "enabled": au.enabled,
+                "summary": describe(rt, au),
+                "runs": au.runs,
+                "last_run": au.last_run,
+            })).collect::<Vec<_>>()
+        }),
+
+        "delete_automation" => {
+            let Some(q) = str_arg("automation") else {
+                return json!({ "error": "which automation?" });
+            };
+            let id = q.trim().parse::<u32>().ok().filter(|i| rt.automation(*i).is_some())
+                .or_else(|| rt.automations().iter()
+                    .find(|au| score(&au.name, &q) >= 60)
+                    .map(|au| au.id));
+            match id {
+                Some(id) if rt.remove_automation(id) => json!({ "ok": true, "removed": id }),
+                _ => json!({ "error": format!("no automation matching `{q}`") }),
             }
         }
 
@@ -537,4 +689,57 @@ pub fn system_prompt(rt: &Runtime, current_room: Option<RoomId>) -> String {
         let _ = write!(p, "\nYou are speaking in this room:\n{}", room_digest(rt, room));
     }
     p
+}
+
+
+/// One sentence describing a rule, for the assistant to read back and the UI to list.
+pub fn describe(rt: &Runtime, a: &crate::automation::Automation) -> String {
+    use crate::automation::{Action, Trigger};
+
+    let name_of = |b| {
+        rt.project
+            .binding(b)
+            .map(|x| x.name.clone())
+            .unwrap_or_else(|| format!("device {b}"))
+    };
+
+    let when = a
+        .triggers
+        .first()
+        .map(|t| match t {
+            Trigger::State { binding, key, to } => {
+                let value = to
+                    .as_ref()
+                    .map(|v| match v {
+                        Value::Bool(true) => String::new(),
+                        Value::Bool(false) => " clears".into(),
+                        other => format!(" reaches {other}"),
+                    })
+                    .unwrap_or_default();
+                if value.is_empty() {
+                    format!("{} reports {key}", name_of(*binding))
+                } else {
+                    format!("{}{value}", name_of(*binding))
+                }
+            }
+            Trigger::Event { binding, name } => format!("{} sends {name}", name_of(*binding)),
+        })
+        .unwrap_or_else(|| "something happens".into());
+
+    let then: Vec<String> = a
+        .actions
+        .iter()
+        .map(|act| match act {
+            Action::Device { binding, command, .. } => format!("{} {command}", name_of(*binding)),
+            Action::Room { room, command, .. } => format!(
+                "{} {command}",
+                rt.project
+                    .room(*room)
+                    .map(|r| r.title.clone())
+                    .unwrap_or_default()
+            ),
+        })
+        .collect();
+
+    format!("When {when}, {}", then.join(" and "))
 }

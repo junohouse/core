@@ -1,0 +1,320 @@
+//! AV pathfinding, over a rack an installer would recognise.
+//!
+//! ```text
+//!   Roku ──HDMI──▶ Receiver ──HDMI──▶ TV
+//!   Apple TV ──HDMI──┘        └──SPEAKER──▶ (room audio)
+//! ```
+
+use junod::driver::{Args, DriverModule, HostCall, Instance};
+use junod::manifest::LocalId;
+use junod::path::{self, Signal};
+use junod::{Manifest, ProxyRegistry, Runtime};
+use serde_json::json;
+use std::sync::Arc;
+
+/// A driver that accepts everything and reports it. Enough to exercise routing without
+/// dragging a vendor protocol in.
+struct Obedient;
+
+impl DriverModule for Obedient {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        match cmd {
+            "on" | "off" => {
+                let mut a = Args::new();
+                a.insert("on".into(), json!(cmd == "on"));
+                vec![HostCall::notify(proxy, "power_changed", a)]
+            }
+            "set_input" => {
+                let mut a = Args::new();
+                if let Some(v) = args.get("connection") {
+                    a.insert("connection".into(), v.clone());
+                    return vec![HostCall::notify(proxy, "input_changed", a)];
+                }
+                a.insert("input".into(), args.get("input").cloned().unwrap_or(json!(0)));
+                vec![HostCall::notify(proxy, "input_changed", a)]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+const SOURCE: &str = r#"
+[driver]
+id = "test.source"
+name = "Streamer"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_player"
+capabilities = { is_video_source = true, is_audio_source = true }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+"#;
+
+const RECEIVER: &str = r#"
+[driver]
+id = "test.receiver"
+name = "Receiver"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "receiver"
+capabilities = { has_discrete_power = true, has_discrete_input = true, has_discrete_volume = true, video_consumer_count = 2, video_provider_count = 1, audio_provider_count = 1, warmup_ms = 1500 }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 1"
+
+[[connection]]
+id = 2
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 2"
+
+[[connection]]
+id = 10
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+
+[[connection]]
+id = 11
+proxy = 1
+dir = "provider"
+class = "SPEAKER"
+name = "Speakers"
+"#;
+
+const TV: &str = r#"
+[driver]
+id = "test.tv"
+name = "TV"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "tv"
+capabilities = { has_discrete_power = true, has_discrete_input = true, has_volume = true, warmup_ms = 4000 }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 1"
+
+[[connection]]
+id = 2
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 2"
+"#;
+
+struct Rack {
+    rt: Runtime,
+    roku: u32,
+    appletv: u32,
+    receiver: u32,
+    tv: u32,
+    room: u32,
+}
+
+fn rack() -> Rack {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    for src in [SOURCE, RECEIVER, TV] {
+        rt.load_driver(Manifest::parse(src).unwrap(), Arc::new(Obedient))
+            .unwrap();
+    }
+
+    let roku = rt.add_device("test.source", "Roku").unwrap();
+    let appletv = rt.add_device("test.source", "Apple TV").unwrap();
+    let receiver = rt.add_device("test.receiver", "Denon").unwrap();
+    let tv = rt.add_device("test.tv", "Living Room TV").unwrap();
+
+    // The cables an installer actually ran.
+    rt.project.link_signal(junod::project::SignalLink {
+        from_device: roku, from_connection: 1, to_device: receiver, to_connection: 1,
+    });
+    rt.project.link_signal(junod::project::SignalLink {
+        from_device: appletv, from_connection: 1, to_device: receiver, to_connection: 2,
+    });
+    rt.project.link_signal(junod::project::SignalLink {
+        from_device: receiver, from_connection: 10, to_device: tv, to_connection: 1,
+    });
+
+    let room = rt.project.add_room("living_room", "Living Room");
+    let tv_binding = rt.project.binding_of(tv, 1).unwrap();
+    let receiver_binding = rt.project.binding_of(receiver, 1).unwrap();
+    for b in [tv_binding, receiver_binding] {
+        rt.project.assign(room, b);
+    }
+    if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == room) {
+        r.video_sink = Some(tv_binding);
+        r.audio_sink = Some(receiver_binding);
+    }
+
+    Rack { rt, roku, appletv, receiver, tv, room }
+}
+
+#[test]
+fn a_source_finds_its_way_to_the_display() {
+    let r = rack();
+    let plan = path::route(&r.rt, r.roku, r.room, Signal::Video).expect("a route exists");
+
+    let names: Vec<&str> = plan.hops.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["Roku", "Denon", "Living Room TV"]);
+
+    // The receiver takes it in on HDMI 1 and puts it out on its HDMI output.
+    let denon = &plan.hops[1];
+    assert_eq!(denon.input, Some(1));
+    assert_eq!(denon.output, Some(10));
+    // The TV takes it on the input the cable actually lands on.
+    assert_eq!(plan.hops[2].input, Some(1));
+}
+
+#[test]
+fn a_second_source_takes_the_input_it_is_actually_plugged_into() {
+    // This is the whole trick: nobody told Juno which input the Apple TV is on. The cable did.
+    let r = rack();
+    let plan = path::route(&r.rt, r.appletv, r.room, Signal::Video).unwrap();
+    assert_eq!(plan.hops[1].input, Some(2), "Apple TV is on HDMI 2");
+
+    let switch = plan
+        .steps
+        .iter()
+        .find(|s| s.command == "set_input" && s.args.get("input") == Some(&json!(2)));
+    assert!(switch.is_some(), "{:#?}", plan.steps);
+}
+
+#[test]
+fn the_plan_powers_things_on_before_switching_them() {
+    let r = rack();
+    let plan = path::route(&r.rt, r.roku, r.room, Signal::Video).unwrap();
+
+    let first_switch = plan.steps.iter().position(|s| s.command == "set_input");
+    let last_power = plan.steps.iter().rposition(|s| s.command == "on");
+    assert!(
+        last_power < first_switch,
+        "a cold device ignores an input change: {:#?}",
+        plan.steps
+    );
+}
+
+#[test]
+fn warmup_becomes_a_delay_rather_than_a_race() {
+    let r = rack();
+    let plan = path::route(&r.rt, r.roku, r.room, Signal::Video).unwrap();
+
+    let tv_power = plan
+        .steps
+        .iter()
+        .find(|s| s.command == "on" && s.delay_ms == 4000);
+    assert!(tv_power.is_some(), "the TV declares 4s warmup: {:#?}", plan.steps);
+}
+
+#[test]
+fn a_device_already_on_is_not_powered_again() {
+    let mut r = rack();
+    let tv_binding = r.rt.project.binding_of(r.tv, 1).unwrap();
+    r.rt.command(tv_binding, "on", &Args::new()).unwrap();
+
+    let plan = path::route(&r.rt, r.roku, r.room, Signal::Video).unwrap();
+    assert!(
+        !plan.steps.iter().any(|s| s.binding == tv_binding && s.command == "on"),
+        "the TV is already on: {:#?}",
+        plan.steps
+    );
+}
+
+#[test]
+fn audio_and_video_solve_separately_and_may_end_in_different_places() {
+    let r = rack();
+    let both = path::route_both(&r.rt, r.roku, r.room);
+
+    let video = both["video"].as_ref().expect("video route");
+    let audio = both["audio"].as_ref().expect("audio route");
+
+    assert_eq!(video.hops.last().unwrap().device, r.tv);
+    // Sound stops at the receiver, which is where the speakers are.
+    assert_eq!(audio.hops.last().unwrap().device, r.receiver);
+}
+
+#[test]
+fn the_rooms_volume_lands_on_the_device_that_can_actually_set_it() {
+    let r = rack();
+    let plan = path::route(&r.rt, r.roku, r.room, Signal::Audio).unwrap();
+    let receiver_binding = r.rt.project.binding_of(r.receiver, 1).unwrap();
+    assert_eq!(plan.volume, Some(receiver_binding));
+}
+
+#[test]
+fn a_missing_sink_is_an_error_not_a_wrong_guess() {
+    let mut r = rack();
+    if let Some(room) = r.rt.project.rooms.iter_mut().find(|x| x.id == r.room) {
+        room.video_sink = None;
+    }
+    assert!(matches!(
+        path::route(&r.rt, r.roku, r.room, Signal::Video),
+        Err(path::RouteError::NoSink { .. })
+    ));
+}
+
+#[test]
+fn an_unplugged_source_is_unreachable_rather_than_silently_wrong() {
+    let mut r = rack();
+    let orphan = r.rt.add_device("test.source", "Unplugged Player").unwrap();
+    assert!(matches!(
+        path::route(&r.rt, orphan, r.room, Signal::Video),
+        Err(path::RouteError::Unreachable { .. })
+    ));
+}
+
+#[test]
+fn signal_classes_know_what_they_carry() {
+    assert!(path::carries("HDMI").video && path::carries("HDMI").audio);
+    assert!(path::carries("SPEAKER").audio && !path::carries("SPEAKER").video);
+    assert!(path::carries("COMPONENT").video && !path::carries("COMPONENT").audio);
+    // An unknown class routes rather than silently vanishing.
+    assert!(path::carries("SOMETHING_NEW").video);
+}
+
+#[test]
+fn adding_a_receiver_re_solves_every_existing_route() {
+    // The payoff. Nothing is reprogrammed; the graph just answers differently.
+    let mut r = rack();
+    let before = path::route(&r.rt, r.roku, r.room, Signal::Video).unwrap();
+    assert_eq!(before.hops.len(), 3);
+
+    // Rip the receiver out: plug the Roku straight into the TV.
+    r.rt.project.signal_links.clear();
+    r.rt.project.link_signal(junod::project::SignalLink {
+        from_device: r.roku, from_connection: 1, to_device: r.tv, to_connection: 2,
+    });
+
+    let after = path::route(&r.rt, r.roku, r.room, Signal::Video).unwrap();
+    let names: Vec<&str> = after.hops.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["Roku", "Living Room TV"]);
+    assert_eq!(after.hops[1].input, Some(2), "now on the TV's HDMI 2");
+}

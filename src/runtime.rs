@@ -106,6 +106,11 @@ pub struct Runtime {
     /// One entry per device — the thing that makes those five TVs different.
     instances: BTreeMap<DeviceId, Instance>,
     state: BTreeMap<BindingId, Args>,
+    /// Room-level state. Rooms have no driver, so this is core's own bookkeeping: which
+    /// source is selected, which device owns the volume, whether the room is on.
+    pub(crate) rooms: BTreeMap<crate::project::RoomId, Args>,
+    pub(crate) automations: Vec<crate::automation::Automation>,
+    pub(crate) next_automation: u32,
 }
 
 impl Runtime {
@@ -116,6 +121,9 @@ impl Runtime {
             drivers: BTreeMap::new(),
             instances: BTreeMap::new(),
             state: BTreeMap::new(),
+            rooms: BTreeMap::new(),
+            automations: Vec::new(),
+            next_automation: 0,
         }
     }
 
@@ -174,6 +182,24 @@ impl Runtime {
         self.project
             .link_control(&manifest, device, control, to)
             .map_err(|e| e.to_string())
+    }
+
+    pub fn driver_loaded(&self, driver_id: &str) -> bool {
+        self.drivers.contains_key(driver_id)
+    }
+
+    /// Bind one device — ask it where it stands. Used when a device is adopted after start-up.
+    pub fn bind_device(&mut self, device: DeviceId) -> Result<Vec<Event>, DispatchError> {
+        let mut events = Vec::new();
+        let Some((module, _)) = self.driver_for(device) else {
+            return Err(DispatchError::NoDriver(device));
+        };
+        let Some(inst) = self.instances.get_mut(&device) else {
+            return Err(DispatchError::NoDriver(device));
+        };
+        let calls = module.on_bind(inst);
+        self.process(device, calls, 0, &mut events)?;
+        Ok(events)
     }
 
     /// Run every loaded device's `on_bind`. Serial ports get configured here.
