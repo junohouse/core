@@ -115,6 +115,16 @@ pub struct Runtime {
     pub(crate) automations: Vec<crate::automation::Automation>,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
+    pub(crate) next_session: u32,
+    /// Requests and bytes waiting to go on the wire.
+    ///
+    /// Dispatch stays synchronous and pure — it decides *what* should happen and puts it
+    /// here. [`crate::io::Io`] drains this and does the blocking part, so one slow bridge
+    /// cannot stall a command, and every path (voice, UI, a rule firing) gets its I/O
+    /// performed without having to remember to ask.
+    outbox: Vec<Event>,
+    /// When each polled device is next due. See [`Runtime::poll_due`].
+    next_poll: BTreeMap<DeviceId, std::time::Instant>,
 }
 
 impl Runtime {
@@ -129,6 +139,9 @@ impl Runtime {
             automations: Vec::new(),
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
+            next_session: 0,
+            outbox: Vec::new(),
+            next_poll: BTreeMap::new(),
         }
     }
 
@@ -188,24 +201,52 @@ impl Runtime {
         // A native plugin has to exist on disk to be loaded, so keep the extracted copy
         // somewhere stable rather than a temp file that vanishes under us.
         let dir = self.plugin_dir.join(&id);
-        let module: Arc<dyn DriverModule> = match pkg.manifest.driver.runtime {
-            crate::manifest::Runtime::Declarative => {
-                let spec = String::from_utf8_lossy(&pkg.payload).to_string();
-                let primary = pkg.manifest.primary_proxy().unwrap_or(1);
-                Arc::new(
-                    crate::driver::Declarative::parse(&spec, primary)
-                        .map_err(|e| anyhow::anyhow!("commands.toml: {e}"))?,
-                )
-            }
-            _ => Arc::new(crate::driver::Plugin::from_bytes(
-                &pkg.payload,
-                &pkg.payload_name,
-                &dir,
-            )?),
-        };
+        let payload = pkg.payload.clone();
+        let payload_name = pkg.payload_name.clone();
 
-        self.load_driver_from(pkg.manifest, module, origin, pkg.readme)
-            .map_err(|e| anyhow::anyhow!("{}", e.join("; ")))?;
+        enum Kind {
+            Declarative,
+            Native,
+        }
+        let (module, module_kind): (Arc<dyn DriverModule>, Kind) =
+            match pkg.manifest.driver.runtime {
+                crate::manifest::Runtime::Declarative => {
+                    let spec = String::from_utf8_lossy(&payload).to_string();
+                    let primary = pkg.manifest.primary_proxy().unwrap_or(1);
+                    (
+                        Arc::new(
+                            crate::driver::Declarative::parse(&spec, primary)
+                                .map_err(|e| anyhow::anyhow!("commands.toml: {e}"))?,
+                        ),
+                        Kind::Declarative,
+                    )
+                }
+                _ => (
+                    Arc::new(
+                        crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
+                            .for_driver(&id),
+                    ),
+                    Kind::Native,
+                ),
+            };
+
+        // Every driver in the package gets its own handle onto the same code, so the payload
+        // is told which one it is answering as.
+        let mut all = vec![pkg.manifest];
+        all.extend(pkg.extra);
+
+        for manifest in all {
+            let this = manifest.driver.id.clone();
+            let handle: Arc<dyn DriverModule> = match module_kind {
+                Kind::Declarative => Arc::clone(&module),
+                Kind::Native => Arc::new(
+                    crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
+                        .for_driver(&this),
+                ),
+            };
+            self.load_driver_from(manifest, handle, origin, pkg.readme.clone())
+                .map_err(|e| anyhow::anyhow!("{this}: {}", e.join("; ")))?;
+        }
         Ok(id)
     }
 
@@ -251,6 +292,7 @@ impl Runtime {
                 runtime: format!("{:?}", d.manifest.driver.runtime).to_lowercase(),
                 proxies: d.manifest.proxy.iter().map(|p| p.ty.clone()).collect(),
                 origin: d.origin.clone(),
+                parent: d.manifest.driver.parent.clone(),
                 devices: self
                     .project
                     .devices
@@ -299,6 +341,10 @@ impl Runtime {
         Some(&self.drivers.get(driver_id)?.manifest)
     }
 
+    pub fn manifest_of_driver(&self, driver_id: &str) -> Option<&Manifest> {
+        Some(&self.drivers.get(driver_id)?.manifest)
+    }
+
     /// Wire a device's control connection to a provider binding.
     pub fn wire(
         &mut self,
@@ -313,6 +359,51 @@ impl Runtime {
         self.project
             .link_control(&manifest, device, control, to)
             .map_err(|e| e.to_string())
+    }
+
+    /// Put a request to a driver directly. The setup flow is a conversation with the driver
+    /// rather than a command to a device, so it needs this rather than `command`.
+    pub fn ask_driver(
+        &self,
+        driver_id: &str,
+        request: crate::driver::host::Request,
+    ) -> Result<crate::driver::host::Response, String> {
+        let loaded = self
+            .drivers
+            .get(driver_id)
+            .ok_or_else(|| format!("no driver `{driver_id}` is installed"))?;
+        Ok(crate::driver::host::dispatch(loaded.module.as_ref(), request))
+    }
+
+    /// Remove a device and everything core remembers about it.
+    ///
+    /// Dropping it from the project alone leaves its instance, its scratch, and its state
+    /// behind — invisible until an id is reused and a brand new device inherits an old one's
+    /// memory.
+    pub fn forget_device(&mut self, device: DeviceId) {
+        let bindings: Vec<BindingId> =
+            self.project.bindings_of(device).map(|b| b.id).collect();
+
+        for room in self.project.rooms.iter_mut() {
+            room.bindings.retain(|b| !bindings.contains(b));
+        }
+        // Anything wired to this device's bindings is now wired to nothing.
+        self.project
+            .control_links
+            .retain(|l| l.device != device && !bindings.contains(&l.to));
+        self.project
+            .signal_links
+            .retain(|l| l.from_device != device && l.to_device != device);
+        // A rule pointing at a device that no longer exists would fail on every run.
+        self.automations
+            .retain(|a| !crate::automation::mentions(a, &bindings));
+
+        for b in &bindings {
+            self.state.remove(b);
+        }
+        self.project.bindings.retain(|b| b.device != device);
+        self.project.devices.retain(|d| d.id != device);
+        self.instances.remove(&device);
     }
 
     pub fn driver_loaded(&self, driver_id: &str) -> bool {
@@ -349,6 +440,64 @@ impl Runtime {
         Ok(events)
     }
 
+    /// Re-bind every device whose poll interval has come due.
+    ///
+    /// A device that only answers when asked — a cloud API, a HomeKit accessory reached one
+    /// request at a time — has no way to tell the house that someone turned the heat up at the
+    /// wall. Without this its state is whatever it was at startup, forever.
+    ///
+    /// A driver opts in by declaring a `Poll interval` property; that is the whole contract,
+    /// so core needs no list of which drivers poll. `on_bind` is reused deliberately rather
+    /// than inventing an `on_poll`: "tell me where you stand" is the same question.
+    pub fn poll_due(&mut self) -> Vec<Event> {
+        let now = std::time::Instant::now();
+        let due: Vec<(DeviceId, u64)> = self
+            .project
+            .devices
+            .iter()
+            .map(|d| d.id)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|device| {
+                let seconds = self
+                    .project
+                    .resolved_properties(device)
+                    .get("Poll interval")
+                    .and_then(Value::as_u64)
+                    .filter(|s| *s > 0)?;
+                match self.next_poll.get(&device) {
+                    // First sight of a polled device: schedule it rather than firing now.
+                    // Adoption already binds it, and a restart should not stampede every
+                    // cloud API at once.
+                    None => {
+                        self.next_poll
+                            .insert(device, now + std::time::Duration::from_secs(seconds));
+                        None
+                    }
+                    Some(at) if *at <= now => Some((device, seconds)),
+                    Some(_) => None,
+                }
+            })
+            .collect();
+
+        let mut events = Vec::new();
+        for (device, seconds) in due {
+            self.next_poll
+                .insert(device, now + std::time::Duration::from_secs(seconds));
+            match self.bind_device(device) {
+                Ok(e) => events.extend(e),
+                // A device that cannot be reached must not stop the ones that can, and it is
+                // already due to be tried again on its own schedule.
+                Err(e) => events.push(Event::Log {
+                    device,
+                    level: "warn".into(),
+                    msg: format!("poll failed: {e}"),
+                }),
+            }
+        }
+        events
+    }
+
     /// Feed something from the outside world to a device's driver: bytes off its network
     /// socket (`rx`), or a reply to a request it made (`http_response`).
     ///
@@ -375,12 +524,56 @@ impl Runtime {
 
     /// Installer-set values from the manifest's `property` blocks.
     pub fn set_property(&mut self, device: DeviceId, name: &str, value: Value) {
-        if let Some(inst) = self.instances.get_mut(&device) {
-            inst.properties.insert(name.to_string(), value.clone());
-        }
         if let Some(d) = self.project.devices.iter_mut().find(|d| d.id == device) {
             d.properties.insert(name.to_string(), value);
         }
+        // Editing a bridge changes every device behind it, so refresh them all rather than
+        // just the one that was touched.
+        self.refresh_properties(device);
+        for child in self
+            .project
+            .children_of(device)
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+        {
+            self.refresh_properties(child);
+        }
+    }
+
+    /// Rebuild a device's instance properties from the project, parent included.
+    pub(crate) fn refresh_properties(&mut self, device: DeviceId) {
+        let resolved = self.project.resolved_properties(device);
+        if let Some(inst) = self.instances.get_mut(&device) {
+            inst.properties = resolved;
+        }
+    }
+
+    /// Attach a device to a bridge. Its properties are inherited from that point on.
+    pub fn set_parent(&mut self, device: DeviceId, parent: DeviceId) -> Result<(), String> {
+        let expected = self
+            .manifest_of(device)
+            .and_then(|m| m.needs_parent().map(str::to_string));
+        let parent_driver = self
+            .project
+            .device(parent)
+            .map(|d| d.driver_id.clone())
+            .ok_or_else(|| format!("no device {parent}"))?;
+
+        match expected {
+            Some(want) if want != parent_driver => {
+                return Err(format!(
+                    "this device belongs behind a `{want}`, not a `{parent_driver}`"
+                ));
+            }
+            None => return Err("this device does not live behind a bridge".into()),
+            _ => {}
+        }
+
+        if let Some(d) = self.project.devices.iter_mut().find(|d| d.id == device) {
+            d.parent = Some(parent);
+        }
+        self.refresh_properties(device);
+        Ok(())
     }
 
     pub fn instance(&self, device: DeviceId) -> Option<&Instance> {
@@ -403,6 +596,15 @@ impl Runtime {
 
     pub(crate) fn bump_automation_counter(&mut self, seen: u32) {
         self.next_automation = self.next_automation.max(seen);
+    }
+
+    /// Take everything waiting for the wire. Called by the I/O layer.
+    pub fn take_outbox(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn outbox_len(&self) -> usize {
+        self.outbox.len()
     }
 
     pub fn state_of(&self, binding: BindingId) -> Option<&Args> {
@@ -513,17 +715,25 @@ impl Runtime {
                         .ok_or(DispatchError::NoDriver(device))?;
                     self.emit(binding, &name, &args, depth, events)?;
                 }
-                HostCall::Tx { control, data } => events.push(Event::Tx {
-                    device,
-                    control,
-                    data,
-                }),
+                HostCall::Tx { control, data } => {
+                    let e = Event::Tx {
+                        device,
+                        control,
+                        data,
+                    };
+                    self.outbox.push(e.clone());
+                    events.push(e);
+                }
                 HostCall::Log { level, msg } => events.push(Event::Log {
                     device,
                     level,
                     msg,
                 }),
-                HostCall::Http(request) => events.push(Event::Http { device, request }),
+                HostCall::Http(request) => {
+                    let e = Event::Http { device, request };
+                    self.outbox.push(e.clone());
+                    events.push(e);
+                }
                 HostCall::SetState { proxy, key, value } => {
                     let binding = self
                         .project

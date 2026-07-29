@@ -20,6 +20,10 @@ export type Device = {
   name: string;
   driver_id: string;
   properties: Record<string, unknown>;
+  /** Own properties plus anything inherited from a bridge. */
+  inherited: Record<string, unknown>;
+  parent: number | null;
+  children: number[];
   bindings: Binding[];
 };
 
@@ -42,6 +46,8 @@ export type Driver = {
   runtime: string;
   proxies: string[];
   origin: string;
+  /** Driver id of the bridge this driver's devices live behind, if any. */
+  parent: string | null;
   devices: number;
   readme: string | null;
 };
@@ -56,7 +62,36 @@ export type Automation = {
   created_by: string;
 };
 
-export type Found = { found: string; kind: string; address: string; driver: string };
+/** One screen of a driver's setup flow. The configurator renders these without knowing
+ *  anything about the vendor — that is the whole point. */
+export type SetupStep =
+  | { step: "instruct"; title: string; body: string; continue_label: string }
+  | { step: "form"; title: string; body: string; fields: SetupField[] }
+  | { step: "choose"; title: string; body: string; options: Candidate[]; multiple: boolean }
+  | { step: "wait"; title: string; body: string; retry_ms: number }
+  | { step: "done"; devices: Candidate[] }
+  | { step: "failed"; reason: string };
+
+export type SetupField = {
+  name: string;
+  label: string;
+  kind: string;
+  help: string;
+  default: unknown;
+  options: string[];
+  required: boolean;
+};
+
+export type Candidate = {
+  label: string;
+  kind: string;
+  driver_id: string;
+  properties: Record<string, unknown>;
+  /** What the driver confirmed when it checked. Proof the device is really there. */
+  verified: string;
+};
+
+export type Session = { id: number; driver_id: string; state: unknown; step: SetupStep };
 
 export type Proxy = { name: string; title: string; category: string; commands: string[] };
 
@@ -65,7 +100,7 @@ export type Project = {
   devices: Device[];
   drivers: Driver[];
   automations: Automation[];
-  discovered: Found[];
+  discoverable: { driver_id: string; name: string }[];
   proxies: Proxy[];
 };
 
@@ -105,6 +140,79 @@ export const api = {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ title }),
+    }),
+
+  setupStart: (driver_id: string) =>
+    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ driver_id }),
+    }),
+
+  /** Browse what is behind a bridge that is already set up — no pairing needed. */
+  setupBrowse: (device: number) =>
+    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device }),
+    }),
+
+  setupAdvance: (session: Session, input: Record<string, unknown>) =>
+    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/advance", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session, input }),
+    }),
+
+  setupAdopt: (driver_id: string, devices: Candidate[], room: string, parent?: number) =>
+    json<{ ok?: boolean; added?: { name: string; verified: string }[]; problems?: string[]; error?: string }>(
+      "/setup/adopt", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ driver_id, devices, room, parent }),
+      },
+    ),
+
+  setDeviceRoom: (device: number, room: string) =>
+    json<{ ok?: boolean; error?: string }>("/device/room", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, room }),
+    }),
+
+  setParent: (device: number, parent: number) =>
+    json<{ ok?: boolean; error?: string }>("/device/parent", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, parent }),
+    }),
+
+  removeDevice: (device: number) =>
+    json<{ ok?: boolean; error?: string }>("/device/remove", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device }),
+    }),
+
+  setProperty: (device: number, name: string, value: unknown) =>
+    json<{ ok?: boolean; error?: string }>("/device/property", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, name, value }),
+    }),
+
+  renameDevice: (device: number, name: string) =>
+    json<{ ok?: boolean; error?: string }>("/device/rename", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, name }),
+    }),
+
+  updateRoom: (room: number, patch: Record<string, unknown>) =>
+    json<{ ok?: boolean; error?: string }>("/room/update", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ room, ...patch }),
+    }),
+
+  removeRoom: (room: number) =>
+    json<{ ok?: boolean; error?: string }>("/room/remove", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ room }),
     }),
 
   simulate: (device: number, sensor_id: string, detected: boolean) =>

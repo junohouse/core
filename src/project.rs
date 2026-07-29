@@ -29,6 +29,9 @@ pub struct Device {
     pub name: String,
     #[serde(default)]
     pub properties: BTreeMap<String, Value>,
+    /// The bridge this device lives behind, if any. Its properties are inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +159,7 @@ impl Project {
             id: device,
             driver_id: manifest.driver.id.clone(),
             name: device_name.clone(),
+            parent: None,
             properties: manifest
                 .property
                 .iter()
@@ -240,6 +244,27 @@ impl Project {
 
     pub fn device(&self, id: DeviceId) -> Option<&Device> {
         self.devices.iter().find(|d| d.id == id)
+    }
+
+    /// Everything living behind a bridge.
+    pub fn children_of(&self, parent: DeviceId) -> impl Iterator<Item = &Device> {
+        self.devices.iter().filter(move |d| d.parent == Some(parent))
+    }
+
+    /// A device's own properties with its bridge's underneath, so a child reads the bridge's
+    /// address without holding a copy of it.
+    pub fn resolved_properties(&self, device: DeviceId) -> BTreeMap<String, Value> {
+        let Some(d) = self.device(device) else {
+            return BTreeMap::new();
+        };
+        let mut out = d
+            .parent
+            .and_then(|p| self.device(p))
+            .map(|p| p.properties.clone())
+            .unwrap_or_default();
+        // The child wins where both set something.
+        out.extend(d.properties.clone());
+        out
     }
 
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {

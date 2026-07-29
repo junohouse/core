@@ -18,11 +18,23 @@
 //! marks anything else as third-party. WASM is the answer for untrusted code, and this
 //! module's interface is already the one it will use.
 
-use super::host::{Args, DriverModule, HostCall, Instance, Request, Response};
+use super::host::{Args, DriverModule, HostCall, Instance, Request, Response, SetupStep};
 use crate::manifest::LocalId;
 use anyhow::{Context, Result, bail};
 use libloading::{Library, Symbol};
+use serde_json::Value;
 use std::path::Path;
+
+/// FNV-1a. Only needs to distinguish one build of a driver from another, so a short
+/// non-cryptographic hash is the right size of tool.
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
 
 /// Bumped when the request/response shape changes incompatibly. A driver built against an
 /// older ABI is refused rather than half-understood.
@@ -37,6 +49,9 @@ pub struct Plugin {
     _library: Library,
     call: RawCall,
     name: String,
+    /// Which driver of the package this handle speaks for. One file can carry several — a
+    /// bridge and the devices behind it — and the payload has to be told which.
+    driver_id: String,
 }
 
 /// The raw entry points, captured once so each dispatch is not a symbol lookup.
@@ -83,6 +98,7 @@ impl Plugin {
             Ok(Plugin {
                 _library: library,
                 call: raw,
+                driver_id: String::new(),
                 name: path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -93,10 +109,36 @@ impl Plugin {
 
     /// Write the payload somewhere loadable and open it. A `dylib` cannot be loaded from
     /// memory on any platform we target.
+    ///
+    /// The file is named after a hash of its contents, and written only if it is not already
+    /// there. Overwriting a library another thread has mapped is not a stale-cache problem —
+    /// it is a `SIGBUS` the moment that thread touches a page that changed underneath it.
+    /// Content addressing means identical payloads share one file and nothing is ever
+    /// rewritten in place.
+    /// Same code, told which driver it is answering as.
+    pub fn for_driver(mut self, driver_id: &str) -> Plugin {
+        self.driver_id = driver_id.to_string();
+        self
+    }
+
     pub fn from_bytes(bytes: &[u8], name: &str, dir: &Path) -> Result<Plugin> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(name);
-        std::fs::write(&path, bytes)?;
+
+        let digest = fnv(bytes);
+        let extension = Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_else(|| "dylib".into());
+        let path = dir.join(format!("{digest:016x}.{extension}"));
+
+        if !path.exists() {
+            // Write elsewhere and rename, so a reader never sees a half-written library.
+            let staging = dir.join(format!("{digest:016x}.{}.partial", std::process::id()));
+            std::fs::write(&staging, bytes)?;
+            // A concurrent writer may have won; its bytes are identical, so either is fine.
+            let _ = std::fs::rename(&staging, &path);
+            let _ = std::fs::remove_file(&staging);
+        }
         Plugin::load(&path)
     }
 
@@ -123,6 +165,20 @@ impl Plugin {
         }
     }
 
+    /// A driver that answered a setup call without a step has nothing to show; say so rather
+    /// than leaving the installer on a blank screen.
+    fn flow(response: Response) -> (SetupStep, Value) {
+        match response.step {
+            Some(step) => (step, response.state.unwrap_or(Value::Null)),
+            None => (
+                SetupStep::Failed {
+                    reason: "this driver has no setup flow".into(),
+                },
+                Value::Null,
+            ),
+        }
+    }
+
     /// A driver that misbehaves produces a warning, not a panic. One bad package must not
     /// take the rest of the house with it.
     fn failed(msg: String) -> Response {
@@ -142,6 +198,7 @@ impl DriverModule for Plugin {
         args: &Args,
     ) -> Vec<HostCall> {
         let response = self.dispatch(&Request::OnCommand {
+            driver_id: self.driver_id.clone(),
             proxy,
             cmd: cmd.to_string(),
             args: args.clone(),
@@ -159,6 +216,7 @@ impl DriverModule for Plugin {
         args: &Args,
     ) -> Vec<HostCall> {
         let response = self.dispatch(&Request::OnEvent {
+            driver_id: self.driver_id.clone(),
             control,
             note: note.to_string(),
             args: args.clone(),
@@ -170,6 +228,7 @@ impl DriverModule for Plugin {
 
     fn on_bind(&self, inst: &mut Instance) -> Vec<HostCall> {
         let response = self.dispatch(&Request::OnBind {
+            driver_id: self.driver_id.clone(),
             instance: inst.clone(),
         });
         inst.scratch = response.scratch;
@@ -178,5 +237,26 @@ impl DriverModule for Plugin {
 
     fn unsupported(&self) -> Vec<String> {
         self.dispatch(&Request::Unsupported).unsupported
+    }
+
+    /// Setup has to cross the boundary like everything else. Forgetting to forward these
+    /// silently gives every packaged driver the *default* flow — which looks like a driver
+    /// that found nothing rather than one that was never asked.
+    fn discover(&self, driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        let response = self.dispatch(&Request::Discover {
+            driver_id: driver_id.to_string(),
+            state: state.clone(),
+            input: input.clone(),
+        });
+        Self::flow(response)
+    }
+
+    fn setup(&self, driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        let response = self.dispatch(&Request::Setup {
+            driver_id: driver_id.to_string(),
+            state: state.clone(),
+            input: input.clone(),
+        });
+        Self::flow(response)
     }
 }

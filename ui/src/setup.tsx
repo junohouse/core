@@ -1,0 +1,231 @@
+import { useEffect, useState } from "react";
+import { api, type Driver, type Project, type Session } from "./api";
+
+// Runs whatever a driver's setup flow returns.
+///
+// Knows nothing about Hue, Lutron, or anything else — it renders steps and sends the answers
+// back. A driver that wants a link button pressed says so; this just draws it.
+export function SetupWizard({ driver, room: presetRoom, project, browseDevice, onDone, onCancel }: {
+  driver: Driver; room: string; project: Project;
+  /** Set when browsing a bridge that already exists rather than pairing a new one. */
+  browseDevice?: number;
+  onDone: () => void; onCancel: () => void;
+}) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [started, setStarted] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [form, setForm] = useState<Record<string, string>>({});
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [room, setRoom] = useState(presetRoom);
+  const [added, setAdded] = useState<{ name: string; verified: string }[] | null>(null);
+
+  async function begin(driverId: string) {
+    setErr(null); setAdded(null); setBusy(true); setForm({}); setPicked(new Set());
+    try {
+      const r = browseDevice !== undefined
+        ? await api.setupBrowse(browseDevice)
+        : await api.setupStart(driverId);
+      if (r.error) setErr(r.error); else setSession(r.session ?? null);
+    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+  }
+
+  async function advance(input: Record<string, unknown>) {
+    if (!session) return;
+    setErr(null); setBusy(true);
+    try {
+      const r = await api.setupAdvance(session, input);
+      if (r.error) setErr(r.error);
+      else {
+        setSession(r.session ?? null);
+        setForm({}); setPicked(new Set());
+      }
+    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+  }
+
+  // Begin as soon as the wizard opens — the driver was already chosen by dropping it.
+  useEffect(() => {
+    if (!started) { setStarted(true); begin(driver.driver_id); }
+  }, [started, driver.driver_id]);
+
+  // A `wait` step means the driver is expecting something to happen on the hardware — a link
+  // button press. Poll on its own schedule rather than making anyone click.
+  useEffect(() => {
+    if (session?.step.step !== "wait" || busy) return;
+    const ms = session.step.retry_ms || 1000;
+    const t = setTimeout(() => advance({}), ms);
+    return () => clearTimeout(t);
+  }, [session, busy]);
+
+  async function adopt() {
+    if (!session || session.step.step !== "done") return;
+    setBusy(true); setErr(null);
+    try {
+      const target = room || project.rooms[0]?.title;
+      if (!target) { setErr("Make a room first."); return; }
+      const r = await api.setupAdopt(session.driver_id, session.step.devices, target);
+      if (r.error) setErr(r.error);
+      else {
+        setAdded(r.added ?? []);
+        if (r.problems?.length) setErr(r.problems.join("; "));
+        setSession(null);
+      }
+    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+  }
+
+  if (!session) {
+    return (
+      <>
+        <h1>{driver.name}</h1>
+        <p className="lede">{err ?? "Starting…"}</p>
+        {added && (
+          <div className="card">
+            <h3>Added<span className="tag on">done</span></h3>
+            {added.map((a) => (
+              <p key={a.name}>{a.name} — <span style={{ color: "var(--dim)" }}>{a.verified}</span></p>
+            ))}
+            <div className="row" style={{ marginTop: 12 }}>
+              <button className="act primary" onClick={onDone}>Done</button>
+            </div>
+          </div>
+        )}
+        {!added && <button className="act" onClick={onCancel}>Cancel</button>}
+      </>
+    );
+  }
+
+  const step = session.step;
+  return (
+    <>
+      <h1>{project.drivers.find((d) => d.driver_id === session.driver_id)?.name ?? session.driver_id}</h1>
+      <p className="lede">Setup</p>
+      {err && <p className="err">{err}</p>}
+
+      <div className="card">
+        {step.step === "instruct" && (
+          <>
+            <h3>{step.title}</h3>
+            <p>{step.body}</p>
+            <div className="row" style={{ marginTop: 12 }}>
+              <button className="act primary" disabled={busy} onClick={() => advance({})}>
+                {step.continue_label || "Continue"}
+              </button>
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
+            </div>
+          </>
+        )}
+
+        {step.step === "form" && (
+          <>
+            <h3>{step.title}</h3>
+            <p style={{ marginBottom: 14 }}>{step.body}</p>
+            {step.fields.map((f) => (
+              <div className="field" key={f.name}>
+                <label>{f.label || f.name}</label>
+                {f.options.length > 0 ? (
+                  <div className="row">
+                    <select style={{ minWidth: 260 }}
+                            value={form[f.name] ?? String(f.default ?? f.options[0])}
+                            onChange={(e) => setForm({ ...form, [f.name]: e.target.value })}>
+                      {f.options.map((o) => <option key={o} value={o}>{o}</option>)}
+                      <option value="">Type an address…</option>
+                    </select>
+                    {/* Multicast is blocked on plenty of networks, so typing one by hand has
+                        to keep working. */}
+                    {form[f.name] === "" && (
+                      <input autoFocus style={{ width: 200 }} placeholder="192.168.1.42"
+                             onChange={(e) => setForm({ ...form, [f.name]: e.target.value })} />
+                    )}
+                  </div>
+                ) : (
+                  <input type={f.kind === "password" ? "password" : "text"}
+                         style={{ width: 320, maxWidth: "100%" }}
+                         value={form[f.name] ?? ""} placeholder={f.help}
+                         onChange={(e) => setForm({ ...form, [f.name]: e.target.value })} />
+                )}
+                {f.help && <p style={{ fontSize: 12, marginTop: 4 }}>{f.help}</p>}
+              </div>
+            ))}
+            <div className="row">
+              <button className="act primary" disabled={busy} onClick={() => advance(form)}>
+                Continue
+              </button>
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
+            </div>
+          </>
+        )}
+
+        {step.step === "wait" && (
+          <>
+            <h3>{step.title}</h3>
+            <p>{step.body}</p>
+            <p style={{ marginTop: 10, color: "var(--accent)" }}>Waiting…</p>
+            <div className="row" style={{ marginTop: 10 }}>
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
+            </div>
+          </>
+        )}
+
+        {step.step === "choose" && (
+          <>
+            <h3>{step.title}</h3>
+            <p style={{ marginBottom: 14 }}>{step.body}</p>
+            {step.options.map((c, i) => (
+              <div className="row" key={i} style={{ marginBottom: 7 }}>
+                <input type="checkbox" checked={picked.has(i)} onChange={(e) => {
+                  const next = new Set(picked);
+                  if (e.target.checked) next.add(i); else next.delete(i);
+                  setPicked(next);
+                }} />
+                <span style={{ minWidth: 220 }}>{c.label}</span>
+                <span className="tag">{c.kind}</span>
+                <span style={{ color: "var(--dim)", fontSize: 12 }}>{c.verified}</span>
+              </div>
+            ))}
+            <div className="row" style={{ marginTop: 14 }}>
+              <button className="act primary" disabled={busy || picked.size === 0}
+                      onClick={() => advance({
+                        chosen: step.options.filter((_, i) => picked.has(i)),
+                      })}>
+                Use {picked.size || ""} selected
+              </button>
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
+            </div>
+          </>
+        )}
+
+        {step.step === "done" && (
+          <>
+            <h3>Ready to add<span className="tag on">{step.devices.length}</span></h3>
+            {step.devices.map((d, i) => (
+              <p key={i}>{d.label} — <span style={{ color: "var(--dim)" }}>{d.verified}</span></p>
+            ))}
+            <div className="field" style={{ marginTop: 14 }}>
+              <label>Room</label>
+              <select value={room} onChange={(e) => setRoom(e.target.value)}>
+                <option value="">{project.rooms[0]?.title ?? "make a room first"}</option>
+                {project.rooms.map((r) => <option key={r.id} value={r.title}>{r.title}</option>)}
+              </select>
+            </div>
+            <div className="row">
+              <button className="act primary" disabled={busy} onClick={adopt}>Add to Juno</button>
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
+            </div>
+          </>
+        )}
+
+        {step.step === "failed" && (
+          <>
+            <h3>Could not continue</h3>
+            <p className="err">{step.reason}</p>
+            <div className="row" style={{ marginTop: 12 }}>
+              <button className="act" onClick={() => begin(session.driver_id)}>Try again</button>
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
+            </div>
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+

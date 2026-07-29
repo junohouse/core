@@ -143,22 +143,41 @@ fn main() -> Result<()> {
             from_target,
         } => {
             if from_target {
-                // The compiled driver lives wherever cargo put it; the package wants it
-                // beside the manifest under a predictable name.
-                let release = dir.join("target/release");
-                let found = std::fs::read_dir(&release)
-                    .with_context(|| format!("no build in {}", release.display()))?
-                    .filter_map(std::result::Result::ok)
-                    .map(|e| e.path())
-                    .find(|p| {
-                        p.extension().is_some_and(|x| {
-                            x == "dylib" || x == "so" || x == "dll"
+                // Cargo puts the artefact in the crate's own `target/` when it is standalone,
+                // and in the workspace's when it is a member. Look in both rather than making
+                // the caller know which.
+                let mut searched = Vec::new();
+                let mut found = None;
+                for candidate in [dir.join("target/release"), workspace_release(&dir)] {
+                    searched.push(candidate.display().to_string());
+                    let Ok(entries) = std::fs::read_dir(&candidate) else {
+                        continue;
+                    };
+                    found = entries
+                        .filter_map(std::result::Result::ok)
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.extension()
+                                .is_some_and(|x| x == "dylib" || x == "so" || x == "dll")
                         })
-                    })
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("no compiled driver in {} — cargo build --release first",
-                                        release.display())
-                    })?;
+                        // Several drivers share a workspace target, so take the one whose
+                        // name matches this package rather than whichever sorts first.
+                        .find(|p| {
+                            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+                            matches_package(&stem, &dir)
+                        });
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                let found = found.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no compiled driver for {} — run `cargo build --release` first \
+                         (looked in {})",
+                        dir.display(),
+                        searched.join(", ")
+                    )
+                })?;
                 let ext = found.extension().unwrap().to_string_lossy().to_string();
                 std::fs::copy(&found, dir.join(format!("driver.{ext}")))?;
             }
@@ -201,6 +220,35 @@ fn main() -> Result<()> {
         Cmd::Run => bail!("not implemented — see ARCHITECTURE.md §3"),
     }
     Ok(())
+}
+
+/// Where a workspace member's artefacts land: up from `drivers/packages/<name>` to the root.
+fn workspace_release(dir: &Path) -> PathBuf {
+    let mut p = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    for _ in 0..4 {
+        if p.join("Cargo.toml").exists() && p.join("target/release").is_dir() {
+            return p.join("target/release");
+        }
+        match p.parent() {
+            Some(up) => p = up.to_path_buf(),
+            None => break,
+        }
+    }
+    dir.join("target/release")
+}
+
+/// `libjuno_driver_hue.dylib` belongs to `drivers/packages/hue`.
+fn matches_package(stem: &str, dir: &Path) -> bool {
+    let Some(name) = dir
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+    else {
+        return true;
+    };
+    let wanted = name.replace('-', "_");
+    stem.trim_start_matches("lib").ends_with(&wanted)
+        || stem.trim_start_matches("lib") == format!("juno_driver_{wanted}")
 }
 
 fn check_docs(out: &Path, files: &[(String, String)]) -> Result<()> {

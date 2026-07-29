@@ -70,6 +70,12 @@ pub struct DriverMeta {
     #[serde(default = "default_api")]
     pub api: u32,
     pub min_core: Option<String>,
+    /// Driver id of the bridge these devices live behind, if they do.
+    ///
+    /// A child inherits its parent's properties, so a Hue bulb does not carry its own copy of
+    /// the bridge address — it reads the one the bridge holds. That is the whole point: a
+    /// bridge that moves to a new IP is edited once.
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -116,6 +122,10 @@ pub struct TransportDecl {
     pub discovery: String,
     #[serde(default)]
     pub keepalive: bool,
+    /// Wrap the connection in mutual TLS — a client certificate property must be set on the
+    /// device (or inherited from its bridge) or the connection is refused.
+    #[serde(default)]
+    pub tls: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -171,6 +181,11 @@ pub struct Manifest {
 impl Manifest {
     pub fn parse(src: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(src)
+    }
+
+    /// Whether this driver's devices must be attached to a bridge.
+    pub fn needs_parent(&self) -> Option<&str> {
+        self.driver.parent.as_deref()
     }
 
     /// The proxy the driver leads with — explicit `primary`, else the first declared.

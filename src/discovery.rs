@@ -1,535 +1,328 @@
-//! Finding devices that are actually there.
+//! Running a driver's setup flow.
 //!
-//! Nothing in this module invents a device. A thing appears in the list because it answered
-//! on the network, and adoption fails if it stops answering between the two — a controller
-//! that lists hardware you do not own is worse than one that lists nothing.
+//! **Core knows nothing about any vendor here.** Discovery, pairing, and configuration are
+//! driver-dependent — a Hue bridge wants a link-button press, a Caséta needs an integration
+//! id from a report, a Roku just answers — so each driver ships its own wizard as a sequence
+//! of [`SetupStep`]s. This module runs them and performs the I/O; the configurator renders
+//! whatever comes back without knowing what it is looking at.
 //!
-//! | Method | Finds |
-//! | --- | --- |
-//! | SSDP (`M-SEARCH` on 239.255.255.250:1900) | Hue bridges, Roku players and TVs |
-//! | Direct probe of an address | Anything, including Caséta, which announces nothing useful |
+//! ```text
+//!   start(driver)  ─▶ Fetch ─▶ core does the HTTP ─▶ driver reads it
+//!                  ─▶ Instruct / Form / Choose  ─▶ the installer answers
+//!                  ─▶ Done { devices }          ─▶ adopt
+//! ```
 //!
-//! Ecobee is a cloud service reached over HTTPS and cannot be probed by this build; it is
-//! added by hand once its OAuth tokens exist.
+//! Nothing is ever offered that did not answer. A controller listing hardware you do not own
+//! is worse than one listing nothing.
 
-use crate::driver::DeviceId;
-use crate::io::{Http, Line};
+use crate::driver::host::{Candidate, Request, SetupStep};
+use crate::driver::{Args, DeviceId};
+use crate::io::Http;
 use crate::project::RoomId;
 use crate::runtime::Runtime;
-use crate::driver::host::HttpRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::net::UdpSocket;
-use std::time::{Duration, Instant};
 
-/// Something that answered. Every field came off the wire.
+/// A driver's setup flow, part-way through.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Found {
-    /// What to call it in a conversation — model and address, so two of the same are distinct.
-    pub name: String,
-    pub kind: String,
-    pub address: String,
+pub struct Session {
+    pub id: u32,
     pub driver_id: String,
-    /// Filled in from the probe: bridge address, light id, integration id.
-    #[serde(default)]
-    pub properties: BTreeMap<String, Value>,
-    /// What still has to be supplied before this can be adopted — a Hue key, a Caséta id.
-    #[serde(default)]
-    pub needs: Vec<String>,
-    /// Anything the installer should know: "press the link button first".
-    #[serde(default)]
-    pub note: Option<String>,
+    /// Opaque to core — the driver's own bookkeeping, handed straight back.
+    pub state: Value,
+    pub step: SetupStep,
 }
 
-// ---------------------------------------------------------------------------------------
-// SSDP
-// ---------------------------------------------------------------------------------------
+/// How many times core will follow a driver's `Fetch` before deciding it is looping.
+const MAX_FETCHES: u32 = 12;
 
-/// Broadcast an `M-SEARCH` and collect who replies.
-///
-/// Returns `(address, headers)` per responder. Unicast replies come back to the socket we
-/// sent from, which is why this binds `0.0.0.0:0` and reads rather than joining a group.
-pub fn ssdp(search_target: &str, wait: Duration) -> Vec<(String, String)> {
-    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
-        return Vec::new();
-    };
-    socket.set_read_timeout(Some(Duration::from_millis(400))).ok();
-    let _ = socket.set_broadcast(true);
-
-    let msg = format!(
-        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n\
-         MX: 2\r\nST: {search_target}\r\n\r\n"
-    );
-    // Ask more than once: SSDP is UDP and the first datagram is routinely dropped.
-    for _ in 0..2 {
-        let _ = socket.send_to(msg.as_bytes(), "239.255.255.250:1900");
+impl Runtime {
+    /// Begin a driver's setup flow. If the driver's manifest declares an mDNS service type,
+    /// the LAN is scanned for it first — a bridge that is already announcing itself should
+    /// never require someone to go find its IP address and type it in.
+    pub fn setup_start(&mut self, driver_id: &str) -> Result<Session, String> {
+        let seed = self.mdns_seed(driver_id);
+        self.setup_start_with(driver_id, seed)
     }
 
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    let deadline = Instant::now() + wait;
-    let mut buf = [0u8; 2048];
-    while Instant::now() < deadline {
-        match socket.recv_from(&mut buf) {
-            Ok((n, from)) => {
-                let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                seen.insert(from.ip().to_string(), text);
+    fn mdns_seed(&self, driver_id: &str) -> Value {
+        let types = self
+            .manifest_of_driver(driver_id)
+            .map(|m| m.discovery.mdns.clone())
+            .unwrap_or_default();
+        if types.is_empty() {
+            return Value::Null;
+        }
+        let found = crate::mdns::scan(&types, std::time::Duration::from_secs(2));
+        if found.is_empty() {
+            return Value::Null;
+        }
+        json!({ "mdns_candidates": found })
+    }
+
+    /// Begin a flow already knowing something — used to browse a bridge that is set up
+    /// already, so adding a second light does not mean pairing a second time.
+    pub fn setup_start_with(&mut self, driver_id: &str, state: Value) -> Result<Session, String> {
+        if !self.driver_loaded(driver_id) {
+            return Err(format!("no driver `{driver_id}` is installed"));
+        }
+        self.next_session += 1;
+        let session = Session {
+            id: self.next_session,
+            driver_id: driver_id.to_string(),
+            state,
+            step: SetupStep::Wait {
+                title: "Starting".into(),
+                body: String::new(),
+                retry_ms: 0,
+            },
+        };
+        self.run_flow(session, &Args::new(), true)
+    }
+
+    /// Browse what is behind a bridge that already exists.
+    ///
+    /// The driver is handed the bridge's own settings, so it can skip pairing and go straight
+    /// to listing — a second bulb should not mean pressing the link button again.
+    pub fn setup_browse(&mut self, bridge: DeviceId) -> Result<Session, String> {
+        let device = self
+            .project
+            .device(bridge)
+            .ok_or_else(|| format!("no device {bridge}"))?;
+        let driver_id = device.driver_id.clone();
+
+        let mut state = serde_json::Map::new();
+        state.insert("browse".into(), json!(true));
+        state.insert("parent".into(), json!(bridge));
+        for (k, v) in self.project.resolved_properties(bridge) {
+            state.insert(k, v);
+        }
+        self.setup_start_with(&driver_id, Value::Object(state))
+    }
+
+    /// Hand the installer's answers back to the driver and get the next screen.
+    pub fn setup_advance(&mut self, session: Session, input: &Args) -> Result<Session, String> {
+        self.run_flow(session, input, false)
+    }
+
+    /// Drive the flow until it needs a person. Core performs every `Fetch` itself, so the
+    /// driver never opens a socket and every timeout is enforced in one place.
+    fn run_flow(
+        &mut self,
+        mut session: Session,
+        input: &Args,
+        first: bool,
+    ) -> Result<Session, String> {
+        let mut input = input.clone();
+        let mut discovering = first;
+
+        for _ in 0..MAX_FETCHES {
+            let request = if discovering {
+                Request::Discover {
+                    driver_id: session.driver_id.clone(),
+                    state: session.state.clone(),
+                    input: input.clone(),
+                }
+            } else {
+                Request::Setup {
+                    driver_id: session.driver_id.clone(),
+                    state: session.state.clone(),
+                    input: input.clone(),
+                }
+            };
+            discovering = false;
+
+            let response = self.ask_driver(&session.driver_id, request)?;
+            session.state = response.state.unwrap_or(Value::Null);
+            let step = response
+                .step
+                .ok_or_else(|| format!("`{}` has no setup flow", session.driver_id))?;
+
+            match step {
+                // The one step core acts on itself. Everything else goes to the installer.
+                SetupStep::Fetch { request, note } => {
+                    let mut next = Args::new();
+                    match Http::request(&request) {
+                        Ok(r) => {
+                            next.insert("status".into(), json!(r.status));
+                            next.insert("response".into(), parse(&r.body));
+                        }
+                        Err(e) => {
+                            // A failed request is data, not a crash: a driver waiting for a
+                            // link button expects to be refused for a while.
+                            next.insert("status".into(), json!(0));
+                            next.insert("error".into(), json!(e));
+                        }
+                    }
+                    if !note.is_empty() {
+                        next.insert("note".into(), json!(note));
+                    }
+                    input = next;
+                    continue;
+                }
+                other => {
+                    session.step = other;
+                    return Ok(session);
+                }
             }
-            Err(_) => continue, // read timeout; keep waiting until the deadline
         }
+
+        Err(format!(
+            "`{}` kept asking for requests without finishing",
+            session.driver_id
+        ))
     }
-    seen.into_iter().collect()
-}
 
-fn header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
-    headers.lines().find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
-    })
-}
-
-// ---------------------------------------------------------------------------------------
-// Probes — is this specific thing there, and what is it?
-// ---------------------------------------------------------------------------------------
-
-/// Ask an address what it is. Used by discovery and by "add by IP" alike.
-pub fn probe(address: &str) -> Vec<Found> {
-    let mut out = Vec::new();
-    if let Some(f) = probe_hue(address) {
-        out.push(f);
+    /// Adopt one candidate a driver confirmed. Its properties came off the wire.
+    pub fn adopt(
+        &mut self,
+        candidate: &Candidate,
+        fallback_driver: &str,
+        room: RoomId,
+        call_it: Option<&str>,
+    ) -> Result<Adopted, String> {
+        self.adopt_under(candidate, fallback_driver, room, call_it, None)
     }
-    if let Some(f) = probe_roku(address) {
-        out.push(f);
-    }
-    if let Some(f) = probe_caseta(address) {
-        out.push(f);
-    }
-    out
-}
 
-/// A Hue bridge answers `/api/config` unauthenticated with its name and model.
-pub fn probe_hue(address: &str) -> Option<Found> {
-    let r = Http::request(&HttpRequest::new(
-        "GET",
-        format!("http://{address}/api/config"),
-    ))
-    .ok()?;
-    let config: Value = serde_json::from_str(&r.body).ok()?;
-    let model = config.get("modelid")?.as_str()?.to_string();
-    if !model.starts_with("BSB") {
-        return None; // only a bridge answers with a BSB model id
-    }
-    let name = config
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("Hue Bridge");
+    /// Adopt, attaching to a named bridge.
+    ///
+    /// `parent` matters as soon as there is more than one bridge: guessing "the most recent
+    /// one" quietly puts a bulb behind the wrong hub, and it still half-works, which is the
+    /// worst kind of wrong.
+    pub fn adopt_under(
+        &mut self,
+        candidate: &Candidate,
+        fallback_driver: &str,
+        room: RoomId,
+        call_it: Option<&str>,
+        parent: Option<DeviceId>,
+    ) -> Result<Adopted, String> {
+        let driver_id = if candidate.driver_id.is_empty() {
+            fallback_driver
+        } else {
+            &candidate.driver_id
+        };
+        if !self.driver_loaded(driver_id) {
+            return Err(format!("no driver `{driver_id}` is installed"));
+        }
 
-    Some(Found {
-        name: format!("{name} ({address})"),
-        kind: "Philips Hue bridge".into(),
-        address: address.to_string(),
-        driver_id: "signify.hue.bulb".into(),
-        properties: [("Bridge address".to_string(), json!(address))].into(),
-        needs: vec!["Application key".into()],
-        note: Some(
-            "Press the bridge's link button, then pair — the key cannot be issued without it."
-                .into(),
-        ),
-    })
-}
+        let name = call_it.unwrap_or(&candidate.label).to_string();
+        let device = self.add_device(driver_id, &name)?;
 
-/// A Roku answers ECP on 8060 with its model and serial.
-pub fn probe_roku(address: &str) -> Option<Found> {
-    let r = Http::request(&HttpRequest::new(
-        "GET",
-        format!("http://{address}:8060/query/device-info"),
-    ))
-    .ok()?;
-    if !r.body.contains("<device-info>") {
-        return None;
-    }
-    let tag = |name: &str| {
-        let open = format!("<{name}>");
-        let close = format!("</{name}>");
-        let start = r.body.find(&open)? + open.len();
-        let end = r.body[start..].find(&close)? + start;
-        Some(r.body[start..end].trim().to_string())
-    };
-    let model = tag("model-name").unwrap_or_else(|| "Roku".into());
-    // A Roku TV reports a display; a stick does not. They get different drivers because a
-    // stick has no volume or inputs to offer.
-    let is_tv = tag("is-tv").as_deref() == Some("true")
-        || r.body.contains("<supports-ethernet>") && tag("device-type").as_deref() == Some("tv");
-
-    Some(Found {
-        name: format!("{model} ({address})"),
-        kind: if is_tv { "Roku TV" } else { "Roku player" }.into(),
-        address: address.to_string(),
-        driver_id: if is_tv { "roku.tv" } else { "roku.player" }.into(),
-        properties: [
-            ("Address".to_string(), json!(address)),
-            ("Port".to_string(), json!(8060)),
-        ]
-        .into(),
-        needs: Vec::new(),
-        note: None,
-    })
-}
-
-/// A Caséta Smart Bridge PRO holds TCP 23 open and greets with a login prompt. The plain
-/// Caséta bridge does not listen at all, which is the single most common reason one of these
-/// installs does not work — so say that rather than reporting nothing.
-pub fn probe_caseta(address: &str) -> Option<Found> {
-    let mut line = Line::connect(address, 23).ok()?;
-    let greeting = line.read_available(Duration::from_millis(700));
-    if !greeting.to_lowercase().contains("login") {
-        return None;
-    }
-    Some(Found {
-        name: format!("Caséta Smart Bridge PRO ({address})"),
-        kind: "Lutron Caséta bridge".into(),
-        address: address.to_string(),
-        driver_id: "lutron.caseta.dimmer".into(),
-        properties: [
-            ("Bridge address".to_string(), json!(address)),
-            ("Default fade".to_string(), json!(1)),
-        ]
-        .into(),
-        needs: vec!["Integration id".into()],
-        note: Some(
-            "Each dimmer needs its Integration ID from the bridge's integration report."
-                .into(),
-        ),
-    })
-}
-
-// ---------------------------------------------------------------------------------------
-// Scanning
-// ---------------------------------------------------------------------------------------
-
-/// Everything on the network right now, from SSDP plus a probe of each responder.
-pub fn scan(rt: &Runtime) -> Vec<Found> {
-    let mut found: Vec<Found> = Vec::new();
-
-    // Roku answers a targeted search; Hue answers the generic one.
-    for (address, headers) in ssdp("roku:ecp", Duration::from_millis(1500)) {
-        if header(&headers, "ST").is_some_and(|st| st.contains("roku"))
-            && let Some(f) = probe_roku(&address)
+        // A device that lives behind a bridge is attached before its properties are set, so
+        // the inherited ones are in place by the time its driver is asked anything.
+        if let Some(parent_driver) = self
+            .manifest_of(device)
+            .and_then(|m| m.needs_parent().map(str::to_string))
         {
-            found.push(f);
-        }
-    }
-    for (address, headers) in ssdp("upnp:rootdevice", Duration::from_millis(1500)) {
-        let server = header(&headers, "SERVER").unwrap_or("");
-        if server.contains("IpBridge")
-            && let Some(f) = probe_hue(&address)
-        {
-            found.push(f);
-        }
-    }
+            let candidates: Vec<DeviceId> = self
+                .project
+                .devices
+                .iter()
+                .filter(|d| d.driver_id == parent_driver)
+                .map(|d| d.id)
+                .collect();
 
-    found.retain(|f| rt.driver_loaded(&f.driver_id) && !already_adopted(rt, f));
-    found
-}
+            let chosen = match parent {
+                // An explicit choice has to be the right kind of thing.
+                Some(p) if candidates.contains(&p) => Some(p),
+                Some(p) => {
+                    self.project.devices.retain(|d| d.id != device);
+                    self.project.bindings.retain(|b| b.device != device);
+                    return Err(format!("device {p} is not a `{parent_driver}`"));
+                }
+                // With exactly one there is nothing to guess. With several, refuse rather
+                // than pick.
+                None if candidates.len() == 1 => Some(candidates[0]),
+                None if candidates.len() > 1 => {
+                    self.project.devices.retain(|d| d.id != device);
+                    self.project.bindings.retain(|b| b.device != device);
+                    return Err(format!(
+                        "there are {} `{parent_driver}` devices — say which one {name} is on",
+                        candidates.len()
+                    ));
+                }
+                None => None,
+            };
 
-/// Probe one address by hand. For Caséta, and for anything on a network where multicast is
-/// blocked — which is most guest and enterprise Wi-Fi.
-pub fn scan_address(rt: &Runtime, address: &str) -> Vec<Found> {
-    probe(address)
-        .into_iter()
-        .filter(|f| rt.driver_loaded(&f.driver_id) && !already_adopted(rt, f))
-        .collect()
-}
-
-/// The identifying property for each driver, so two identical bulbs stay distinct.
-fn identity_key(driver_id: &str) -> &'static str {
-    match driver_id {
-        "signify.hue.bulb" => "Light id",
-        "lutron.caseta.dimmer" => "Integration id",
-        "ecobee.remote_sensor" => "Sensor id",
-        "ecobee.thermostat" => "Thermostat identifier",
-        _ => "Address",
-    }
-}
-
-fn already_adopted(rt: &Runtime, found: &Found) -> bool {
-    let key = identity_key(&found.driver_id);
-    let Some(value) = found.properties.get(key) else {
-        // Without an identity there is nothing to compare, so it is always still on offer —
-        // a Hue bridge stays listed because each bulb behind it is a separate device.
-        return false;
-    };
-    rt.project.devices.iter().any(|d| {
-        d.driver_id == found.driver_id
-            && rt
-                .instance(d.id)
-                .is_some_and(|i| i.properties.get(key) == Some(value))
-    })
-}
-
-// ---------------------------------------------------------------------------------------
-// Pairing and enumeration
-// ---------------------------------------------------------------------------------------
-
-/// Ask a Hue bridge for an application key. Fails until the link button is pressed, which is
-/// the bridge telling us someone with physical access approved this.
-pub fn hue_pair(address: &str) -> Result<String, String> {
-    let response = Http::request(
-        &HttpRequest::new("POST", format!("http://{address}/api"))
-            .json(json!({ "devicetype": "juno#controller" }).to_string()),
-    )
-    .map_err(|e| format!("cannot reach the bridge: {e}"))?;
-
-    let parsed: Value = serde_json::from_str(&response.body)
-        .map_err(|_| format!("the bridge answered something unexpected: {}", response.body))?;
-    let first = parsed.get(0).ok_or("the bridge answered nothing")?;
-
-    if let Some(key) = first.pointer("/success/username").and_then(Value::as_str) {
-        return Ok(key.to_string());
-    }
-    let description = first
-        .pointer("/error/description")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown error");
-    Err(if description.contains("link button") {
-        "press the link button on the bridge, then try again".to_string()
-    } else {
-        description.to_string()
-    })
-}
-
-/// Every bulb the bridge knows about. This is what adoption offers — real lights, read from
-/// the hardware, not a list anyone typed.
-pub fn hue_lights(address: &str, key: &str) -> Result<Vec<Found>, String> {
-    let response = Http::request(&HttpRequest::new(
-        "GET",
-        format!("http://{address}/api/{key}/lights"),
-    ))
-    .map_err(|e| format!("cannot reach the bridge: {e}"))?;
-
-    let parsed: Value = serde_json::from_str(&response.body)
-        .map_err(|_| "the bridge did not return a light list".to_string())?;
-    if parsed.get(0).and_then(|e| e.get("error")).is_some() {
-        return Err("that application key was rejected — pair again".into());
-    }
-    let map = parsed
-        .as_object()
-        .ok_or("the bridge did not return a light list")?;
-
-    Ok(map
-        .iter()
-        .map(|(id, light)| {
-            let name = light
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("Hue light");
-            Found {
-                name: format!("{name} (Hue {id})"),
-                kind: light
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Hue light")
-                    .to_string(),
-                address: address.to_string(),
-                driver_id: "signify.hue.bulb".into(),
-                properties: [
-                    ("Bridge address".to_string(), json!(address)),
-                    ("Application key".to_string(), json!(key)),
-                    ("Light id".to_string(), json!(id)),
-                ]
-                .into(),
-                needs: Vec::new(),
-                note: None,
+            match chosen {
+                Some(p) => self.set_parent(device, p)?,
+                None => {
+                    // Undo: a child with no bridge would be a device that can never work.
+                    self.project.devices.retain(|d| d.id != device);
+                    self.project.bindings.retain(|b| b.device != device);
+                    return Err(format!(
+                        "{name} lives behind a `{parent_driver}`, and none is set up yet"
+                    ));
+                }
             }
+        }
+
+        for (key, value) in &candidate.properties {
+            self.set_property(device, key, value.clone());
+        }
+
+        let bindings: Vec<u32> = self.project.bindings_of(device).map(|b| b.id).collect();
+        for id in &bindings {
+            self.project.assign(room, *id);
+        }
+
+        // A device with several proxies needs distinguishable controls: "Bedroom Sensor
+        // Occupancy", not two things both called "Bedroom Sensor".
+        if bindings.len() > 1 {
+            let suffixes: Vec<Option<String>> = self
+                .manifest_of(device)
+                .map(|m| m.proxy.iter().map(|p| p.name.clone()).collect())
+                .unwrap_or_default();
+            for (i, id) in bindings.iter().enumerate() {
+                if let Some(Some(suffix)) = suffixes.get(i)
+                    && let Some(b) = self.project.bindings.iter_mut().find(|b| b.id == *id)
+                {
+                    b.name = format!("{name} {suffix}");
+                }
+            }
+        }
+
+        // Ask the device where it stands. This is what fills in a Hue bulb's current level
+        // and reads a Roku's channel list — without it a freshly added device looks dead
+        // until someone commands it.
+        let _ = self.bind_device(device);
+
+        Ok(Adopted {
+            device,
+            name,
+            bindings: self
+                .project
+                .bindings_of(device)
+                .map(|b| b.name.clone())
+                .collect(),
+            verified: candidate.verified.clone(),
         })
-        .collect())
-}
-
-/// Confirm a Caséta dimmer is really at that integration id before adopting it.
-pub fn caseta_check(address: &str, integration_id: i64) -> Result<u8, String> {
-    let mut line = Line::connect(address, 23)?;
-    let _ = line.read_available(Duration::from_millis(500)); // login prompt
-    line.send(format!("?OUTPUT,{integration_id},1\r\n").as_bytes())?;
-    let heard = line.read_available(Duration::from_millis(900));
-
-    for l in heard.split(['\r', '\n']).filter(|l| !l.is_empty()) {
-        let parts: Vec<&str> = l.trim().trim_start_matches('~').split(',').collect();
-        if parts.len() >= 4
-            && parts[0] == "OUTPUT"
-            && parts[1].parse::<i64>() == Ok(integration_id)
-            && let Ok(level) = parts[3].trim().parse::<f64>()
-        {
-            return Ok(level.round().clamp(0.0, 100.0) as u8);
-        }
     }
-    Err(format!(
-        "the bridge did not report an output {integration_id} — check the integration report, \
-         and that this is a Smart Bridge PRO"
-    ))
-}
 
-// ---------------------------------------------------------------------------------------
-// Adoption
-// ---------------------------------------------------------------------------------------
+    /// Drivers that can look for their own hardware, for the configurator to offer.
+    pub fn discoverable(&self) -> Vec<(String, String)> {
+        self.available_drivers()
+            .into_iter()
+            .map(|d| (d.driver_id, d.name))
+            .collect()
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Adopted {
     pub device: DeviceId,
     pub name: String,
     pub bindings: Vec<String>,
-    /// What the device said when we checked it. Proof it is really there.
+    /// What the driver confirmed when it checked. Proof the device is really there.
     pub verified: String,
 }
 
-/// Set a device up — but only after confirming it answers.
-///
-/// The check is the point. Adopting something unreachable produces a project full of devices
-/// that look configured and do nothing, which is the failure mode that makes people distrust
-/// the whole system.
-pub fn adopt(
-    rt: &mut Runtime,
-    found: &Found,
-    room: RoomId,
-    call_it: Option<&str>,
-) -> Result<Adopted, String> {
-    if !found.needs.is_empty() {
-        return Err(format!(
-            "{} still needs {} before it can be set up",
-            found.name,
-            found.needs.join(", ")
-        ));
-    }
-    if !rt.driver_loaded(&found.driver_id) {
-        return Err(format!("no driver `{}` is installed", found.driver_id));
-    }
-
-    let verified = verify(found)?;
-
-    let name = call_it.unwrap_or(&found.name).to_string();
-    let device = rt.add_device(&found.driver_id, &name)?;
-    for (key, value) in &found.properties {
-        rt.set_property(device, key, value.clone());
-    }
-
-    let bindings: Vec<(u32, String)> = rt
-        .project
-        .bindings_of(device)
-        .map(|b| (b.id, b.name.clone()))
-        .collect();
-    for (id, _) in &bindings {
-        rt.project.assign(room, *id);
-    }
-
-    // A multi-proxy device needs distinguishable controls: "Bedroom Sensor Occupancy", not
-    // two things both called "Bedroom Sensor".
-    if bindings.len() > 1 {
-        let suffixes: Vec<Option<String>> = rt
-            .manifest_of(device)
-            .map(|m| m.proxy.iter().map(|p| p.name.clone()).collect())
-            .unwrap_or_default();
-        for (i, (id, _)) in bindings.iter().enumerate() {
-            if let Some(Some(suffix)) = suffixes.get(i)
-                && let Some(b) = rt.project.bindings.iter_mut().find(|b| b.id == *id)
-            {
-                b.name = format!("{name} {suffix}");
-            }
-        }
-    }
-
-    Ok(Adopted {
-        device,
-        name,
-        bindings: rt
-            .project
-            .bindings_of(device)
-            .map(|b| b.name.clone())
-            .collect(),
-        verified,
-    })
-}
-
-/// Talk to the device and report what it said. Errors are the reason not to adopt.
-pub fn verify(found: &Found) -> Result<String, String> {
-    match found.driver_id.as_str() {
-        "signify.hue.bulb" => {
-            let address = found
-                .properties
-                .get("Bridge address")
-                .and_then(Value::as_str)
-                .ok_or("no bridge address")?;
-            let key = found
-                .properties
-                .get("Application key")
-                .and_then(Value::as_str)
-                .ok_or("no application key")?;
-            let id = found
-                .properties
-                .get("Light id")
-                .and_then(Value::as_str)
-                .ok_or("no light id")?;
-
-            let r = Http::request(&HttpRequest::new(
-                "GET",
-                format!("http://{address}/api/{key}/lights/{id}"),
-            ))
-            .map_err(|e| format!("cannot reach the bridge: {e}"))?;
-            let light: Value = serde_json::from_str(&r.body)
-                .map_err(|_| "the bridge answered unexpectedly".to_string())?;
-            if light.get(0).and_then(|e| e.get("error")).is_some() {
-                return Err(format!("the bridge does not have a light {id}"));
-            }
-            let on = light
-                .pointer("/state/on")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let reachable = light
-                .pointer("/state/reachable")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if !reachable {
-                return Err(format!(
-                    "the bridge knows light {id} but cannot reach it — is it powered?"
-                ));
-            }
-            Ok(format!("bridge reports it {}", if on { "on" } else { "off" }))
-        }
-
-        "lutron.caseta.dimmer" => {
-            let address = found
-                .properties
-                .get("Bridge address")
-                .and_then(Value::as_str)
-                .ok_or("no bridge address")?;
-            let id = match found.properties.get("Integration id") {
-                Some(Value::Number(n)) => n.as_i64().ok_or("bad integration id")?,
-                Some(Value::String(s)) => s.parse().map_err(|_| "bad integration id")?,
-                _ => return Err("no integration id".into()),
-            };
-            let level = caseta_check(address, id)?;
-            Ok(format!("bridge reports output {id} at {level}%"))
-        }
-
-        "roku.tv" | "roku.player" => {
-            let address = found
-                .properties
-                .get("Address")
-                .and_then(Value::as_str)
-                .ok_or("no address")?;
-            let r = Http::request(&HttpRequest::new(
-                "GET",
-                format!("http://{address}:8060/query/device-info"),
-            ))
-            .map_err(|e| format!("cannot reach it: {e}"))?;
-            if !r.body.contains("<device-info>") {
-                return Err("that address is not a Roku".into());
-            }
-            Ok("answered ECP".into())
-        }
-
-        // Cloud devices cannot be reached by this build; refuse rather than pretend.
-        other => Err(format!(
-            "`{other}` cannot be verified over the LAN — it is a cloud service and needs TLS, \
-             which this build does not have"
-        )),
+fn parse(body: &str) -> Value {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).unwrap_or_else(|_| json!(trimmed))
+    } else {
+        json!(trimmed)
     }
 }

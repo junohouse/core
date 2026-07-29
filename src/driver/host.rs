@@ -172,8 +172,8 @@ pub trait DriverModule: Send + Sync {
     ///
     /// The default is "this driver cannot find itself", which is honest for a cloud service
     /// or a device that announces nothing — those are set up through [`Self::setup`] instead.
-    fn discover(&self, state: &Value, input: &Args) -> (SetupStep, Value) {
-        let _ = (state, input);
+    fn discover(&self, driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        let _ = (driver_id, state, input);
         (
             SetupStep::Done {
                 devices: Vec::new(),
@@ -184,8 +184,8 @@ pub trait DriverModule: Send + Sync {
 
     /// Step through this driver's configuration. The driver decides what to ask and what the
     /// answers mean; core renders whatever it returns and performs the I/O.
-    fn setup(&self, state: &Value, input: &Args) -> (SetupStep, Value) {
-        self.discover(state, input)
+    fn setup(&self, driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        self.discover(driver_id, state, input)
     }
 }
 
@@ -205,28 +205,48 @@ pub trait DriverModule: Send + Sync {
 #[serde(tag = "fn", rename_all = "snake_case")]
 pub enum Request {
     OnCommand {
+        /// Which of the package's drivers this is for.
+        #[serde(default)]
+        driver_id: String,
         proxy: LocalId,
         cmd: String,
         args: Args,
         instance: Instance,
     },
     OnEvent {
+        /// Which of the package's drivers this is for.
+        #[serde(default)]
+        driver_id: String,
         control: LocalId,
         note: String,
         args: Args,
         instance: Instance,
     },
     OnBind {
+        /// Which of the package's drivers this is for.
+        #[serde(default)]
+        driver_id: String,
         instance: Instance,
     },
     /// Features the driver parsed but does not execute — reported at install time.
     Unsupported,
     /// Look for devices of this kind on the network. The driver knows how to recognise its
     /// own hardware; core does not, and must not.
-    Discover { state: Value, input: Args },
+    Discover {
+        /// Which of the package's drivers this is for.
+        #[serde(default)]
+        driver_id: String,
+        state: Value,
+        input: Args,
+    },
     /// Advance this driver's setup flow. Core carries the state and performs the I/O; the
     /// driver decides what to ask and what the answers mean.
-    Setup { state: Value, input: Args },
+    Setup {
+        #[serde(default)]
+        driver_id: String,
+        state: Value,
+        input: Args,
+    },
 }
 
 /// A field in a driver's setup form.
@@ -351,6 +371,7 @@ pub struct Response {
 pub fn dispatch(module: &dyn DriverModule, request: Request) -> Response {
     let (calls, instance) = match request {
         Request::OnCommand {
+            driver_id: _,
             proxy,
             cmd,
             args,
@@ -360,6 +381,7 @@ pub fn dispatch(module: &dyn DriverModule, request: Request) -> Response {
             (calls, Some(instance))
         }
         Request::OnEvent {
+            driver_id: _,
             control,
             note,
             args,
@@ -368,7 +390,10 @@ pub fn dispatch(module: &dyn DriverModule, request: Request) -> Response {
             let calls = module.on_event(&mut instance, control, &note, &args);
             (calls, Some(instance))
         }
-        Request::OnBind { mut instance } => {
+        Request::OnBind {
+            driver_id: _,
+            mut instance,
+        } => {
             let calls = module.on_bind(&mut instance);
             (calls, Some(instance))
         }
@@ -378,16 +403,24 @@ pub fn dispatch(module: &dyn DriverModule, request: Request) -> Response {
                 ..Default::default()
             };
         }
-        Request::Discover { state, input } => {
-            let (step, next) = module.discover(&state, &input);
+        Request::Discover {
+            driver_id,
+            state,
+            input,
+        } => {
+            let (step, next) = module.discover(&driver_id, &state, &input);
             return Response {
                 step: Some(step),
                 state: Some(next),
                 ..Default::default()
             };
         }
-        Request::Setup { state, input } => {
-            let (step, next) = module.setup(&state, &input);
+        Request::Setup {
+            driver_id,
+            state,
+            input,
+        } => {
+            let (step, next) = module.setup(&driver_id, &state, &input);
             return Response {
                 step: Some(step),
                 state: Some(next),
@@ -398,6 +431,6 @@ pub fn dispatch(module: &dyn DriverModule, request: Request) -> Response {
     Response {
         calls,
         scratch: instance.map(|i| i.scratch).unwrap_or_default(),
-        unsupported: Vec::new(),
+        ..Default::default()
     }
 }

@@ -10,20 +10,32 @@
 body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
 #root { height: 100vh; }
 
-.shell { display: grid; grid-template-columns: 52px 268px 1fr; height: 100vh; }
+.shell { display: grid; grid-template-columns: 176px 268px 1fr; grid-template-rows: 44px 1fr;
+         height: 100vh; }
+.shell.collapsed { grid-template-columns: 52px 268px 1fr; }
 
-.activity { background: var(--bar); border-right: 1px solid var(--line);
-            display: flex; flex-direction: column; align-items: center; padding-top: 8px; gap: 2px; }
-.activity button { width: 40px; height: 40px; border: 0; background: transparent; cursor: pointer;
-                   color: var(--dim); border-radius: 8px; font-size: 17px; position: relative; }
+.header { grid-column: 1 / -1; background: var(--bar); border-bottom: 1px solid var(--line);
+          display: flex; align-items: center; padding: 0 12px; gap: 12px; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; letter-spacing: .02em; }
+.brand .logo { color: var(--accent); }
+.header-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+.activity { grid-row: 2; background: var(--bar); border-right: 1px solid var(--line);
+            display: flex; flex-direction: column; padding: 8px 6px; gap: 2px; overflow: hidden; }
+.activity button { display: flex; align-items: center; gap: 10px; height: 36px; border: 0;
+                   background: transparent; cursor: pointer; color: var(--dim); border-radius: 8px;
+                   padding: 0 9px; position: relative; white-space: nowrap; }
 .activity button:hover { color: var(--text); background: #ffffff0d; }
-.activity button.on { color: var(--text); }
-.activity button.on::before { content: ""; position: absolute; left: -8px; top: 8px; bottom: 8px;
+.activity button.on { color: var(--text); background: #ffffff14; }
+.activity button.on::before { content: ""; position: absolute; left: -6px; top: 6px; bottom: 6px;
                               width: 2px; background: var(--accent); border-radius: 2px; }
-.activity .count { position: absolute; top: 4px; right: 2px; background: var(--accent); color: #04060c;
-                   border-radius: 99px; font-size: 9px; padding: 0 4px; font-weight: 700; }
+.activity .nav-label { font-size: 12.5px; }
+.activity .count { margin-left: auto; background: var(--accent); color: #04060c;
+                   border-radius: 99px; font-size: 9px; padding: 1px 5px; font-weight: 700; }
+.activity .collapse-toggle { color: var(--dim); margin-top: auto; }
+.activity .collapse-toggle:hover { color: var(--text); }
 
-.tree { background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; padding-bottom: 24px; }
+.tree { grid-row: 2; background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; padding-bottom: 24px; }
 .tree h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: var(--dim);
            margin: 0; padding: 14px 14px 8px; font-weight: 600;
            display: flex; justify-content: space-between; align-items: center; }
@@ -39,7 +51,7 @@ body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; over
 .dot { width: 7px; height: 7px; border-radius: 50%; background: #4a505e; flex: none; }
 .dot.on { background: var(--on); box-shadow: 0 0 8px var(--on); }
 
-.pane { overflow-y: auto; padding: 26px 32px 60px; }
+.pane { grid-row: 2; overflow-y: auto; padding: 26px 32px 60px; }
 .pane h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
 .pane .lede { color: var(--dim); margin: 0 0 22px; max-width: 68ch; }
 .card { background: var(--side); border: 1px solid var(--line); border-radius: 10px;
@@ -78,6 +90,46 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .empty { color: var(--dim); font-style: italic; }
 .err { color: var(--bad); }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.status { position: fixed; bottom: 0; left: 52px; right: 0; height: 24px; background: var(--bar);
+.status { position: fixed; bottom: 0; left: 176px; right: 0; height: 24px; background: var(--bar);
           border-top: 1px solid var(--line); display: flex; align-items: center; gap: 14px;
-          padding: 0 14px; font-size: 11.5px; color: var(--dim); }
+          padding: 0 14px; font-size: 11.5px; color: var(--dim); transition: left .15s ease; }
+.shell.collapsed .status { left: 52px; }
+
+/* The project scaffold: rooms on the left, the drivers you can add on the right. */
+.shell.two { grid-template-columns: 52px 1fr; }
+.activity .home { margin-top:auto; margin-bottom:14px; width:40px; height:40px; display:grid;
+                  place-items:center; color:var(--dim); text-decoration:none; border-radius:8px;
+                  font-size:17px; }
+.activity .home:hover { color:var(--text); background:#ffffff0d; }
+
+.scaffold { display:grid; grid-template-columns:1fr 250px; gap:26px; align-items:start; }
+@media (max-width:1000px) { .scaffold { grid-template-columns:1fr; } }
+
+.room-drop { border:1px solid var(--line); border-radius:11px; padding:12px 14px;
+             margin-bottom:12px; background:var(--side); transition:border-color .15s, background .15s; }
+.room-drop.over { border-color:var(--accent); background:#6ea8ff14; }
+.room-head { display:flex; align-items:center; gap:10px; margin-bottom:8px; }
+.room-title { font-weight:600; }
+
+.device-row { display:flex; align-items:center; gap:10px; padding:7px 9px; border-radius:8px;
+              cursor:grab; border:1px solid transparent; }
+.device-row:hover { background:#ffffff0a; border-color:var(--line); }
+.device-row.sel { background:#ffffff14; border-color:var(--accent); }
+.device-row:active { cursor:grabbing; }
+
+.palette { border:1px solid var(--line); border-radius:9px; padding:10px 12px; margin-bottom:8px;
+           background:var(--side); cursor:grab; }
+.palette:hover { border-color:var(--accent); }
+.palette:active { cursor:grabbing; }
+.palette.child { opacity:.55; cursor:not-allowed; }
+.palette.child:hover { border-color:var(--line); }
+.palette-name { font-weight:600; font-size:13.5px; }
+
+.detail { position:fixed; right:0; top:0; bottom:24px; width:340px; background:var(--side);
+          border-left:1px solid var(--line); padding:22px 20px; overflow-y:auto; z-index:20; }
+
+/* The Composer shell: tabs, work area, status bar. */
+.app { display:flex; flex-direction:column; height:100vh; overflow:hidden; }
+.work { flex:1; min-height:0; overflow:hidden; }
+.app .status { position:static; left:auto; right:auto; flex:none; }
+.app .pane { height:100%; overflow-y:auto; }

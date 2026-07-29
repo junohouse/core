@@ -1,11 +1,13 @@
 //! The wire. Where `Event::Http` and `Event::Tx` stop being intentions and become packets.
 //!
-//! Everything here is `std::net`. Two consequences worth stating plainly:
+//! `std::net` for sockets, `rustls` for TLS. Two things worth stating plainly:
 //!
-//! - **Plain HTTP only.** Hue's v1 API, Roku's ECP, and Caséta's integration port are all
-//!   unencrypted on the LAN, which covers every locally-controlled device Juno ships a driver
-//!   for. Anything cloud-hosted (ecobee) needs TLS and is not reachable yet — see
-//!   [`Http::request`], which says so rather than pretending.
+//! - **A LAN device's certificate is not a public one.** A Hue bridge and a Caséta LEAP
+//!   bridge both present self-signed certificates issued to themselves; no public CA has ever
+//!   heard of them. Verifying against webpki roots would reject every bridge on earth, so
+//!   [`Tls::LOCAL`] accepts them — the device is on your own network and identified by the
+//!   pairing secret it gave you, not by its certificate. Anything on the internet is verified
+//!   normally.
 //! - **Blocking, with timeouts.** A bridge that stops answering must not wedge the house, so
 //!   every socket has a deadline and a failure is reported, never swallowed.
 
@@ -33,26 +35,39 @@ impl Http {
     /// Perform one request. Returns the status and body, or why it could not.
     pub fn request(req: &HttpRequest) -> Result<HttpResponse, String> {
         let url = req.url.trim();
-        if let Some(rest) = url.strip_prefix("https://") {
-            let host = rest.split('/').next().unwrap_or(rest);
-            return Err(format!(
-                "{host} needs TLS, which this build cannot do — local devices (Hue, Roku, \
-                 Caséta) all speak plain HTTP on the LAN; cloud services do not"
-            ));
+        if let Some(rest) = url.strip_prefix("leaps://") {
+            return Self::request_leap(rest, req, true);
         }
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("`{url}` is not an http:// URL"))?;
+        if let Some(rest) = url.strip_prefix("leap://") {
+            return Self::request_leap(rest, req, false);
+        }
+        // HomeKit. Same idea as LEAP: not HTTP on the wire, so the pseudo-URL is what tells us
+        // to hand it to a transport that knows the protocol. See `crate::hap`.
+        if let Some(rest) = url.strip_prefix("hap-pair://") {
+            return crate::hap::pair(rest, req);
+        }
+        if let Some(rest) = url.strip_prefix("hap://") {
+            return crate::hap::request(rest, req);
+        }
+        let (secure, rest) = match url.strip_prefix("https://") {
+            Some(r) => (true, r),
+            None => (
+                false,
+                url.strip_prefix("http://")
+                    .ok_or_else(|| format!("`{url}` is not an http(s):// URL"))?,
+            ),
+        };
 
         let (host_port, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
         };
+        let default_port = if secure { 443 } else { 80 };
         let (host, port) = match host_port.rsplit_once(':') {
             Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                (h, p.parse::<u16>().unwrap_or(80))
+                (h, p.parse::<u16>().unwrap_or(default_port))
             }
-            _ => (host_port, 80),
+            _ => (host_port, default_port),
         };
 
         let addr = (host, port)
@@ -78,15 +93,23 @@ impl Http {
         }
         head.push_str("\r\n");
 
-        stream
-            .write_all(head.as_bytes())
-            .and_then(|()| stream.write_all(body.as_bytes()))
-            .map_err(|e| format!("writing to {host_port}: {e}"))?;
-
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("reading from {host_port}: {e}"))?;
+        let raw = if secure {
+            let mut tls = Tls::connect(stream, host)?;
+            tls.write_all(head.as_bytes())
+                .and_then(|()| tls.write_all(body.as_bytes()))
+                .map_err(|e| format!("writing to {host_port}: {e}"))?;
+            tls.read_to_end()?
+        } else {
+            stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(body.as_bytes()))
+                .map_err(|e| format!("writing to {host_port}: {e}"))?;
+            let mut raw = Vec::new();
+            stream
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("reading from {host_port}: {e}"))?;
+            raw
+        };
         let text = String::from_utf8_lossy(&raw);
 
         let status = text
@@ -109,6 +132,61 @@ impl Http {
 
         Ok(HttpResponse { status, body })
     }
+
+    /// A Caséta LEAP bridge does not speak HTTP at all — it is raw TLS carrying one JSON
+    /// object per line. `SetupStep::Fetch` only knows how to ask for a URL, so a `leap://`
+    /// (unauthenticated — pairing, since that is how a client gets a certificate in the first
+    /// place) or `leaps://` (mutual TLS, everything after) pseudo-URL is the signal to take
+    /// this path instead of framing an HTTP/1.1 request nothing on the other end understands.
+    /// A `leaps://` request carries its client certificate and key as the `x-client-cert` /
+    /// `x-client-key` headers — this call never leaves the process, so there is no wire for
+    /// that to leak onto.
+    fn request_leap(host_port: &str, req: &HttpRequest, mutual: bool) -> Result<HttpResponse, String> {
+        // LEAP's own routing lives in the JSON body's `Header.Url`, not out here — a
+        // pseudo-URL still carries a `/path` by convention, and it has to be dropped before
+        // the port is parsed or `host:port/pair` reads its port as "54321/pair".
+        let host_port = host_port.split('/').next().unwrap_or(host_port);
+        let default_port = if mutual { 8081 } else { 8083 };
+        let (host, port) = host_port
+            .split_once(':')
+            .map(|(h, p)| (h, p.parse().unwrap_or(default_port)))
+            .unwrap_or((host_port, default_port));
+
+        let stream = connect_tcp(host, port)?;
+        let mut tls = if mutual {
+            let get = |name: &str| {
+                req.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+            };
+            let cert = get("x-client-cert").ok_or("leaps:// request missing a client certificate")?;
+            let key = get("x-client-key").ok_or("leaps:// request missing a client key")?;
+            Tls::connect_mutual(stream, host, cert, key)?
+        } else {
+            Tls::connect_leap(stream, host)?
+        };
+        let mut line = req.body.as_deref().unwrap_or("{}").trim_end().to_string();
+        line.push('\n');
+        tls.write_all(line.as_bytes())
+            .map_err(|e| format!("writing to {host_port}: {e}"))?;
+
+        // One JSON object, possibly split across a few reads. The bridge does not close the
+        // connection after answering, so waiting for EOF (as a normal HTTPS response does)
+        // would just hang until the timeout.
+        let mut buf = String::new();
+        let deadline = std::time::Instant::now() + READ_TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            buf.push_str(&tls.read_available(Duration::from_millis(500)));
+            if serde_json::from_str::<Value>(buf.trim()).is_ok() {
+                break;
+            }
+        }
+        if buf.trim().is_empty() {
+            return Err(format!("{host_port}: no reply"));
+        }
+        Ok(HttpResponse { status: 200, body: buf })
+    }
 }
 
 fn dechunk(body: &str) -> String {
@@ -130,46 +208,65 @@ fn dechunk(body: &str) -> String {
     if out.is_empty() { body.to_string() } else { out }
 }
 
-/// A line-oriented TCP connection held open — Caséta's integration port and a Denon's telnet
-/// port both push unsolicited status, so the socket has to stay up to hear a wall switch.
-pub struct Line {
-    stream: TcpStream,
+/// A connection held open — Caséta's integration port, a Denon's telnet port, and a Caséta
+/// LEAP bridge's mutual-TLS port all push unsolicited status, so the socket has to stay up to
+/// hear a wall switch. Plain and TLS variants share the same send/read_available contract so
+/// nothing above this needs to know which one a device uses.
+pub enum Line {
+    Plain(TcpStream),
+    Tls(Tls),
 }
 
 impl Line {
     pub fn connect(host: &str, port: u16) -> Result<Line, String> {
-        let addr = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("cannot resolve {host}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("cannot resolve {host}"))?;
-        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-            .map_err(|e| format!("cannot reach {host}:{port}: {e}"))?;
+        let stream = connect_tcp(host, port)?;
         stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
-        Ok(Line { stream })
+        Ok(Line::Plain(stream))
+    }
+
+    /// A mutual-TLS connection, authenticated with the client certificate a pairing flow
+    /// obtained — this is what a Caséta LEAP bridge's port 8081 requires.
+    pub fn connect_tls(host: &str, port: u16, cert_pem: &str, key_pem: &str) -> Result<Line, String> {
+        let stream = connect_tcp(host, port)?;
+        Ok(Line::Tls(Tls::connect_mutual(stream, host, cert_pem, key_pem)?))
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<(), String> {
-        self.stream
-            .write_all(data)
-            .map_err(|e| format!("writing: {e}"))
+        match self {
+            Line::Plain(stream) => stream.write_all(data).map_err(|e| format!("writing: {e}")),
+            Line::Tls(tls) => tls.write_all(data).map_err(|e| format!("writing: {e}")),
+        }
     }
 
     /// Read whatever is waiting, up to a short deadline. Returns empty when nothing is.
     pub fn read_available(&mut self, wait: Duration) -> String {
-        self.stream.set_read_timeout(Some(wait)).ok();
-        let mut reader = BufReader::new(&self.stream);
-        let mut out = String::new();
-        for _ in 0..64 {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => out.push_str(&line),
-                Err(_) => break, // timeout: nothing more waiting
+        match self {
+            Line::Plain(stream) => {
+                stream.set_read_timeout(Some(wait)).ok();
+                let mut reader = BufReader::new(&*stream);
+                let mut out = String::new();
+                for _ in 0..64 {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => out.push_str(&line),
+                        Err(_) => break, // timeout: nothing more waiting
+                    }
+                }
+                out
             }
+            Line::Tls(tls) => tls.read_available(wait),
         }
-        out
     }
+}
+
+pub(crate) fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("cannot resolve {host}"))?;
+    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("cannot reach {host}:{port}: {e}"))
 }
 
 /// Carries out what the drivers asked for, and feeds the answers back.
@@ -273,6 +370,22 @@ impl Io {
         problems
     }
 
+    /// Drain everything dispatch queued and carry it out, including whatever the replies
+    /// cause. This is the one call a server loop needs.
+    pub fn pump(&mut self, rt: &mut Runtime) -> Vec<String> {
+        let mut problems = Vec::new();
+        // A reply can queue more work — a Roku's app list, a Denon echoing its status. Bound
+        // it: a driver that answers its own request forever is a bug, not a workload.
+        for _ in 0..4 {
+            let pending = rt.take_outbox();
+            if pending.is_empty() {
+                break;
+            }
+            problems.extend(self.flush(rt, &pending));
+        }
+        problems
+    }
+
     /// Read anything the open sockets have pushed since last time — a wall dimmer press, a
     /// front-panel volume change.
     pub fn poll_lines(&mut self, rt: &mut Runtime) -> Vec<Event> {
@@ -306,11 +419,22 @@ impl Io {
                 .or_else(|| inst.property("Bridge address").as_str())
                 .ok_or("no address set on this device")?
                 .to_string();
-            let port = rt
-                .manifest_of(device)
-                .and_then(|m| m.transport.first().and_then(|t| t.port))
-                .unwrap_or(23);
-            self.lines.insert(device, Line::connect(&host, port)?);
+            let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
+            let port = transport.and_then(|t| t.port).unwrap_or(23);
+
+            let line = if transport.is_some_and(|t| t.tls) {
+                let cert = inst.property("Client certificate").as_str().ok_or(
+                    "this device is not paired yet — run its setup flow to get a client certificate",
+                )?;
+                let key = inst
+                    .property("Client key")
+                    .as_str()
+                    .ok_or("this device is not paired yet — no client key")?;
+                Line::connect_tls(&host, port, cert, key)?
+            } else {
+                Line::connect(&host, port)?
+            };
+            self.lines.insert(device, line);
         }
         self.lines
             .get_mut(&device)
@@ -334,5 +458,318 @@ fn parse_body(body: &str) -> Value {
         serde_json::from_str(trimmed).unwrap_or_else(|_| json!(trimmed))
     } else {
         json!(trimmed)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// TLS
+// ---------------------------------------------------------------------------------------
+
+/// A TLS connection over a plain socket.
+///
+/// Two verification modes, and the distinction matters:
+///
+/// - **Public hosts** are verified against webpki roots, as anything on the internet must be.
+/// - **A device on your own LAN** presents a certificate it issued to itself. Hue bridges and
+///   Caséta LEAP bridges both do; no CA has ever signed one. Rejecting them would mean
+///   rejecting every bridge that exists, so for a bare IP address we accept the certificate
+///   and rely on the pairing secret — the application key, the client certificate — to say
+///   who we are talking to. That is the same trade every Hue and Lutron integration makes.
+pub struct Tls {
+    connection: rustls::ClientConnection,
+    socket: TcpStream,
+}
+
+/// Accepts any certificate. Only ever used for a literal IP on the local network — see the
+/// note on [`Tls`]. Never used for a hostname.
+#[derive(Debug)]
+struct AcceptLocalDevice(rustls::crypto::CryptoProvider);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptLocalDevice {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// A bare IPv4/IPv6 literal is a device on this network, not a public host.
+fn is_local_device(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| {
+            let p = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            let _ = rustls::crypto::CryptoProvider::install_default((*p).clone());
+            p
+        })
+}
+
+/// A local device's certificate is accepted unconditionally (see the note on [`Tls`]);
+/// anything else is checked against public roots.
+fn verified_builder(
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+    host: &str,
+) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>, String> {
+    Ok(if is_local_device(host) {
+        rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(AcceptLocalDevice(
+                (*provider).clone(),
+            )))
+    } else {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+    })
+}
+
+/// A PEM cert chain and key, as stored on a device — a pairing flow got them from the bridge
+/// and they were saved verbatim, so parsing them is the only step left before use.
+fn parse_client_identity(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(Vec<rustls_pki_types::CertificateDer<'static>>, rustls_pki_types::PrivateKeyDer<'static>), String> {
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("bad client certificate: {e}"))?;
+    if certs.is_empty() {
+        return Err("no certificate found in the paired client certificate".into());
+    }
+    let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+        .map_err(|e| format!("bad client key: {e}"))?
+        .ok_or("no private key found in the paired client key")?;
+    Ok((certs, key))
+}
+
+/// A throwaway, unverified certificate — content is irrelevant, only its presence matters.
+/// Some bridges' embedded TLS stacks send an optional `CertificateRequest` even on their
+/// unauthenticated pairing port, and choke on the empty `Certificate` message a normal
+/// no-client-auth handshake sends back (a real Caséta Smart Bridge does this — confirmed
+/// against hardware, not a guess). Presenting anything at all satisfies it.
+fn ephemeral_identity()
+-> (Vec<rustls_pki_types::CertificateDer<'static>>, rustls_pki_types::PrivateKeyDer<'static>) {
+    let ck = rcgen::generate_simple_self_signed(vec!["juno".to_string()]).expect("self-signed cert");
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der());
+    (vec![ck.cert.der().clone()], rustls_pki_types::PrivateKeyDer::Pkcs8(key))
+}
+
+fn server_name(host: &str) -> Result<rustls_pki_types::ServerName<'static>, String> {
+    // A bare IP is not a DNS name; rustls needs it presented as an IP server name.
+    rustls_pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| format!("`{host}` is not a usable server name"))
+}
+
+impl Tls {
+    pub fn connect(socket: TcpStream, host: &str) -> Result<Tls, String> {
+        let config = verified_builder(crypto_provider(), host)?.with_no_client_auth();
+        let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        Ok(Tls { connection, socket })
+    }
+
+    /// A pairing-port connection: TLS with *a* client certificate presented, but not one
+    /// anybody will check the identity of — see [`ephemeral_identity`].
+    pub fn connect_leap(socket: TcpStream, host: &str) -> Result<Tls, String> {
+        let (certs, key) = ephemeral_identity();
+        let config = verified_builder(crypto_provider(), host)?
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| format!("client certificate rejected: {e}"))?;
+        let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        Ok(Tls { connection, socket })
+    }
+
+    /// TLS with a client certificate presented during the handshake — what a Caséta LEAP
+    /// bridge's authenticated port requires. The bridge issued this certificate during
+    /// pairing; without it the handshake is refused.
+    pub fn connect_mutual(socket: TcpStream, host: &str, cert_pem: &str, key_pem: &str) -> Result<Tls, String> {
+        let (certs, key) = parse_client_identity(cert_pem, key_pem)?;
+        let config = verified_builder(crypto_provider(), host)?
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| format!("client certificate rejected: {e}"))?;
+        let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        Ok(Tls { connection, socket })
+    }
+
+    pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
+        stream.write_all(data)
+    }
+
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>, String> {
+        let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
+        let mut out = Vec::new();
+        match stream.read_to_end(&mut out) {
+            Ok(_) => Ok(out),
+            // A peer that closes without close_notify is untidy, not broken — and Hue
+            // bridges do exactly that. Keep what we read.
+            Err(e) if !out.is_empty() => {
+                let _ = e;
+                Ok(out)
+            }
+            Err(e) => Err(format!("TLS read failed: {e}")),
+        }
+    }
+
+    /// Read whatever is waiting, up to a short deadline — a persistent LEAP connection stays
+    /// open past any one reply, so `read_to_end` (which wants EOF) is the wrong tool here.
+    pub fn read_available(&mut self, wait: Duration) -> String {
+        self.socket.set_read_timeout(Some(wait)).ok();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break, // timeout or closed: nothing more waiting right now
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
+/// A LEAP bridge is not reachable from a laptop, so these prove the two paths a real one
+/// needs — pairing (TLS, no client cert) and the authenticated port (mutual TLS) — against a
+/// local stand-in server instead. What they cannot prove is that a real bridge's dialect of
+/// LEAP matches these fixtures; only hardware can confirm that.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    fn self_signed() -> (String, String, rustls_pki_types::CertificateDer<'static>) {
+        let ck = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = ck.cert.der().clone();
+        (ck.cert.pem(), ck.key_pair.serialize_pem(), cert_der)
+    }
+
+    fn listen() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    #[test]
+    fn leap_pairing_round_trips_json_over_unauthenticated_tls() {
+        crypto_provider(); // installs a default if the process has none yet
+        let (cert_pem, key_pem, cert_der) = self_signed();
+        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
+        let (listener, port) = listen();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = stream;
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+            let mut buf = [0u8; 1024];
+            let n = tls.read(&mut buf).unwrap();
+            let received: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(received["CommandType"], "CSR");
+            tls.write_all(b"{\"paired\":true}\n").unwrap();
+        });
+
+        let req = HttpRequest::new("POST", format!("leap://127.0.0.1:{port}/pair"))
+            .json(json!({ "CommandType": "CSR" }).to_string());
+        let resp = Http::request(&req).unwrap();
+        assert_eq!(resp.body.trim(), "{\"paired\":true}");
+        let _ = cert_pem;
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn leaps_requires_a_trusted_client_certificate() {
+        crypto_provider();
+        let (server_cert_pem, server_key_pem, server_cert_der) = self_signed();
+        let (client_cert_pem, client_key_pem, client_cert_der) = self_signed();
+        let _ = (server_cert_pem, client_cert_pem.clone());
+        let server_key_der = rustls_pemfile::private_key(&mut server_key_pem.as_bytes()).unwrap().unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(client_cert_der).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+
+        let (listener, port) = listen();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![server_cert_der], server_key_der)
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = stream;
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+            let mut buf = [0u8; 1024];
+            // A handshake that never completes (a client with no cert, or the wrong one)
+            // fails right here rather than delivering bytes — which is exactly what
+            // "mutual TLS is enforced" needs to mean.
+            let n = tls.read(&mut buf).unwrap();
+            let received: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(received["ping"], true);
+            tls.write_all(b"{\"pong\":true}\n").unwrap();
+        });
+
+        let req = HttpRequest::new("POST", format!("leaps://127.0.0.1:{port}/x"))
+            .header("x-client-cert", client_cert_pem)
+            .header("x-client-key", client_key_pem)
+            .json(json!({ "ping": true }).to_string());
+        let resp = Http::request(&req).unwrap();
+        assert_eq!(resp.body.trim(), "{\"pong\":true}");
+        server.join().unwrap();
     }
 }

@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/panes.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/api.ts","./src/composer.tsx","./src/main.tsx","./src/menu.tsx","./src/panes.tsx","./src/project.tsx","./src/setup.tsx"],"version":"5.9.3"}

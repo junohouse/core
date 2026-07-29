@@ -592,38 +592,24 @@ pub fn execute(rt: &mut Runtime, call: &ToolCall, current_room: Option<RoomId>) 
             }
         }
 
+        // Setup is a conversation with the driver, which can need a link button pressed or
+        // an id typed in — more than a voice turn can carry. Point at the configurator rather
+        // than pretending a device appeared.
         "discover" => {
-            let found = crate::discovery::pending(rt);
+            let drivers = rt.discoverable();
             json!({
-                "found": found.iter().map(|d| json!({
-                    "found": d.name,
-                    "kind": d.kind,
-                    "address": d.address,
-                    "driver": d.driver_id,
+                "drivers": drivers.iter().map(|(id, name)| json!({
+                    "driver_id": id, "name": name,
                 })).collect::<Vec<_>>(),
-                "note": if found.is_empty() { "everything found has already been set up" }
-                        else { "adopt these with the `adopt` tool" },
+                "note": "Finding and pairing hardware runs each driver's own setup flow — \
+                         open the configurator to run one.",
             })
         }
 
-        "adopt" => {
-            let (Some(found), Some(room_q)) = (str_arg("found"), str_arg("room")) else {
-                return json!({ "error": "found and room are both required" });
-            };
-            let room = match resolve_room(&rt.project, &room_q) {
-                Ok(r) => r,
-                Err(e) => return json!({ "error": e.to_string() }),
-            };
-            match crate::discovery::adopt(rt, &found, room, str_arg("name").as_deref()) {
-                Ok(report) => json!({
-                    "ok": true,
-                    "device": report.name,
-                    "room": rt.project.room(room).map(|r| r.title.clone()),
-                    "controls": report.bindings,
-                }),
-                Err(e) => json!({ "error": e }),
-            }
-        }
+        "adopt" => json!({
+            "error": "setting a device up runs its driver's setup flow, which may need a \
+                      button pressed on the hardware. Open the configurator.",
+        }),
 
         "create_automation" => {
             let draft: crate::automation::DraftAutomation =

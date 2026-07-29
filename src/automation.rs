@@ -175,6 +175,27 @@ impl Runtime {
         Ok(id)
     }
 
+    /// Replace a rule in place, keeping its id and run history — what the editor's Save does
+    /// when you reopen an existing rule.
+    pub fn replace_automation(
+        &mut self,
+        id: AutomationId,
+        mut a: Automation,
+    ) -> Result<(), Vec<String>> {
+        let problems = self.check_automation(&a);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        let Some(slot) = self.automations.iter_mut().find(|x| x.id == id) else {
+            return Err(vec![format!("no automation {id}")]);
+        };
+        a.id = id;
+        a.runs = slot.runs;
+        a.last_run = slot.last_run.clone();
+        *slot = a;
+        Ok(())
+    }
+
     pub fn remove_automation(&mut self, id: AutomationId) -> bool {
         let before = self.automations.len();
         self.automations.retain(|a| a.id != id);
@@ -409,6 +430,25 @@ impl Runtime {
     }
 }
 
+/// Whether a rule refers to any of these bindings — used when a device goes away, since a
+/// rule pointing at nothing would just fail every time it fired.
+pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
+    let trigger = a.triggers.iter().any(|t| match t {
+        Trigger::State { binding, .. } | Trigger::Event { binding, .. } => {
+            bindings.contains(binding)
+        }
+    });
+    let action = a.actions.iter().any(|act| match act {
+        Action::Device { binding, .. } => bindings.contains(binding),
+        Action::Room { .. } => false,
+    });
+    let condition = a.conditions.iter().any(|c| match c {
+        Condition::State { binding, .. } => bindings.contains(binding),
+        Condition::TimeRange { .. } => false,
+    });
+    trigger || action || condition
+}
+
 pub fn now_iso() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -438,6 +478,14 @@ pub struct DraftAutomation {
     #[serde(default)]
     pub only_between: Option<(String, String)>,
     pub then: Vec<DraftAction>,
+    /// Who wrote it — `ai` when the assistant did, `ui` when someone built it by hand.
+    /// Shown in the editor so nobody has to wonder where a rule came from.
+    #[serde(default = "authored_by_ai")]
+    pub created_by: String,
+}
+
+fn authored_by_ai() -> String {
+    "ai".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -526,7 +574,7 @@ impl DraftAutomation {
             }],
             conditions,
             actions,
-            created_by: "ai".into(),
+            created_by: self.created_by.clone(),
             runs: 0,
             last_run: None,
         })

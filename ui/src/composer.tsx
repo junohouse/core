@@ -1,0 +1,682 @@
+import { useMemo, useState } from "react";
+import {
+  Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
+  Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
+} from "lucide-react";
+import { api, type Device, type Driver, type Project, type Room } from "./api";
+import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
+import { SetupWizard } from "./setup";
+
+/** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
+ *  is for; text alone makes every row look the same. */
+export function classIcon(kind: string, size = 14) {
+  const p = { size, strokeWidth: 1.8 };
+  switch (kind) {
+    case "light": return <Lightbulb {...p} />;
+    case "switch": return <Lamp {...p} />;
+    case "bridge": return <Router {...p} />;
+    case "thermostat": return <Thermometer {...p} />;
+    case "sensor": return <Gauge {...p} />;
+    case "media_player": return <MonitorSpeaker {...p} />;
+    case "tv": return <Tv {...p} />;
+    case "receiver": return <Volume2 {...p} />;
+    case "relay": case "contact": return <Link2 {...p} />;
+    case "ir_out": return <RadioTower {...p} />;
+    case "serial_port": return <Cpu {...p} />;
+    default: return <Speaker {...p} />;
+  }
+}
+
+/** Enter and Space should do what a click does. Without this the tree is mouse-only, which
+ *  in a tool an installer uses all day is not a small thing. */
+function activate(e: React.KeyboardEvent, run: () => void) {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    run();
+  }
+}
+
+type Sel =
+  | { kind: "project" }
+  | { kind: "room"; id: number }
+  | { kind: "device"; id: number }
+  | { kind: "binding"; id: number };
+
+/** System Design: the tree of what exists, the properties of whatever is selected, and the
+ *  catalogue of what can be added — Composer's three panes. */
+export function SystemDesign({ project, refresh }: {
+  project: Project; refresh: () => void;
+}) {
+  const [sel, setSel] = useState<Sel>({ kind: "project" });
+  const [open, setOpen] = useState<Set<number>>(new Set(project.rooms.map((r) => r.id)));
+  const [dropRoom, setDropRoom] = useState<number | null>(null);
+  const [wizard, setWizard] =
+    useState<{ driver: Driver; room: string; browse?: number } | null>(null);
+  const [pickedDriver, setPicked] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const menu = useContextMenu<
+    | { kind: "room"; room: Room }
+    | { kind: "device"; device: Device }
+    | { kind: "driver"; driver: Driver }
+  >();
+
+  const roomOf = (d: Device) =>
+    project.rooms.find((r) => d.bindings.some((b) => r.bindings.includes(b.id)));
+  const unplaced = project.devices.filter((d) => !roomOf(d));
+
+  function toggle(id: number) {
+    const next = new Set(open);
+    next.has(id) ? next.delete(id) : next.add(id);
+    setOpen(next);
+  }
+
+  async function addTo(driverId: string, room: Room | null) {
+    setErr(null);
+    const driver = project.drivers.find((d) => d.driver_id === driverId);
+    if (!driver) return;
+    if (driver.parent) {
+      const bridge = project.drivers.find((d) => d.driver_id === driver.parent);
+      setErr(`${driver.name} lives behind a ${bridge?.name ?? driver.parent}. Add that; its ` +
+             `devices come with it.`);
+      return;
+    }
+    if (!room) { setErr("Pick a room first."); return; }
+    setWizard({ driver, room: room.title });
+  }
+
+  async function moveDevice(deviceId: number, room: Room) {
+    const r = await api.setDeviceRoom(deviceId, room.title);
+    if (r.error) setErr(r.error); else refresh();
+  }
+
+  if (wizard) {
+    return (
+      <div className="panel" style={{ borderRight: 0 }}>
+        <div className="panel-body" style={{ padding: "22px 26px" }}>
+          <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
+                       browseDevice={wizard.browse}
+                       onDone={() => { setWizard(null); refresh(); }}
+                       onCancel={() => setWizard(null)} />
+        </div>
+      </div>
+    );
+  }
+
+  function menuItems(): MenuItem[] {
+    const target = menu.open?.target;
+    if (!target) return [];
+
+    if (target.kind === "room") {
+      const room = target.room;
+      return [
+        { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
+            const title = prompt("Room name", room.title);
+            if (title && title !== room.title) {
+              await api.updateRoom(room.id, { title }); refresh();
+            }
+          } },
+        { label: "Add a device…", icon: <Plus size={14} />, onSelect: () => {
+            setSel({ kind: "room", id: room.id });
+            if (pickedDriver) addTo(pickedDriver, room);
+            else setErr("Pick a driver in Items, then right-click the room again.");
+          } },
+        { divider: true, label: "" },
+        { label: "Remove room", icon: <Trash2 size={14} />, danger: true, onSelect: async () => {
+            if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
+            await api.removeRoom(room.id); refresh();
+          } },
+      ];
+    }
+
+    if (target.kind === "device") {
+      const device = target.device;
+      const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
+      const isBridge = device.bindings.some((b) => b.kind === "bridge");
+      return [
+        { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
+            const name = prompt("Device name", device.name);
+            if (name && name !== device.name) {
+              await api.renameDevice(device.id, name); refresh();
+            }
+          } },
+        { label: "Properties", icon: <PanelsTopLeft size={14} />,
+          onSelect: () => setSel({ kind: "device", id: device.id }) },
+        ...(isBridge && driver
+          ? [{ label: "Add devices from this bridge…", icon: <Plus size={14} />,
+               onSelect: () => setWizard({
+                 driver,
+                 room: roomOf(device)?.title ?? project.rooms[0]?.title ?? "",
+                 browse: device.id,
+               }) }]
+          : []),
+        // Moving a device between rooms without dragging, for anyone who would rather not.
+        ...(project.rooms.length > 1
+          ? [{ label: "Move to…", icon: <PanelsTopLeft size={14} />, onSelect: async () => {
+                const names = project.rooms.map((r) => r.title).join(", ");
+                const to = prompt(`Move ${device.name} to which room?\n${names}`);
+                if (!to) return;
+                const r = await api.setDeviceRoom(device.id, to);
+                if (r.error) setErr(r.error); else refresh();
+              } }]
+          : []),
+        { divider: true, label: "" },
+        { label: "Remove device", icon: <Trash2 size={14} />, danger: true,
+          disabled: device.children.length > 0,
+          onSelect: async () => {
+            const r = await api.removeDevice(device.id);
+            if (r.error) setErr(r.error); else refresh();
+          } },
+      ];
+    }
+
+    const driver = target.driver;
+    return [
+      { label: `Add ${driver.name}…`, icon: <Plus size={14} />, disabled: !!driver.parent,
+        onSelect: () => addTo(driver.driver_id, selectedRoom) },
+      { label: "Show in Drivers", icon: <Cpu size={14} />,
+        onSelect: () => setPicked(driver.driver_id) },
+    ];
+  }
+
+  const selectedRoom =
+    sel.kind === "room" ? project.rooms.find((r) => r.id === sel.id) ?? null
+    : sel.kind === "device"
+      ? roomOf(project.devices.find((d) => d.id === sel.id)!) ?? null
+      : null;
+
+  return (
+    <div className="composer">
+      {/* ---- the system tree ------------------------------------------------------- */}
+      <div className="panel">
+        <div className="panel-head">
+          <span className="panel-title">System</span>
+          <span style={{ marginLeft: "auto" }} />
+          <button onClick={async () => {
+            const title = prompt("Room name");
+            if (title) { await api.addRoom(title); refresh(); }
+          }}>Add room</button>
+        </div>
+        <div className="panel-body">
+          <div className="tw" role="tree" aria-label="System">
+            <div className={"tw-row" + (sel.kind === "project" ? " sel" : "")}
+                 role="treeitem" tabIndex={0} aria-selected={sel.kind === "project"}
+                 onKeyDown={(e) => activate(e, () => setSel({ kind: "project" }))}
+                 onClick={() => setSel({ kind: "project" })}>
+              <span className="tw-tw">▾</span>
+              <span className="tw-ic"><House size={14} strokeWidth={1.8} /></span>
+              <span className="tw-label">Project</span>
+              <span className="tw-meta">{project.devices.length}</span>
+            </div>
+
+            {project.rooms.map((room) => {
+              const devices = project.devices.filter((d) => roomOf(d)?.id === room.id);
+              const isOpen = open.has(room.id);
+              return (
+                <div key={room.id}>
+                  <div className={"tw-row"
+                        + (sel.kind === "room" && sel.id === room.id ? " sel" : "")
+                        + (dropRoom === room.id ? " drop" : "")}
+                       style={{ paddingLeft: 14 }}
+                       role="treeitem" tabIndex={0}
+                       aria-selected={sel.kind === "room" && sel.id === room.id}
+                       aria-expanded={isOpen}
+                       onKeyDown={(e) => activate(e, () => setSel({ kind: "room", id: room.id }))}
+                       onContextMenu={(e) => {
+                         setSel({ kind: "room", id: room.id });
+                         menu.show(e, { kind: "room", room });
+                       }}
+                       onClick={() => setSel({ kind: "room", id: room.id })}
+                       onDragOver={(e) => { e.preventDefault(); setDropRoom(room.id); }}
+                       onDragLeave={() => setDropRoom(null)}
+                       onDrop={(e) => {
+                         e.preventDefault(); setDropRoom(null);
+                         const p = e.dataTransfer.getData("text/plain");
+                         if (p.startsWith("device:")) moveDevice(Number(p.slice(7)), room);
+                         else addTo(p, room);
+                       }}>
+                    <span className="tw-tw" onClick={(e) => { e.stopPropagation(); toggle(room.id); }}>
+                      {devices.length ? (isOpen ? "▾" : "▸") : ""}
+                    </span>
+                    <span className="tw-ic">
+                      <PanelsTopLeft size={14} strokeWidth={1.8} />
+                    </span>
+                    <span className="tw-label">{room.title}</span>
+                    <span className="tw-meta">{devices.length}</span>
+                  </div>
+
+                  {isOpen && devices.map((d) => (
+                    <DeviceNode key={d.id} device={d} project={project} depth={1}
+                                sel={sel} setSel={setSel} onMenu={menu.show} />
+                  ))}
+                </div>
+              );
+            })}
+
+            {unplaced.length > 0 && (
+              <>
+                <div className="tw-row" style={{ paddingLeft: 14, color: "var(--dim)" }}>
+                  <span className="tw-tw">▾</span>
+                  <span className="tw-ic"><Wand2 size={14} strokeWidth={1.8} /></span>
+                  <span className="tw-label">Not in a room</span>
+                  <span className="tw-meta">{unplaced.length}</span>
+                </div>
+                {unplaced.map((d) => (
+                  <DeviceNode key={d.id} device={d} project={project} depth={1}
+                              sel={sel} setSel={setSel} onMenu={menu.show} />
+                ))}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ---- properties ------------------------------------------------------------ */}
+      <div className="panel">
+        {err && <p className="err" style={{ padding: "10px 14px 0" }}>{err}</p>}
+        {sel.kind === "room" && selectedRoom
+          ? <RoomProperties room={selectedRoom} project={project} refresh={refresh} />
+          : sel.kind === "device"
+            ? <DeviceProperties device={project.devices.find((d) => d.id === sel.id)!}
+                                project={project} refresh={refresh}
+                                room={selectedRoom}
+                                onBrowse={(d, driver) =>
+                                  setWizard({ driver, room: selectedRoom?.title
+                                    ?? project.rooms[0]?.title ?? "", browse: d })}
+                                onGone={() => setSel({ kind: "project" })} />
+            : <ProjectProperties project={project} />}
+      </div>
+
+      {/* ---- items ----------------------------------------------------------------- */}
+      <div className="panel items">
+        <div className="panel-head"><span className="panel-title">Items</span></div>
+        <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
+                      onMenu={menu.show} />
+        <div className="toolbar">
+          <button className="act primary" style={{ width: "100%" }}
+                  disabled={!pickedDriver || !selectedRoom}
+                  title={!selectedRoom ? "Select a room first" : "Add to the selected room"}
+                  onClick={() => addTo(pickedDriver!, selectedRoom)}>
+            {selectedRoom ? `Add to ${selectedRoom.title}` : "Select a room"}
+          </button>
+        </div>
+      </div>
+
+      {menu.open && (
+        <ContextMenu x={menu.open.x} y={menu.open.y} items={menuItems()}
+                     onClose={menu.close} />
+      )}
+    </div>
+  );
+}
+
+function DeviceNode({ device, project, depth, sel, setSel, onMenu }: {
+  device: Device; project: Project; depth: number;
+  sel: Sel; setSel: (s: Sel) => void;
+  onMenu: (e: React.MouseEvent, t: { kind: "device"; device: Device }) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const live = device.bindings.some((b) => b.state !== "off" && b.state !== "—");
+  const isBridge = device.children.length > 0;
+  const children = project.devices.filter((d) => device.children.includes(d.id));
+
+  return (
+    <>
+      <div className={"tw-row" + (sel.kind === "device" && sel.id === device.id ? " sel" : "")}
+           style={{ paddingLeft: 14 + depth * 16 }}
+           draggable
+           role="treeitem" tabIndex={0}
+           aria-selected={sel.kind === "device" && sel.id === device.id}
+           onDragStart={(e) => e.dataTransfer.setData("text/plain", `device:${device.id}`)}
+           onKeyDown={(e) => activate(e, () => setSel({ kind: "device", id: device.id }))}
+           onContextMenu={(e) => {
+             setSel({ kind: "device", id: device.id });
+             onMenu(e, { kind: "device", device });
+           }}
+           onClick={() => setSel({ kind: "device", id: device.id })}>
+        <span className="tw-tw" onClick={(e) => { e.stopPropagation(); setOpen(!open); }}>
+          {device.bindings.length > 1 || isBridge ? (open ? "▾" : "▸") : ""}
+        </span>
+        <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
+          {classIcon(device.bindings[0]?.kind ?? "")}
+        </span>
+        <span className="tw-label">{device.name}</span>
+        <span className="tw-meta">
+          {device.bindings.map((b) => b.state).filter((s) => s !== "—")[0] ?? ""}
+        </span>
+      </div>
+
+      {open && device.bindings.length > 1 && device.bindings.map((b) => (
+        <div key={b.id} className="tw-row" style={{ paddingLeft: 14 + (depth + 1) * 16 }}>
+          <span className="tw-tw" />
+          <span className="tw-ic" style={{ opacity: .6 }}>{classIcon(b.kind, 12)}</span>
+          <span className="tw-label" style={{ color: "var(--dim)" }}>{b.name}</span>
+          <span className="tw-meta">{b.kind}</span>
+        </div>
+      ))}
+      {open && children.map((c) => (
+        <DeviceNode key={c.id} device={c} project={project} depth={depth + 1}
+                    sel={sel} setSel={setSel} onMenu={onMenu} />
+      ))}
+    </>
+  );
+}
+
+function ItemsBrowser({ project, picked, setPicked, onMenu }: {
+  project: Project; picked: string | null; setPicked: (id: string | null) => void;
+  onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
+}) {
+  const [q, setQ] = useState("");
+  const shown = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    return project.drivers.filter((d) =>
+      !needle || `${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`.toLowerCase().includes(needle));
+  }, [project.drivers, q]);
+
+  return (
+    <>
+      <div className="items-search">
+        <input placeholder="Search drivers" value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      <div className="panel-body">
+        {shown.map((d) => (
+          <div key={d.driver_id}
+               className={"item" + (picked === d.driver_id ? " sel" : "") + (d.parent ? " child" : "")}
+               draggable={!d.parent}
+               onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
+               role="option" tabIndex={d.parent ? -1 : 0}
+               aria-selected={picked === d.driver_id}
+               aria-disabled={!!d.parent}
+               onKeyDown={(e) => !d.parent && activate(e, () => setPicked(d.driver_id))}
+               onContextMenu={(e) => onMenu(e, { kind: "driver", driver: d })}
+               onClick={() => !d.parent && setPicked(d.driver_id)}
+               title={d.parent ? `Comes with ${d.parent}` : "Drag onto a room, or select and Add"}>
+            <div className="item-name">{d.name}</div>
+            <div className="item-meta">
+              {d.parent ? `comes with ${d.parent.split(".").slice(-1)}` : d.proxies.join(", ")}
+              {d.devices > 0 && ` · ${d.devices} in use`}
+            </div>
+          </div>
+        ))}
+        {shown.length === 0 && <p className="hint" style={{ paddingTop: 12 }}>Nothing matches.</p>}
+      </div>
+    </>
+  );
+}
+
+function ProjectProperties({ project }: { project: Project }) {
+  return (
+    <>
+      <div className="crumbs"><b>Project</b></div>
+      <div className="panel-body">
+        <table className="pg">
+          <thead><tr><th>Property</th><th>Value</th></tr></thead>
+          <tbody>
+            <tr><td className="k">Rooms</td><td className="v"><div className="ro">{project.rooms.length}</div></td></tr>
+            <tr><td className="k">Devices</td><td className="v"><div className="ro">{project.devices.length}</div></td></tr>
+            <tr><td className="k">Drivers installed</td><td className="v"><div className="ro">{project.drivers.length}</div></td></tr>
+            <tr><td className="k">Automations</td><td className="v"><div className="ro">{project.automations.length}</div></td></tr>
+          </tbody>
+        </table>
+        <p className="hint" style={{ paddingTop: 14 }}>
+          Select a room or a device on the left. Drag a driver from Items onto a room to add
+          one, or select both and press Add.
+        </p>
+      </div>
+    </>
+  );
+}
+
+function RoomProperties({ room, project, refresh }: {
+  room: Room; project: Project; refresh: () => void;
+}) {
+  const devices = project.devices.filter((d) =>
+    d.bindings.some((b) => room.bindings.includes(b.id)));
+
+  const save = (patch: Record<string, unknown>) => api.updateRoom(room.id, patch).then(refresh);
+
+  return (
+    <>
+      <div className="crumbs">Project <span>›</span> <b>{room.title}</b></div>
+      <div className="panel-body">
+        <table className="pg">
+          <thead><tr><th>Property</th><th>Value</th></tr></thead>
+          <tbody>
+            <Row label="Name" value={room.title} onSave={(v) => save({ title: v })} />
+            <Row label="Floor" value={room.floor} onSave={(v) => save({ floor: v })} />
+            <Row label="Also called" value={room.aliases.join(", ")}
+                 onSave={(v) => save({ aliases: v.split(",") })} />
+            <Row label="Devices" value={String(devices.length)} readOnly />
+          </tbody>
+        </table>
+
+        <div className="section">Context for the assistant</div>
+        <p className="hint">
+          What someone would know walking in, that the device names do not say. This is what
+          makes "turn on the reading light" find the right lamp.
+        </p>
+        <table className="pg">
+          <tbody>
+            <Row label="Description" value={room.description}
+                 onSave={(v) => save({ description: v })} />
+            <Row label="Notes" value={room.notes.join(" | ")}
+                 hint="separate with |"
+                 onSave={(v) => save({ notes: v.split("|") })} />
+          </tbody>
+        </table>
+
+        <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
+          <button className="act danger" onClick={async () => {
+            if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
+            await api.removeRoom(room.id); refresh();
+          }}>Remove room</button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: {
+  device: Device; project: Project; refresh: () => void; room: Room | null;
+  onBrowse: (device: number, driver: Driver) => void;
+  onGone: () => void;
+}) {
+  const [tab, setTab] = useState<"properties" | "controls" | "info">("properties");
+  const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
+  const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
+  const own = Object.keys(device.properties);
+  const inherited = Object.entries(device.inherited).filter(([k]) => !own.includes(k));
+  const isBridge = device.bindings.some((b) => b.kind === "bridge");
+  // Every bridge this device could be behind. With more than one, which is which matters.
+  const bridges = project.devices.filter((d) => d.driver_id === driver?.parent);
+
+  return (
+    <>
+      <div className="crumbs">
+        Project <span>›</span>
+        {bridge && <>{bridge.name} <span>›</span> </>}
+        <b>{device.name}</b>
+      </div>
+      <div className="detail-tabs">
+        {(["properties", "controls", "info"] as const).map((t) => (
+          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
+            {t[0].toUpperCase() + t.slice(1)}
+          </button>
+        ))}
+      </div>
+
+      <div className="panel-body">
+        {tab === "properties" && (
+          <>
+            <table className="pg">
+              <thead><tr><th>Property</th><th>Value</th></tr></thead>
+              <tbody>
+                <Row label="Name" value={device.name}
+                     onSave={(v) => api.renameDevice(device.id, v).then(refresh)} />
+                {own.map((k) => (
+                  <Row key={k} label={k}
+                       value={String(device.properties[k] ?? "")}
+                       secret={/password|token|key/i.test(k)}
+                       onSave={(v) => api.setProperty(device.id, k, coerce(v)).then(refresh)} />
+                ))}
+              </tbody>
+            </table>
+
+            {inherited.length > 0 && (
+              <>
+                <div className="section">From {bridge?.name ?? "its bridge"}</div>
+                <p className="hint">
+                  Held once on the bridge. Change it there and everything behind it follows —
+                  which is why these are not editable here.
+                </p>
+                <table className="pg">
+                  <tbody>
+                    {inherited.map(([k, v]) => (
+                      <tr key={k} className="inherited">
+                        <td className="k">{k}</td>
+                        <td className="v">
+                          <div className="ro">
+                            {/password|token|key/i.test(k) ? "••••••" : String(v)}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </>
+            )}
+
+            {driver?.parent && (
+              <>
+                <div className="section">Bridge</div>
+                <table className="pg">
+                  <tbody>
+                    <tr>
+                      <td className="k">Behind</td>
+                      <td className="v">
+                        <select value={device.parent ?? ""}
+                                onChange={async (e) => {
+                                  const r = await api.setParent(device.id, Number(e.target.value));
+                                  if (r.error) alert(r.error); else refresh();
+                                }}>
+                          <option value="" disabled>choose a bridge</option>
+                          {bridges.map((b) => (
+                            <option key={b.id} value={b.id}>{b.name}</option>
+                          ))}
+                        </select>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+                {!device.parent && (
+                  <p className="err" style={{ padding: "10px 14px" }}>
+                    No bridge selected, so this device cannot reach anything.
+                  </p>
+                )}
+              </>
+            )}
+
+            {isBridge && (
+              <>
+                <div className="section">Devices behind it</div>
+                <p className="hint">
+                  Read straight off the bridge. Adding another does not need pairing again.
+                </p>
+                <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
+                  <button className="act primary"
+                          disabled={!room && project.rooms.length === 0}
+                          onClick={() => driver && onBrowse(device.id, driver)}>
+                    Add lights from this bridge
+                  </button>
+                </div>
+              </>
+            )}
+
+            <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
+              <button className="act danger" onClick={async () => {
+                const r = await api.removeDevice(device.id);
+                if (r.error) alert(r.error); else { onGone(); refresh(); }
+              }}>Remove device</button>
+            </div>
+          </>
+        )}
+
+        {tab === "controls" && (
+          <table className="pg">
+            <thead><tr><th>Control</th><th>State</th></tr></thead>
+            <tbody>
+              {device.bindings.map((b) => (
+                <tr key={b.id}>
+                  <td className="k">{b.name}<br />
+                    <span style={{ fontSize: 11, opacity: .7 }}>{b.kind}</span></td>
+                  <td className="v">
+                    <div className="ro">
+                      {b.state}
+                      <div style={{ marginTop: 6, fontSize: 11.5, lineHeight: 1.7 }}>
+                        {b.commands.map((c) => c.signature).join("  ·  ") || "read only"}
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {tab === "info" && (
+          <>
+            <table className="pg">
+              <thead><tr><th>Driver</th><th>Value</th></tr></thead>
+              <tbody>
+                <Row label="Driver" value={driver?.name ?? device.driver_id} readOnly />
+                <Row label="Id" value={device.driver_id} readOnly />
+                <Row label="Version" value={driver?.version ?? "—"} readOnly />
+                <Row label="Runtime" value={driver?.runtime ?? "—"} readOnly />
+                <Row label="Origin" value={driver?.origin ?? "—"} readOnly />
+                <Row label="Provides" value={driver?.proxies.join(", ") ?? "—"} readOnly />
+                {bridge && <Row label="Behind" value={bridge.name} readOnly />}
+                {device.children.length > 0 &&
+                  <Row label="Devices behind it" value={String(device.children.length)} readOnly />}
+              </tbody>
+            </table>
+            {driver?.readme && <p className="hint" style={{ paddingTop: 14 }}>{driver.readme}</p>}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+/** Numbers should stay numbers: the contracts range-check them, and a string is refused. */
+function coerce(v: string): unknown {
+  if (v === "true") return true;
+  if (v === "false") return false;
+  const n = Number(v);
+  return v !== "" && !Number.isNaN(n) ? n : v;
+}
+
+function Row({ label, value, onSave, readOnly, secret, hint }: {
+  label: string; value: string; onSave?: (v: string) => void;
+  readOnly?: boolean; secret?: boolean; hint?: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  const [editing, setEditing] = useState(false);
+  // While someone is typing, their text wins over whatever the poll last brought back.
+  const shown = editing ? draft : value;
+
+  return (
+    <tr>
+      <td className="k">{label}{hint && <><br /><span style={{ fontSize: 10.5, opacity: .7 }}>{hint}</span></>}</td>
+      <td className="v">
+        {readOnly || !onSave ? (
+          <div className="ro">{secret ? "••••••" : value || "—"}</div>
+        ) : (
+          <input type={secret ? "password" : "text"} value={shown}
+                 onFocus={() => { setDraft(value); setEditing(true); }}
+                 onChange={(e) => setDraft(e.target.value)}
+                 onBlur={() => { setEditing(false); if (draft !== value) onSave(draft); }}
+                 onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+        )}
+      </td>
+    </tr>
+  );
+}

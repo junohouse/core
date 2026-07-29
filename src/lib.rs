@@ -20,7 +20,8 @@
 //! - [`ai`] is the assistant's tool surface — ~10 tools over the proxy contracts, and the
 //!   room digests that keep a local model's context small.
 //! - [`path`] solves AV routes: source to room, through whatever is in the way.
-//! - [`discovery`] finds devices and adopts them into rooms.
+//! - [`discovery`] runs each driver's own setup flow and adopts what it confirms.
+//! - [`io`] is the wire — where an HTTP or TCP intention becomes packets.
 //! - [`automation`] is the rule engine — one format for the UI, the assistant, and a text
 //!   editor.
 //! - [`room`] is room-level control: watch, listen, off, volume — resolved through [`path`].
@@ -43,7 +44,10 @@ pub mod dashboard;
 pub mod discovery;
 pub mod docgen;
 pub mod driver;
+pub mod hap;
+pub mod io;
 pub mod manifest;
+pub mod mdns;
 pub mod path;
 pub mod project;
 pub mod proxy;
