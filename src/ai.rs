@@ -283,14 +283,35 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
             },
         },
         "thermostat" => {
+            // Read back in whatever the thermostat itself displays. Celsius is the contract on
+            // the wire; a person reading "21.5°C" off a device showing 71°F has to do arithmetic
+            // to check the house agrees with the wall.
+            let fahrenheit = get("display_unit").and_then(Value::as_str) == Some("°F");
+            let show = |c: f64| {
+                if fahrenheit {
+                    format!("{}°F", (c * 9.0 / 5.0 + 32.0).round())
+                } else {
+                    format!("{}°C", (c * 10.0).round() / 10.0)
+                }
+            };
+
             if let Some(t) = get("temperature_c").and_then(Value::as_f64) {
-                parts.push(format!("{t}°C"));
+                parts.push(show(t));
             }
             if let Some(m) = get("mode").and_then(Value::as_str) {
                 parts.push(m.into());
             }
-            if let Some(h) = get("heat_setpoint_c").and_then(Value::as_f64) {
-                parts.push(format!("heat to {h}°C"));
+            // One setpoint when one is in force, the band when the thermostat is holding a
+            // band. Which of these is set is the driver's statement about the mode.
+            if let Some(s) = get("setpoint_c").and_then(Value::as_f64) {
+                parts.push(format!("set to {}", show(s)));
+            } else if let (Some(h), Some(c)) = (
+                get("heat_setpoint_c").and_then(Value::as_f64),
+                get("cool_setpoint_c").and_then(Value::as_f64),
+            ) {
+                parts.push(format!("{}–{}", show(h), show(c)));
+            } else if let Some(h) = get("heat_setpoint_c").and_then(Value::as_f64) {
+                parts.push(format!("heat to {}", show(h)));
             }
         }
         "sensor" => {
@@ -481,12 +502,14 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "create_automation",
-        description: "Write a rule: when a device changes, do something. Say the device in \
-                      words; names are resolved for you.",
+        description: "Write a rule: when a device changes, or at a time of day, do something. \
+                      Say the device in words; names are resolved for you.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "name": { "type": "string" },
-                "when_device": { "type": "string", "description": "Device whose change starts it, e.g. 'Bedroom Sensor'" },
+                "when_device": { "type": "string", "description": "Device whose change starts it, e.g. 'Bedroom Sensor'. Omit for a rule that runs on the clock." },
+                "when_time": { "type": "string", "description": "Time of day it runs, 24-hour HH:MM. Use this instead of when_device for \"every morning at seven\"." },
+                "when_days": { "type": "array", "items": { "type": "integer" }, "description": "Days when_time applies to, 0 Sunday to 6 Saturday. Omit for every day." },
                 "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
                 "when_becomes": { "description": "Value it must become. Defaults to true." },
                 "only_between": { "type": "array", "items": { "type": "string" },
@@ -498,7 +521,7 @@ pub const TOOLS: &[Tool] = &[
                       "args": { "type": "object" },
                       "is_room": { "type": "boolean" } },
                     "required": ["device", "command"] } } },
-              "required": ["name", "when_device", "then"] })
+              "required": ["name", "then"] })
         },
         run: create_automation,
     },
@@ -860,6 +883,19 @@ pub fn describe(rt: &Runtime, a: &crate::automation::Automation) -> String {
                 }
             }
             Trigger::Event { binding, name } => format!("{} sends {name}", name_of(*binding)),
+            Trigger::Time { at, days } => {
+                const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                let when = if days.is_empty() {
+                    "every day".to_string()
+                } else {
+                    days.iter()
+                        .filter_map(|d| NAMES.get(*d as usize))
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("/")
+                };
+                format!("it is {at} {when}")
+            }
         })
         .unwrap_or_else(|| "something happens".into());
 

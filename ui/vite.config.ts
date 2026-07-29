@@ -14,7 +14,11 @@ export default defineConfig({
     proxy: Object.fromEntries(
       ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/automation",
        "/simulate", "/health"]
-        .map((p) => [p, { target: "http://127.0.0.1:7420", changeOrigin: true }]),
+        // JUNO_CORE points the dev UI at a controller somewhere else — another port while
+        // one is already running, or a real box on the LAN.
+        .map((p) => [p, {
+          target: process.env.JUNO_CORE ?? "http://127.0.0.1:7420", changeOrigin: true,
+        }]),
     ),
   },
 });

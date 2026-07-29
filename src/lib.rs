@@ -42,6 +42,7 @@
 pub mod ai;
 pub mod api;
 pub mod automation;
+pub mod bundle;
 pub mod dashboard;
 pub mod discovery;
 pub mod docgen;

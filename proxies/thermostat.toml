@@ -63,5 +63,13 @@ humidity       = { type = "f32", from = "percent" }
 mode           = { type = "string" }
 heat_setpoint_c = { type = "f32" }
 cool_setpoint_c = { type = "f32" }
+# The one setpoint that is actually in force. In heat or cool a thermostat is holding a single
+# number, and showing a heat *and* a cool setpoint invents a second one nobody set. In auto it
+# really is holding a band, and this is left unset so the pair above is what gets read.
+setpoint_c     = { type = "f32" }
 hvac_state     = { type = "string", from = "state" }
 online         = { type = "bool" }
+# What the thermostat itself displays, `°C` or `°F`. Everything on the wire stays Celsius —
+# that is the contract, and a unit conversion belongs at the edge — but a thermostat set to
+# Fahrenheit should be read back in Fahrenheit, or the house disagrees with the wall.
+display_unit   = { type = "string" }

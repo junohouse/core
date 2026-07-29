@@ -602,10 +602,17 @@ impl Session {
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let body = text
-            .find("\r\n\r\n")
-            .map(|i| text[i + 4..].to_string())
-            .unwrap_or_default();
+        let (head, body) = match text.find("\r\n\r\n") {
+            Some(i) => (text[..i].to_lowercase(), text[i + 4..].to_string()),
+            None => (String::new(), String::new()),
+        };
+        // An ecobee answers `/accessories` chunked — its accessory database is several
+        // kilobytes — so the size prefixes have to come off before anyone tries to parse it.
+        let body = if is_chunked(&head) {
+            crate::io::dechunk(&body)
+        } else {
+            body
+        };
         Ok(HttpResponse { status, body })
     }
 
@@ -660,15 +667,28 @@ fn http_complete(buf: &[u8]) -> bool {
         return false;
     };
     let head = text[..head_end].to_lowercase();
+    if is_chunked(&head) {
+        // A chunked body ends with a zero-length chunk, and nothing before that says how much
+        // is still coming. Treating "headers have arrived" as done here is what truncated a
+        // real ecobee's accessory database mid-object.
+        return text[head_end + 4..].contains("\r\n0\r\n") || text[head_end + 4..].starts_with("0\r\n");
+    }
     let declared = head
         .lines()
         .find_map(|l| l.strip_prefix("content-length:"))
         .and_then(|v| v.trim().parse::<usize>().ok());
     match declared {
         Some(n) => buf.len() >= head_end + 4 + n,
-        // No Content-Length: the accessory said all it is going to say.
+        // Neither a length nor chunking: the accessory said all it is going to say.
         None => true,
     }
+}
+
+/// Does this response head announce a chunked body? Lower-cased head expected.
+fn is_chunked(head: &str) -> bool {
+    head.lines()
+        .filter_map(|l| l.strip_prefix("transfer-encoding:"))
+        .any(|v| v.contains("chunked"))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -899,21 +919,26 @@ mod tests {
             String::from_utf8_lossy(&request)
         );
 
+        // Answer the way a real ecobee does: `Transfer-Encoding: chunked`, split over several
+        // encrypted frames. Both halves of that caught this code out on real hardware — the
+        // chunk-size prefixes were handed to the JSON parser, and the reader stopped after the
+        // first frame because there was no `Content-Length` telling it to wait.
+        let half = reply.len() / 2;
         let message = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/hap+json\r\nContent-Length: {}\r\n\r\n{reply}",
-            reply.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: application/hap+json\r\n\
+             Transfer-Encoding: chunked\r\n\r\n{:X}\r\n{}\r\n{:X}\r\n{}\r\n0\r\n\r\n",
+            half,
+            &reply[..half],
+            reply.len() - half,
+            &reply[half..],
         );
-        let aad = (message.len() as u16).to_le_bytes();
-        let sealed = seal(
-            &write_key,
-            nonce(&0u64.to_le_bytes()),
-            &aad,
-            message.as_bytes(),
-        )
-        .unwrap();
-        let mut frame = aad.to_vec();
-        frame.extend_from_slice(&sealed);
-        wire.write(&frame).unwrap();
+        for (i, chunk) in message.as_bytes().chunks(1024).enumerate() {
+            let aad = (chunk.len() as u16).to_le_bytes();
+            let sealed = seal(&write_key, nonce(&(i as u64).to_le_bytes()), &aad, chunk).unwrap();
+            let mut frame = aad.to_vec();
+            frame.extend_from_slice(&sealed);
+            wire.write(&frame).unwrap();
+        }
     }
 
     const CONTROLLER_SEED_HEX: &str =
@@ -923,7 +948,16 @@ mod tests {
     fn pair_verify_opens_a_session_and_carries_a_real_request() {
         let acc_seed = [7u8; 32];
         let acc_id = "AA:BB:CC:DD:EE:FF".to_string();
-        let reply = r#"{"accessories":[{"aid":1}]}"#.to_string();
+        // Big enough to span several encrypted frames, the way a real accessory database does.
+        // A one-frame reply passed even while the chunked handling was broken.
+        let services: Vec<String> = (0..40)
+            .map(|i| format!(r#"{{"iid":{i},"type":"8A","characteristics":[{{"iid":{i},"type":"11","value":21.5}}]}}"#))
+            .collect();
+        let reply = format!(
+            r#"{{"accessories":[{{"aid":1,"services":[{}]}}]}}"#,
+            services.join(",")
+        );
+        assert!(reply.len() > 2048, "the reply must span frames to be worth testing");
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

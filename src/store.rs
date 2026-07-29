@@ -372,11 +372,31 @@ impl Runtime {
     /// Restore a saved project. Drivers must already be loaded — a project references them by
     /// id, and a device whose driver is missing is reported rather than silently dropped.
     pub fn restore(&mut self, store: &Store) -> Result<Vec<String>> {
-        let mut problems = Vec::new();
-
         let Some(project) = store.load_project()? else {
-            return Ok(problems);
+            return Ok(Vec::new());
         };
+        Ok(self.replace_project(
+            project,
+            store.load_automations()?,
+            store.load_state()?,
+            store.load_scratch()?,
+        ))
+    }
+
+    /// Replace this controller's whole project, whatever it was read from.
+    ///
+    /// Restoring at start-up and importing a project file are the same operation over two
+    /// sources, and they were worth keeping as one: the subtle part is rebuilding an instance
+    /// per device with its properties *and* its scratch, and a second copy of that would
+    /// eventually rebuild only one of them.
+    pub(crate) fn replace_project(
+        &mut self,
+        project: crate::project::Project,
+        automations: Vec<crate::automation::Automation>,
+        state: BTreeMap<BindingId, Args>,
+        scratch: BTreeMap<DeviceId, BTreeMap<String, Value>>,
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
         for device in &project.devices {
             if !self.driver_loaded(&device.driver_id) {
                 problems.push(format!(
@@ -388,7 +408,6 @@ impl Runtime {
         self.project = project;
 
         // Instances are created from the restored project, not from `add_device`.
-        let scratch = store.load_scratch()?;
         for device in self.project.devices.iter().map(|d| d.id).collect::<Vec<_>>() {
             let mut inst = crate::driver::Instance::new(device);
             if let Some(d) = self.project.device(device) {
@@ -400,13 +419,16 @@ impl Runtime {
             self.put_instance(device, inst);
         }
 
-        self.set_state(store.load_state()?);
+        self.set_state(state);
 
-        for a in store.load_automations()? {
+        // Adopting replaces; it does not merge. An import that left the previous house's rules
+        // in place would leave them pointing at binding ids that now mean different devices.
+        self.automations.clear();
+        for a in automations {
             let id = a.id;
             self.put_automation(a);
             self.bump_automation_counter(id);
         }
-        Ok(problems)
+        problems
     }
 }

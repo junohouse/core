@@ -213,6 +213,16 @@ fn parse_hhmm(s: &str) -> Option<u32> {
     Some(h.trim().parse::<u32>().ok()? * 60 + m.trim().parse::<u32>().ok()?)
 }
 
+/// Whether a trigger is the clock striking `of_day` on `day`. Nothing else is ever due.
+fn is_due(t: &Trigger, of_day: u32, day: u8) -> bool {
+    match t {
+        Trigger::Time { at, days } => {
+            parse_hhmm(at) == Some(of_day) && (days.is_empty() || days.contains(&day))
+        }
+        _ => false,
+    }
+}
+
 fn in_range(now: u32, after: &str, before: &str) -> bool {
     let (Some(a), Some(b)) = (parse_hhmm(after), parse_hhmm(before)) else {
         return true; // an unparseable window should not silently disable a rule
@@ -422,70 +432,117 @@ impl Runtime {
             pending.clear();
 
             for id in candidates {
-                let Some(a) = self.automation(id).cloned() else {
+                let Some((record, caused)) = self.run_automation(id) else {
                     continue;
                 };
-                if !a.conditions.iter().all(|c| self.holds(c)) {
-                    continue;
-                }
-
-                let mut record = Fired {
-                    automation: id,
-                    name: a.name.clone(),
-                    actions: Vec::new(),
-                    problems: Vec::new(),
-                };
-
-                for action in &a.actions {
-                    match action {
-                        Action::Device {
-                            binding,
-                            command,
-                            args,
-                        } => {
-                            let name = self
-                                .project
-                                .binding(*binding)
-                                .map(|b| b.name.clone())
-                                .unwrap_or_default();
-                            match self.command(*binding, command, args) {
-                                Ok(evts) => {
-                                    record.actions.push(format!("{name}: {command}"));
-                                    next_round.extend(evts);
-                                }
-                                Err(e) => record.problems.push(format!("{name}: {e}")),
-                            }
-                        }
-                        Action::Room {
-                            room,
-                            command,
-                            args,
-                        } => {
-                            let name = self
-                                .project
-                                .room(*room)
-                                .map(|r| r.title.clone())
-                                .unwrap_or_default();
-                            match self.room_command(*room, command, args) {
-                                Ok(outcome) => {
-                                    record.actions.push(format!("{name}: {command}"));
-                                    next_round.extend(outcome.events);
-                                    record.problems.extend(outcome.problems);
-                                }
-                                Err(e) => record.problems.push(format!("{name}: {e}")),
-                            }
-                        }
-                    }
-                }
-
-                if let Some(stored) = self.automations.iter_mut().find(|x| x.id == id) {
-                    stored.runs += 1;
-                    stored.last_run = Some(now_iso());
-                }
+                next_round.extend(caused);
                 fired.push(record);
             }
 
             pending = next_round;
+        }
+        fired
+    }
+
+    /// Run one automation's actions, if its conditions hold. Returns what it did and whatever
+    /// the house reported as a result. The single place an automation is carried out, so a
+    /// scheduled rule and a triggered one behave identically.
+    fn run_automation(&mut self, id: AutomationId) -> Option<(Fired, Vec<Event>)> {
+        let a = self.automation(id).cloned()?;
+        if !a.conditions.iter().all(|c| self.holds(c)) {
+            return None;
+        }
+
+        let mut record = Fired {
+            automation: id,
+            name: a.name.clone(),
+            actions: Vec::new(),
+            problems: Vec::new(),
+        };
+        let mut caused = Vec::new();
+
+        for action in &a.actions {
+            match action {
+                Action::Device {
+                    binding,
+                    command,
+                    args,
+                } => {
+                    let name = self
+                        .project
+                        .binding(*binding)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_default();
+                    match self.command(*binding, command, args) {
+                        Ok(evts) => {
+                            record.actions.push(format!("{name}: {command}"));
+                            caused.extend(evts);
+                        }
+                        Err(e) => record.problems.push(format!("{name}: {e}")),
+                    }
+                }
+                Action::Room {
+                    room,
+                    command,
+                    args,
+                } => {
+                    let name = self
+                        .project
+                        .room(*room)
+                        .map(|r| r.title.clone())
+                        .unwrap_or_default();
+                    match self.room_command(*room, command, args) {
+                        Ok(outcome) => {
+                            record.actions.push(format!("{name}: {command}"));
+                            caused.extend(outcome.events);
+                            record.problems.extend(outcome.problems);
+                        }
+                        Err(e) => record.problems.push(format!("{name}: {e}")),
+                    }
+                }
+            }
+        }
+
+        if let Some(stored) = self.automations.iter_mut().find(|x| x.id == id) {
+            stored.runs += 1;
+            stored.last_run = Some(now_iso());
+        }
+        Some((record, caused))
+    }
+
+    /// Run anything scheduled for the wall-clock minute we are now in, and whatever that sets
+    /// off. Call it often — it does nothing until the minute changes.
+    pub fn tick_schedules(&mut self) -> Vec<Fired> {
+        let now = local_now();
+        let minute = now.div_euclid(60);
+        if self.last_schedule_minute == Some(minute) {
+            return Vec::new();
+        }
+        // The first tick only records where the clock is. A controller that restarts at 07:00
+        // would otherwise run the 07:00 rules again, and doing something twice is worse than
+        // missing it by a minute.
+        let first = self.last_schedule_minute.is_none();
+        self.last_schedule_minute = Some(minute);
+        if first {
+            return Vec::new();
+        }
+
+        let (of_day, day) = ((now.rem_euclid(86_400) / 60) as u32, weekday(now));
+        let due: Vec<AutomationId> = self
+            .automations
+            .iter()
+            .filter(|a| a.enabled)
+            .filter(|a| a.triggers.iter().any(|t| is_due(t, of_day, day)))
+            .map(|a| a.id)
+            .collect();
+
+        let mut fired = Vec::new();
+        for id in due {
+            if let Some((record, caused)) = self.run_automation(id) {
+                fired.push(record);
+                // A schedule can set off the same chain any other trigger can.
+                fired.extend(self.fire(&caused));
+            }
         }
         fired
     }
@@ -524,6 +581,7 @@ pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
         Trigger::State { binding, .. } | Trigger::Event { binding, .. } => {
             bindings.contains(binding)
         }
+        Trigger::Time { .. } => false,
     });
     let action = a.actions.iter().any(|act| match act {
         Action::Device { binding, .. } => bindings.contains(binding),
@@ -554,8 +612,15 @@ pub fn now_iso() -> String {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DraftAutomation {
     pub name: String,
-    /// Device whose change starts it.
-    pub when_device: String,
+    /// Device whose change starts it. Absent when the rule runs on the clock instead.
+    #[serde(default)]
+    pub when_device: Option<String>,
+    /// Time of day it runs, `HH:MM`. "Every morning at seven" names no device at all.
+    #[serde(default)]
+    pub when_time: Option<String>,
+    /// Days the time applies to, `0` Sunday to `6` Saturday. Empty means every day.
+    #[serde(default)]
+    pub when_days: Vec<u8>,
     /// State key — `detected`, `level`, `on`.
     #[serde(default)]
     pub when_key: Option<String>,
@@ -593,30 +658,45 @@ impl DraftAutomation {
         rt: &Runtime,
         room: Option<RoomId>,
     ) -> Result<Automation, String> {
-        let trigger_binding = crate::ai::resolve_device(rt, &self.when_device, room)
-            .map_err(|e| e.to_string())?;
+        let trigger = match (&self.when_time, &self.when_device) {
+            (Some(at), _) => Trigger::Time {
+                at: at.clone(),
+                days: self.when_days.clone(),
+            },
+            (None, Some(device)) => {
+                let binding = crate::ai::resolve_device(rt, device, room)
+                    .map_err(|e| e.to_string())?;
 
-        // "when the motion sensor is triggered" does not name a state key. Infer it from what
-        // the device actually reports rather than making the model guess.
-        let key = match &self.when_key {
-            Some(k) => k.clone(),
-            None => {
-                let kind = rt
-                    .project
-                    .binding(trigger_binding)
-                    .map(|b| b.proxy_type.clone())
-                    .unwrap_or_default();
-                match kind.as_str() {
-                    "sensor" => "detected",
-                    "light" | "switch" => "on",
-                    "lock" => "locked",
-                    "contact" => "closed",
-                    _ => "on",
+                // "when the motion sensor is triggered" does not name a state key. Infer it
+                // from what the device actually reports rather than making the model guess.
+                let key = match &self.when_key {
+                    Some(k) => k.clone(),
+                    None => {
+                        let kind = rt
+                            .project
+                            .binding(binding)
+                            .map(|b| b.proxy_type.clone())
+                            .unwrap_or_default();
+                        match kind.as_str() {
+                            "sensor" => "detected",
+                            "light" | "switch" => "on",
+                            "lock" => "locked",
+                            "contact" => "closed",
+                            _ => "on",
+                        }
+                        .to_string()
+                    }
+                };
+                Trigger::State {
+                    binding,
+                    key,
+                    to: self.when_becomes.clone().or(Some(json!(true))),
                 }
-                .to_string()
+            }
+            (None, None) => {
+                return Err("a rule needs something to start it: a device or a time".into());
             }
         };
-        let to = self.when_becomes.clone().or(Some(json!(true)));
 
         let mut actions = Vec::new();
         for a in &self.then {
@@ -654,11 +734,7 @@ impl DraftAutomation {
             id: 0,
             name: self.name.clone(),
             enabled: true,
-            triggers: vec![Trigger::State {
-                binding: trigger_binding,
-                key,
-                to,
-            }],
+            triggers: vec![trigger],
             conditions,
             actions,
             created_by: self.created_by.clone(),
@@ -670,7 +746,63 @@ impl DraftAutomation {
 
 #[cfg(test)]
 mod time_tests {
-    use super::in_range;
+    use super::{Cmp, Trigger, in_range, is_due, weekday};
+    use serde_json::json;
+
+    #[test]
+    fn a_schedule_knows_what_day_it_is() {
+        // The epoch was a Thursday, and Sunday is 0.
+        assert_eq!(weekday(0), 4);
+        assert_eq!(weekday(3 * 86_400), 0);
+        // Just before midnight is still the same day; a negative offset must not wrap wrong.
+        assert_eq!(weekday(86_399), 4);
+        assert_eq!(weekday(-1), 3);
+    }
+
+    #[test]
+    fn a_schedule_is_due_on_its_own_days_only() {
+        let weekdays = Trigger::Time { at: "07:00".into(), days: vec![1, 2, 3, 4, 5] };
+        let daily = Trigger::Time { at: "07:00".into(), days: vec![] };
+        // 07:00 is minute 420. Monday is 1, Sunday is 0.
+        assert!(is_due(&weekdays, 420, 1));
+        assert!(!is_due(&weekdays, 420, 0));
+        assert!(!is_due(&weekdays, 419, 1));
+        assert!(is_due(&daily, 420, 0));
+        // A time nobody can read is never due, rather than due every minute.
+        assert!(!is_due(&Trigger::Time { at: "seven".into(), days: vec![] }, 420, 1));
+        // And nothing else is ever on the clock.
+        assert!(!is_due(&Trigger::Event { binding: 1, name: "x".into() }, 420, 1));
+    }
+
+    #[test]
+    fn comparisons_only_order_numbers() {
+        assert!(Cmp::Gt.holds(&json!(21.6), &json!(21.5)));
+        assert!(!Cmp::Gt.holds(&json!(21.5), &json!(21.5)));
+        assert!(Cmp::Lte.holds(&json!(21.5), &json!(21.5)));
+        assert!(Cmp::Eq.holds(&json!("heat"), &json!("heat")));
+        assert!(Cmp::Ne.holds(&json!("heat"), &json!("cool")));
+        // Ordering a string is a bug, not a question — it does not hold either way.
+        assert!(!Cmp::Gt.holds(&json!("heat"), &json!("cool")));
+        assert!(!Cmp::Lt.holds(&json!("heat"), &json!("cool")));
+    }
+
+    #[test]
+    fn a_rule_written_before_comparisons_still_loads() {
+        let old: super::Condition =
+            toml::from_str(r#"kind = "state"
+binding = 3
+key = "detected"
+equals = true"#).expect("old spelling parses");
+        assert_eq!(
+            old,
+            super::Condition::State {
+                binding: 3,
+                key: "detected".into(),
+                op: Cmp::Eq,
+                value: json!(true),
+            },
+        );
+    }
 
     #[test]
     fn a_window_that_wraps_midnight_still_works() {

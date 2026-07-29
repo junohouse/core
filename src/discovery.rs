@@ -120,7 +120,25 @@ impl Runtime {
     }
 
     /// Hand the installer's answers back to the driver and get the next screen.
-    pub fn setup_advance(&mut self, session: Session, input: &Args) -> Result<Session, String> {
+    pub fn setup_advance(&mut self, mut session: Session, input: &Args) -> Result<Session, String> {
+        // Look again before answering, while the flow is still on a screen a person is reading.
+        //
+        // Discovery is a moment in time, and the moment `setup_start` picked is usually the
+        // wrong one: the whole purpose of "press the button" / "put it into pairing mode" is
+        // that the device was *not* announcing itself when the wizard opened. Without this, a
+        // driver that says "do the thing, then continue" is lying — continuing hands it the
+        // same empty scan it already had, and the only way through is to cancel and start
+        // over. Re-scanning here also picks up a port that changed in the meantime, which on
+        // HomeKit it does every single pairing window.
+        if matches!(
+            session.step,
+            SetupStep::Instruct { .. } | SetupStep::Form { .. } | SetupStep::Wait { .. }
+        ) && let Some(found) = self.mdns_seed(&session.driver_id).get("mdns_candidates")
+        {
+            let mut state = session.state.as_object().cloned().unwrap_or_default();
+            state.insert("mdns_candidates".into(), found.clone());
+            session.state = Value::Object(state);
+        }
         self.run_flow(session, input, false)
     }
 

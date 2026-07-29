@@ -16,6 +16,8 @@
 //!   GET  /                      the live dashboard
 //!   GET  /ui                    the React configurator
 //!   GET  /project               everything the configurator draws
+//!   GET  /export                the whole house as one file — carries live credentials
+//!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
 //!   GET  /snapshot              rooms, devices, automations — what the dashboard polls
@@ -67,6 +69,8 @@ pub fn serve_with(
                 // asking queued. A thermostat behind a cloud API or a HomeKit session has no
                 // other way to tell us someone changed it at the wall.
                 rt.poll_due();
+                // A rule set for 07:00 has nothing to wait for but the clock.
+                rt.tick_schedules();
                 io.pump(&mut rt);
                 io.poll_lines(&mut rt);
             }
@@ -397,6 +401,34 @@ fn route(
         ("GET", "/project") => {
             let rt = rt.lock().unwrap();
             project_json(&rt)
+        }
+
+        // The whole house as one file — see [`crate::bundle`]. This carries live credentials,
+        // so it is exactly as sensitive as the controller, and the same LAN-only assumption
+        // that lets everything else here go unauthenticated applies to it.
+        ("GET", "/export") => {
+            let rt = rt.lock().unwrap();
+            serde_json::to_value(rt.export())
+                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+        }
+
+        // Replace this controller's project with an exported one.
+        ("POST", "/import") => {
+            let bundle = match crate::bundle::Bundle::parse(body) {
+                Ok(b) => b,
+                Err(e) => return json!({ "error": e.to_string() }),
+            };
+            let mut rt = rt.lock().unwrap();
+            let (rooms, devices) = (bundle.project.rooms.len(), bundle.project.devices.len());
+            match rt.import(bundle) {
+                // `problems` is drivers the project needs and this controller has not got.
+                // Those devices are still imported — their credentials are the point of the
+                // file — so this is something to act on, not a failure.
+                Ok(problems) => json!({
+                    "ok": true, "rooms": rooms, "devices": devices, "problems": problems,
+                }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
         }
 
         // Attach a device to a bridge, or move it to a different one.

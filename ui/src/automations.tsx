@@ -1,10 +1,10 @@
-import { useState, type ReactNode } from "react";
-import { Clock, PanelsTopLeft } from "lucide-react";
+import { Fragment, useRef, useState, type ReactNode } from "react";
+import { CalendarClock, Clock, PanelsTopLeft } from "lucide-react";
 import { api, type Automation, type Binding, type Device, type Project, type Room } from "./api";
 import { classIcon } from "./composer";
 import {
   emptyDoc, fromServer, parseSignature, toYaml,
-  type Action, type Condition, type Doc, type Trigger,
+  type Action, type Cmp, type Condition, type Doc, type Trigger,
 } from "./doc";
 
 type Refresh = () => void;
@@ -23,6 +23,16 @@ const PREFERRED: Record<string, string> = {
 function defaultKey(b: Binding): string {
   const want = PREFERRED[b.kind];
   return b.states.some((s) => s.key === want) ? want : (b.states[0]?.key ?? "on");
+}
+
+const insert = <T,>(list: T[], index: number, item: T): T[] =>
+  [...list.slice(0, index), item, ...list.slice(index)];
+
+/** Move within a list. The index is where the line was drawn, which is one further along than
+ *  the destination once the dragged node itself is taken out. */
+function reorder<T>(list: T[], from: number, to: number): T[] {
+  const rest = list.filter((_, i) => i !== from);
+  return insert(rest, from < to ? to - 1 : to, list[from]);
 }
 
 const typeOf = (b: Binding | undefined, key: string) =>
@@ -106,7 +116,7 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
   project: Project; doc: Doc; setDoc: (d: Doc) => void;
   onSaved: () => void; onError: (e: string | null) => void;
 }) {
-  const [over, setOver] = useState<Zone | null>(null);
+  const [over, setOver] = useState<{ zone: Zone; index: number } | null>(null);
   const [busy, setBusy] = useState(false);
 
   const bindings = project.devices.flatMap((d) => d.bindings);
@@ -125,6 +135,7 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
     ...project.rooms.map((r): Item => ({
       drag: `room:${r.id}`, label: r.title, sub: `room · ${r.bindings.length} devices`,
     })),
+    { drag: "schedule", label: "Schedule", sub: "at a time of day" },
     { drag: "time", label: "Time window", sub: "only between two times" },
   ];
 
@@ -133,8 +144,12 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
    *
    *  Payloads are `<what>:<id>[:<name>]` — a leaf of the tree names exactly which state,
    *  event or command it is, while a device or room row leaves that to the node's dropdowns. */
-  function add(zone: Zone, payload: string) {
+  function add(zone: Zone, payload: string, index: number) {
     onError(null);
+    if (payload.startsWith("node:")) {
+      const [, from, at] = payload.split(":");
+      return move(from as Zone, Number(at), zone, index);
+    }
     const [what, rawId, name = ""] = payload.split(":");
     const id = Number(rawId);
     const b = what === "binding" || what === "state" || what === "event" || what === "cmd"
@@ -145,24 +160,33 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
     const value = (key: string) => typeOf(b, key) === "bool" ? true : undefined;
 
     if (zone === "when") {
+      if (what === "schedule") {
+        return setDoc({ ...doc, trigger: insert(doc.trigger, index, { kind: "time", at: "07:00" }) });
+      }
+      if (what === "time") return onError("A time window narrows a rule; to run *at* a time, drop a Schedule here.");
       if (what === "cmd") return onError(`\`${name}\` is something a device does, not something it reports — drop it in Then.`);
       if (!b) return onError("A rule starts with a device reporting something. Rooms and time windows go in If.");
       if (what === "event") {
-        return setDoc({ ...doc, trigger: [...doc.trigger, { kind: "event", binding: b.id, name }] });
+        return setDoc({
+          ...doc,
+          trigger: insert(doc.trigger, index, { kind: "event", binding: b.id, name }),
+        });
       }
       const key = name || defaultKey(b);
       return setDoc({
         ...doc,
-        trigger: [...doc.trigger, { kind: "state", binding: b.id, key, to: value(key) }],
+        trigger: insert(doc.trigger, index, { kind: "state", binding: b.id, key, to: value(key) }),
       });
     }
     if (zone === "if") {
       if (what === "time") {
         return setDoc({
           ...doc,
-          condition: [...doc.condition, { kind: "time_range", after: "22:00", before: "06:00" }],
+          condition: insert(doc.condition, index,
+            { kind: "time_range", after: "22:00", before: "06:00" }),
         });
       }
+      if (what === "schedule") return onError("A schedule starts a rule — drop it in When.");
       // An event is a moment, not a state — there is nothing to still be true later.
       if (what === "event") return onError(`\`${name}\` happens and is over; a condition tests a state that lasts.`);
       if (what === "cmd" || !b) return onError("A condition tests a device's state, or a time window.");
@@ -170,23 +194,64 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
       return setDoc({
         ...doc,
         // A number has to be typed in; only a boolean has an obvious value to test for.
-        condition: [...doc.condition, { kind: "state", binding: b.id, key, equals: value(key) ?? "" }],
+        condition: insert(doc.condition, index,
+          { kind: "state", binding: b.id, key, value: value(key) ?? "" }),
       });
     }
+    if (what === "schedule") return onError("A schedule starts a rule — drop it in When.");
     if (what === "state" || what === "event") {
       return onError(`\`${name}\` is something the house reports, not something it can do — drop it in When.`);
     }
     if (b) {
       const command = name || b.commands[0]?.name;
       if (!command) return onError(`${b.name} takes no commands, so nothing can be done to it.`);
-      return setDoc({ ...doc, action: [...doc.action, { kind: "device", binding: b.id, command }] });
+      return setDoc({
+        ...doc,
+        action: insert(doc.action, index, { kind: "device", binding: b.id, command }),
+      });
     }
     if (r) {
       const command = name || roomCommands[0];
       if (!command) return onError("The room contract declares no commands.");
-      return setDoc({ ...doc, action: [...doc.action, { kind: "room", room: r.id, command }] });
+      return setDoc({
+        ...doc,
+        action: insert(doc.action, index, { kind: "room", room: r.id, command }),
+      });
     }
     onError("A time window is a condition, not an action — drop it in If.");
+  }
+
+  /** Dragging a node that is already in the rule: reorder it, or carry it between When and
+   *  If, which is the one move where the same thing means something in both places. */
+  function move(from: Zone, at: number, to: Zone, index: number) {
+    if (from === to) {
+      if (to === "when") return setDoc({ ...doc, trigger: reorder(doc.trigger, at, index) });
+      if (to === "if") return setDoc({ ...doc, condition: reorder(doc.condition, at, index) });
+      return setDoc({ ...doc, action: reorder(doc.action, at, index) });
+    }
+    if (from === "when" && to === "if") {
+      const t = doc.trigger[at];
+      if (t?.kind !== "state") return onError("Only a device's state can also be a condition.");
+      return setDoc({
+        ...doc,
+        trigger: doc.trigger.filter((_, j) => j !== at),
+        condition: insert(doc.condition, index,
+          { kind: "state", binding: t.binding, key: t.key, value: t.to ?? true }),
+      });
+    }
+    if (from === "if" && to === "when") {
+      const c = doc.condition[at];
+      if (c?.kind !== "state") return onError("A time window is not a trigger — a Schedule is.");
+      // A trigger fires on the value that arrived; there is no "above" about it.
+      if ((c.op ?? "eq") !== "eq") return onError(`\`${c.key}\` is compared, not matched — a trigger can only fire on an exact value.`);
+      return setDoc({
+        ...doc,
+        condition: doc.condition.filter((_, j) => j !== at),
+        trigger: insert(doc.trigger, index,
+          { kind: "state", binding: c.binding, key: c.key, to: c.value }),
+      });
+    }
+    onError("An action only means anything in Then.");
   }
 
   async function save() {
@@ -198,28 +263,58 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
     } catch (e) { onError(String(e)); } finally { setBusy(false); }
   }
 
-  const zone = (id: Zone, title: string, hint: string, body: ReactNode) => (
-    <div className={"room-drop" + (over === id ? " over" : "")}
-         onDragOver={(e) => { e.preventDefault(); setOver(id); }}
-         onDragLeave={() => setOver(null)}
-         onDrop={(e) => { e.preventDefault(); setOver(null); add(id, e.dataTransfer.getData("text/plain")); }}>
-      <div className="room-head">
-        <span className="room-title">{title}</span>
-        <span style={{ color: "var(--dim)", fontSize: 12 }}>{hint}</span>
-        {/* Dragging is the point, but a rule should not be unbuildable from the keyboard. */}
-        <select className="spread" value="" style={{ padding: "3px 6px" }}
-                onChange={(e) => { add(id, e.target.value); e.target.value = ""; }}>
-          <option value="">Add…</option>
-          {items.map((i) => (
-            <option key={i.drag} value={i.drag}>{i.label} — {i.sub}</option>
-          ))}
-        </select>
-      </div>
-      {body}
-    </div>
-  );
+  /** Which slot the pointer is between, so the drop lands where the line is drawn. */
+  const slotAt = (zoneEl: HTMLElement, y: number) => {
+    const nodes = [...(zoneEl.querySelector(".zone-list")?.children ?? [])]
+      .filter((k) => k.classList.contains("rule-node"));
+    const above = nodes.findIndex((k) => {
+      const r = k.getBoundingClientRect();
+      return y < r.top + r.height / 2;
+    });
+    return above === -1 ? nodes.length : above;
+  };
 
-  const empty = <p className="empty" style={{ margin: "6px 0 0", fontSize: 13 }}>Drop something here.</p>;
+  const zone = (id: Zone, title: string, hint: string, nodes: ReactNode[], blank: string) => {
+    const line = (i: number) =>
+      over?.zone === id && over.index === i ? <div className="drop-line" /> : null;
+    return (
+      <div className={"room-drop" + (over?.zone === id ? " over" : "")}
+           onDragOver={(e) => {
+             e.preventDefault();
+             setOver({ zone: id, index: slotAt(e.currentTarget, e.clientY) });
+           }}
+           onDragLeave={(e) => {
+             // Moving over a child fires dragleave on the parent; only the real exit counts.
+             if (!e.currentTarget.contains(e.relatedTarget as Node)) setOver(null);
+           }}
+           onDrop={(e) => {
+             e.preventDefault();
+             const index = over?.zone === id ? over.index : nodes.length;
+             setOver(null);
+             add(id, e.dataTransfer.getData("text/plain"), index);
+           }}>
+        <div className="room-head">
+          <span className="room-title">{title}</span>
+          <span style={{ color: "var(--dim)", fontSize: 12, whiteSpace: "nowrap" }}>{hint}</span>
+          {/* Dragging is the point, but a rule should not be unbuildable from the keyboard. */}
+          <select className="spread" value="" style={{ padding: "3px 6px" }}
+                  onChange={(e) => { add(id, e.target.value, nodes.length); e.target.value = ""; }}>
+            <option value="">Add…</option>
+            {items.map((i) => (
+              <option key={i.drag} value={i.drag}>{i.label} — {i.sub}</option>
+            ))}
+          </select>
+        </div>
+        <div className="zone-list">
+          {nodes.length === 0 && (
+            <p className="empty" style={{ margin: "6px 0 0", fontSize: 13 }}>{blank}</p>
+          )}
+          {nodes.map((n, i) => <Fragment key={i}>{line(i)}{n}</Fragment>)}
+          {line(nodes.length)}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="scaffold" style={{ marginTop: 16, gridTemplateColumns: "1fr 300px" }}>
@@ -236,28 +331,28 @@ function Editor({ project, doc, setDoc, onSaved, onError }: {
           </button>
         </div>
 
-        {zone("when", "When", "any of these", doc.trigger.length === 0 ? empty : doc.trigger.map((t, i) => (
-          <TriggerNode key={i} trigger={t} binding={bindingOf(t.binding)}
+        {zone("when", "When", "any of these", doc.trigger.map((t, i) => (
+          <TriggerNode key={i} trigger={t} drag={`node:when:${i}`}
+                       binding={t.kind === "time" ? undefined : bindingOf(t.binding)}
                        onChange={(next) => setDoc({ ...doc, trigger: doc.trigger.map((x, j) => j === i ? next : x) })}
                        onRemove={() => setDoc({ ...doc, trigger: doc.trigger.filter((_, j) => j !== i) })} />
-        )))}
+        )), "Drop something here.")}
 
-        {zone("if", "If", "all of these", doc.condition.length === 0
-          ? <p className="empty" style={{ margin: "6px 0 0", fontSize: 13 }}>Optional. Drop a device or a time window here.</p>
-          : doc.condition.map((c, i) => (
-            <ConditionNode key={i} condition={c} binding={c.kind === "state" ? bindingOf(c.binding) : undefined}
-                           onChange={(next) => setDoc({ ...doc, condition: doc.condition.map((x, j) => j === i ? next : x) })}
-                           onRemove={() => setDoc({ ...doc, condition: doc.condition.filter((_, j) => j !== i) })} />
-          )))}
+        {zone("if", "If", "all of these", doc.condition.map((c, i) => (
+          <ConditionNode key={i} condition={c} drag={`node:if:${i}`}
+                         binding={c.kind === "state" ? bindingOf(c.binding) : undefined}
+                         onChange={(next) => setDoc({ ...doc, condition: doc.condition.map((x, j) => j === i ? next : x) })}
+                         onRemove={() => setDoc({ ...doc, condition: doc.condition.filter((_, j) => j !== i) })} />
+        )), "Optional. Drop a device or a time window here.")}
 
-        {zone("then", "Then", "in order", doc.action.length === 0 ? empty : doc.action.map((a, i) => (
-          <ActionNode key={i} action={a}
+        {zone("then", "Then", "in order", doc.action.map((a, i) => (
+          <ActionNode key={i} action={a} drag={`node:then:${i}`}
                       binding={a.kind === "device" ? bindingOf(a.binding) : undefined}
                       room={a.kind === "room" ? roomOf(a.room) : undefined}
                       roomCommands={roomCommands}
                       onChange={(next) => setDoc({ ...doc, action: doc.action.map((x, j) => j === i ? next : x) })}
                       onRemove={() => setDoc({ ...doc, action: doc.action.filter((_, j) => j !== i) })} />
-        )))}
+        )), "Drop something here.")}
 
         <div className="card" style={{ marginTop: 14 }}>
           <h3>What gets saved</h3>
@@ -334,6 +429,16 @@ function DeviceTree({ project }: { project: Project }) {
 
   return (
     <>
+      {/* Time is not a device and does not live in the house; it gets its own shelf. */}
+      <div className="group" style={{ padding: "0 0 4px" }}>Time</div>
+      <div className="tw" style={{ marginBottom: 12 }}>
+        <Row depth={0} drag="schedule" icon={<CalendarClock size={13} strokeWidth={1.8} />}
+             label="Schedule" meta="starts a rule" title="Drag into When: run at a time of day" />
+        <Row depth={0} drag="time" icon={<Clock size={13} strokeWidth={1.8} />}
+             label="Time window" meta="narrows a rule" title="Drag into If: only between two times" />
+      </div>
+
+      <div className="group" style={{ padding: "0 0 4px" }}>Rooms and devices</div>
       <input style={{ width: "100%", marginBottom: 8 }} placeholder="Filter"
              value={filter} onChange={(e) => setFilter(e.target.value)} />
       <div className="tw">
@@ -360,8 +465,6 @@ function DeviceTree({ project }: { project: Project }) {
           </>
         )}
 
-        <Row depth={0} drag="time" icon={<Clock size={13} strokeWidth={1.8} />}
-             label="Time window" meta="condition" />
       </div>
     </>
   );
@@ -373,11 +476,20 @@ type RowProps = {
 };
 
 function Row({ depth, icon, label, meta, drag, open, onToggle, title }: RowProps) {
+  // Hovering a closed device mid-drag opens it, the way a folder does: you cannot click to
+  // expand while your hand is full.
+  const spring = useRef<number | undefined>(undefined);
+  const hold = () => {
+    if (open === false && onToggle) spring.current = window.setTimeout(onToggle, 450);
+  };
+  const release = () => window.clearTimeout(spring.current);
+
   return (
     <div className="tw-row" style={{ paddingLeft: 4 + depth * 14 }}
          draggable={drag !== undefined}
          title={title ?? (drag ? "Drag into When, If or Then" : undefined)}
          onDragStart={(e) => drag && e.dataTransfer.setData("text/plain", drag)}
+         onDragEnter={hold} onDragLeave={release} onDrop={release} onDragEnd={release}
          onClick={onToggle}>
       <span className="tw-tw">{open === undefined ? "" : open ? "▾" : "▸"}</span>
       <span className="tw-ic">{icon}</span>
@@ -420,22 +532,62 @@ function DeviceBranch({ device, open, onToggle, shown }: {
   );
 }
 
-function Node({ children, onRemove }: { children: ReactNode; onRemove: () => void }) {
+function Node({ children, onRemove, drag }: {
+  children: ReactNode; onRemove: () => void; drag: string;
+}) {
   return (
-    <div className="rule-node">
-      {children}
-      <button className="act danger spread" style={{ padding: "2px 8px" }} onClick={onRemove}>✕</button>
+    <div className="rule-node" draggable
+         onDragStart={(e) => e.dataTransfer.setData("text/plain", drag)}>
+      <span className="grip" title="Drag to reorder">⠿</span>
+      {/* The fields wrap; the grip and the remove button do not, so a long node still reads
+          as one row with its handle at one end and its ✕ at the other. */}
+      <div className="rule-body">{children}</div>
+      <button className="act danger" style={{ padding: "2px 8px" }} onClick={onRemove}>✕</button>
     </div>
   );
 }
 
-function TriggerNode({ trigger, binding, onChange, onRemove }: {
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function TriggerNode({ trigger, binding, onChange, onRemove, drag }: {
   trigger: Trigger; binding: Binding | undefined;
-  onChange: (t: Trigger) => void; onRemove: () => void;
+  onChange: (t: Trigger) => void; onRemove: () => void; drag: string;
 }) {
+  // The scheduler: a time, and the days it applies to. No days at all means every day, which
+  // is what most rules want and what the engine treats an empty list as.
+  if (trigger.kind === "time") {
+    const days = trigger.days ?? [];
+    const on = (d: number) => days.length === 0 || days.includes(d);
+    return (
+      <Node onRemove={onRemove} drag={drag}>
+        <b>At</b>
+        <input type="time" style={{ width: 110 }} value={trigger.at}
+               onChange={(e) => onChange({ ...trigger, at: e.target.value })} />
+        <span style={{ color: "var(--dim)" }}>
+          {days.length === 0 ? "every day" : "on"}
+        </span>
+        <span className="row" style={{ gap: 4 }}>
+          {DAYS.map((label, d) => (
+            <button key={d} className={"act" + (days.includes(d) ? " primary" : "")}
+                    style={{ padding: "2px 7px", opacity: on(d) ? 1 : .45 }}
+                    title={label}
+                    onClick={() => {
+                      const next = days.includes(d)
+                        ? days.filter((x) => x !== d)
+                        : [...days, d].sort();
+                      onChange({ ...trigger, days: next.length > 0 ? next : undefined });
+                    }}>
+              {label[0]}
+            </button>
+          ))}
+        </span>
+      </Node>
+    );
+  }
+
   const name = binding?.name ?? `device ${trigger.binding}`;
   return (
-    <Node onRemove={onRemove}>
+    <Node onRemove={onRemove} drag={drag}>
       <b>{name}</b>
       {binding && binding.events.length > 0 && (
         <select value={trigger.kind}
@@ -470,13 +622,19 @@ function TriggerNode({ trigger, binding, onChange, onRemove }: {
   );
 }
 
-function ConditionNode({ condition, binding, onChange, onRemove }: {
+/** Written the way the rule reads: "temperature_c is above 21". */
+const OPS: [Cmp, string][] = [
+  ["eq", "is"], ["ne", "is not"], ["gt", "is above"], ["gte", "is at least"],
+  ["lt", "is below"], ["lte", "is at most"],
+];
+
+function ConditionNode({ condition, binding, onChange, onRemove, drag }: {
   condition: Condition; binding: Binding | undefined;
-  onChange: (c: Condition) => void; onRemove: () => void;
+  onChange: (c: Condition) => void; onRemove: () => void; drag: string;
 }) {
   if (condition.kind === "time_range") {
     return (
-      <Node onRemove={onRemove}>
+      <Node onRemove={onRemove} drag={drag}>
         <b>Time</b>
         <span style={{ color: "var(--dim)" }}>between</span>
         <input style={{ width: 80 }} value={condition.after}
@@ -488,29 +646,35 @@ function ConditionNode({ condition, binding, onChange, onRemove }: {
     );
   }
   return (
-    <Node onRemove={onRemove}>
+    <Node onRemove={onRemove} drag={drag}>
       <b>{binding?.name ?? `device ${condition.binding}`}</b>
       <select value={condition.key}
               onChange={(e) => onChange({
                 ...condition, key: e.target.value,
-                equals: typeOf(binding, e.target.value) === "bool" ? true : "",
+                value: typeOf(binding, e.target.value) === "bool" ? true : "",
               })}>
         {(binding?.states ?? [{ key: condition.key, type: "bool" }]).map((s) => (
           <option key={s.key} value={s.key}>{s.key}</option>
         ))}
       </select>
-      <span style={{ color: "var(--dim)" }}>is</span>
+      {/* Ordering only means something for a number: a temperature is never exactly 21.5. */}
+      <select value={condition.op ?? "eq"}
+              onChange={(e) => onChange({ ...condition, op: e.target.value as Cmp })}>
+        {(typeOf(binding, condition.key) === "bool" ? OPS.slice(0, 2) : OPS).map(([op, label]) => (
+          <option key={op} value={op}>{label}</option>
+        ))}
+      </select>
       {/* A condition has to test something; an empty box is a half-typed value, not "any". */}
-      <ValueInput type={typeOf(binding, condition.key)} value={condition.equals}
+      <ValueInput type={typeOf(binding, condition.key)} value={condition.value}
                   placeholder="value"
-                  onChange={(v) => onChange({ ...condition, equals: v ?? "" })} />
+                  onChange={(v) => onChange({ ...condition, value: v ?? "" })} />
     </Node>
   );
 }
 
-function ActionNode({ action, binding, room, roomCommands, onChange, onRemove }: {
+function ActionNode({ action, binding, room, roomCommands, onChange, onRemove, drag }: {
   action: Action; binding: Binding | undefined; room: Room | undefined; roomCommands: string[];
-  onChange: (a: Action) => void; onRemove: () => void;
+  onChange: (a: Action) => void; onRemove: () => void; drag: string;
 }) {
   // Only what this device actually supports — the same resolved contract a voice command is
   // held to, so a rule cannot be built that the hardware would refuse.
@@ -521,7 +685,7 @@ function ActionNode({ action, binding, room, roomCommands, onChange, onRemove }:
   const params = parseSignature(signature);
 
   return (
-    <Node onRemove={onRemove}>
+    <Node onRemove={onRemove} drag={drag}>
       <b>{action.kind === "device" ? binding?.name ?? `device ${action.binding}` : room?.title ?? "room"}</b>
       <select value={action.command}
               onChange={(e) => onChange({ ...action, command: e.target.value, args: undefined })}>

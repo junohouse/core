@@ -43,6 +43,32 @@ assert.equal(
   "id: 1\n" + toYaml(rule),
 );
 
+// A scheduled rule: the times stay strings, and a comparison reads in the document's order.
+assert.equal(
+  toYaml({
+    name: "Wake",
+    trigger: [{ kind: "time", at: "07:00", days: [1, 2, 3, 4, 5] }],
+    condition: [{ kind: "state", binding: 20, key: "temperature_c", op: "lt", value: 19 }],
+  }),
+  `name: Wake
+trigger:
+  - kind: time
+    at: "07:00"
+    days:
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+condition:
+  - kind: state
+    binding: 20
+    key: temperature_c
+    op: lt
+    value: 19
+`,
+);
+
 // An empty rule still has to render as valid YAML, or the pane is broken while you build.
 assert.equal(toYaml({ trigger: [], args: {} }), "args: {}\ntrigger: []\n");
 // `on` and `off` are YAML booleans; a command named `off` must survive the round trip.

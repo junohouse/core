@@ -8,10 +8,15 @@
 
 export type Trigger =
   | { kind: "state"; binding: number; key: string; to?: unknown }
-  | { kind: "event"; binding: number; name: string };
+  | { kind: "event"; binding: number; name: string }
+  /** The scheduler: `at` is HH:MM, `days` is 0 Sunday to 6 Saturday, empty for every day. */
+  | { kind: "time"; at: string; days?: number[] };
+
+/** How a state condition compares. `eq` is the default and is left out of the document. */
+export type Cmp = "eq" | "ne" | "gt" | "gte" | "lt" | "lte";
 
 export type Condition =
-  | { kind: "state"; binding: number; key: string; equals: unknown }
+  | { kind: "state"; binding: number; key: string; op?: Cmp; value: unknown }
   | { kind: "time_range"; after: string; before: string };
 
 export type Action =
@@ -50,8 +55,9 @@ const pad = (depth: number) => "  ".repeat(depth);
 /** JSON objects reach the browser alphabetised, which reads badly — `to` before `kind`. Emit
  *  the document's own order instead, so what is shown matches what is written by hand. */
 const KEY_ORDER = [
-  "kind", "id", "name", "enabled", "binding", "room", "key", "to", "equals",
-  "after", "before", "command", "args", "trigger", "condition", "action", "created_by",
+  "kind", "id", "name", "enabled", "binding", "room", "key", "op", "to", "value",
+  "at", "days", "after", "before", "command", "args",
+  "trigger", "condition", "action", "created_by",
 ];
 const rank = (k: string) => {
   const i = KEY_ORDER.indexOf(k);

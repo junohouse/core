@@ -49,6 +49,8 @@ const CH_HEAT_THRESHOLD: &str = "12";
 const CH_CURRENT_HUMIDITY: &str = "10";
 const CH_OCCUPANCY: &str = "71";
 const CH_NAME: &str = "23";
+/// `TemperatureDisplayUnits`: 0 Celsius, 1 Fahrenheit. What the wall shows.
+const CH_DISPLAY_UNITS: &str = "36";
 
 /// `0000004A-0000-1000-8000-0026BB765291`, `004A`, and `4A` are the same characteristic.
 fn hap_type(raw: &str) -> String {
@@ -317,9 +319,18 @@ impl DriverModule for EcobeeHap {
                 out.push(HostCall::notify(1, "setpoint_changed", a));
                 // `setpoint_changed` carries which setpoint in a sibling field, so the state
                 // key it updates cannot be inferred from a parameter name.
+                // Mirror the read side: in auto the band moved, otherwise the single
+                // setpoint did.
                 out.push(HostCall::SetState {
                     proxy: 1,
-                    key: if heating { "heat_setpoint_c" } else { "cool_setpoint_c" }.into(),
+                    key: if !auto {
+                        "setpoint_c"
+                    } else if heating {
+                        "heat_setpoint_c"
+                    } else {
+                        "cool_setpoint_c"
+                    }
+                    .into(),
                     value: json!(c),
                 });
                 out
@@ -413,24 +424,35 @@ fn thermostat_report(inst: &mut Instance, doc: &Value) -> Vec<HostCall> {
                 // In auto the two thresholds are the setpoints; otherwise both sides of the
                 // proxy's pair follow the single target, which is what the thermostat is
                 // actually holding.
-                let auto = number(&chars, CH_TARGET_STATE).map(|m| m as i64) == Some(3);
-                let (heat, cool) = if auto {
-                    (
-                        number(&chars, CH_HEAT_THRESHOLD),
-                        number(&chars, CH_COOL_THRESHOLD),
-                    )
-                } else {
-                    let t = number(&chars, CH_TARGET_TEMP);
-                    (t, t)
+                // What the thermostat displays. Read, never assumed: a unit is a property of
+                // the device in front of someone, not of the protocol.
+                if let Some(u) = number(&chars, CH_DISPLAY_UNITS) {
+                    out.push(HostCall::SetState {
+                        proxy: 1,
+                        key: "display_unit".into(),
+                        value: json!(if u as i64 == 1 { "°F" } else { "°C" }),
+                    });
+                }
+
+                // In auto the thermostat holds a band and both thresholds are real. In heat or
+                // cool it holds one number, and reporting a heat *and* a cool setpoint would
+                // invent a second one nobody set — so only the one in force is reported.
+                let mode = number(&chars, CH_TARGET_STATE).map(|m| m as i64);
+                let set = |key: &str, v: Option<f64>| {
+                    v.map(|v| HostCall::SetState {
+                        proxy: 1,
+                        key: key.into(),
+                        value: json!(tenths(v)),
+                    })
                 };
-                for (key, value) in [("heat_setpoint_c", heat), ("cool_setpoint_c", cool)] {
-                    if let Some(v) = value {
-                        out.push(HostCall::SetState {
-                            proxy: 1,
-                            key: key.into(),
-                            value: json!(tenths(v)),
-                        });
+                match mode {
+                    Some(3) => {
+                        out.extend(set("heat_setpoint_c", number(&chars, CH_HEAT_THRESHOLD)));
+                        out.extend(set("cool_setpoint_c", number(&chars, CH_COOL_THRESHOLD)));
                     }
+                    // Off holds nothing, so there is no setpoint to report at all.
+                    Some(0) | None => {}
+                    _ => out.extend(set("setpoint_c", number(&chars, CH_TARGET_TEMP))),
                 }
             }
             SRV_OCCUPANCY => {
@@ -522,6 +544,14 @@ mod setup {
 
     fn field(state: &Value, key: &str) -> String {
         state.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn instruct(title: &str, body: &str) -> SetupStep {
+        SetupStep::Instruct {
+            title: title.into(),
+            body: body.into(),
+            continue_label: "Continue".into(),
+        }
     }
 
     fn with(state: &Value, updates: &[(&str, Value)]) -> Value {
@@ -619,127 +649,90 @@ mod setup {
     }
 
     fn ask(state: &Value, input: &Args) -> (SetupStep, Value) {
+        let discovered = found(state);
+        let confirmed = discovered.iter().find(|c| c.is_ecobee());
+
+        // Address and port are not asked for. A HomeKit accessory picks a fresh port every
+        // time it opens a pairing window — this one went 38399 then 40937 — so a typed port is
+        // wrong by the time it is submitted, and a typed address only ever gets someone into
+        // the position of pairing the wrong accessory. If the thermostat is not announcing
+        // itself, the answer is to go and make it announce itself, not to describe it.
+        let Some(target) = confirmed else {
+            return (nothing_found(&discovered), state.clone());
+        };
+        if target.paired_already {
+            return (
+                instruct(
+                    "Already paired",
+                    &format!(
+                        "{} is paired to another home. HomeKit allows one at a time, so remove \
+                         it there — or on the thermostat, Settings › HomeKit › reset the \
+                         pairing — then continue.",
+                        short(&target.name)
+                    ),
+                ),
+                state.clone(),
+            );
+        }
+
         let code = input
             .get("Setup code")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_string();
-
         if !code.is_empty() {
-            let address = input
-                .get("Address")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let port = input.get("Port").and_then(Value::as_u64).unwrap_or(0);
-            // A confirmed ecobee can stand in for an address nobody typed. Anything else that
-            // answered cannot: pairing is exclusive, so guessing costs a factory reset.
-            let discovered = found(state);
-            let pick = discovered.iter().find(|c| c.is_ecobee());
-            let address = if address.is_empty() {
-                pick.map(|c| c.address.clone()).unwrap_or_default()
-            } else {
-                address
-            };
-            let port = if port == 0 {
-                pick.map(|c| c.port).unwrap_or(80)
-            } else {
-                port
-            };
-            if address.is_empty() {
-                return (
-                    SetupStep::Failed {
-                        reason: "No thermostat address — nothing answered on the network and \
-                                 none was typed."
-                            .into(),
-                    },
-                    Value::Null,
-                );
-            }
+            let (address, port) = (target.address.clone(), target.port);
             return pair(state, &address, port, &code);
         }
-
-        let discovered = found(state);
-        let confirmed = discovered.iter().find(|c| c.is_ecobee());
-        let already = discovered.iter().any(|c| c.paired_already && c.is_ecobee());
-        let body = if discovered.is_empty() {
-            "Enter the thermostat's IP address and its HomeKit setup code. The code is on the \
-             thermostat under Settings › HomeKit, and on the sticker that came with it."
-                .to_string()
-        } else if already {
-            format!(
-                "Found {}. It reports that it is already paired to another home — HomeKit \
-                 allows one at a time, so remove it from the Apple Home app first, then come \
-                 back. Its setup code is under Settings › HomeKit on the thermostat.",
-                discovered
-                    .iter()
-                    .map(|c| format!("{} ({})", short(&c.name), c.address))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else if confirmed.is_some() {
-            format!(
-                "Found {}. Enter its HomeKit setup code — on the thermostat under \
-                 Settings › HomeKit, and on the sticker that came with it.",
-                discovered
-                    .iter()
-                    .map(|c| format!("{} ({})", short(&c.name), c.address))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else {
-            // Something answered but did not say it was an ecobee. Say so rather than
-            // presenting it as one: pairing is exclusive, and pairing the wrong accessory
-            // means a factory reset to undo.
-            format!(
-                "No ecobee announced itself. {} answered, but did not identify as one — check \
-                 the address before pairing. The setup code is on the thermostat under \
-                 Settings › HomeKit.",
-                discovered
-                    .iter()
-                    .map(|c| format!("{} ({})", short(&c.name), c.address))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
 
         (
             SetupStep::Form {
                 title: "Pair an ecobee over HomeKit".into(),
-                body,
-                fields: vec![
-                    Field {
-                        name: "Address".into(),
-                        label: "Thermostat IP address".into(),
-                        kind: "string".into(),
-                        help: "e.g. 192.168.1.42".into(),
-                        default: confirmed.map(|c| json!(c.address)),
-                        options: Vec::new(),
-                        required: confirmed.is_none(),
-                    },
-                    Field {
-                        name: "Port".into(),
-                        label: "HomeKit port".into(),
-                        kind: "int".into(),
-                        help: "Advertised by the thermostat; leave as found".into(),
-                        default: confirmed.map(|c| json!(c.port)),
-                        options: Vec::new(),
-                        required: false,
-                    },
-                    Field {
-                        name: "Setup code".into(),
-                        label: "HomeKit setup code".into(),
-                        kind: "password".into(),
-                        help: "8 digits, like 123-45-678".into(),
-                        default: None,
-                        options: Vec::new(),
-                        required: true,
-                    },
-                ],
+                body: format!(
+                    "Found {} at {}. Enter the setup code showing on the thermostat under \
+                     Settings › HomeKit.",
+                    short(&target.name),
+                    target.address
+                ),
+                fields: vec![Field {
+                    name: "Setup code".into(),
+                    label: "HomeKit setup code".into(),
+                    kind: "password".into(),
+                    help: "8 digits, like 123-45-678".into(),
+                    default: None,
+                    options: Vec::new(),
+                    required: true,
+                }],
             },
             state.clone(),
+        )
+    }
+
+    /// No ecobee is announcing itself. Which is nearly always the same situation — the
+    /// thermostat only runs its HomeKit server while the pairing screen is up — so say the one
+    /// thing that fixes it rather than offering a form that cannot help.
+    fn nothing_found(discovered: &[Candidate2]) -> SetupStep {
+        let others = if discovered.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({} answered, but {} not an ecobee.)",
+                discovered
+                    .iter()
+                    .map(|c| short(&c.name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if discovered.len() == 1 { "it is" } else { "they are" }
+            )
+        };
+        instruct(
+            "Put the thermostat into pairing mode",
+            &format!(
+                "No ecobee is announcing itself.{others}\n\n\
+                 On the thermostat: Main Menu › Settings › HomeKit. Leave the setup code on \
+                 screen — it stops advertising once you leave that screen — then continue.",
+            ),
         )
     }
 

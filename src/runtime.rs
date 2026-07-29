@@ -125,6 +125,9 @@ pub struct Runtime {
     outbox: Vec<Event>,
     /// When each polled device is next due. See [`Runtime::poll_due`].
     next_poll: BTreeMap<DeviceId, std::time::Instant>,
+    /// The wall-clock minute [`Runtime::tick_schedules`] last looked at, so a rule set for
+    /// 07:00 runs once and not five times a second.
+    pub(crate) last_schedule_minute: Option<i64>,
 }
 
 impl Runtime {
@@ -142,6 +145,7 @@ impl Runtime {
             next_session: 0,
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
+            last_schedule_minute: None,
         }
     }
 

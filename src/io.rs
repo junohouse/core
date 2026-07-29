@@ -299,7 +299,7 @@ impl Http {
 /// one. The installer is told to press the button right when they continue, not in advance.
 const PAIRING_PUSH_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn dechunk(body: &str) -> String {
+pub(crate) fn dechunk(body: &str) -> String {
     let mut out = String::new();
     let mut rest = body;
     loop {
