@@ -227,7 +227,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Where a workspace member's artefacts land: up from `drivers/packages/<name>` to the root.
+/// Where a workspace member's artefacts land: up from `core/drivers/<name>` to the root.
 fn workspace_release(dir: &Path) -> PathBuf {
     let mut p = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     for _ in 0..4 {
@@ -242,7 +242,7 @@ fn workspace_release(dir: &Path) -> PathBuf {
     dir.join("target/release")
 }
 
-/// `libjuno_driver_hue.dylib` belongs to `drivers/packages/hue`.
+/// `libjuno_driver_hue.dylib` belongs to `core/drivers/hue`.
 fn matches_package(stem: &str, dir: &Path) -> bool {
     let Some(name) = dir
         .canonicalize()

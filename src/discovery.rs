@@ -45,23 +45,38 @@ impl Runtime {
         self.setup_start_with(driver_id, seed)
     }
 
+    /// Look for whatever this driver says it answers to, over both protocols.
+    ///
+    /// Hue announces itself over mDNS and Roku over SSDP; a controller that only spoke one
+    /// would leave half the house needing an IP address typed in by hand.
     fn mdns_seed(&self, driver_id: &str) -> Value {
-        let types = self
-            .manifest_of_driver(driver_id)
+        let manifest = self.manifest_of_driver(driver_id);
+        let ssdp_targets = manifest.map(|m| m.discovery.ssdp.clone()).unwrap_or_default();
+        let ssdp = if ssdp_targets.is_empty() {
+            Vec::new()
+        } else {
+            crate::ssdp::scan(&ssdp_targets, std::time::Duration::from_secs(3))
+        };
+
+        let types = manifest
             .map(|m| m.discovery.mdns.clone())
             .unwrap_or_default();
         if types.is_empty() {
-            return Value::Null;
+            return if ssdp.is_empty() {
+                Value::Null
+            } else {
+                json!({ "ssdp_candidates": ssdp })
+            };
         }
         // Two seconds is not enough: browsing finds the service, and resolving it into an
         // address is a second exchange. A real Hue bridge routinely takes three. This runs
         // once when someone opens the wizard, so the wait is affordable and a miss is not —
         // it sends them off to find an IP address by hand.
         let found = crate::mdns::scan(&types, std::time::Duration::from_secs(5));
-        if found.is_empty() {
+        if found.is_empty() && ssdp.is_empty() {
             return Value::Null;
         }
-        json!({ "mdns_candidates": found })
+        json!({ "mdns_candidates": found, "ssdp_candidates": ssdp })
     }
 
     /// Begin a flow already knowing something — used to browse a bridge that is set up
@@ -266,9 +281,14 @@ impl Runtime {
             self.set_property(device, key, value.clone());
         }
 
+        // A bridge is infrastructure: it lives in a cupboard and serves the whole house, so
+        // filing it under whichever room happened to be selected says something untrue about
+        // where its devices are. Its children still go in the room that was chosen.
         let bindings: Vec<u32> = self.project.bindings_of(device).map(|b| b.id).collect();
-        for id in &bindings {
-            self.project.assign(room, *id);
+        if !self.is_infrastructure(device) {
+            for id in &bindings {
+                self.project.assign(room, *id);
+            }
         }
 
         // A device with several proxies needs distinguishable controls: "Bedroom Sensor
@@ -302,6 +322,13 @@ impl Runtime {
                 .collect(),
             verified: candidate.verified.clone(),
         })
+    }
+
+    /// Whether a device belongs outside the room tree — a bridge, a processor, a hub.
+    pub fn is_infrastructure(&self, device: crate::driver::DeviceId) -> bool {
+        self.project
+            .bindings_of(device)
+            .any(|b| b.proxy_type == "bridge")
     }
 
     /// Drivers that can look for their own hardware, for the configurator to offer.

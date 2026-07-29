@@ -1,0 +1,18 @@
+[package]
+name = "juno-driver-lutron-leap"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+# A driver is its own file. `cargo build --release` produces one, and `junod pack` wraps it
+# with the manifest into a .junodrv the controller can install.
+[lib]
+name = "juno_driver_lutron_leap"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+juno-driver-sdk = { path = "../../../sdk" }
+serde_json = "1"
+# Pairing needs a keypair and a CSR to hand the bridge — nothing in std or already-installed
+# deps generates X.509, and rolling ASN.1 DER by hand for this is not a reasonable substitute.
+rcgen = "0.13"

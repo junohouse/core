@@ -1,0 +1,568 @@
+//! Roku players and Roku TVs over ECP (External Control Protocol), HTTP on port 8060.
+//!
+//! ```text
+//!   POST /keypress/<key>        Home Up Down Left Right Select Back Play Pause Rev Fwd
+//!                               VolumeUp VolumeDown VolumeMute PowerOn PowerOff Info Search
+//!   POST /keypress/Lit_<char>   type one character
+//!   POST /launch/<appId>        open a channel, optionally ?contentId=..&mediaType=..
+//!   POST /launch/tvinput.hdmi1  Roku TV: switch to an HDMI input
+//!   GET  /query/apps            installed channels, as XML
+//!   GET  /query/active-app      what is in the foreground
+//! ```
+//!
+//! # "Watch Netflix"
+//!
+//! The whole point of the app list. A Roku's channels are not knowable when the `media_player`
+//! proxy is written, so the driver reads them from the device and reports them as state; the
+//! proxy marks `launch_app.app` as `values_from = "apps"`, and the assistant is shown exactly
+//! the channels this box has. Nobody hard-codes a list of streaming services anywhere.
+
+use juno_driver_sdk::*;
+use serde_json::Value;
+
+#[derive(Default)]
+pub struct Roku;
+
+/// What to change, and where. Roku buries this three menus deep and the wording differs by
+/// model, so name both the old and the new label rather than sending someone hunting.
+const LIMITED_MODE: &str =
+    "This Roku is set to Limited control, so it will not list or launch channels. On the \
+     device: Settings → System → Advanced system settings → Control by mobile apps → \
+     Network access, and choose Default or Permissive. Older models call it \
+     Settings → System → Screen mirroring → Control by mobile apps.";
+
+const MEDIA: LocalId = 1;
+const TV: LocalId = 2;
+
+impl Roku {
+    fn base(inst: &Instance) -> Option<String> {
+        let addr = inst.property("Address").as_str()?.trim().to_string();
+        if addr.is_empty() {
+            return None;
+        }
+        let port = inst.property("Port").as_u64().unwrap_or(8060);
+        Some(format!("http://{addr}:{port}"))
+    }
+
+    fn keypress(inst: &Instance, key: &str) -> Option<HostCall> {
+        Some(HostCall::Http(HttpRequest::new(
+            "POST",
+            format!("{}/keypress/{key}", Self::base(inst)?),
+        )))
+    }
+
+    fn get(inst: &Instance, path: &str) -> Option<HostCall> {
+        Some(HostCall::Http(HttpRequest::new(
+            "GET",
+            format!("{}{path}", Self::base(inst)?),
+        )))
+    }
+
+    /// Installed channels, from `id` to display name, cached on the instance at bind time.
+    fn app_id(inst: &Instance, want: &str) -> Option<String> {
+        let apps = inst.scratch.get("app_map")?.as_object()?;
+        let want_norm = normalize(want);
+
+        // Exact, then prefix, then substring: "netflix" -> "Netflix", "disney" -> "Disney+",
+        // "prime" -> "Prime Video". People do not say the full channel name.
+        let mut best: Option<(u8, &String)> = None;
+        for (id, name) in apps {
+            let n = normalize(name.as_str().unwrap_or(""));
+            let rank = if n == want_norm {
+                0
+            } else if n.starts_with(&want_norm) || want_norm.starts_with(&n) {
+                1
+            } else if n.contains(&want_norm) || want_norm.contains(&n) {
+                2
+            } else {
+                continue;
+            };
+            if best.is_none_or(|(r, _)| rank < r) {
+                best = Some((rank, id));
+            }
+        }
+        best.map(|(_, id)| id.clone())
+    }
+}
+
+fn normalize(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Pull `<app id="12" ...>Netflix</app>` entries out of an ECP response.
+///
+/// A dependency-free scan rather than an XML parser: the document is a flat list of one
+/// element type from a device on the LAN, and adding an XML crate to read it would be silly.
+pub fn parse_apps(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for chunk in xml.split("<app ").skip(1) {
+        let Some(id_start) = chunk.find("id=\"") else {
+            continue;
+        };
+        let rest = &chunk[id_start + 4..];
+        let Some(id_end) = rest.find('"') else { continue };
+        let id = &rest[..id_end];
+
+        let Some(open) = chunk.find('>') else { continue };
+        let Some(close) = chunk.find("</app>") else {
+            continue;
+        };
+        if close < open {
+            continue;
+        }
+        let name = chunk[open + 1..close].trim();
+        if !id.is_empty() && !name.is_empty() {
+            out.push((id.to_string(), name.to_string()));
+        }
+    }
+    out
+}
+
+impl DriverModule for Roku {
+    fn discover(&self, _driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        self.flow(state, input)
+    }
+
+    fn setup(&self, _driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        self.flow(state, input)
+    }
+
+    fn on_command(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        let Some(base) = Self::base(inst) else {
+            return vec![HostCall::warn("roku: set the Address on this device first")];
+        };
+
+        // --- launching a channel ---------------------------------------------------------
+        if cmd == "launch_app" {
+            let Some(want) = args.get("app").and_then(Value::as_str) else {
+                return vec![HostCall::warn("roku: launch_app needs an app name")];
+            };
+            let Some(id) = Self::app_id(inst, want) else {
+                // Saying which channels DO exist turns a dead end into a retry that works.
+                let known: Vec<String> = inst
+                    .scratch
+                    .get("app_map")
+                    .and_then(Value::as_object)
+                    .map(|m| m.values().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                return vec![HostCall::warn(format!(
+                    "roku: no channel matching `{want}`; installed: {}",
+                    known.join(", ")
+                ))];
+            };
+
+            let mut url = format!("{base}/launch/{id}");
+            if let Some(content) = args.get("content_id").and_then(Value::as_str) {
+                url.push_str(&format!("?contentId={content}&mediaType=movie"));
+            }
+
+            let name = inst
+                .scratch
+                .get("app_map")
+                .and_then(|m| m.get(&id))
+                .and_then(Value::as_str)
+                .unwrap_or(want)
+                .to_string();
+
+            let mut a = Args::new();
+            a.insert("app".into(), json!(name));
+            return vec![
+                HostCall::Http(HttpRequest::new("POST", url)),
+                HostCall::notify(MEDIA, "app_changed", a),
+            ];
+        }
+
+        // --- everything else is a keypress ------------------------------------------------
+        let key = match (proxy, cmd) {
+            (_, "play") | (_, "pause") => "Play", // Roku has one toggle, not two keys
+            (_, "stop") => "Home",
+            (_, "skip_forward") => "Fwd",
+            (_, "skip_back") => "Rev",
+            (_, "scan_forward") => "Fwd",
+            (_, "scan_reverse") => "Rev",
+            (_, "search") => "Search",
+
+            (TV, "on") => "PowerOn",
+            (TV, "off") => "PowerOff",
+            (TV, "power_toggle") => "Power",
+            (TV, "volume_up") => "VolumeUp",
+            (TV, "volume_down") => "VolumeDown",
+            (TV, "mute_toggle") => "VolumeMute",
+            (TV, "set_mute") => "VolumeMute",
+
+            (_, "dpad") => {
+                let Some(k) = args.get("key").and_then(Value::as_str) else {
+                    return vec![HostCall::warn("roku: dpad needs a key")];
+                };
+                match k {
+                    "up" => "Up",
+                    "down" => "Down",
+                    "left" => "Left",
+                    "right" => "Right",
+                    "select" => "Select",
+                    "back" => "Back",
+                    "home" | "menu" => "Home",
+                    "info" => "Info",
+                    other => return vec![HostCall::warn(format!("roku: no key `{other}`"))],
+                }
+            }
+
+            (TV, "set_input") => {
+                // Roku TV models inputs as launchable "channels" too.
+                let n = args.get("connection").and_then(Value::as_u64).unwrap_or(1);
+                return vec![HostCall::Http(HttpRequest::new(
+                    "POST",
+                    format!("{base}/launch/tvinput.hdmi{n}"),
+                ))];
+            }
+
+            (_, other) => return vec![HostCall::warn(format!("roku: unhandled `{other}`"))],
+        };
+
+        let mut out = Vec::new();
+        out.extend(Self::keypress(inst, key));
+
+        // Report what we know changed. Roku does not push state, so anything not stated here
+        // waits for the next poll.
+        match cmd {
+            "play" => {
+                let mut a = Args::new();
+                a.insert("state".into(), json!("playing"));
+                out.push(HostCall::notify(MEDIA, "transport_changed", a));
+            }
+            "pause" => {
+                let mut a = Args::new();
+                a.insert("state".into(), json!("paused"));
+                out.push(HostCall::notify(MEDIA, "transport_changed", a));
+            }
+            "stop" => {
+                let mut a = Args::new();
+                a.insert("state".into(), json!("stopped"));
+                out.push(HostCall::notify(MEDIA, "transport_changed", a));
+            }
+            "on" | "off" => {
+                let mut a = Args::new();
+                a.insert("on".into(), json!(cmd == "on"));
+                out.push(HostCall::notify(TV, "power_changed", a));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn on_event(
+        &self,
+        inst: &mut Instance,
+        _control: LocalId,
+        note: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        if note != "http_response" {
+            return Vec::new();
+        }
+        let Some(body) = args.get("body").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+
+        // A Roku set to "Limited" refuses to list or launch anything, and says so in plain
+        // text rather than an error code. Without this the channel list is simply empty and
+        // nothing explains why — which reads as a broken driver rather than a setting.
+        if body.contains("not allowed in Limited mode") {
+            return vec![HostCall::warn(LIMITED_MODE)];
+        }
+
+        // Order matters: an <active-app> document also contains an <app> element, so
+        // checking for the list first would read "what is playing" as "everything installed"
+        // and wipe the real list down to one entry.
+        if body.contains("<active-app>") {
+            if let Some((_, name)) = parse_apps(body).into_iter().next() {
+                let mut a = Args::new();
+                a.insert("app".into(), json!(name));
+                return vec![HostCall::notify(MEDIA, "app_changed", a)];
+            }
+            return Vec::new();
+        }
+
+        // The channel list. This is what makes "watch Netflix" possible at all.
+        if body.contains("<apps>") {
+            let apps = parse_apps(body);
+            if apps.is_empty() {
+                return Vec::new();
+            }
+            let map: serde_json::Map<String, Value> = apps
+                .iter()
+                .map(|(id, name)| (id.clone(), json!(name)))
+                .collect();
+            inst.scratch.insert("app_map".into(), Value::Object(map));
+
+            let names: Vec<String> = apps.into_iter().map(|(_, n)| n).collect();
+            let mut a = Args::new();
+            a.insert("apps".into(), json!(names));
+            return vec![HostCall::notify(MEDIA, "apps_changed", a)];
+        }
+
+        Vec::new()
+    }
+
+    fn on_bind(&self, inst: &mut Instance) -> Vec<HostCall> {
+        let mut out = Vec::new();
+        let mut a = Args::new();
+        a.insert("online".into(), json!(true));
+        out.push(HostCall::notify(MEDIA, "online_changed", a));
+        // Read the channel list before anyone asks for one.
+        out.extend(Self::get(inst, "/query/apps"));
+        out.extend(Self::get(inst, "/query/active-app"));
+        out
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Setup flow
+// ---------------------------------------------------------------------------------------
+
+/// Pull one tag out of an ECP XML document. The documents are flat, single-purpose, and from
+/// a device on the LAN — an XML parser would be more dependency than this deserves.
+pub fn tag(xml: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
+}
+
+impl Roku {
+    /// Offer whatever answered the SSDP search, and let an address be typed anyway.
+    ///
+    /// Roku does not advertise over mDNS — it answers `M-SEARCH` for `roku:ecp`, which is
+    /// what the manifest declares and what core searched for before calling us.
+    fn ask_for_address(state: &Value) -> (SetupStep, Value) {
+        let typed = Field {
+            name: "address".into(),
+            label: "Address".into(),
+            kind: "string".into(),
+            help: "for example 192.168.1.60".into(),
+            default: None,
+            options: Vec::new(),
+            required: true,
+        };
+
+        let found: Vec<&Value> = state
+            .get("ssdp_candidates")
+            .and_then(Value::as_array)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+
+        if found.is_empty() {
+            return (
+                SetupStep::Form {
+                    title: "Find your Roku".into(),
+                    body: "Nothing answered on the network, so enter its address — on the \
+                           device, Settings → Network → About. Nothing needs enabling first; \
+                           a Roku answers by default unless someone has turned off external \
+                           control."
+                        .into(),
+                    fields: vec![typed],
+                },
+                json!({ "phase": "probe" }),
+            );
+        }
+
+        let rows: Vec<PickRow> = found
+            .iter()
+            .filter_map(|f| {
+                let address = f.get("address")?.as_str()?.to_string();
+                // SERVER reads "Roku/12.5.5 UPnP/1.0 Roku/12.5.5"; the first token is enough.
+                let server = f.get("server").and_then(Value::as_str).unwrap_or("");
+                let version = server
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("Roku")
+                    .to_string();
+                // The USN carries a stable id, which is how two identical televisions are
+                // told apart before either has been named.
+                let id = f
+                    .get("usn")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                Some(PickRow {
+                    value: address.clone(),
+                    cells: vec![version, address],
+                    note: if id.is_empty() { String::new() } else { format!("id {id}") },
+                })
+            })
+            .collect();
+
+        (
+            SetupStep::Pick {
+                title: format!(
+                    "Found {} Roku device{}",
+                    rows.len(),
+                    if rows.len() == 1 { "" } else { "s" }
+                ),
+                body: "Pick one. Its model decides whether it offers a screen as well as \
+                       apps — a TV does, a stick does not."
+                    .into(),
+                columns: vec!["Device".into(), "Address".into()],
+                rows,
+                field: "address".into(),
+                manual: Some(typed),
+            },
+            json!({ "phase": "probe" }),
+        )
+    }
+
+    fn flow(&self, state: &Value, input: &Args) -> (SetupStep, Value) {
+        let phase = state.get("phase").and_then(Value::as_str).unwrap_or("start");
+        let address = state
+            .get("address")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| input.get("address").and_then(Value::as_str).map(str::to_string));
+
+        match phase {
+            "start" => Self::ask_for_address(state),
+
+            "probe" => {
+                let Some(address) = address else {
+                    return Self::ask_for_address(state);
+                };
+                let address = address.trim().trim_end_matches(":8060").to_string();
+                (
+                    SetupStep::Fetch {
+                        request: HttpRequest::new(
+                            "GET",
+                            format!("http://{address}:8060/query/device-info"),
+                        ),
+                        note: "asking the Roku what it is".into(),
+                    },
+                    json!({ "phase": "probed", "address": address }),
+                )
+            }
+
+            "probed" => {
+                let address = address.unwrap_or_default();
+                let xml = state
+                    .get("info")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| input.get("response").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                if !xml.contains("<device-info>") {
+                    return (
+                        SetupStep::Failed {
+                            reason: format!(
+                                "{address} did not answer as a Roku. Check the address under \
+                                 Settings → Network → About."
+                            ),
+                        },
+                        Value::Null,
+                    );
+                }
+
+                let model = tag(&xml, "model-name").unwrap_or_else(|| "Roku".into());
+                let friendly = tag(&xml, "user-device-name")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| model.clone());
+                // A Roku TV has a screen to control; a stick or box does not, and offering
+                // volume and inputs it cannot do would be a lie.
+                let is_tv = tag(&xml, "is-tv").as_deref() == Some("true")
+                    || tag(&xml, "device-type").as_deref() == Some("tv");
+                let power = tag(&xml, "power-mode").unwrap_or_else(|| "unknown".into());
+
+                // Reachability is not enough: a Roku can answer device-info and still refuse
+                // every useful command. Ask for the channel list now, while there is somewhere
+                // sensible to say so.
+                if state.get("checked_control").and_then(Value::as_bool) != Some(true) {
+                    return (
+                        SetupStep::Fetch {
+                            request: HttpRequest::new(
+                                "GET",
+                                format!("http://{address}:8060/query/apps"),
+                            ),
+                            note: "checking external control".into(),
+                        },
+                        json!({
+                            "phase": "probed", "address": address, "checked_control": true,
+                            "info": xml,
+                        }),
+                    );
+                }
+
+                if input
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.contains("not allowed in Limited mode"))
+                {
+                    return (
+                        SetupStep::Instruct {
+                            title: format!("{friendly} is set to Limited control"),
+                            body: LIMITED_MODE.into(),
+                            continue_label: "I changed it — check again".into(),
+                        },
+                        json!({ "phase": "probe", "address": address }),
+                    );
+                }
+
+                (
+                    SetupStep::Choose {
+                        title: format!("Found {friendly}"),
+                        body: if is_tv {
+                            "This is a Roku TV, so it offers both the streamer and the screen \
+                             — apps, volume, and inputs."
+                                .into()
+                        } else {
+                            "This is a Roku player, so it offers the streamer only. It has no \
+                             volume or inputs of its own."
+                                .to_string()
+                        },
+                        options: vec![Candidate {
+                            label: friendly,
+                            kind: model,
+                            driver_id: if is_tv { "roku.tv" } else { "roku.player" }.into(),
+                            properties: [
+                                ("Address".to_string(), json!(address)),
+                                ("Port".to_string(), json!(8060)),
+                            ]
+                            .into_iter()
+                            .collect(),
+                            verified: format!("answered ECP, power {power}"),
+                        }],
+                        multiple: false,
+                    },
+                    json!({ "phase": "chosen", "address": address }),
+                )
+            }
+
+            "chosen" => {
+                let devices: Vec<Candidate> = input
+                    .get("chosen")
+                    .and_then(|c| serde_json::from_value(c.clone()).ok())
+                    .unwrap_or_default();
+                (SetupStep::Done { devices }, Value::Null)
+            }
+
+            other => (
+                SetupStep::Failed {
+                    reason: format!("unknown setup phase `{other}`"),
+                },
+                Value::Null,
+            ),
+        }
+    }
+}
+
+export_driver!(Roku);

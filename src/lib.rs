@@ -54,6 +54,7 @@ pub mod proxy;
 pub mod registry;
 pub mod room;
 pub mod runtime;
+pub mod ssdp;
 pub mod store;
 
 pub use driver::{DriverModule, HostCall, Instance};

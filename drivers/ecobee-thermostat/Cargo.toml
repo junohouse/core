@@ -1,0 +1,13 @@
+[package]
+name = "juno-driver-ecobee-thermostat"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "juno_driver_ecobee_thermostat"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+juno-driver-sdk = { path = "../../../sdk" }
+serde_json = "1"

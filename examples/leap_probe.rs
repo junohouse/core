@@ -1,7 +1,7 @@
 //! Standalone probe for a Caséta bridge's LEAP API — no server, no UI, no `Runtime`. It reuses
 //! exactly the TLS code `core` uses for real (`junod::io::Http` and its `leap://`/`leaps://`
 //! handling), so this proves whether the wire-format assumptions baked into
-//! `drivers/packages/lutron-leap` match what a real bridge actually says. Every response
+//! `core/drivers/lutron-leap` match what a real bridge actually says. Every response
 //! prints as raw JSON — a mismatch shows up here, not as a silent failure deep in the driver.
 //!
 //! ```bash
@@ -60,9 +60,9 @@ fn generate_csr() -> (String, String) {
 
 // Lutron's own published pairing identity — every third-party LEAP client presents this same
 // certificate to get in the door before it has one of its own. Not a secret; see
-// drivers/packages/lutron-leap/src/lap_identity.rs for where this came from.
-const LAP_CERT_PEM: &str = include_str!("../../drivers/packages/lutron-leap/src/lap_cert.pem");
-const LAP_KEY_PEM: &str = include_str!("../../drivers/packages/lutron-leap/src/lap_key.pem");
+// core/drivers/lutron-leap/src/lap_identity.rs for where this came from.
+const LAP_CERT_PEM: &str = include_str!("../drivers/lutron-leap/src/lap_cert.pem");
+const LAP_KEY_PEM: &str = include_str!("../drivers/lutron-leap/src/lap_key.pem");
 
 fn show(label: &str, req: &HttpRequest) {
     println!("--> {label}\n{}", req.body.as_deref().unwrap_or(""));

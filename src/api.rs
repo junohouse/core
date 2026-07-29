@@ -361,6 +361,12 @@ fn route(
             let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
                 return json!({ "error": format!("no room matching `{room_q}`") });
             };
+            if rt.is_infrastructure(device as u32) {
+                return json!({
+                    "error": "a bridge serves the whole house, so it does not live in a room \
+                              — the devices behind it do",
+                });
+            }
             let bindings: Vec<u32> = rt
                 .project
                 .bindings_of(device as u32)

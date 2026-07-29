@@ -12,7 +12,7 @@ type Zone = "when" | "if" | "then";
 
 /** A palette entry. `drag` is the whole payload — what it becomes depends on the zone it
  *  lands in, which is [`Editor.add`]'s job. */
-type Item = { drag: string; label: string; sub: string };
+type Item = { drag: string; label: string; sub: string; title?: string };
 
 /** The controller infers a trigger key from the kind of thing a device is; mirror that so a
  *  dropped sensor already says "detected" rather than making you go and find it. */
@@ -307,10 +307,17 @@ function DeviceTree({ project }: { project: Project }) {
   const leaves = (b: Binding): Item[] => [
     ...b.states.map((s): Item => ({ drag: `state:${b.id}:${s.key}`, label: s.key, sub: s.type })),
     ...b.events.map((n): Item => ({ drag: `event:${b.id}:${n}`, label: n, sub: "event" })),
-    ...b.commands.map((c): Item => ({
-      drag: `cmd:${b.id}:${c.name}`, label: c.name,
-      sub: c.signature.includes("(") ? c.signature.slice(c.signature.indexOf("(")) : "do",
-    })),
+    // Parameter names only: a contract's allowed values can be a dozen strings long, and the
+    // node you drop this into offers them as a dropdown anyway. The full signature is the
+    // hover text.
+    ...b.commands.map((c): Item => {
+      const params = parseSignature(c.signature);
+      return {
+        drag: `cmd:${b.id}:${c.name}`, label: c.name, title: c.signature,
+        sub: params.length === 0 ? "do"
+          : `(${params.map((p) => p.name + (p.optional ? "?" : "")).join(", ")})`,
+      };
+    }),
   ];
   const hit = (s: string) => s.toLowerCase().includes(q);
   const shown = (b: Binding) => q === "" ? leaves(b) : leaves(b).filter((l) => hit(l.label));
@@ -362,20 +369,24 @@ function DeviceTree({ project }: { project: Project }) {
 
 type RowProps = {
   depth: number; icon: ReactNode; label: string; meta: string;
-  drag?: string; open?: boolean; onToggle?: () => void;
+  drag?: string; open?: boolean; onToggle?: () => void; title?: string;
 };
 
-function Row({ depth, icon, label, meta, drag, open, onToggle }: RowProps) {
+function Row({ depth, icon, label, meta, drag, open, onToggle, title }: RowProps) {
   return (
     <div className="tw-row" style={{ paddingLeft: 4 + depth * 14 }}
          draggable={drag !== undefined}
-         title={drag ? "Drag into When, If or Then" : undefined}
+         title={title ?? (drag ? "Drag into When, If or Then" : undefined)}
          onDragStart={(e) => drag && e.dataTransfer.setData("text/plain", drag)}
          onClick={onToggle}>
       <span className="tw-tw">{open === undefined ? "" : open ? "▾" : "▸"}</span>
       <span className="tw-ic">{icon}</span>
       <span className="tw-label">{label}</span>
-      <span className="tw-meta">{meta}</span>
+      {/* A signature can be longer than the panel; the name matters more than the detail. */}
+      <span className="tw-meta" style={{ maxWidth: "55%", overflow: "hidden",
+                                         textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {meta}
+      </span>
     </div>
   );
 }
@@ -399,7 +410,7 @@ function DeviceBranch({ device, open, onToggle, shown }: {
                  label={b.name} meta={b.kind} />
           )}
           {shown(b).map((l) => (
-            <Row key={l.drag} depth={single ? 2 : 3} drag={l.drag}
+            <Row key={l.drag} depth={single ? 2 : 3} drag={l.drag} title={l.title}
                  icon={<span style={{ color: "var(--dim)" }}>·</span>}
                  label={l.label} meta={l.sub} />
           ))}
