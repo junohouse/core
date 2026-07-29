@@ -16,6 +16,7 @@
 //!   GET  /                      the live dashboard
 //!   GET  /ui                    the React configurator
 //!   GET  /project               everything the configurator draws
+//!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
@@ -408,6 +409,48 @@ fn route(
             project_json(&rt)
         }
 
+        // What the house looks like. Small, and it changes only when somebody draws, so it is
+        // its own request rather than a passenger on `/snapshot` — which is polled once a
+        // second and would otherwise carry the whole plan around forever.
+        ("GET", "/floorplan") => {
+            let rt = rt.lock().unwrap();
+            serde_json::to_value(&rt.project.floorplan)
+                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+        }
+
+        // Replace the plan. Whole-document, not a patch: a floorplan is edited by one person
+        // at a drawing board, and "move this wall 20cm" is a diff nobody needs to express
+        // over HTTP when the entire thing is a few kilobytes.
+        ("PUT", "/floorplan") => {
+            let plan = match serde_json::from_slice::<crate::floorplan::Floorplan>(body) {
+                Ok(p) => p,
+                Err(e) => return json!({ "error": format!("that is not a floorplan: {e}") }),
+            };
+            let problems = plan.check();
+            if !problems.is_empty() {
+                // Refused whole. Storing the drawable half of a plan would leave the house
+                // with a drawing nobody drew.
+                return json!({ "error": "the plan is not drawable", "problems": problems });
+            }
+            let mut rt = rt.lock().unwrap();
+            let known: Vec<u32> = rt.project.rooms.iter().map(|r| r.id).collect();
+            let mut plan = plan;
+            // A shape claiming to be a room that does not exist would be drawn live and
+            // never filled in. Unlink it and say so rather than refusing the drawing.
+            let mut orphans = Vec::new();
+            for shape in &mut plan.rooms {
+                if let Some(id) = shape.room_id
+                    && !known.contains(&id)
+                {
+                    orphans.push(id);
+                    shape.room_id = None;
+                }
+            }
+            plan.placement.rooms.retain(|id, _| known.contains(id));
+            rt.project.floorplan = plan;
+            json!({ "ok": true, "unlinked": orphans })
+        }
+
         // The whole house as one file — see [`crate::bundle`]. This carries live credentials,
         // so it is exactly as sensitive as the controller, and the same LAN-only assumption
         // that lets everything else here go unauthenticated applies to it.
@@ -574,6 +617,10 @@ fn route(
             let id = id as u32;
             // Devices outlive the room; they just stop being anywhere.
             rt.project.rooms.retain(|r| r.id != id);
+            // So does the drawing. The shape that was this room stays on the plan and goes
+            // back to being an unlinked one — deleting walls because a room record was
+            // deleted would be a strange thing for a floorplan to do.
+            rt.project.floorplan.forget_room(id);
             json!({ "ok": true })
         }
 

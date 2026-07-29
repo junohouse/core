@@ -59,6 +59,13 @@ enum Cmd {
         /// Driver packages to install at start.
         #[arg(long, default_value = "dist")]
         drivers: PathBuf,
+        /// Run a dummy house: virtual devices with no hardware behind them.
+        ///
+        /// Seeds a small flat the first time, into whatever `--data` points at, and then
+        /// behaves exactly like a real controller — so the floorplan you draw against it is
+        /// saved, and `--data` is how you keep more than one of these.
+        #[arg(long)]
+        demo: bool,
     },
 }
 
@@ -236,6 +243,7 @@ fn main() -> Result<()> {
             addr,
             data,
             drivers,
+            demo,
         } => {
             use junod::{Runtime, store::Store};
             use std::sync::{Arc, Mutex};
@@ -249,6 +257,13 @@ fn main() -> Result<()> {
             // driver's code should not vanish because the machine rebooted and /tmp was
             // cleared, leaving a saved project referring to drivers that are gone.
             rt.set_plugin_dir(data.join("plugins"));
+
+            // The virtual drivers go in before `restore` for the same reason the packaged
+            // ones do: a saved dummy house names them, and a project whose drivers are
+            // missing is refused.
+            if demo && let Err(e) = junod::demo::load(&mut rt) {
+                bail!("could not load the virtual drivers: {e}");
+            }
 
             // Drivers first — `restore` refuses a project whose drivers are missing, and it is
             // right to, so they have to be in place before the house is read back.
@@ -265,6 +280,16 @@ fn main() -> Result<()> {
             for problem in rt.restore(&store)? {
                 eprintln!("restoring: {problem}");
             }
+
+            // Only when there is nothing there. A dummy house is seeded once and then
+            // belongs to whoever is using it — re-seeding on every start would throw away
+            // the floorplan they drew against it, which is the entire reason it exists.
+            if demo && rt.project.rooms.is_empty() && rt.project.devices.is_empty() {
+                junod::demo::seed(&mut rt).map_err(|e| anyhow::anyhow!(e))?;
+                rt.save(&store)?;
+                println!("seeded a dummy house at {} — no hardware behind it", data.display());
+            }
+
             let devices = rt.project.devices.len();
             if devices > 0 {
                 // Ask everything where it stands rather than trusting saved state: the house

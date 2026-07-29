@@ -11,6 +11,7 @@
 //! properties, their bindings, and their room.
 
 use crate::driver::DeviceId;
+use crate::floorplan::Floorplan;
 use crate::manifest::{ControlKind, Direction, LocalId, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -107,6 +108,10 @@ pub struct Project {
     pub signal_links: Vec<SignalLink>,
     #[serde(default)]
     pub rooms: Vec<Room>,
+    /// What the house looks like. Optional in the sense that a project saved before plans
+    /// lived here loads with an empty canvas rather than failing — see [`crate::floorplan`].
+    #[serde(default)]
+    pub floorplan: Floorplan,
     #[serde(default)]
     next_id: u32,
 }

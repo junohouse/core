@@ -1,0 +1,758 @@
+//! Dummy houses — a house with nothing behind it.
+//!
+//! Everything else in core assumes the devices are real: a driver talks to hardware, and a
+//! room with no hardware in it is an empty room. That is right for a controller in a
+//! cupboard and wrong for everything you do before there is one — drawing a floorplan,
+//! showing somebody the dashboard, writing a rule against a house you have not installed yet.
+//!
+//! So: [`Virtual`], a driver that implements a proxy contract by *remembering what it was
+//! told*. Ask a virtual light to dim to 30 and it reports back that it dimmed to 30, through
+//! the same command dispatch, the same contract, and the same notification path as a real
+//! one. The house cannot tell the difference and neither can anything reading it.
+//!
+//! # What this is not
+//!
+//! It is not a simulator. Nothing here models a room warming up, a bulb taking 400 ms to
+//! ramp, or a bridge dropping off. It answers, it remembers, and that is all — because the
+//! moment it starts predicting what hardware *would* do, the demo and the house disagree,
+//! and the demo is the one people will believe.
+//!
+//! # Why it comes with rooms
+//!
+//! [`house`] builds a small flat: five rooms with lights, a television, a thermostat and a
+//! couple of sensors. Rooms are the part that matters — a floorplan is drawn *against* them,
+//! and a shape that cannot be linked to a room is a picture rather than a plan.
+//!
+//! It does **not** come with a floorplan. Building one is the point; a plan already drawn
+//! would be somebody else's flat.
+
+use crate::driver::{Args, DriverModule, HostCall, Instance};
+use crate::manifest::LocalId;
+use crate::project::RoomId;
+use crate::proxy::ProxyRegistry;
+use crate::runtime::Runtime;
+use serde_json::{Value, json};
+
+/// Every virtual driver's id starts with this, which is how anything that cares — an export
+/// being read on a real controller, an installer looking at a device list — can tell that
+/// there is nothing on the other end of it.
+pub const PREFIX: &str = "juno.virtual.";
+
+/// What a sensor reads when nothing has told it otherwise.
+///
+/// A sensor takes no commands, so without a seed a virtual one reports nothing at all and
+/// shows up as a blank tile — which looks like a broken sensor rather than a demo one.
+#[derive(Debug, Clone, Copy)]
+pub enum Seed {
+    /// A measurement: temperature, humidity, lux.
+    Number(f64),
+    /// A detection: motion, a door.
+    Boolean(bool),
+}
+
+/// A driver with no hardware behind it.
+///
+/// One value per virtual driver, not per device: like every other module it is shared, and
+/// what makes two virtual lights different is their [`Instance`].
+pub struct Virtual {
+    /// The proxy each of this driver's bindings implements. A virtual television declares
+    /// two — the screen and the player — exactly as a real one does.
+    proxies: &'static [(LocalId, &'static str)],
+    sensor: Option<Seed>,
+}
+
+/// What a virtual channel list looks like. Deliberately without artwork: a real player
+/// reports one icon URL per app and core fetches it from the device, and there is no device
+/// here to fetch from. A control surface draws the initials instead, which is the fallback it
+/// has to have anyway for the seconds a real player spends unreachable.
+const APPS: &[&str] = &["Netflix", "YouTube", "Prime Video", "Disney+", "iPlayer", "Spotify"];
+
+impl Virtual {
+    fn proxy_type(&self, proxy: LocalId) -> &'static str {
+        self.proxies
+            .iter()
+            .find(|(id, _)| *id == proxy)
+            .map(|(_, ty)| *ty)
+            .unwrap_or("")
+    }
+
+    /// Per-binding memory. Keyed by proxy id as well as name, or a television's screen and
+    /// its player would share one `on`.
+    fn get(inst: &Instance, proxy: LocalId, key: &str) -> Value {
+        inst.scratch
+            .get(&format!("{proxy}.{key}"))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn put(inst: &mut Instance, proxy: LocalId, key: &str, v: Value) {
+        inst.scratch.insert(format!("{proxy}.{key}"), v);
+    }
+
+    fn num(inst: &Instance, proxy: LocalId, key: &str, fallback: f64) -> f64 {
+        Self::get(inst, proxy, key).as_f64().unwrap_or(fallback)
+    }
+
+    fn flag(inst: &Instance, proxy: LocalId, key: &str) -> bool {
+        Self::get(inst, proxy, key).as_bool().unwrap_or(false)
+    }
+
+    fn light(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        let now = Self::num(inst, proxy, "level", 0.0);
+        // A dimmer that comes back on at full when it was at 20 is a dimmer nobody trusts.
+        let last = Self::num(inst, proxy, "last", 100.0);
+        let level = match cmd {
+            "on" => last,
+            "off" => 0.0,
+            "toggle" => {
+                if now > 0.0 {
+                    0.0
+                } else {
+                    last
+                }
+            }
+            "set_level" => args.get("level").and_then(Value::as_f64).unwrap_or(now),
+            // `ramp_start`/`ramp_stop` are a held keypad button. There is no keypad.
+            _ => return Vec::new(),
+        }
+        .clamp(0.0, 100.0)
+        // `level` is a `u8` in the contract, and the contract is checked: a notification
+        // carrying 40.0 where 40 was promised is refused, and rightly — a driver that is
+        // loose about types is one core cannot range-check.
+        .round() as u64;
+
+        Self::put(inst, proxy, "level", json!(level));
+        if level > 0 {
+            Self::put(inst, proxy, "last", json!(level));
+        }
+        // Real hardware does not re-report an unchanged level, and neither does this: it is
+        // the behaviour every notification consumer is written against.
+        if level as f64 == now {
+            return Vec::new();
+        }
+        vec![HostCall::notify(proxy, "level_changed", pair("level", json!(level)))]
+    }
+
+    fn switch(&self, inst: &mut Instance, proxy: LocalId, cmd: &str) -> Vec<HostCall> {
+        let was = Self::flag(inst, proxy, "on");
+        let on = match cmd {
+            "on" => true,
+            "off" => false,
+            "toggle" => !was,
+            _ => return Vec::new(),
+        };
+        Self::put(inst, proxy, "on", json!(on));
+        if on == was {
+            return Vec::new();
+        }
+        vec![HostCall::notify(proxy, "switch_changed", pair("on", json!(on)))]
+    }
+
+    fn tv(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        let on = Self::flag(inst, proxy, "on");
+        let volume = Self::num(inst, proxy, "volume", 20.0);
+        match cmd {
+            "on" | "off" | "power_toggle" => {
+                let next = match cmd {
+                    "on" => true,
+                    "off" => false,
+                    _ => !on,
+                };
+                Self::put(inst, proxy, "on", json!(next));
+                if next == on {
+                    return Vec::new();
+                }
+                vec![HostCall::notify(proxy, "power_changed", pair("on", json!(next)))]
+            }
+            "set_volume" | "volume_up" | "volume_down" => {
+                let next = match cmd {
+                    "volume_up" => volume + 5.0,
+                    "volume_down" => volume - 5.0,
+                    _ => args.get("level").and_then(Value::as_f64).unwrap_or(volume),
+                }
+                .clamp(0.0, 100.0)
+                .round() as u64;
+                Self::put(inst, proxy, "volume", json!(next));
+                if next as f64 == volume {
+                    return Vec::new();
+                }
+                vec![HostCall::notify(proxy, "volume_changed", pair("level", json!(next)))]
+            }
+            "set_mute" | "mute_toggle" => {
+                let was = Self::flag(inst, proxy, "mute");
+                let next = match cmd {
+                    "mute_toggle" => !was,
+                    _ => args.get("mute").and_then(Value::as_bool).unwrap_or(!was),
+                };
+                Self::put(inst, proxy, "mute", json!(next));
+                if next == was {
+                    return Vec::new();
+                }
+                vec![HostCall::notify(proxy, "mute_changed", pair("mute", json!(next)))]
+            }
+            "set_input" => {
+                let c = args.get("connection").cloned().unwrap_or(json!(0));
+                Self::put(inst, proxy, "connection", c.clone());
+                vec![HostCall::notify(proxy, "input_changed", pair("connection", c))]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn player(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        match cmd {
+            "play" | "pause" | "stop" => {
+                let state = match cmd {
+                    "play" => "playing",
+                    "pause" => "paused",
+                    _ => "stopped",
+                };
+                Self::put(inst, proxy, "transport", json!(state));
+                vec![HostCall::notify(proxy, "transport_changed", pair("state", json!(state)))]
+            }
+            "launch_app" => {
+                let Some(app) = args.get("app").and_then(Value::as_str) else {
+                    return vec![HostCall::warn("launch_app needs an app")];
+                };
+                Self::put(inst, proxy, "app", json!(app));
+                Self::put(inst, proxy, "transport", json!("playing"));
+                vec![
+                    HostCall::notify(proxy, "app_changed", pair("app", json!(app))),
+                    HostCall::notify(proxy, "transport_changed", pair("state", json!("playing"))),
+                ]
+            }
+            // A d-pad press moves a cursor on a screen that does not exist. Accepted and
+            // dropped: refusing it would make the remote look broken.
+            _ => Vec::new(),
+        }
+    }
+
+    fn thermostat(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        match cmd {
+            "set_mode" => {
+                let mode = args.get("mode").cloned().unwrap_or(json!("off"));
+                Self::put(inst, proxy, "mode", mode.clone());
+                vec![HostCall::notify(proxy, "mode_changed", pair("mode", mode))]
+            }
+            "set_heat_setpoint" | "set_cool_setpoint" => {
+                let which = if cmd == "set_heat_setpoint" { "heat" } else { "cool" };
+                let c = args.get("celsius").cloned().unwrap_or(json!(20.0));
+                Self::put(inst, proxy, which, c.clone());
+                vec![HostCall::Notify {
+                    proxy,
+                    name: "setpoint_changed".into(),
+                    args: [("which".to_string(), json!(which)), ("celsius".to_string(), c)]
+                        .into_iter()
+                        .collect(),
+                }]
+            }
+            // The contract has no notification for the fan, so there is nothing truthful to
+            // report. Remembered, and silent.
+            "set_fan_mode" => {
+                Self::put(inst, proxy, "fan", args.get("mode").cloned().unwrap_or(json!("auto")));
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What this binding reports when asked where it stands.
+    ///
+    /// Reached on adoption and on every re-bind, so a tile is never blank waiting for
+    /// somebody to press something.
+    fn standing(&self, inst: &mut Instance, proxy: LocalId, ty: &str) -> Vec<HostCall> {
+        let mut calls = vec![HostCall::notify(proxy, "online_changed", pair("online", json!(true)))];
+        match ty {
+            "light" => {
+                let level = Self::num(inst, proxy, "level", 0.0).round() as u64;
+                calls.push(HostCall::notify(proxy, "level_changed", pair("level", json!(level))));
+            }
+            "switch" => {
+                let on = Self::flag(inst, proxy, "on");
+                calls.push(HostCall::notify(proxy, "switch_changed", pair("on", json!(on))));
+            }
+            "tv" => {
+                let on = Self::flag(inst, proxy, "on");
+                let volume = Self::num(inst, proxy, "volume", 20.0).round() as u64;
+                calls.push(HostCall::notify(proxy, "power_changed", pair("on", json!(on))));
+                calls.push(HostCall::notify(proxy, "volume_changed", pair("level", json!(volume))));
+            }
+            "media_player" => {
+                let transport = Self::get(inst, proxy, "transport");
+                let transport =
+                    if transport.is_null() { json!("stopped") } else { transport };
+                calls.push(HostCall::notify(proxy, "transport_changed", pair("state", transport)));
+                calls.push(HostCall::Notify {
+                    proxy,
+                    name: "apps_changed".into(),
+                    args: [
+                        ("apps".to_string(), json!(APPS)),
+                        // One entry per app, as the contract requires, all empty — there is
+                        // no device to fetch a picture from.
+                        ("app_icons".to_string(), json!(vec![""; APPS.len()])),
+                    ]
+                    .into_iter()
+                    .collect(),
+                });
+            }
+            "thermostat" => {
+                let temp = Self::num(inst, proxy, "temperature", 20.5);
+                let mode = Self::get(inst, proxy, "mode");
+                let mode = if mode.is_null() { json!("heat") } else { mode };
+                let heat = Self::num(inst, proxy, "heat", 20.0);
+                calls.push(HostCall::notify(
+                    proxy,
+                    "temperature_changed",
+                    pair("celsius", json!(temp)),
+                ));
+                calls.push(HostCall::notify(proxy, "mode_changed", pair("mode", mode)));
+                calls.push(HostCall::Notify {
+                    proxy,
+                    name: "setpoint_changed".into(),
+                    args: [
+                        ("which".to_string(), json!("heat")),
+                        ("celsius".to_string(), json!(heat)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                });
+            }
+            "sensor" => match self.sensor {
+                Some(Seed::Number(v)) => {
+                    let v = Self::num(inst, proxy, "value", v);
+                    calls.push(HostCall::notify(proxy, "value_changed", pair("value", json!(v))));
+                }
+                Some(Seed::Boolean(b)) => {
+                    let b = Self::get(inst, proxy, "detected").as_bool().unwrap_or(b);
+                    calls.push(HostCall::notify(
+                        proxy,
+                        "detected_changed",
+                        pair("detected", json!(b)),
+                    ));
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        calls
+    }
+}
+
+impl DriverModule for Virtual {
+    fn on_command(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        match self.proxy_type(proxy) {
+            "light" => self.light(inst, proxy, cmd, args),
+            "switch" => self.switch(inst, proxy, cmd),
+            "tv" => self.tv(inst, proxy, cmd, args),
+            "media_player" => self.player(inst, proxy, cmd, args),
+            "thermostat" => self.thermostat(inst, proxy, cmd, args),
+            // A sensor is read-only. `POST /simulate` is how a demo makes one report.
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_bind(&self, inst: &mut Instance) -> Vec<HostCall> {
+        let mut calls = Vec::new();
+        for (proxy, ty) in self.proxies {
+            calls.extend(self.standing(inst, *proxy, ty));
+        }
+        calls
+    }
+}
+
+fn pair(key: &str, v: Value) -> Args {
+    [(key.to_string(), v)].into_iter().collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// The catalogue
+// ---------------------------------------------------------------------------------------
+
+/// One kind of dummy device: a manifest, and the module that answers for it.
+pub struct Kind {
+    pub id: &'static str,
+    pub manifest: &'static str,
+    proxies: &'static [(LocalId, &'static str)],
+    sensor: Option<Seed>,
+}
+
+impl Kind {
+    fn module(&self) -> Virtual {
+        Virtual {
+            proxies: self.proxies,
+            sensor: self.sensor,
+        }
+    }
+}
+
+/// Every dummy device core can make. Deliberately one per tile the control surfaces know how
+/// to draw — a demo house that cannot show a thermostat is a demo of half a product.
+pub const KINDS: &[Kind] = &[
+    Kind {
+        id: "juno.virtual.light",
+        proxies: &[(1, "light")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.light"
+name = "Light (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "light"
+primary = true
+capabilities = { dimmer = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.switch",
+        proxies: &[(1, "switch")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.switch"
+name = "Switch (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "switch"
+primary = true
+"#,
+    },
+    // One device, two bindings — the screen and the box behind it — because that is what a
+    // smart television actually is, and a demo that split them into two devices would teach
+    // the wrong shape.
+    Kind {
+        id: "juno.virtual.tv",
+        proxies: &[(1, "tv"), (2, "media_player")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.tv"
+name = "Television (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "tv"
+primary = true
+name = "Screen"
+capabilities = { has_discrete_power = true, has_discrete_volume = true, has_discrete_mute = true, has_discrete_input = true }
+
+[[proxy]]
+id = 2
+type = "media_player"
+name = "Player"
+capabilities = { has_apps = true, has_dpad = true, has_transport = true, is_video_source = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.thermostat",
+        proxies: &[(1, "thermostat")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.thermostat"
+name = "Thermostat (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "thermostat"
+primary = true
+capabilities = { has_heat = true, has_cool = true, has_fan_control = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.motion",
+        proxies: &[(1, "sensor")],
+        sensor: Some(Seed::Boolean(false)),
+        manifest: r#"
+[driver]
+id = "juno.virtual.motion"
+name = "Motion sensor (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "sensor"
+primary = true
+capabilities = { kind = "motion", is_boolean = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.temperature",
+        proxies: &[(1, "sensor")],
+        sensor: Some(Seed::Number(20.5)),
+        manifest: r#"
+[driver]
+id = "juno.virtual.temperature"
+name = "Temperature sensor (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "sensor"
+primary = true
+capabilities = { kind = "temperature", unit = "°C" }
+"#,
+    },
+];
+
+/// Load every virtual driver into a runtime, so dummy devices can be added to it.
+///
+/// Separate from [`house`] on purpose: this is also how you put a dummy device into a *real*
+/// house — the light that has not been delivered yet, so the rest of the install can be
+/// wired, drawn and demonstrated around it.
+pub fn load(rt: &mut Runtime) -> Result<(), String> {
+    for kind in KINDS {
+        let manifest = crate::Manifest::parse(kind.manifest)
+            .map_err(|e| format!("{}: {e}", kind.id))?;
+        rt.load_driver_from(manifest, std::sync::Arc::new(kind.module()), "virtual", None)
+            .map_err(|errs| format!("{}: {}", kind.id, errs.join(", ")))?;
+    }
+    Ok(())
+}
+
+/// A small flat with nothing behind it: five rooms, and enough in them to show every kind of
+/// tile a control surface draws.
+///
+/// The floorplan is left empty. Drawing one is what this exists for.
+pub fn house(proxies: ProxyRegistry) -> Result<Runtime, String> {
+    let mut rt = Runtime::new(proxies);
+    load(&mut rt)?;
+    seed(&mut rt)?;
+    Ok(rt)
+}
+
+/// Put the flat into a runtime that already has [`load`] run on it.
+///
+/// Separate from [`house`] because a controller reaches this the other way round: it opens
+/// its store, restores whatever is saved, and only then decides there is nothing there yet.
+pub fn seed(rt: &mut Runtime) -> Result<(), String> {
+    let living = room(rt, "living_room", "Living Room", &["lounge", "front room"]);
+    let kitchen = room(rt, "kitchen", "Kitchen", &[]);
+    let bedroom = room(rt, "bedroom", "Bedroom", &["main bedroom"]);
+    let bathroom = room(rt, "bathroom", "Bathroom", &[]);
+    let hall = room(rt, "hall", "Hall", &["hallway", "entry"]);
+
+    add(rt, living, "juno.virtual.light", "Ceiling Light")?;
+    add(rt, living, "juno.virtual.light", "Floor Lamp")?;
+    add(rt, living, "juno.virtual.motion", "Motion")?;
+    let tv = add(rt, living, "juno.virtual.tv", "Television")?;
+
+    add(rt, kitchen, "juno.virtual.light", "Ceiling Light")?;
+    add(rt, kitchen, "juno.virtual.switch", "Extractor Fan")?;
+    add(rt, kitchen, "juno.virtual.temperature", "Temperature")?;
+
+    add(rt, bedroom, "juno.virtual.light", "Ceiling Light")?;
+    add(rt, bedroom, "juno.virtual.light", "Bedside Lamp")?;
+    add(rt, bedroom, "juno.virtual.thermostat", "Thermostat")?;
+
+    add(rt, bathroom, "juno.virtual.light", "Ceiling Light")?;
+
+    add(rt, hall, "juno.virtual.light", "Ceiling Light")?;
+    add(rt, hall, "juno.virtual.motion", "Front Door")?;
+
+    // Where the living room's picture and sound are supposed to end up, so "watch something"
+    // has an answer in the one room that can.
+    if let Some(screen) = rt.project.binding_of(tv, 1) {
+        if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == living) {
+            r.video_sink = Some(screen);
+            r.audio_sink = Some(screen);
+        }
+    }
+
+    // Ask everything where it stands, so nothing opens as a blank tile.
+    let _ = rt.bind_all();
+    Ok(())
+}
+
+fn room(rt: &mut Runtime, key: &str, title: &str, aliases: &[&str]) -> RoomId {
+    let id = rt.project.add_room(key, title);
+    if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == id) {
+        r.aliases = aliases.iter().map(|a| a.to_string()).collect();
+    }
+    id
+}
+
+fn add(
+    rt: &mut Runtime,
+    room: RoomId,
+    driver: &str,
+    name: &str,
+) -> Result<crate::driver::DeviceId, String> {
+    let device = rt.add_device(driver, name)?;
+    let bindings: Vec<u32> = rt.project.bindings_of(device).map(|b| b.id).collect();
+    for b in bindings {
+        rt.project.assign(room, b);
+    }
+    Ok(device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo() -> Runtime {
+        let proxies = ProxyRegistry::load_dir(std::path::Path::new("proxies")).unwrap();
+        house(proxies).unwrap()
+    }
+
+    #[test]
+    fn every_virtual_manifest_satisfies_the_real_contracts() {
+        // The point of the whole exercise: a dummy device is dummy behind the proxy
+        // boundary, not in front of it. If these stopped validating, the demo would be
+        // showing controls no real device of that class would have.
+        let proxies = ProxyRegistry::load_dir(std::path::Path::new("proxies")).unwrap();
+        let mut rt = Runtime::new(proxies);
+        load(&mut rt).unwrap();
+        for kind in KINDS {
+            assert!(rt.driver_loaded(kind.id), "{} did not load", kind.id);
+        }
+    }
+
+    #[test]
+    fn the_house_has_rooms_to_draw_against() {
+        let rt = demo();
+        assert_eq!(rt.project.rooms.len(), 5);
+        assert!(rt.project.devices.len() >= 12);
+        // Every binding is in a room. A device belonging to nowhere cannot be placed on a
+        // plan, which would make it invisible in the one view this house exists for.
+        let placed: usize = rt.project.rooms.iter().map(|r| r.bindings.len()).sum();
+        assert_eq!(placed, rt.project.bindings.len());
+    }
+
+    #[test]
+    fn it_comes_with_no_floorplan() {
+        assert!(demo().project.floorplan.is_empty());
+    }
+
+    #[test]
+    fn a_virtual_light_dims_and_remembers() {
+        let mut rt = demo();
+        let lamp = rt
+            .project
+            .devices
+            .iter()
+            .find(|d| d.name == "Floor Lamp")
+            .map(|d| d.id)
+            .unwrap();
+        let binding = rt.project.binding_of(lamp, 1).unwrap();
+
+        rt.command(binding, "set_level", &args(&[("level", json!(30))])).unwrap();
+        assert_eq!(rt.state_of(binding).unwrap()["level"], json!(30));
+
+        rt.command(binding, "off", &Args::new()).unwrap();
+        assert_eq!(rt.state_of(binding).unwrap()["level"], json!(0));
+
+        // Back on at 30, not at full. This is the behaviour a real dimmer has, and getting
+        // it wrong is the sort of thing a demo teaches people to expect.
+        rt.command(binding, "on", &Args::new()).unwrap();
+        assert_eq!(rt.state_of(binding).unwrap()["level"], json!(30));
+    }
+
+    #[test]
+    fn two_virtual_lights_do_not_share_a_level() {
+        // They run the same module. Anything that made them share state would make the whole
+        // demo a lie about how drivers work.
+        let mut rt = demo();
+        let ids: Vec<u32> = rt
+            .project
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == "juno.virtual.light")
+            .map(|d| d.id)
+            .collect();
+        let (a, b) = (
+            rt.project.binding_of(ids[0], 1).unwrap(),
+            rt.project.binding_of(ids[1], 1).unwrap(),
+        );
+        rt.command(a, "set_level", &args(&[("level", json!(40))])).unwrap();
+        assert_eq!(rt.state_of(a).unwrap()["level"], json!(40));
+        assert_eq!(rt.state_of(b).unwrap()["level"], json!(0));
+    }
+
+    #[test]
+    fn the_television_is_one_device_with_two_bindings() {
+        let mut rt = demo();
+        let tv = rt
+            .project
+            .devices
+            .iter()
+            .find(|d| d.name == "Television")
+            .map(|d| d.id)
+            .unwrap();
+        let screen = rt.project.binding_of(tv, 1).unwrap();
+        let player = rt.project.binding_of(tv, 2).unwrap();
+
+        rt.command(screen, "on", &Args::new()).unwrap();
+        rt.command(player, "play", &Args::new()).unwrap();
+        assert_eq!(rt.state_of(screen).unwrap()["on"], json!(true));
+        assert_eq!(rt.state_of(player).unwrap()["transport"], json!("playing"));
+        // The screen's own state is untouched by the player's, which is the thing keying
+        // scratch by proxy id buys.
+        assert!(rt.state_of(screen).unwrap().get("transport").is_none());
+    }
+
+    #[test]
+    fn a_sensor_reports_something_rather_than_nothing() {
+        let rt = demo();
+        let temp = rt
+            .project
+            .devices
+            .iter()
+            .find(|d| d.driver_id == "juno.virtual.temperature")
+            .map(|d| d.id)
+            .unwrap();
+        let binding = rt.project.binding_of(temp, 1).unwrap();
+        assert_eq!(rt.state_of(binding).unwrap()["value"], json!(20.5));
+    }
+
+    #[test]
+    fn a_virtual_device_only_advertises_what_its_contract_allows() {
+        // The plain switch has no `set_level`, whatever the module would do if asked.
+        let rt = demo();
+        let fan = rt
+            .project
+            .devices
+            .iter()
+            .find(|d| d.name == "Extractor Fan")
+            .map(|d| d.id)
+            .unwrap();
+        let binding = rt.project.binding_of(fan, 1).unwrap();
+        let contract = rt.contract_of(binding).unwrap();
+        assert!(contract.supports("on"));
+        assert!(!contract.supports("set_level"));
+    }
+
+    fn args(pairs: &[(&str, Value)]) -> Args {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+}

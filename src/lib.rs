@@ -15,6 +15,8 @@
 //! - [`proxy`] defines device *classes*. One contract per class, shared by every driver.
 //! - [`manifest`] is what a driver package declares about itself.
 //! - [`project`] is the installed system: devices, bindings, wiring, rooms. Pure data.
+//! - [`floorplan`] is the other half of that document: the shape somebody drew, and where
+//!   the rooms and devices sit inside it.
 //! - [`driver`] is the host side of a driver, and the runtimes that implement it.
 //! - [`runtime`] dispatches commands and routes control connections between drivers.
 //! - [`ai`] is the assistant's tool surface — ~10 tools over the proxy contracts, and the
@@ -27,6 +29,8 @@
 //! - [`automation`] is the rule engine — one format for the UI, the assistant, and a text
 //!   editor.
 //! - [`room`] is room-level control: watch, listen, off, volume — resolved through [`path`].
+//! - [`demo`] is a house with no hardware behind it — virtual devices that answer through
+//!   the real contracts, for drawing a plan or showing the thing before it is installed.
 //! - [`store`] persists the project, state, and history — three SQLite files.
 //! - [`registry`] is the driver *catalog* — distribution, provenance, updates. Distinct
 //!   from [`proxy::ProxyRegistry`], which is device-class contracts.
@@ -44,9 +48,11 @@ pub mod api;
 pub mod automation;
 pub mod bundle;
 pub mod dashboard;
+pub mod demo;
 pub mod discovery;
 pub mod docgen;
 pub mod driver;
+pub mod floorplan;
 pub mod hap;
 pub mod io;
 pub mod manifest;
@@ -62,6 +68,7 @@ pub mod ssdp;
 pub mod store;
 
 pub use driver::{DriverModule, HostCall, Instance};
+pub use floorplan::Floorplan;
 pub use manifest::Manifest;
 pub use project::Project;
 pub use registry::Index;

@@ -103,6 +103,15 @@ impl Package {
             RuntimeKind::Declarative => &["commands.toml"],
             RuntimeKind::Wasm => &["driver.wasm"],
             RuntimeKind::Python => &["driver.py"],
+            // A native driver is compiled into core. There is nothing to ship, and a package
+            // claiming to be one is asking for code core will never load from it.
+            RuntimeKind::Native => {
+                bail!(
+                    "{} declares `runtime = \"native\"`, which is core's own — \
+                     a package cannot carry one",
+                    manifest.driver.id
+                );
+            }
         };
 
         let mut payload_name = String::new();

@@ -404,6 +404,9 @@ impl Runtime {
 
         for b in &bindings {
             self.state.remove(b);
+            // Its dot on the plan too, or the next device to be issued this id inherits
+            // where the old one stood.
+            self.project.floorplan.forget_binding(*b);
         }
         self.project.bindings.retain(|b| b.device != device);
         self.project.devices.retain(|d| d.id != device);

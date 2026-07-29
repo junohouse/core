@@ -322,6 +322,27 @@ A room is a proxy, and it is the **primary handle** for both the user and the AI
 `activate_scene(name)`. Keypad and remote presses land on the *room*, which decides which
 device sees them — Control4's model, and the reason nobody hand-programs a button.
 
+### The floorplan
+
+What the house *looks like* is part of the project, not a preference of the screen that drew
+it: the drawn shell, and where each room and device sits inside it. It is one document,
+`GET`/`PUT /floorplan`, stored in `config.db` with everything else — so it exports, backs up,
+and moves to a new controller for free, and the same plan is on every screen in the house.
+
+It lived in a browser's `localStorage` first, which meant a house had as many floorplans as
+it had laptops and lost all of them when somebody cleared their history.
+
+**Core stores parameters and derives nothing.** An L-shaped room is a box plus the size of
+the bite out of it; the outline is worked out by whatever draws. Storing the polygon instead
+would let the corners drift out of square the first time somebody dragged one, which is the
+one thing a floorplan must not do.
+
+**Core does validate.** Canvas and wall bounds, room sizes, quarter turns, unique ids. Those
+checks were the drawing tool's own, made as somebody dragged; once the plan is a document the
+controller hands out, the tool is no longer the only writer, and one `curl` should not be
+able to put a wall six metres thick into the house. A shape linked to a room that does not
+exist is unlinked rather than refused — the walls are still worth keeping.
+
 ### Room context
 
 A room carries authored knowledge beyond its device list, so the AI has something to reason
@@ -359,7 +380,7 @@ another proxy.
 
 | File | Contents | Shape |
 | --- | --- | --- |
-| `config.db` | Rooms, bindings, connections, properties, automations, room context | Small, rarely written, **the backup artifact**, exports as one file |
+| `config.db` | Rooms, bindings, connections, properties, automations, room context, the floorplan | Small, rarely written, **the backup artifact**, exports as one file |
 | `state.db` | Last-known value per binding | Small, hot, snapshot of memory; disposable |
 | `history.db` | The event stream | Large, append-only, WAL, pruned on a retention policy |
 

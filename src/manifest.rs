@@ -19,6 +19,10 @@ pub enum Runtime {
     Declarative,
     Python,
     Wasm,
+    /// Compiled into core itself. Not a thing a driver author can write — it exists so the
+    /// virtual devices in [`crate::demo`] can declare what they are instead of claiming to
+    /// be a WASM module with no `.wasm` anywhere. A package can never carry one.
+    Native,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
