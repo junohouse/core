@@ -17,7 +17,6 @@
 //! its lights `1`, `2`, `3` while v2 identifies them by UUID, so a flow that pairs with one
 //! and commands with the other produces device ids that 404. The bridge's certificate is
 //! self-signed — see the note on the controller's TLS layer.
-//! ```
 //!
 //! Core performs every request and renders every screen without knowing any of this.
 //!

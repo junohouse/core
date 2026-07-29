@@ -23,6 +23,26 @@ use serde_json::Value;
 #[derive(Default)]
 pub struct Roku;
 
+/// Roku's well-known channel ids.
+///
+/// A device set to Limited control refuses `/query/apps` but still honours `/launch`, so
+/// without this the channel list is empty and nothing can be launched at all — while the
+/// hardware would happily have done it. These are Roku's own long-stable ids; anything not
+/// installed simply does nothing when launched, which is why they are marked as unconfirmed
+/// rather than presented as the real list.
+///
+/// This lives in the driver, not the controller: knowing what Roku calls Netflix is exactly
+/// the vendor knowledge a driver exists to hold.
+const WELL_KNOWN: &[(&str, &str)] = &[
+    ("12", "Netflix"),
+    ("837", "YouTube"),
+    ("13", "Prime Video"),
+    ("291097", "Disney+"),
+    ("61322", "Max"),
+    ("151908", "The Roku Channel"),
+    ("2285", "Hulu"),
+];
+
 /// What to change, and where. Roku buries this three menus deep and the wording differs by
 /// model, so name both the old and the new label rather than sending someone hunting.
 const LIMITED_MODE: &str =
@@ -175,10 +195,22 @@ impl DriverModule for Roku {
 
             let mut a = Args::new();
             a.insert("app".into(), json!(name));
-            return vec![
+            let mut out = vec![
                 HostCall::Http(HttpRequest::new("POST", url)),
                 HostCall::notify(MEDIA, "app_changed", a),
             ];
+            // The device would not say what it has installed, so this may land on nothing.
+            // Better to warn than to report success for something that did not happen.
+            if inst.scratch.get("apps_unconfirmed").and_then(Value::as_bool) == Some(true) {
+                out.push(HostCall::Log {
+                    level: "info".into(),
+                    msg: format!(
+                        "launched {name}; this Roku would not confirm its channel list, so \
+                         nothing happens if it is not installed"
+                    ),
+                });
+            }
+            return out;
         }
 
         // --- everything else is a keypress ------------------------------------------------
@@ -277,7 +309,24 @@ impl DriverModule for Roku {
         // text rather than an error code. Without this the channel list is simply empty and
         // nothing explains why — which reads as a broken driver rather than a setting.
         if body.contains("not allowed in Limited mode") {
-            return vec![HostCall::warn(LIMITED_MODE)];
+            // Launching still works in this mode, so offer the well-known channels rather
+            // than nothing. They are unconfirmed: this device may not have them installed.
+            let map: serde_json::Map<String, Value> = WELL_KNOWN
+                .iter()
+                .map(|(id, name)| ((*id).to_string(), json!(name)))
+                .collect();
+            inst.scratch.insert("app_map".into(), Value::Object(map));
+            inst.scratch.insert("apps_unconfirmed".into(), json!(true));
+
+            let mut a = Args::new();
+            a.insert(
+                "apps".into(),
+                json!(WELL_KNOWN.iter().map(|(_, n)| *n).collect::<Vec<_>>()),
+            );
+            return vec![
+                HostCall::warn(LIMITED_MODE),
+                HostCall::notify(MEDIA, "apps_changed", a),
+            ];
         }
 
         // Order matters: an <active-app> document also contains an <app> element, so
@@ -304,9 +353,26 @@ impl DriverModule for Roku {
                 .collect();
             inst.scratch.insert("app_map".into(), Value::Object(map));
 
+            // Every channel has artwork on the box itself: GET /query/icon/<appId> is the
+            // tile the Roku draws on its own home screen. Report the URL alongside the name
+            // and a control surface can show the logo people actually look for. The HDMI
+            // inputs are launchable "channels" with no artwork; they get an empty string.
+            let base = Self::base(inst).unwrap_or_default();
+            let icons: Vec<String> = apps
+                .iter()
+                .map(|(id, _)| {
+                    if base.is_empty() || id.starts_with("tvinput.") {
+                        String::new()
+                    } else {
+                        format!("{base}/query/icon/{id}")
+                    }
+                })
+                .collect();
+
             let names: Vec<String> = apps.into_iter().map(|(_, n)| n).collect();
             let mut a = Args::new();
             a.insert("apps".into(), json!(names));
+            a.insert("app_icons".into(), json!(icons));
             return vec![HostCall::notify(MEDIA, "apps_changed", a)];
         }
 
@@ -345,6 +411,35 @@ impl Roku {
     ///
     /// Roku does not advertise over mDNS — it answers `M-SEARCH` for `roku:ecp`, which is
     /// what the manifest declares and what core searched for before calling us.
+    /// Ask each responder what it is called, one at a time.
+    ///
+    /// SSDP only reports an address and a firmware string, so an unenriched list is two rows
+    /// reading "Roku/15.2.4" and nothing to tell them apart. `/query/device-info` carries the
+    /// name someone actually gave the television, which is the only useful label.
+    fn enrich(state: &Value) -> Option<(SetupStep, Value)> {
+        let candidates = state.get("ssdp_candidates")?.as_array()?;
+        let at = state.get("enrich_at").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if at >= candidates.len() {
+            return None;
+        }
+        let address = candidates.get(at)?.get("address")?.as_str()?.to_string();
+        Some((
+            SetupStep::Fetch {
+                request: HttpRequest::new(
+                    "GET",
+                    format!("http://{address}:8060/query/device-info"),
+                ),
+                note: format!("asking {address} what it is called"),
+            },
+            {
+                let mut next = state.clone();
+                next["enrich_at"] = json!(at + 1);
+                next["phase"] = json!("naming");
+                next
+            },
+        ))
+    }
+
     fn ask_for_address(state: &Value) -> (SetupStep, Value) {
         let typed = Field {
             name: "address".into(),
@@ -382,12 +477,33 @@ impl Roku {
             .filter_map(|f| {
                 let address = f.get("address")?.as_str()?.to_string();
                 // SERVER reads "Roku/12.5.5 UPnP/1.0 Roku/12.5.5"; the first token is enough.
-                let server = f.get("server").and_then(Value::as_str).unwrap_or("");
-                let version = server
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("Roku")
-                    .to_string();
+                // The name someone gave it, falling back to the firmware string only when
+                // the device would not say.
+                let label = f
+                    .get("friendly")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        f.get("server")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Roku")
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("Roku")
+                            .to_string()
+                    });
+                let kind = f
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if f.get("is_tv").and_then(Value::as_bool) == Some(true) {
+                            "Roku TV".into()
+                        } else {
+                            "Roku".into()
+                        }
+                    });
                 // The USN carries a stable id, which is how two identical televisions are
                 // told apart before either has been named.
                 let id = f
@@ -400,8 +516,8 @@ impl Roku {
                     .to_string();
                 Some(PickRow {
                     value: address.clone(),
-                    cells: vec![version, address],
-                    note: if id.is_empty() { String::new() } else { format!("id {id}") },
+                    cells: vec![label, kind, address],
+                    note: if id.is_empty() { String::new() } else { format!("serial {id}") },
                 })
             })
             .collect();
@@ -416,7 +532,7 @@ impl Roku {
                 body: "Pick one. Its model decides whether it offers a screen as well as \
                        apps — a TV does, a stick does not."
                     .into(),
-                columns: vec!["Device".into(), "Address".into()],
+                columns: vec!["Name".into(), "Model".into(), "Address".into()],
                 rows,
                 field: "address".into(),
                 manual: Some(typed),
@@ -434,7 +550,51 @@ impl Roku {
             .or_else(|| input.get("address").and_then(Value::as_str).map(str::to_string));
 
         match phase {
-            "start" => Self::ask_for_address(state),
+            "start" => {
+                // Put a name to each responder before showing the list.
+                match Self::enrich(state) {
+                    Some(next) => next,
+                    None => Self::ask_for_address(state),
+                }
+            }
+
+            // One device-info reply. Record the name and move to the next, or show the list.
+            "naming" => {
+                let at = state.get("enrich_at").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let mut next = state.clone();
+                if at > 0
+                    && let Some(xml) = input.get("response").and_then(Value::as_str)
+                {
+                    let name = tag(xml, "user-device-name")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| tag(xml, "friendly-device-name"))
+                        .or_else(|| tag(xml, "model-name"));
+                    let is_tv = tag(xml, "is-tv").as_deref() == Some("true");
+                    if let Some(list) = next
+                        .get_mut("ssdp_candidates")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|a| a.get_mut(at - 1))
+                    {
+                        if let Some(name) = name {
+                            list["friendly"] = json!(name);
+                        }
+                        list["is_tv"] = json!(is_tv);
+                        // `model-name` on a Roku TV is the panel's part number — "100012587"
+                        // tells nobody anything. `friendly-model-name` is what the maker
+                        // calls it: "onn•Roku TV".
+                        list["model"] = json!(
+                            tag(xml, "friendly-model-name")
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| tag(xml, "model-name"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                match Self::enrich(&next) {
+                    Some(step) => step,
+                    None => Self::ask_for_address(&next),
+                }
+            }
 
             "probe" => {
                 let Some(address) = address else {
@@ -449,7 +609,13 @@ impl Roku {
                         ),
                         note: "asking the Roku what it is".into(),
                     },
-                    json!({ "phase": "probed", "address": address }),
+                    // Every arm rebuilds state from scratch, so anything that has to outlive
+                    // one transition has to be re-stated here. `nagged` is the only such flag:
+                    // dropping it sends the Limited-mode notice round forever.
+                    json!({
+                        "phase": "probed", "address": address,
+                        "nagged": state.get("nagged").and_then(Value::as_bool).unwrap_or(false),
+                    }),
                 )
             }
 
@@ -498,22 +664,33 @@ impl Roku {
                         json!({
                             "phase": "probed", "address": address, "checked_control": true,
                             "info": xml,
+                            "nagged": state.get("nagged").and_then(Value::as_bool)
+                                           .unwrap_or(false),
                         }),
                     );
                 }
 
-                if input
+                let limited = input
                     .get("response")
                     .and_then(Value::as_str)
-                    .is_some_and(|r| r.contains("not allowed in Limited mode"))
-                {
+                    .is_some_and(|r| r.contains("not allowed in Limited mode"));
+
+                // Say something once and offer to look again. Not twice: Limited control
+                // blocks *listing*, not launching, so a device stuck this way is still worth
+                // adding — refusing to add it would be a worse outcome than a channel list
+                // that is a good guess.
+                if limited && state.get("nagged").and_then(Value::as_bool) != Some(true) {
                     return (
                         SetupStep::Instruct {
                             title: format!("{friendly} is set to Limited control"),
-                            body: LIMITED_MODE.into(),
-                            continue_label: "I changed it — check again".into(),
+                            body: format!(
+                                "{LIMITED_MODE}\n\nYou can add it either way — it will still \
+                                 launch channels and take volume. Only the list of what is \
+                                 installed is refused."
+                            ),
+                            continue_label: "Check again".into(),
                         },
-                        json!({ "phase": "probe", "address": address }),
+                        json!({ "phase": "probe", "address": address, "nagged": true }),
                     );
                 }
 
@@ -539,7 +716,14 @@ impl Roku {
                             ]
                             .into_iter()
                             .collect(),
-                            verified: format!("answered ECP, power {power}"),
+                            verified: if limited {
+                                format!(
+                                    "answered ECP, power {power} — set to Limited control, so \
+                                     its channel list is a guess"
+                                )
+                            } else {
+                                format!("answered ECP, power {power}")
+                            },
                         }],
                         multiple: false,
                     },
