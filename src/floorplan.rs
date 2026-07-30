@@ -13,6 +13,12 @@
 //!
 //! **Everything is metres.** Feet are a display concern and never reach this file.
 //!
+//! **A house has storeys.** Rooms, openings and items each carry a `level`, and a flight of
+//! stairs carries the id of what it `arrives` at on another one. Those two fields are the
+//! whole of what makes a plan more than a single sheet — and they are what [`crate::layout`]
+//! reads to work out which rooms actually connect, which is the difference between an
+//! assistant that knows the house and one that knows a list of names.
+//!
 //! **A shape is parameters, not points.** An L is a box plus the size of the bite out of it;
 //! the polygon is derived when something draws it. Storing the polygon instead would let the
 //! corners drift out of square the first time somebody dragged one, which is the one thing a
@@ -125,6 +131,11 @@ pub struct Opening {
     /// How wide, measured along the wall.
     pub width: f64,
     pub along: Along,
+    /// Which storey this is on. Needed for the same reason rooms carry one: two doors at the
+    /// same point on different floors are two doors, and without this the one downstairs would
+    /// be read as joining the rooms above it.
+    #[serde(default, skip_serializing_if = "is_ground")]
+    pub level: i32,
 }
 
 /// One drawn room: a shape in a bounding box, with a name, and optionally the id of the core
@@ -146,6 +157,14 @@ pub struct PlanRoom {
     /// Quarter turns clockwise, 0–3. Quarters only, so the box stays square to the page and a
     /// dimension chain along it still means something.
     pub turn: u8,
+    /// Which storey this room is on. 0 is the floor you enter at, 1 is above it, -1 below.
+    ///
+    /// A signed integer rather than a name, because the only thing anything needs to do with
+    /// storeys is order them — a flight goes to the next one up. What it is *called* is
+    /// [`crate::project::Room::floor`], which is the household's word for it and may well be
+    /// "the loft".
+    #[serde(default, skip_serializing_if = "is_ground")]
+    pub level: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_id: Option<RoomId>,
 }
@@ -169,6 +188,18 @@ pub struct Item {
     pub steps: u32,
     /// Stairs only: where the flight goes.
     pub going: Going,
+    /// Which storey this stands on.
+    #[serde(default, skip_serializing_if = "is_ground")]
+    pub level: i32,
+    /// Stairs only: the id of the item this flight *arrives at* — the void it comes up
+    /// through, or the flight it continues into, on another storey.
+    ///
+    /// Stated rather than inferred, and that is the whole design decision here. A flight and
+    /// the hole above it usually share a footprint, so the connection looks derivable — until
+    /// somebody drags one twenty centimetres and a house silently stops having an upstairs.
+    /// An explicit id is a thing that can be checked, and [`Floorplan::check`] checks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrives: Option<String>,
 }
 
 /// Where core's own rooms and bindings sit on the plan.
@@ -280,6 +311,28 @@ impl Floorplan {
             }
         }
 
+        // Checked after the loop above, because a flight may name an item drawn before or
+        // after it and neither order is wrong.
+        for item in &self.items {
+            let Some(target) = &item.arrives else { continue };
+            let at = format!("{:?} `{}`", item.kind, item.id);
+            if item.kind != ItemKind::Stairs {
+                problems.push(format!("{at}: only stairs arrive somewhere"));
+                continue;
+            }
+            match self.items.iter().find(|i| &i.id == target) {
+                None => problems.push(format!("{at}: arrives at `{target}`, which is not drawn")),
+                Some(other) if other.id == item.id => {
+                    problems.push(format!("{at}: arrives at itself"));
+                }
+                Some(other) if other.level == item.level => problems.push(format!(
+                    "{at}: arrives at `{target}` on the same storey, so it is not a flight \
+                     between two"
+                )),
+                Some(_) => {}
+            }
+        }
+
         for (id, r) in &self.placement.rooms {
             let at = format!("placement of room {id}");
             finite(&at, "x", r.x, &mut problems);
@@ -322,6 +375,15 @@ fn label<'a>(id: &'a str, name: &'a str) -> &'a str {
     if name.is_empty() { id } else { name }
 }
 
+/// Whether something is on the floor you walk in at.
+///
+/// Only here so a `level` of 0 is left out of the document altogether: a single-storey plan —
+/// which is most of them, and every plan drawn before storeys existed — then serialises exactly
+/// as it did before, and a drawing tool that has never heard of levels round-trips it whole.
+fn is_ground(level: &i32) -> bool {
+    *level == 0
+}
+
 fn finite(at: &str, what: &str, v: f64, out: &mut Vec<String>) {
     if !v.is_finite() {
         out.push(format!("{at}: {what} is not a number"));
@@ -357,6 +419,7 @@ mod tests {
             h: 3.5,
             cut: Cut { w: 0.4, h: 0.4 },
             turn: 0,
+            level: 0,
             room_id: None,
         }
     }
@@ -415,6 +478,8 @@ mod tests {
                 turn: 0,
                 steps: 13,
                 going: Going::Up,
+                level: 0,
+                arrives: None,
             }],
             ..Default::default()
         };

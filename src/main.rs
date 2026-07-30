@@ -66,6 +66,13 @@ enum Cmd {
         /// saved, and `--data` is how you keep more than one of these.
         #[arg(long)]
         demo: bool,
+        /// Run one of the drawn test houses instead: apartment, house, townhouse, mansion.
+        ///
+        /// Like `--demo` but with the plan already drawn — doors, storeys and stairs — which is
+        /// what makes it useful for anything that reads a layout rather than draws one. Seeded
+        /// once into `--data`, the same way.
+        #[arg(long, value_name = "NAME")]
+        house: Option<String>,
     },
 }
 
@@ -244,7 +251,11 @@ fn main() -> Result<()> {
             data,
             drivers,
             demo,
+            house,
         } => {
+            // A drawn test house is a dummy house with a plan on it, so everything `--demo`
+            // arranges — the virtual drivers, the seed-once rule — applies to it unchanged.
+            let demo = demo || house.is_some();
             use junod::{Runtime, store::Store};
             use std::sync::{Arc, Mutex};
 
@@ -285,9 +296,20 @@ fn main() -> Result<()> {
             // belongs to whoever is using it — re-seeding on every start would throw away
             // the floorplan they drew against it, which is the entire reason it exists.
             if demo && rt.project.rooms.is_empty() && rt.project.devices.is_empty() {
-                junod::demo::seed(&mut rt).map_err(|e| anyhow::anyhow!(e))?;
+                match &house {
+                    Some(name) => {
+                        junod::houses::seed(name, &mut rt).map_err(|e| anyhow::anyhow!(e))?;
+                        println!(
+                            "seeded the `{name}` house at {} — drawn, and with no hardware behind it",
+                            data.display()
+                        );
+                    }
+                    None => {
+                        junod::demo::seed(&mut rt).map_err(|e| anyhow::anyhow!(e))?;
+                        println!("seeded a dummy house at {} — no hardware behind it", data.display());
+                    }
+                }
                 rt.save(&store)?;
-                println!("seeded a dummy house at {} — no hardware behind it", data.display());
             }
 
             let devices = rt.project.devices.len();

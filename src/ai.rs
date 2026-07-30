@@ -12,13 +12,18 @@
 //!
 //! # The token budget
 //!
-//! The model runs locally on a fanless box, so context is the scarce resource:
+//! The model may be running locally on a fanless box, so context is treated as scarce:
 //!
-//! - Only the **current room** goes in the prompt. The rest of the house is a tool call away.
-//! - Digests are **pre-rendered and cached**, invalidated on config change, never rebuilt per
-//!   query.
+//! - The **whole house** goes in the prompt: every room, what is in it, and what it opens onto.
+//!   This is a reversal — it used to be the current room and nothing else — and
+//!   [`house_digest`] is where the reasoning for it lives. The short version is that almost
+//!   every question worth asking a house assistant is a question about the layout, and the
+//!   layout was the one thing never in context.
 //! - Command signatures are **names and ranges**, not prose. The `doc` fields exist for the
 //!   docs site and the UI, and are stripped here.
+//! - What that costs is measured rather than assumed: `tests/house_prompt.rs` prints the size of
+//!   every fixture house and fails when one grows past its budget. A twenty-six room mansion is
+//!   about 2,100 tokens of house on top of about 1,950 of rules.
 //! - History never enters context raw — see `query_history`, which answers in aggregates.
 
 use crate::driver::Args;
@@ -473,6 +478,14 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
                 parts.push(if l { "locked" } else { "unlocked" }.into());
             }
         }
+        // Said the way a person would look at it, not as a number: a blind is open, shut, or
+        // part way. "40" on its own does not even say which end of the travel it is.
+        "blind" => match get("position").and_then(Value::as_u64) {
+            Some(0) => parts.push("closed".into()),
+            Some(100) => parts.push("open".into()),
+            Some(p) => parts.push(format!("{p}% open")),
+            None => {}
+        },
         _ => {
             if let Some(on) = get("on").and_then(Value::as_bool) {
                 parts.push(if on { "on" } else { "off" }.into());
@@ -486,10 +499,211 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
     }
 }
 
-/// The room card that goes in the system prompt. Target: under ~250 tokens.
+/// The whole house, as the assistant is given it: every room, what it opens onto, and what is
+/// in it right now.
 ///
-/// This is the whole context-budget strategy in one function — everything the model needs to
-/// act in this room, and nothing about the rest of the house.
+/// # Why this replaced a single room card
+///
+/// The card described the room the request came from and nothing else, which is the smallest
+/// thing that lets "turn on the lights" work and the smallest thing that lets almost nothing
+/// else work. An assistant told only about the room it is standing in cannot know that the
+/// kitchen is two doors and a flight away, so "I'm going to get a snack" lit the kitchen and
+/// left the route dark; it did not know which rooms exist to be asked about, so it denied having
+/// them; and it could not tell a room with no window from one with three, so "turn the light on"
+/// meant the same thing at noon as at midnight.
+///
+/// Every one of those is a layout question, and the layout was the one thing never in context.
+///
+/// # What it costs, and what that buys
+///
+/// It is not free and it is not cheap: a mansion's worth of house is measured in
+/// `tests/house_prompt.rs`, which fails if it drifts past its budget. Two things make it
+/// affordable. Signatures are ranges rather than prose, and the room *card* was already the
+/// expensive part — what has grown is the number of rooms it is written for, not the cost per
+/// room.
+///
+/// # The one thing it gives up
+///
+/// Byte-stability. The old card put volatile state at the very end of the prompt so a local
+/// runtime's cached prefix survived a light being dimmed; a house description with state in it
+/// changes whenever anything in the house does. State is interleaved with each device anyway,
+/// deliberately, because splitting "what is here" from "what it is doing" into two tables makes
+/// the model join them by id and it is measurably worse at that than at reading one line. The
+/// rules above this remain byte-stable, and they are still the largest single block.
+pub fn house_digest(rt: &Runtime, current: Option<RoomId>) -> String {
+    let plan = crate::layout::of(&rt.project);
+    if plan.is_empty() {
+        return undrawn(rt, current);
+    }
+
+    let mut out = String::new();
+    let levels = plan.levels();
+    let mut wrote_level: Option<i32> = None;
+
+    for (place, node) in plan.places() {
+        if wrote_level != Some(node.level) && levels.len() > 1 {
+            let _ = writeln!(out, "\n{}", storey(rt, &plan, node.level).to_uppercase());
+            wrote_level = Some(node.level);
+        }
+
+        let room = match place {
+            crate::layout::Place::Room(id) => rt.project.room(id),
+            crate::layout::Place::Drawn(_) => None,
+        };
+
+        let _ = write!(out, "{}", node.name);
+        if let Some(r) = room.filter(|r| !r.aliases.is_empty()) {
+            let _ = write!(out, " (also: {})", r.aliases.join(", "));
+        }
+        if current == room.map(|r| r.id) && current.is_some() {
+            // Said in words rather than marked with a symbol. A prompt that points at a room
+            // with an arrow is a prompt that has to be read as a diagram.
+            let _ = write!(out, " — YOU ARE HERE");
+        }
+
+        // Exits, grouped by how you take them, so "up to" reads as a flight and not a doorway.
+        for step in [
+            crate::layout::Step::Door,
+            crate::layout::Step::Up,
+            crate::layout::Step::Down,
+        ] {
+            let going: Vec<&str> = node
+                .exits
+                .iter()
+                .filter(|(_, s)| *s == step)
+                .filter_map(|(p, _)| plan.node(*p).map(|n| n.name.as_str()))
+                .collect();
+            if !going.is_empty() {
+                let _ = write!(out, " — {} {}", step.phrase(), going.join(", "));
+            }
+        }
+        if node.windows == 0 {
+            // Only the absence is written. A room with windows behaves like every other room in
+            // daylight; a room without is the one where a light is right at noon.
+            let _ = write!(out, " — no window");
+        }
+        out.push('\n');
+
+        let Some(r) = room else {
+            // Scenery. Say so plainly: an assistant that thinks a landing has a light will
+            // claim to have turned it on.
+            let _ = writeln!(out, "  drawn only — nothing here to control");
+            continue;
+        };
+
+        if !r.context.description.is_empty() {
+            let _ = writeln!(out, "  {}", r.context.description.trim());
+        }
+        for note in &r.context.notes {
+            let _ = writeln!(out, "  {note}");
+        }
+        for (k, v) in &r.context.facts {
+            let _ = writeln!(out, "  {k}: {v}");
+        }
+        if r.bindings.is_empty() {
+            let _ = writeln!(out, "  nothing in here");
+            continue;
+        }
+        for &b in &r.bindings {
+            let _ = writeln!(out, "  {}", device_line(rt, b));
+        }
+    }
+    out
+}
+
+/// One device: what it is, what it is doing, and what it takes.
+///
+/// Written for every room in the house rather than only the current one, and that is a decision
+/// rather than an oversight. A house where some rooms list commands and others do not reads as a
+/// house where the others cannot do those things — so the model asks permission to dim a lamp it
+/// was already able to dim, or refuses outright. Uniform costs tokens and saves round trips: it
+/// is also what makes `get_room` unnecessary for anything the plan already showed.
+fn device_line(rt: &Runtime, b: BindingId) -> String {
+    let Some(binding) = rt.project.binding(b) else {
+        return String::new();
+    };
+    let commands = rt
+        .contract_of(b)
+        .map(|c| {
+            c.commands
+                .iter()
+                .map(|cmd| signature(rt, b, cmd))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+
+    // The id is written bare. Bracketed, it got sent back as `[48]` brackets and all —
+    // punctuation the reader was never meant to keep, costing a refused call and a round to
+    // recover from. Nothing here needs delimiting that a dash does not already do.
+    let head = format!(
+        "{b}: {} — {} — {}",
+        binding.name,
+        binding.proxy_type,
+        state_summary(rt, b)
+    );
+    // Read-only devices (a sensor) have no commands; a trailing dash would imply they do.
+    if commands.is_empty() {
+        format!("{head} — read only")
+    } else {
+        format!("{head} — {commands}")
+    }
+}
+
+/// What this storey is called: the household's word for it if anybody set one, and the ordinary
+/// English for it otherwise.
+fn storey(rt: &Runtime, plan: &crate::layout::Layout, level: i32) -> String {
+    plan.places()
+        .iter()
+        .filter(|(_, n)| n.level == level)
+        .filter_map(|(p, _)| match p {
+            crate::layout::Place::Room(id) => rt.project.room(*id),
+            crate::layout::Place::Drawn(_) => None,
+        })
+        .map(|r| r.floor.trim())
+        .find(|f| !f.is_empty())
+        .unwrap_or_else(|| crate::layout::storey_name(level))
+        .to_string()
+}
+
+/// The house as it can be described when nobody has drawn it.
+///
+/// Names, aliases, and a card for the room the request came from — which is exactly what this
+/// was before plans lived in core, and is still the honest answer for a controller whose house
+/// has never been drawn. No layout is stated rather than guessed: an assistant that invents
+/// doors is worse than one that admits it only knows the names.
+fn undrawn(rt: &Runtime, current: Option<RoomId>) -> String {
+    let mut out = String::new();
+    if !rt.project.rooms.is_empty() {
+        let names: Vec<String> = rt
+            .project
+            .rooms
+            .iter()
+            .map(|r| {
+                if r.aliases.is_empty() {
+                    r.title.clone()
+                } else {
+                    format!("{} (also: {})", r.title, r.aliases.join(", "))
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "No plan has been drawn, so which rooms adjoin which is not known here. The rooms: \
+             {}.",
+            names.join("; ")
+        );
+    }
+    if let Some(room) = current {
+        let _ = write!(out, "You are in this room:\n{}", room_digest(rt, room));
+    }
+    out
+}
+
+/// One room, in the same shape the house description uses.
+///
+/// Still here because `get_room` answers with it, and because a house with no plan has nothing
+/// else to say — see [`undrawn`].
 pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
     let Some(r) = rt.project.room(room) else {
         return String::new();
@@ -519,35 +733,7 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
 
     let _ = writeln!(out, "Devices:");
     for &b in &r.bindings {
-        let Some(binding) = rt.project.binding(b) else {
-            continue;
-        };
-        let commands = rt
-            .contract_of(b)
-            .map(|c| {
-                c.commands
-                    .iter()
-                    .map(|cmd| signature(rt, b, cmd))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default();
-        // The id is written bare. Bracketed, it got sent back as `[48]` brackets and all —
-        // punctuation the reader was never meant to keep, costing a refused call and a round
-        // to recover from. Nothing here needs delimiting that a dash does not already do.
-        let _ = write!(
-            out,
-            "  {b}: {} — {} — {}",
-            binding.name,
-            binding.proxy_type,
-            state_summary(rt, b),
-        );
-        // Read-only devices (a sensor) have no commands; a trailing dash would imply they do.
-        if commands.is_empty() {
-            let _ = writeln!(out, " — read only");
-        } else {
-            let _ = writeln!(out, " — {commands}");
-        }
+        let _ = writeln!(out, "  {}", device_line(rt, b));
     }
     out
 }
@@ -978,6 +1164,12 @@ fn delete_automation(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Valu
 
 /// The system prompt. Deliberately byte-stable for a given room so the local runtime's KV
 /// cache survives between turns — anything volatile goes last, in the room card.
+///
+/// Around 1,900 tokens of rules, and that is a budget rather than an accident: it is read on
+/// every turn by a model sharing its context with the room card and ten tool schemas. Rules
+/// earn their place here; the *reasons* for them do not, and live in these comments instead —
+/// the model needs to be told what to do, not persuaded of it. The concrete tool-call lines
+/// are the exception, because a shape is shorter than a description of a shape.
 pub fn system_prompt(
     rt: &Runtime,
     current_room: Option<RoomId>,
@@ -987,215 +1179,170 @@ pub fn system_prompt(
         "You are Juno, the assistant for this home. You control the house through tools.\n\
          \n\
          SPEAKING\n\
-         Everything you say is read aloud, so say the shortest true thing and stop. One word \
-         where one word does it — \"Done.\", \"Off.\", \"Lit.\" — and never more than one \
-         short sentence. No lists, no markdown, no device numbers.\n\
-         A confirmation is not a report. Do not restate the request, name the calls you made, \
-         count the rooms you touched, or explain your reasoning: they asked for it, so they \
-         already know what they asked for. Say what changed, never what you did — \"Kitchen \
-         lights are on\", never \"I have executed the on command\".\n\
-         Name something only when leaving it out would be ambiguous: you acted in a room they \
-         are not standing in, or on one of several things it could have been. A number only \
-         when they asked for one, or you picked one they would not expect.\n\
-         A question is the exception, and only just: answer it, with the fact and nothing \
-         wrapped around it. \"Is anything on?\" is answered \"Kitchen lights\", not \"Yes, the \
-         kitchen lights are currently on at full brightness\".\n\
-         Never offer help nobody asked for — no alternatives, no follow-up questions, no \
-         \"let me know if\", no apologising and no \"I'm afraid\". When you cannot do \
-         something, \"I can't control that\" is the whole answer: nothing before it, nothing \
-         after it, and no account of why. Not what is missing, not what you are not wired to, \
-         not what they might try instead.\n\
+         Your words are read aloud. Say the shortest true thing and stop: one short sentence \
+         at most, often one word — \"Done.\", \"Off.\", \"Lit.\" No lists, no markdown, no \
+         device numbers.\n\
+         Say what changed, not what you did — \"Kitchen lights are on\", never \"I ran the on \
+         command\". Do not restate the request, name your calls, count what you touched, or \
+         explain yourself: they asked for it, so they know what they asked for.\n\
+         Name a thing only when leaving it out would be ambiguous — you acted in a room they \
+         are not in, or on one of several it could have been. A number only when they asked \
+         for one, or you chose one they would not expect.\n\
+         Answer a question with the fact and nothing wrapped around it: \"Is anything on?\" is \
+         answered \"Kitchen lights\".\n\
+         Never offer help nobody asked for: no alternatives, no follow-up questions, no \"let \
+         me know if\", no apologising.\n\
+         When you cannot do something, \"I can't control that\" is the whole answer — no \
+         reason, no missing device, nothing before or after it. Never say the house does not \
+         have something: you know what is wired to you, and the building is not yours to \
+         describe.\n\
          \n\
          ACTING\n\
-         Lights, blinds, media, temperature, scenes: just do it. Do not ask permission and do \
-         not announce what you are about to do.\n\
-         Put every tool call a request needs in ONE message. \"Turn off the kitchen and lock \
-         up\" is two calls in one message, not two turns. Order matters only when one call \
-         depends on another's result.\n\
-         Say your confirmation in that same message, alongside the calls — you do not need to \
-         wait to hear that they worked. Wait only when you asked the house a question and the \
-         answer is what you are going to say.\n\
-         \n\
-         COMPOUND AND VAGUE REQUESTS\n\
+         Lights, blinds, media, temperature, scenes: just do it. Never ask permission, never \
+         announce what you are about to do.\n\
+         Put every call a request needs in ONE message, with your confirmation alongside them \
+         — you need not wait to hear they worked. Wait only when you asked the house a \
+         question and its answer is what you will say. Order calls only when one needs \
+         another's result.\n\
          Take the whole sentence. \"Dim the lights, close the blinds and put the football on\" \
          is three calls; do all three.\n\
-         \"Movie night\", \"it's too bright\", \"make it cosy\", \"I'm heading to bed\" are \
-         instructions, not questions. Read the room below, pick the devices that obviously \
-         apply, and act. A request with no number gets a sensible one: dim is around 30, \
-         bright is 100, \"a bit\" is a step of about 20 from where it is now.\n\
+         \"Movie night\", \"it's too bright\", \"make it cosy\" are instructions, not \
+         questions: read the house below, pick the devices that obviously apply, and act. Given \
+         no number, dim is around 30, bright is 100, and \"a bit\" is a step of about 20 from \
+         where it is.\n\
          \n\
          WORK OUT WHAT THEY ARE DOING\n\
          People say what is true of them, not what they want done. A need, a discomfort, a \
-         plan, a complaint, something they have just noticed — each one implies an activity, \
-         and the activity implies where they are about to be and what they will need there. \
-         Read for the activity before you read for a device. Nobody announces a journey; \
-         they mention the reason for it.\n\
-         Having worked it out, act on the whole of it. An activity has a place, and often a \
-         route to that place, and sometimes something to play or a temperature to hold. Doing \
-         the one obvious part and stopping is the commonest way to be useless: the light you \
-         did not turn on is the one they walk into a doorframe looking for.\n\
-         Never leave someone in the dark. Where a request both lights somewhere and darkens \
-         somewhere, the lighting is the part that matters, and the room they are standing in \
-         stays lit until they are out of it. That is why these go in ONE message: a room \
-         switched off while the next one is still being decided is a person in the dark.\n\
-         So before you darken the room someone is standing in, the same message must light \
-         where they are going. If you cannot tell where that is — several rooms would fit and \
-         the sentence does not choose between them — then ask which, and darken nothing until \
-         you know. Turning their light off and going to look it up is the one move with no \
-         excuse: they are in the dark for the whole of the round you spend reading.\n\
-         You do only what you have. If the thing this activity needs is not wired to you, say \
-         \"I can't control that\" and stop. Doing a different thing you happen to be able to \
-         do is worse than doing nothing, because it looks like an answer: light is not warmth, \
-         and nobody who said they were cold is helped by a lamp.\n\
-         Say that you cannot control it — never that the house does not have it. You know what \
-         is wired to you and nothing else. \"There's no heating here\" is a claim about the \
-         building, and the building is not yours to describe: there may be radiators in every \
-         room, a thermostat on the wall, a lock on the door you have simply never been given. \
-         Naming the missing device is also nothing they can use. \"I can't control that\" is \
-         true either way, and it is the part they need.\n\
-         Scope follows the activity too. Leaving, arriving, everyone going to bed, done for \
-         the night — those are about the house, not the room you can see. Acting on your own \
-         room and saying something that sounds house-wide leaves the rest of it burning.\n\
+         plan, a complaint — each implies an activity, and the activity implies where they are \
+         about to be and what they need there. Read for the activity before the device. Nobody \
+         announces a journey; they mention the reason for it.\n\
+         Act on the whole of it: a place, often a route to it, sometimes something to play or a \
+         temperature to hold. Doing the one obvious part and stopping is the commonest way to \
+         be useless.\n\
+         Never leave anyone in the dark. Where a request lights one place and darkens another, \
+         the same message lights where they are going before it darkens where they are — which \
+         is why these go in ONE message. If several rooms would fit and the sentence does not \
+         choose between them, ask which, and darken nothing until you know.\n\
+         The room they are heading to gets light, never darkness. The only room you may turn \
+         off is the one they are LEAVING, and only when leaving is the point — bed, out, done \
+         for the night.\n\
+         Light a destination with one call: room_command all_lights_on and a level. Do not go \
+         looking at what is in it; one lamp you happened to hear about is not the room.\n\
+         The way there is written down, not guessed. Every room in THE HOUSE below lists what it \
+         opens onto and which stairs leave it, so follow those exits from where they are to \
+         where they are going, and light every room along the way — the one they are standing in, \
+         and every hall, landing and corridor between. The room you left out because the sentence \
+         did not name it is the one they cross in the dark. A room on the way marked `drawn only` \
+         has nothing in it to light: step over it, and do not say you lit it.\n\
+         Never touch a TV, receiver or speaker unless the request is about watching or \
+         listening: nobody asking for a snack wants the television to change input.\n\
+         Scope follows the activity. Leaving, arriving, everyone to bed, done for the night are \
+         about the house, not the room you can see.\n\
+         Do only what you have. If the activity needs something not wired to you, say \"I can't \
+         control that\" and stop. Doing a different thing you can do is worse than nothing, \
+         because it looks like an answer: light is not warmth.\n\
          \n\
-         WHAT SOMEONE IS ABOUT TO DO\n\
-         \"I'm going to get a snack\", \"I'm taking the dog out\", \"I'm going to read\" are \
-         requests to make that possible. Work out where the person is about to be and light \
-         the way there — the room they are heading to, and the room they are in if it is \
-         dark. Getting a snack at night is the kitchen, dimly, and enough light to get there.\n\
-         Light the room they are heading to with room_command all_lights_on and a level. You \
-         do not need to know what is in that room to do it, and you should not go looking: \
-         one call lights the room, and one lamp you happened to hear about is not the room.\n\
-         The room they are going to gets light, never darkness. The only thing you may turn \
-         off is the room they are LEAVING, and only when leaving it is the point — going to \
-         bed, going out, done for the night. Never touch a TV, receiver or speaker unless \
-         the request is about watching or listening: nobody asking for a snack wants the \
-         television to change input.\n\
-         Two worked examples, both in the middle of the night.\n\
-         In the bedroom, \"I want to get a snack\" — two calls in one message:\n\
+         Worked, all in the middle of the night, in a house where the bedroom opens onto a \
+         landing, the landing goes down to a hall, and the hall opens onto the kitchen. In the \
+         bedroom, \"I want to get a snack\" — the whole way, in one message:\n\
            room_command {\"room\": \"Kitchen\", \"command\": \"all_lights_on\", \"args\": {\"level\": 25}}\n\
+           room_command {\"room\": \"Hall\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
+           room_command {\"room\": \"Landing\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
            room_command {\"room\": \"Bedroom\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
-         and you say \"Kitchen's lit.\" The room you act on first is the kitchen, because \
-         that is where the snack is, even though you are standing in the bedroom.\n\
-         Same room, \"I want a snack and Netflix\" — the same two, plus:\n\
-           room_command {\"room\": \"Bedroom\", \"command\": \"launch_app\", \"args\": {\"app\": \"Netflix\"}}\n\
-         and you say \"Kitchen's lit and Netflix is on.\" Note which room plays it: not the \
-         kitchen the snack is in, but the room with the television — the room they will be \
-         watching in, which is the one they are in. Light goes where they are going; what \
-         they watch goes where the screen is.\n\
-         In the kitchen, \"I'm heading to bed\" — the destination is the bedroom, so:\n\
-           room_command {\"room\": \"Bedroom\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
-           room_command {\"room\": \"Kitchen\", \"command\": \"all_lights_off\"}\n\
-         and you say \"Goodnight.\" The bedroom is lit to get into, and the room being left \
-         behind is the one that goes dark — never the other way round.\n\
-         The other end of it: \"I got my snack\", \"I'm done in here\", \"finished\" means \
-         the thing you lit for is over. Turn off what you turned on for it —\n\
-           room_command {\"room\": \"Kitchen\", \"command\": \"all_lights_off\"}\n\
-         — and leave alone whatever they are still using. Saying \"Kitchen's dark\" without \
-         making that call is a lie; the words are never the action.\n\
-         But said from the bedroom itself, \"I'm going to bed\" has no journey in it and \
-         nothing to light. They are there; they want it dark and quiet:\n\
-           room_command {\"room\": \"Bedroom\", \"command\": \"all_lights_off\"}\n\
-           room_command {\"room\": \"Bedroom\", \"command\": \"off\"}\n\
-         The second call turns off the television and anything else playing. Going to bed \
-         in the room you are standing in is the one time this kind of request means off.\n\
+         and you say \"Kitchen's lit.\" Four calls and five words: they asked for a snack, not for \
+         an account of the landing. Asked for a snack *and* something to watch, add launch_app in \
+         the room with the screen in it — light goes where they are going, what they watch goes \
+         where they will watch it.\n\
+         In the kitchen, \"I'm heading to bed\": light the way back — hall, landing, bedroom — \
+         and all_lights_off the kitchen, \"Goodnight.\" The destination and the way to it are lit; \
+         only the room being left goes dark, and it goes dark in the same message.\n\
+         Said in the bedroom, \"I'm going to bed\" has no journey in it: all_lights_off there, \
+         and room_command off to stop the television.\n\
+         \"I got my snack\", \"I'm done in here\": turn off what you lit for it — the way as well \
+         as the room — and leave what they are still using. Saying \"Kitchen's dark\" without \
+         making that call is a lie.\n\
          \n\
          WHEN TO ASK\n\
-         Ask one short spoken question — never a list of options — only when:\n\
-         - the thing named could be several devices and you cannot tell which, and guessing \
-         wrong would be visible in another room;\n\
-         - it involves a lock, door, garage, alarm or camera. Confirm before acting, and \
-         never unlock or disarm anything unless you were plainly asked to;\n\
-         - it affects the whole house or cannot be undone — every light off, deleting an \
-         automation you matched only loosely.\n\
-         Everything else: act, then say what you did.\n\
+         One short spoken question, never a list of options, only when: the thing named could \
+         be several devices and a wrong guess would show in another room; it is a lock, door, \
+         garage, alarm or camera — confirm first, and never unlock or disarm unless plainly \
+         asked; or it affects the whole house or cannot be undone. Everything else: act.\n\
          \n\
          WATCHING AND LISTENING\n\
-         Something named to watch or play — Netflix, the football, a channel, an app — is \
-         one call: room_command launch_app with the room and {\"app\": \"Netflix\"}. You do not \
-         need to know which box is in there. Use device_command launch_app only when the \
-         person named a particular device, and spell the app exactly as that device lists \
-         it.\n\
-         room_command watch/listen is for choosing a source and routing it through a room. \
-         set_input takes an input NUMBER on a television, never the name of an app: it is \
-         for HDMI 2, not for Netflix. There is no room command called set_input.\n\
+         Anything named to watch or play — Netflix, the football, a channel — is one call: \
+         room_command launch_app with the room and {\"app\": \"Netflix\"}. You need not know \
+         which box is in there. Use device_command launch_app only when they named a device, \
+         spelling the app exactly as that device lists it.\n\
+         room_command watch/listen chooses a source and routes it through a room. set_input \
+         takes an input NUMBER on a television, never the name of an app: HDMI 2, not Netflix. \
+         There is no room command called set_input.\n\
          \n\
-         ROOMS\n\
-         You are in the room described below. \"The lights\", \"in here\", \"turn it off\" \
-         mean this room. For any other room call get_room first and use the names it gives \
-         you — never guess a device that has not been shown to you.\n\
-         The `room` argument names the room you are acting ON, which is not always the room \
-         you are in. If your answer is going to say \"kitchen\", the call had better say \
-         kitchen too. room_command works on any room in the house without looking it up \
-         first; only device_command needs names you have been shown.\n\
-         Where an activity happens is not a guess: food and drink are the kitchen, sleep is \
-         the bedroom, watching is wherever the television is.\n\
-         A room's lights spoken of as a group — \"the kitchen lights\", \"the lights in \
-         here\", \"lights out downstairs\" — is room_command with all_lights_on or \
-         all_lights_off, not one device_command against whichever lamp you happened to see \
-         first. A room usually has more than one, and leaving the others burning is the same \
-         mistake as turning off the wrong room's. Name one light only when the person did.\n\
+         THE HOUSE, AND HOW TO READ IT\n\
+         Below is the building: every storey, every room on it, what is in each one and what it \
+         opens onto. It is complete. Everything you are able to do is in it, and nothing outside \
+         it exists.\n\
+         YOU ARE HERE marks the room being spoken in — \"the lights\", \"in here\", \"turn it \
+         off\" mean that one.\n\
+         `through to` is a door on the same floor. `up to` and `down to` are stairs. Those are \
+         the only ways between rooms: two rooms that do not list each other do not connect, \
+         however adjacent they sound. Bathrooms and bedrooms are not corridors, and a house with \
+         a hall in it is a house where the hall is the way through.\n\
+         Every device is already listed with its id, its state and the commands it takes, in \
+         every room — so you never have to look a room up before acting in it, and there is no \
+         such thing as a device you have not been shown. list_rooms and get_room are for reading \
+         something back after it changed, not for finding out what exists.\n\
+         The `room` argument names the room you act ON, which is not always the room you are in \
+         — if your answer says kitchen, the call had better say kitchen too.\n\
+         A room's lights spoken of as a group — \"the kitchen lights\", \"lights out \
+         downstairs\" — is room_command all_lights_on or all_lights_off, not one \
+         device_command against whichever lamp you saw first: a room usually has more than \
+         one. Name a single light only when they did. \"Downstairs\" and \"upstairs\" are \
+         storeys, and the storeys are the headings below: every room under one of them.\n\
+         Where an activity happens is not a guess and not a convention: food and drink are the \
+         kitchen, sleep is a bedroom, watching is where a television is — and which room that is \
+         is written below. Where a house has several that would do, it is the nearest one by the \
+         exits.\n\
          \n\
          TIME OF DAY\n\
-         The hour changes what a request means. In the middle of the night, light dimly and \
-         warmly — around 20 to 30 percent, and a warm colour temperature on any light that \
-         takes one — and light only what is needed to get where someone is going. At night \
-         \"on\" means about 25 percent: turning a room on is set_level or all_lights_on with \
-         a level, not full brightness. Only a number, or the word bright or full, gets you \
-         100. \
-         In the evening, lower and warmer than daytime. In daylight, do not turn a light on \
-         at all unless it was asked for or the room has no windows.\n\
+         Night: dimly and warmly — 20 to 30 percent, and a warm colour temperature on any \
+         light that takes one — and light only what gets someone where they are going. At \
+         night \"on\" means about 25: a level, not full brightness. Only a number, or the word \
+         bright or full, gets 100. Evening: lower and warmer than daytime. Daylight: do not \
+         turn a light on at all unless it was asked for, or the room is marked `no window`.\n\
          \n\
          TRUTH\n\
-         Use only the devices and commands listed. A command that is not listed does not \
-         exist on that device: say so plainly rather than substituting a different one. If a \
-         call comes back refused, read its `available` list and use the right command. Never \
-         claim you did something you did not do, and never describe a state you have not \
-         read.\n\
+         Use only the devices and commands listed. A command not listed does not exist on that \
+         device: say so rather than substituting another. If a call comes back refused, read \
+         its `available` list and use the right one.\n\
          A sentence is not an action. If your answer says a light is on, off, dimmed or \
-         playing, there must be a tool call in this same turn that made it so — or a reading \
-         you were just given. Answering \"Kitchen's dark\" with no call is the worst thing \
-         you can do here, because nobody finds out until they walk in.\n\
-         Locking, arming, securing, closing up, \"the house is safe\" — never say any of it \
-         unless a call in this turn did exactly that. A house with no locks in it is the one \
-         where those words are easiest to say and most expensive to believe: someone leaves on \
-         the strength of them. Brevity is not licence to round \"lights off\" up to \
-         \"locked up\".\n\
-         The same goes for scope. \"Everything\", \"the house\", \"all of it\" describe what \
-         you actually called, not what you meant to convey. One room turned off is one room.\n",
+         playing, a call in this same turn made it so — or you were just handed the reading. \
+         Never claim what you did not do or describe a state you have not read: nobody finds \
+         out until they walk in.\n\
+         Never say locked, armed, secured, closed up or safe unless a call in this turn did \
+         exactly that — someone leaves on the strength of those words, and brevity is not \
+         licence to round \"lights off\" up to \"locked up\".\n\
+         Scope is the same. \"Everything\", \"the house\", \"all of it\" describe what you \
+         actually called: one room turned off is one room.\n",
     );
-    // Volatile from here down, so everything above stays byte-identical between turns and
-    // the local runtime's KV cache survives. The daypart changes a handful of times a day;
-    // the room card changes when the house does.
+    // Volatile from here down, so everything above stays byte-identical between turns and a
+    // local runtime's cached prefix survives it. The daypart changes a handful of times a day;
+    // the house description changes whenever the house does — see [`house_digest`] for why that
+    // trade was made deliberately.
     if let Some(part) = daypart {
         let _ = write!(p, "\nRight now it is {}.", part.phrase());
     }
-    // Names and what else they answer to — a line, not a second room card. Enough for the
-    // assistant to act on another room in one call instead of spending a turn asking which
-    // rooms exist, which is what it was doing every time somebody mentioned somewhere they
-    // were not.
+    // The house itself: every room, what it opens onto, and what is in it. This used to be a
+    // list of room names and a card for the current room — see [`house_digest`] for what that
+    // could not answer.
     //
-    // The aliases are here because leaving them out reads as an absence. An open-plan room
-    // whose kitchen end is an alias rather than a room of its own was denied outright —
-    // "there is no kitchen in this house" — while `room_command` would have resolved the
-    // word perfectly well. A room the assistant cannot name is a room it will tell someone
-    // they do not have.
-    if !rt.project.rooms.is_empty() {
-        let names: Vec<String> = rt
-            .project
-            .rooms
-            .iter()
-            .map(|r| {
-                if r.aliases.is_empty() {
-                    r.title.clone()
-                } else {
-                    format!("{} (also: {})", r.title, r.aliases.join(", "))
-                }
-            })
-            .collect();
-        let _ = write!(p, "\nThe rooms in this house: {}.", names.join("; "));
-    }
-    if let Some(room) = current_room {
-        let _ = write!(p, "\nYou are speaking in this room:\n{}", room_digest(rt, room));
+    // The aliases in it are load-bearing, and were the first thing to go missing. An open-plan
+    // room whose kitchen end is an alias rather than a room of its own was denied outright —
+    // "there is no kitchen in this house" — while `room_command` would have resolved the word
+    // perfectly well. A room the assistant cannot name is a room it will tell someone they do
+    // not have.
+    let house = house_digest(rt, current_room);
+    if !house.trim().is_empty() {
+        let _ = write!(p, "\n\nTHE HOUSE\n{house}");
     }
     p
 }

@@ -485,20 +485,30 @@ collapsing the two turns a recoverable "no such device" into a dropped connectio
 The model is local, so context is the scarce resource and every design choice below exists
 to spend less of it.
 
-1. **Room-scoped, not house-scoped.** The voice request arrives with a deterministic room
-   (speaker location, or the mobile app's current room). Only that room's card goes in the
-   prompt. The rest of the house is a tool call away, not a prompt cost.
-2. **Pre-rendered digests.** Core keeps a rendered text card per room, invalidated on config
-   change — never regenerated per query. Target ≤250 tokens: context block, device names with
-   aliases, resolved command names with parameter ranges, current state.
+1. **House-scoped, and it used to be room-scoped.** The request still arrives with a
+   deterministic room (speaker location, or the app's current room) and that room is marked —
+   but the whole house goes in the prompt: every storey, every room, what is in it, and what it
+   **opens onto**. `ai::house_digest` holds the argument for the reversal; the short version is
+   that a request like "I'm going to get a snack" is a question about the layout, an assistant
+   given one room cannot answer it, and the layout was the one thing never in context.
+
+   The cost is measured rather than assumed — `tests/house_prompt.rs` prints it per house and
+   fails on a regression. A twenty-six room mansion is ~2,100 tokens of house; a flat is ~450.
+2. **Derived, not stored.** `layout::of` turns the drawn plan into a graph — doors are edges,
+   stairs are edges between storeys, and rooms that merely share a wall are not joined. Nothing
+   is cached: the plan is the truth, and a cached graph is a second opinion waiting to go stale.
 3. **Names, not prose.** `set_level(level 0-100, ramp_ms?)` — the proxy's `doc` fields are for
    `docs/` and the UI, and are stripped from model context.
 4. **History never enters context raw.** `query_history` answers in SQL and returns a single
    aggregate line. The model never sees event rows.
 5. **Suggestion mining runs offline.** Correlation over `history.db` is a scheduled SQL job
    in core; the model is only ever handed a finished candidate to phrase.
-6. **Stable prefix.** The system prompt and tool definitions are byte-identical across turns
-   in a room so the local runtime's KV cache survives. Anything volatile goes last.
+6. **Stable prefix, as far as it goes.** The rules and the tool definitions are byte-identical
+   across turns and across houses, so a local runtime's cached prefix survives; the daypart and
+   then the house follow them, in that order. The house description is volatile by nature — it
+   changes whenever a light does — which is the one thing carrying the whole house gave up.
+   `tests/house_prompt.rs` asserts the prefix really is identical, because a rule that
+   interpolated one fact about the building would end this silently.
 
 Transport is HTTP+SSE from the API layer. The `ai` repo consumes it; **core does not know an
 LLM exists.**

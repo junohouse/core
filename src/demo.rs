@@ -148,6 +148,49 @@ impl Virtual {
         vec![HostCall::notify(proxy, "switch_changed", pair("on", json!(on)))]
     }
 
+    fn lock(&self, inst: &mut Instance, proxy: LocalId, cmd: &str) -> Vec<HostCall> {
+        let was = Self::flag(inst, proxy, "locked");
+        let next = match cmd {
+            "lock" => true,
+            "unlock" => false,
+            _ => return Vec::new(),
+        };
+        Self::put(inst, proxy, "locked", json!(next));
+        if next == was {
+            return Vec::new();
+        }
+        // `source` is optional in the contract and honestly unknown here — a virtual lock was
+        // not turned by a key, a code, or anybody's hand.
+        vec![HostCall::notify(proxy, "lock_changed", pair("locked", json!(next)))]
+    }
+
+    fn blind(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        let now = Self::num(inst, proxy, "position", 100.0);
+        let next = match cmd {
+            "open" => 100.0,
+            "close" => 0.0,
+            "set_position" => args.get("position").and_then(Value::as_f64).unwrap_or(now),
+            // Nothing is travelling, so there is nothing to stop. Accepted and ignored, the
+            // same way a d-pad press is.
+            "stop" => now,
+            _ => return Vec::new(),
+        }
+        .clamp(0.0, 100.0)
+        .round() as u64;
+
+        Self::put(inst, proxy, "position", json!(next));
+        if next as f64 == now {
+            return Vec::new();
+        }
+        // Arrives instantly and says so. Reporting "opening" first would be a simulation of
+        // travel, and the moment this predicts what hardware does, the demo and the house
+        // disagree — see the module note.
+        vec![
+            HostCall::notify(proxy, "position_changed", pair("position", json!(next))),
+            HostCall::notify(proxy, "moving_changed", pair("moving", json!("stopped"))),
+        ]
+    }
+
     fn tv(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
         let on = Self::flag(inst, proxy, "on");
         let volume = Self::num(inst, proxy, "volume", 20.0);
@@ -277,6 +320,21 @@ impl Virtual {
                 let on = Self::flag(inst, proxy, "on");
                 calls.push(HostCall::notify(proxy, "switch_changed", pair("on", json!(on))));
             }
+            "lock" => {
+                // Locked is the right default for a lock that has never been told: a demo that
+                // opens showing the front door unlocked is a demo nobody looks at twice.
+                let locked = Self::get(inst, proxy, "locked").as_bool().unwrap_or(true);
+                Self::put(inst, proxy, "locked", json!(locked));
+                calls.push(HostCall::notify(proxy, "lock_changed", pair("locked", json!(locked))));
+            }
+            "blind" => {
+                let position = Self::num(inst, proxy, "position", 100.0).round() as u64;
+                calls.push(HostCall::notify(
+                    proxy,
+                    "position_changed",
+                    pair("position", json!(position)),
+                ));
+            }
             "tv" => {
                 let on = Self::flag(inst, proxy, "on");
                 let volume = Self::num(inst, proxy, "volume", 20.0).round() as u64;
@@ -355,6 +413,8 @@ impl DriverModule for Virtual {
         match self.proxy_type(proxy) {
             "light" => self.light(inst, proxy, cmd, args),
             "switch" => self.switch(inst, proxy, cmd),
+            "lock" => self.lock(inst, proxy, cmd),
+            "blind" => self.blind(inst, proxy, cmd, args),
             "tv" => self.tv(inst, proxy, cmd, args),
             "media_player" => self.player(inst, proxy, cmd, args),
             "thermostat" => self.thermostat(inst, proxy, cmd, args),
@@ -464,6 +524,43 @@ id = 2
 type = "media_player"
 name = "Player"
 capabilities = { has_apps = true, has_dpad = true, has_transport = true, is_video_source = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.lock",
+        proxies: &[(1, "lock")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.lock"
+name = "Lock (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "lock"
+primary = true
+"#,
+    },
+    Kind {
+        id: "juno.virtual.blind",
+        proxies: &[(1, "blind")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.blind"
+name = "Blind (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "blind"
+primary = true
+capabilities = { supports_position = true, supports_stop = true }
 "#,
     },
     Kind {
@@ -602,7 +699,12 @@ fn room(rt: &mut Runtime, key: &str, title: &str, aliases: &[&str]) -> RoomId {
     id
 }
 
-fn add(
+/// Put one dummy device in a room and assign every binding it declares.
+///
+/// Public because [`crate::houses`] builds its plans out of these too, and because a dummy
+/// device in a *real* house is a supported thing to want — the light that has not been
+/// delivered yet, so the rest of the install can be wired and drawn around it.
+pub fn add(
     rt: &mut Runtime,
     room: RoomId,
     driver: &str,
