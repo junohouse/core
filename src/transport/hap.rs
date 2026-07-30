@@ -609,7 +609,7 @@ impl Session {
         // An ecobee answers `/accessories` chunked — its accessory database is several
         // kilobytes — so the size prefixes have to come off before anyone tries to parse it.
         let body = if is_chunked(&head) {
-            crate::transport::dechunk(&body)
+            crate::transport::http::dechunk(&body)
         } else {
             body
         };
