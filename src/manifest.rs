@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Ids are driver-local and chosen by the driver author. They must be stable across versions:
 /// a project remembers what it was bound to by this number.
-pub use juno_driver_sdk::LocalId;
+pub use driver_sdk::LocalId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

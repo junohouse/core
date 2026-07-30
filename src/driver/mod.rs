@@ -1,7 +1,7 @@
 //! Drivers — the only things in Juno that speak a device protocol.
 //!
 //! - [`host`] — the contract between core and a driver: [`DriverModule`], [`Instance`],
-//!   [`HostCall`]. It lives in `juno-driver-sdk`, which is public and depends on nothing of
+//!   [`HostCall`]. It lives in `driver-sdk`, which is public and depends on nothing of
 //!   ours, so writing a driver needs no access to this repository. Re-exported here because
 //!   core is on the other side of the same contract.
 //! - [`declarative`] — a driver that is a `commands.toml` and no code at all.
@@ -13,7 +13,7 @@ pub mod declarative;
 pub mod package;
 pub mod plugin;
 
-pub use juno_driver_sdk::host;
+pub use driver_sdk::host;
 
 pub use declarative::Declarative;
 pub use host::{Args, DeviceId, DriverModule, HostCall, Instance};

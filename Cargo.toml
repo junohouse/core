@@ -24,7 +24,7 @@ publish = false
 # The driver contract. A separate public crate rather than a module here: drivers depend on
 # it too, and making them reach into this private repository for three structs was the reason
 # every driver build needed a token.
-juno-driver-sdk = { git = "https://github.com/junohouse/juno-driver-sdk", tag = "v0.1.0" }
+driver-sdk = { git = "https://github.com/junohouse/driver-sdk", tag = "v0.1.0" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
