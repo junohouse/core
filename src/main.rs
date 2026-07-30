@@ -426,6 +426,8 @@ fn main() -> Result<()> {
             // driver's code should not vanish because the machine rebooted and /tmp was
             // cleared, leaving a saved project referring to drivers that are gone.
             rt.set_plugin_dir(data.join("plugins"));
+            // Where a driver fetched from the registry lands, so it is still there next start.
+            rt.set_driver_dir(drivers.clone());
 
             // Drivers first — `restore` refuses a project whose drivers are missing, and it is
             // right to, so they have to be in place before the house is read back.

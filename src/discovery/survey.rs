@@ -1,0 +1,225 @@
+//! What is on the network, and which driver would claim it.
+//!
+//! The step before setup. [`super`] runs a driver's own wizard once you know which driver you
+//! want; this works out which driver that is — including when it is not installed yet.
+//!
+//! The whole point is that a controller ships with no drivers. Someone opening the box should
+//! see their television listed, not an empty screen and a catalog to go shopping in. So the
+//! match runs against the *registry index*, which carries every certified driver's discovery
+//! hints whether or not its code is here — that is why those hints live in the index at all.
+//!
+//! Nothing is installed as a side effect of looking. A broadcast on a network is not consent
+//! to fetch and load code, so a [`Candidate`] says what *would* be installed and stops there.
+
+use crate::driver::catalog::{Discovered, Index};
+use crate::runtime::Runtime;
+use serde::Serialize;
+use std::time::Duration;
+
+/// How long to listen. Long enough for a bridge that answers slowly, short enough that
+/// someone does not think the page has hung — both scans run concurrently, so this is the
+/// wait, not twice it.
+const WINDOW: Duration = Duration::from_secs(4);
+
+/// Something that answered, and what could drive it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Sighting {
+    /// What to call it on screen. The device's own name where it gave one.
+    pub name: String,
+    pub address: String,
+    /// `mdns` or `ssdp` — worth showing, because it explains why something is missing when
+    /// multicast is blocked.
+    pub via: String,
+    /// The service type or search target it answered to.
+    pub service: String,
+    /// A driver already installed that claims this. Nothing to fetch.
+    pub installed: Option<String>,
+    /// Certified drivers that claim it but are not installed yet.
+    pub candidates: Vec<Candidate>,
+}
+
+/// A driver the catalog says would claim this device, and what installing it would mean.
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate {
+    pub driver_id: String,
+    pub name: String,
+    pub manufacturer: String,
+    /// The build this controller would actually get — not necessarily the newest published.
+    pub version: String,
+    /// `owner/name`. The provenance behind the Certified badge, shown before anything is
+    /// fetched rather than after.
+    pub repo: String,
+    pub size: u64,
+}
+
+impl Runtime {
+    /// Look at the network and say what could drive what.
+    ///
+    /// Takes the catalog rather than fetching it, so a controller with no internet still
+    /// surveys and simply offers nothing to install — the drivers it already has still match.
+    pub fn survey(&self, index: &Index) -> Vec<Sighting> {
+        let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+
+        // Ask for every service any known driver cares about, installed or not. Asking only
+        // about installed drivers is the trap: a controller with nothing installed would scan
+        // for nothing and report an empty network.
+        let (mut mdns_types, mut ssdp_targets) = (Vec::new(), Vec::new());
+        for entry in &index.drivers {
+            mdns_types.extend(entry.discovery.mdns.iter().cloned());
+            ssdp_targets.extend(entry.discovery.ssdp.iter().cloned());
+        }
+        for m in self.manifests() {
+            mdns_types.extend(m.discovery.mdns.iter().cloned());
+            ssdp_targets.extend(m.discovery.ssdp.iter().cloned());
+        }
+        mdns_types.sort();
+        mdns_types.dedup();
+        ssdp_targets.sort();
+        ssdp_targets.dedup();
+
+        let mut out = Vec::new();
+
+        for f in super::mdns::scan(&mdns_types, WINDOW) {
+            let seen = Discovered {
+                mdns: vec![f.service.clone()],
+                mac: f.txt.get("id").cloned(),
+                ..Default::default()
+            };
+            out.push(self.describe(
+                index,
+                core_version.as_ref(),
+                &seen,
+                Sighting {
+                    name: if f.name.is_empty() { f.address.clone() } else { f.name },
+                    address: f.address,
+                    via: "mdns".into(),
+                    service: f.service,
+                    installed: None,
+                    candidates: Vec::new(),
+                },
+            ));
+        }
+
+        for f in super::ssdp::scan(&ssdp_targets, WINDOW) {
+            let seen = Discovered {
+                ssdp: vec![f.target.clone()],
+                ..Default::default()
+            };
+            out.push(self.describe(
+                index,
+                core_version.as_ref(),
+                &seen,
+                Sighting {
+                    name: if f.server.is_empty() { f.address.clone() } else { f.server },
+                    address: f.address,
+                    via: "ssdp".into(),
+                    service: f.target,
+                    installed: None,
+                    candidates: Vec::new(),
+                },
+            ));
+        }
+
+        // One physical device can answer twice — a Roku speaks SSDP and mDNS both. Collapsing
+        // on address keeps it one row on screen, which is what a person expects to see.
+        out.sort_by(|a, b| a.address.cmp(&b.address).then(a.via.cmp(&b.via)));
+        out.dedup_by(|a, b| a.address == b.address && a.candidates == b.candidates);
+        out
+    }
+
+    /// Fill in who could drive one sighting.
+    fn describe(
+        &self,
+        index: &Index,
+        core_version: Option<&semver::Version>,
+        seen: &Discovered,
+        mut sighting: Sighting,
+    ) -> Sighting {
+        let matches = index.match_discovery(seen);
+
+        sighting.installed = matches
+            .iter()
+            .map(|e| e.id.clone())
+            .find(|id| self.driver_loaded(id));
+
+        if sighting.installed.is_none() {
+            sighting.candidates = matches
+                .iter()
+                .filter(|e| !self.driver_loaded(&e.id))
+                .filter_map(|e| {
+                    // The build *this* controller can run, which is the honest thing to offer:
+                    // naming the newest published and then failing to install it is worse than
+                    // saying nothing.
+                    let release = core_version.and_then(|v| e.best_for(v))?;
+                    Some(Candidate {
+                        driver_id: e.id.clone(),
+                        name: e.name.clone(),
+                        manufacturer: e.manufacturer.clone(),
+                        version: release.version.clone(),
+                        repo: e.repo.clone(),
+                        size: release.size,
+                    })
+                })
+                .collect();
+        }
+        sighting
+    }
+}
+
+impl Runtime {
+    /// Fetch a driver from the registry and load it.
+    ///
+    /// The digest is checked before the file is written and the manifest is validated against
+    /// the proxy contracts before any of its code runs — see [`crate::driver::Package`]. By
+    /// the time this returns, the driver is usable and the package is on disk for the next
+    /// start.
+    ///
+    /// Returns every driver id the package carried: asking for a Hue bulb gets you the bridge
+    /// as well, because they ship together and neither is useful alone.
+    pub fn install_from_registry(
+        &mut self,
+        driver_id: &str,
+        channel: crate::driver::catalog::Channel,
+    ) -> Result<Vec<String>, String> {
+        let index = Index::fetch(channel.url())?;
+        let entry = index
+            .get(driver_id)
+            .ok_or_else(|| format!("no driver `{driver_id}` in the catalog"))?;
+
+        let core_version =
+            semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
+        let release = entry.best_for(&core_version).ok_or_else(|| {
+            match entry.blocked_for(&core_version).first() {
+                Some(r) => format!(
+                    "{driver_id} {} needs core {} — this is core {core_version}",
+                    r.version, r.core_req
+                ),
+                None => format!("{driver_id} has no builds"),
+            }
+        })?;
+
+        let path = release.download_to(&self.driver_dir())?;
+        self.install_package(&path, "package")
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))?;
+
+        Ok(std::iter::once(entry.id.clone())
+            .chain(
+                index
+                    .drivers
+                    .iter()
+                    .filter(|d| d.versions.iter().any(|v| v.url == release.url))
+                    .map(|d| d.id.clone()),
+            )
+            .filter(|id| self.driver_loaded(id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.driver_id == other.driver_id && self.version == other.version
+    }
+}

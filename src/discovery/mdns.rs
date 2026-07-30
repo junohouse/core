@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Serialize)]
 pub struct Found {
     pub name: String,
+    /// The service type this answered to. Two drivers can both be found over mDNS, so the
+    /// match needs to know which browse produced this, not just that something replied.
+    #[serde(default)]
+    pub service: String,
     pub address: String,
     /// The advertised port. A Hue bridge is always 443 and a driver can assume it, but a
     /// HomeKit accessory picks its own, so dropping this would mean nothing could reach one.
@@ -46,6 +50,14 @@ pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
                 {
                     found.push(Found {
                         name: info.get_fullname().to_string(),
+                        // `instance._hue._tcp.local.` — everything after the instance name
+                        // is the service type, which the resolved event does not hand over
+                        // directly.
+                        service: info
+                            .get_fullname()
+                            .split_once('.')
+                            .map(|(_, ty)| ty.trim_end_matches('.').trim_end_matches(".local").to_string())
+                            .unwrap_or_default(),
                         address: addr.to_string(),
                         port: info.get_port(),
                         txt: info

@@ -371,6 +371,51 @@ fn route(
             }
         }
 
+        // What is on the network and what could drive it — including drivers that are not
+        // installed. Looking installs nothing: the answer says what *would* be fetched, and
+        // the decision stays with whoever is reading it.
+        ("GET", "/discover") => {
+            let channel = if param("channel").as_deref() == Some("beta") {
+                crate::driver::catalog::Channel::Beta
+            } else {
+                crate::driver::catalog::Channel::Stable
+            };
+            // No catalog is not an error. A controller with no internet still surveys, and
+            // still matches whatever it already has installed.
+            let index = crate::driver::catalog::Index::fetch(channel.url()).unwrap_or_else(|e| {
+                eprintln!("registry unreachable, surveying with installed drivers only: {e}");
+                crate::driver::catalog::Index {
+                    schema: crate::driver::catalog::SUPPORTED_SCHEMA,
+                    generated: String::new(),
+                    drivers: Vec::new(),
+                }
+            });
+            let rt = rt.lock().unwrap();
+            json!({ "found": rt.survey(&index) })
+        }
+
+        // Fetch and install one driver the survey offered. Separate from the survey on
+        // purpose: a broadcast on a network must not be able to cause code to be downloaded
+        // and loaded without someone saying yes.
+        ("POST", "/discover/install") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver_id) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let channel = if req.get("channel").and_then(Value::as_str) == Some("beta") {
+                crate::driver::catalog::Channel::Beta
+            } else {
+                crate::driver::catalog::Channel::Stable
+            };
+            let mut rt = rt.lock().unwrap();
+            match rt.install_from_registry(driver_id, channel) {
+                Ok(installed) => json!({ "ok": true, "installed": installed }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
         ("GET", "/drivers") => {
             let rt = rt.lock().unwrap();
             json!({ "drivers": rt.available_drivers() })

@@ -18,6 +18,7 @@
 //!   flow against whatever they turn up.
 
 pub mod mdns;
+pub mod survey;
 pub mod ssdp;
 
 use crate::driver::host::{Candidate, Connect, Request, SetupStep};

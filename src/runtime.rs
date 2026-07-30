@@ -115,6 +115,9 @@ pub struct Runtime {
     pub(crate) automations: Vec<crate::house::automation::Automation>,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
+    /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
+    /// is still there on the next start.
+    driver_dir: std::path::PathBuf,
     pub(crate) next_session: u32,
     /// Requests and bytes waiting to go on the wire.
     ///
@@ -142,6 +145,7 @@ impl Runtime {
             automations: Vec::new(),
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
+            driver_dir: std::path::PathBuf::from("dist"),
             next_session: 0,
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
@@ -262,6 +266,14 @@ impl Runtime {
     }
 
     /// Where extracted plugin payloads live. Set before installing packages.
+    pub fn driver_dir(&self) -> std::path::PathBuf {
+        self.driver_dir.clone()
+    }
+
+    pub fn set_driver_dir(&mut self, dir: std::path::PathBuf) {
+        self.driver_dir = dir;
+    }
+
     pub fn set_plugin_dir(&mut self, dir: std::path::PathBuf) {
         self.plugin_dir = dir;
     }
@@ -415,6 +427,12 @@ impl Runtime {
         self.project.bindings.retain(|b| b.device != device);
         self.project.devices.retain(|d| d.id != device);
         self.instances.remove(&device);
+    }
+
+    /// Every loaded driver's manifest. What the controller can already drive, as opposed to
+    /// what the catalog says exists.
+    pub fn manifests(&self) -> impl Iterator<Item = &Manifest> {
+        self.drivers.values().map(|d| &d.manifest)
     }
 
     pub fn driver_loaded(&self, driver_id: &str) -> bool {
