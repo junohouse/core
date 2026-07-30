@@ -3,7 +3,7 @@
 //! Two fetchers, deliberately, because they answer different questions:
 //!
 //! - [`Http::request`] is what a driver's `HostCall::Http` becomes. It also recognises the
-//!   pseudo-URLs that mean "this is not HTTP at all" and hands those to [`super::leap`] or
+//!   `hap://` pseudo-URLs that mean "this is HomeKit, not HTTP" and hands those to
 //!   [`super::hap`].
 //! - [`Http::fetch_url`] is what the controller itself uses to reach the driver registry:
 //!   TLS verified against the public roots, redirects followed, chunked bodies reassembled.
@@ -26,12 +26,6 @@ impl Http {
     /// Perform one request. Returns the status and body, or why it could not.
     pub fn request(req: &HttpRequest) -> Result<HttpResponse, String> {
         let url = req.url.trim();
-        if let Some(rest) = url.strip_prefix("leaps://") {
-            return super::leap::request(rest, req, true);
-        }
-        if let Some(rest) = url.strip_prefix("leap://") {
-            return super::leap::request(rest, req, false);
-        }
         // HomeKit. Same idea as LEAP: not HTTP on the wire, so the pseudo-URL is what tells us
         // to hand it to a transport that knows the protocol. See `crate::transport::hap`.
         if let Some(rest) = url.strip_prefix("hap-pair://") {

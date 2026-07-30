@@ -9,7 +9,6 @@
 //! | [`http`] | HTTP and HTTPS, for drivers and for reaching the driver registry |
 //! | [`tls`]  | the handshake, and the one place a certificate is deliberately not verified |
 //! | [`line`] | a connection held open, for devices that push unsolicited status |
-//! | [`leap`] | Lutron's protocol: raw TLS, one JSON object per line |
 //! | [`hap`]  | HomeKit |
 //!
 //! Two things worth stating plainly:
@@ -25,7 +24,6 @@
 
 pub mod hap;
 pub mod http;
-pub mod leap;
 pub mod line;
 pub mod tls;
 
@@ -42,17 +40,6 @@ use std::time::Duration;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// How long a pairing connection waits for the bridge to confirm its button was pressed.
-/// Bounded well under `pylutron-caseta`'s 180s: this runs while the setup flow holds the
-/// `Runtime` lock, so a long wait here stalls every other request in the house, not just this
-/// one. The installer is told to press the button right when they continue, not in advance.
-const PAIRING_PUSH_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Text callers: the same reassembly, kept deliberately forgiving.
-///
-/// A body that does not parse as chunked is handed back untouched, because this is called on
-/// responses that may or may not be chunked and losing one would be worse than leaving the
 
 pub(crate) fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     let addr = (host, port)
@@ -280,159 +267,85 @@ mod tests {
         (listener, port)
     }
 
+    /// The property that justifies a held connection existing at all.
+    ///
+    /// A `Fetch` is write-then-read, so it cannot hear a device that speaks first — and a
+    /// Caseta bridge announces its button press before it will accept anything. Opening a
+    /// second connection to listen does not help: the announcement is not repeated. So this
+    /// reads, then writes, then reads again, all on one connection.
+    ///
+    /// What is deliberately absent is any idea of what those bytes mean. Framing, and which
+    /// reply is the answer, belong to the driver that speaks the protocol.
     #[test]
-    fn leap_round_trips_json_over_unauthenticated_tls() {
-        crypto_provider(); // installs a default if the process has none yet
-        let (cert_pem, key_pem, cert_der) = self_signed();
+    fn a_held_connection_hears_a_device_that_speaks_first() {
+        crypto_provider();
+        let (_cert_pem, key_pem, cert_der) = self_signed();
         let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
         let (listener, port) = listen();
 
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
             let config = rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert_der], key_der)
                 .unwrap();
             let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-            let mut stream = stream;
             let mut tls = rustls::Stream::new(&mut conn, &mut stream);
-            let mut buf = [0u8; 1024];
+
+            tls.write_all(b"greeting\n").unwrap();
+            let mut buf = [0u8; 256];
             let n = tls.read(&mut buf).unwrap();
-            let received: Value = serde_json::from_slice(&buf[..n]).unwrap();
-            assert_eq!(received["CommandType"], "CSR");
-            tls.write_all(b"{\"paired\":true}\n").unwrap();
+            assert_eq!(&buf[..n], b"answer\n");
+            tls.write_all(b"reply\n").unwrap();
         });
 
-        // Deliberately not a `/pair` URL — that path now waits for a button-press push before
-        // writing anything, which is covered by its own test below. This one is just proving
-        // the generic write-JSON/read-JSON round trip works.
-        let req = HttpRequest::new("POST", format!("leap://127.0.0.1:{port}/status"))
-            .json(json!({ "CommandType": "CSR" }).to_string());
-        let resp = Http::request(&req).unwrap();
-        assert_eq!(resp.body.trim(), "{\"paired\":true}");
-        let _ = cert_pem;
+        let mut line = Line::connect_secure("127.0.0.1", port).unwrap();
+        let greeting = line.read_available(Duration::from_millis(1500));
+        assert!(greeting.contains("greeting"), "heard {greeting:?}");
+
+        line.send(b"answer\n").unwrap();
+        let reply = line.read_available(Duration::from_millis(1500));
+        assert!(reply.contains("reply"), "heard {reply:?}");
         server.join().unwrap();
     }
 
+    /// Presenting a client certificate is core's job — a bridge's authenticated port refuses
+    /// the handshake without one, and that is transport, not protocol.
     #[test]
-    fn leap_skips_subscribe_acks_ahead_of_the_real_answer() {
-        // Exactly what a real Caséta bridge sent back for a `/device` read during live
-        // testing: two unsolicited `SubscribeResponse` acks arrive on the same connection
-        // before the actual `ReadResponse` — a single JSON value the previous implementation
-        // assumed, and would have silently swallowed the answer for.
+    fn a_held_connection_can_present_a_client_certificate() {
         crypto_provider();
-        let (cert_pem, key_pem, cert_der) = self_signed();
-        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
-        let (listener, port) = listen();
-
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert_der], key_der)
-                .unwrap();
-            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-            let mut stream = stream;
-            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
-            let mut buf = [0u8; 1024];
-            let _ = tls.read(&mut buf).unwrap();
-            tls.write_all(
-                b"{\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"StatusCode\":\"204 NoContent\"}}\n\
-                  {\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"StatusCode\":\"204 NoContent\"}}\n\
-                  {\"CommuniqueType\":\"ReadResponse\",\"Body\":{\"Devices\":[{\"Name\":\"Kitchen\"}]}}\n",
-            )
-            .unwrap();
-        });
-
-        let req = HttpRequest::new("POST", format!("leaps://127.0.0.1:{port}/device"))
-            .header("x-client-cert", &cert_pem)
-            .header("x-client-key", &key_pem)
-            .json(json!({ "CommuniqueType": "ReadRequest" }).to_string());
-        let resp = Http::request(&req).unwrap();
-        let parsed: Value = serde_json::from_str(resp.body.trim()).expect("a single JSON value");
-        assert_eq!(parsed["CommuniqueType"], "ReadResponse");
-        assert_eq!(parsed["Body"]["Devices"][0]["Name"], "Kitchen");
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn leap_pairing_waits_for_the_button_press_push_before_sending_the_csr() {
-        crypto_provider();
-        let (cert_pem, key_pem, cert_der) = self_signed();
-        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
-        let (listener, port) = listen();
-
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert_der], key_der)
-                .unwrap();
-            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-            let mut stream = stream;
-            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
-
-            // The real bridge pushes this unprompted, before the client sends anything — a
-            // client that writes its CSR request first (as this driver originally did) never
-            // gets this far on real hardware.
-            tls.write_all(b"{\"Body\":{\"Status\":{\"Permissions\":[\"PhysicalAccess\"]}}}\n")
-                .unwrap();
-
-            let mut buf = [0u8; 1024];
-            let n = tls.read(&mut buf).unwrap();
-            let received: Value = serde_json::from_slice(&buf[..n]).unwrap();
-            assert_eq!(received["Body"]["CommandType"], "CSR");
-            tls.write_all(b"{\"Body\":{\"SigningResult\":{\"Certificate\":\"c\"}}}\n").unwrap();
-        });
-
-        let req = HttpRequest::new("POST", format!("leap://127.0.0.1:{port}/pair"))
-            .json(json!({ "Body": { "CommandType": "CSR" } }).to_string());
-        let resp = Http::request(&req).unwrap();
-        assert!(resp.body.contains("SigningResult"), "{}", resp.body);
-        let _ = cert_pem;
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn leaps_requires_a_trusted_client_certificate() {
-        crypto_provider();
-        let (server_cert_pem, server_key_pem, server_cert_der) = self_signed();
+        let (_server_cert_pem, server_key_pem, server_cert_der) = self_signed();
         let (client_cert_pem, client_key_pem, client_cert_der) = self_signed();
-        let _ = (server_cert_pem, client_cert_pem.clone());
-        let server_key_der = rustls_pemfile::private_key(&mut server_key_pem.as_bytes()).unwrap().unwrap();
+        let server_key_der =
+            rustls_pemfile::private_key(&mut server_key_pem.as_bytes()).unwrap().unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(client_cert_der).unwrap();
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
             .build()
             .unwrap();
-
         let (listener, port) = listen();
+
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
             let config = rustls::ServerConfig::builder()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(vec![server_cert_der], server_key_der)
                 .unwrap();
             let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-            let mut stream = stream;
             let mut tls = rustls::Stream::new(&mut conn, &mut stream);
-            let mut buf = [0u8; 1024];
-            // A handshake that never completes (a client with no cert, or the wrong one)
-            // fails right here rather than delivering bytes — which is exactly what
-            // "mutual TLS is enforced" needs to mean.
-            let n = tls.read(&mut buf).unwrap();
-            let received: Value = serde_json::from_slice(&buf[..n]).unwrap();
-            assert_eq!(received["ping"], true);
-            tls.write_all(b"{\"pong\":true}\n").unwrap();
+            let mut buf = [0u8; 256];
+            let n = tls.read(&mut buf).unwrap_or(0);
+            if n > 0 {
+                tls.write_all(b"ok\n").unwrap();
+            }
         });
 
-        let req = HttpRequest::new("POST", format!("leaps://127.0.0.1:{port}/x"))
-            .header("x-client-cert", client_cert_pem)
-            .header("x-client-key", client_key_pem)
-            .json(json!({ "ping": true }).to_string());
-        let resp = Http::request(&req).unwrap();
-        assert_eq!(resp.body.trim(), "{\"pong\":true}");
+        let mut line =
+            Line::connect_tls("127.0.0.1", port, &client_cert_pem, &client_key_pem).unwrap();
+        line.send(b"hello\n").unwrap();
+        let reply = line.read_available(Duration::from_millis(1500));
+        assert!(reply.contains("ok"), "heard {reply:?}");
         server.join().unwrap();
     }
 }

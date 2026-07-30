@@ -20,13 +20,15 @@
 pub mod mdns;
 pub mod ssdp;
 
-use crate::driver::host::{Candidate, Request, SetupStep};
+use crate::driver::host::{Candidate, Connect, Request, SetupStep};
 use crate::driver::{Args, DeviceId};
-use crate::transport::Http;
+use crate::transport::{Http, Line};
 use crate::house::project::RoomId;
 use crate::runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// A driver's setup flow, part-way through.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,8 +40,13 @@ pub struct Session {
     pub step: SetupStep,
 }
 
-/// How many times core will follow a driver's `Fetch` before deciding it is looping.
-const MAX_FETCHES: u32 = 12;
+/// How many steps core will act on before deciding the driver is looping.
+///
+/// Generous because a `Session` step is a poll: a driver waiting for someone to walk over and
+/// press a button on a bridge asks again every second, and thirty seconds of that is a normal
+/// pairing, not a loop. Every one of those steps is bounded by its own `read_ms`, so the real
+/// ceiling on this loop is time, not count.
+const MAX_STEPS: u32 = 64;
 
 impl Runtime {
     /// Begin a driver's setup flow. If the driver's manifest declares an mDNS service type,
@@ -157,8 +164,12 @@ impl Runtime {
     ) -> Result<Session, String> {
         let mut input = input.clone();
         let mut discovering = first;
+        // Connections a driver asked to keep. Local to this loop on purpose: when the flow
+        // next needs a person, or ends, this drops and every socket closes. Nothing to leak
+        // and nothing to reap.
+        let mut lines: BTreeMap<u32, Line> = BTreeMap::new();
 
-        for _ in 0..MAX_FETCHES {
+        for _ in 0..MAX_STEPS {
             let request = if discovering {
                 Request::Discover {
                     driver_id: session.driver_id.clone(),
@@ -202,6 +213,34 @@ impl Runtime {
                     input = next;
                     continue;
                 }
+                // The other step core acts on itself. Held open across iterations of this
+                // loop, which is what lets a driver read before it writes.
+                SetupStep::Session {
+                    session: id,
+                    open,
+                    send,
+                    read_ms,
+                    close,
+                    note,
+                } => {
+                    let mut next = Args::new();
+                    match Self::exchange(&mut lines, id, open, &send, read_ms, close) {
+                        Ok((id, received)) => {
+                            next.insert("session".into(), json!(id));
+                            next.insert("received".into(), json!(received));
+                        }
+                        // A refused connection is data, not a crash — the same reasoning as
+                        // Fetch. A driver waiting on a button press expects to be rebuffed.
+                        Err(e) => {
+                            next.insert("error".into(), json!(e));
+                        }
+                    }
+                    if !note.is_empty() {
+                        next.insert("note".into(), json!(note));
+                    }
+                    input = next;
+                    continue;
+                }
                 other => {
                     session.step = other;
                     return Ok(session);
@@ -213,6 +252,54 @@ impl Runtime {
             "`{}` kept asking for requests without finishing",
             session.driver_id
         ))
+    }
+
+    /// One turn on a held connection: open if asked, write if there is anything to write,
+    /// then listen for as long as the driver said.
+    ///
+    /// Everything protocol-shaped is missing from this on purpose. Core does not know where a
+    /// message ends, which replies are acknowledgements, or what counts as an answer — that is
+    /// the knowledge that makes a driver a driver, and it stays there.
+    fn exchange(
+        lines: &mut BTreeMap<u32, Line>,
+        id: Option<u32>,
+        open: Option<Connect>,
+        send: &str,
+        read_ms: u32,
+        close: bool,
+    ) -> Result<(u32, String), String> {
+        let id = match id {
+            Some(id) => {
+                if !lines.contains_key(&id) {
+                    return Err(format!("session {id} is closed"));
+                }
+                id
+            }
+            None => {
+                let c = open.ok_or("a new session needs somewhere to connect")?;
+                let line = match (c.tls, c.client_cert.as_deref(), c.client_key.as_deref()) {
+                    (true, Some(cert), Some(key)) => {
+                        Line::connect_tls(&c.host, c.port, cert, key)?
+                    }
+                    (true, _, _) => Line::connect_secure(&c.host, c.port)?,
+                    (false, _, _) => Line::connect(&c.host, c.port)?,
+                };
+                let id = lines.keys().last().copied().unwrap_or(0) + 1;
+                lines.insert(id, line);
+                id
+            }
+        };
+
+        let line = lines.get_mut(&id).expect("just inserted or checked");
+        if !send.is_empty() {
+            line.send(send.as_bytes())?;
+        }
+        let received = line.read_available(Duration::from_millis(read_ms as u64));
+
+        if close {
+            lines.remove(&id);
+        }
+        Ok((id, received))
     }
 
     /// Adopt one candidate a driver confirmed. Its properties came off the wire.

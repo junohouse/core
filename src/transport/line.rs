@@ -22,6 +22,13 @@ impl Line {
         Ok(Line::Plain(stream))
     }
 
+    /// TLS without presenting a client certificate — the pairing port of a bridge that has
+    /// not issued you one yet.
+    pub fn connect_secure(host: &str, port: u16) -> Result<Line, String> {
+        let stream = connect_tcp(host, port)?;
+        Ok(Line::Tls(Tls::connect(stream, host)?))
+    }
+
     /// A mutual-TLS connection, authenticated with the client certificate a pairing flow
     /// obtained — this is what a Caséta LEAP bridge's port 8081 requires.
     pub fn connect_tls(host: &str, port: u16, cert_pem: &str, key_pem: &str) -> Result<Line, String> {
