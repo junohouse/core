@@ -594,6 +594,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "juno-driver-sdk"
+version = "0.1.0"
+dependencies = [
+ "junod",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "junod"
 version = "0.1.0"
 dependencies = [
