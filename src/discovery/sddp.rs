@@ -143,13 +143,13 @@ fn bind_shared() -> std::io::Result<UdpSocket> {
                 size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
-        let addr = libc::sockaddr_in {
-            sin_len: size_of::<libc::sockaddr_in>() as u8,
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: PORT.to_be(),
-            sin_addr: libc::in_addr { s_addr: libc::INADDR_ANY.to_be() },
-            sin_zero: [0; 8],
-        };
+        // Zeroed and filled rather than written out field by field: `sockaddr_in` has a
+        // `sin_len` on the BSDs and not on Linux, so naming every field builds on one and not
+        // the other.
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = PORT.to_be();
+        addr.sin_addr = libc::in_addr { s_addr: libc::INADDR_ANY.to_be() };
         if libc::bind(
             socket.as_raw_fd(),
             std::ptr::addr_of!(addr).cast(),
