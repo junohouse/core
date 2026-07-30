@@ -302,14 +302,47 @@ impl Runtime {
         let mut call = Args::new();
         call.insert("app".into(), Value::from(app.clone()));
 
-        match self.command(target, "launch_app", &call) {
-            Ok(events) => Ok(Outcome {
-                steps: vec![format!("{name}: {app}")],
-                events,
-                ..Outcome::default()
-            }),
-            Err(e) => Err(e.to_string()),
+        let mut steps = vec![format!("{name}: {app}")];
+        let mut events = match self.command(target, "launch_app", &call) {
+            Ok(events) => events,
+            Err(e) => return Err(e.to_string()),
+        };
+
+        // And turn the screen on, because a player is not a picture.
+        //
+        // Without this, "put Netflix on" left a television switched off with Netflix playing
+        // behind it: every call succeeded, the assistant said it had done it, and the room stayed
+        // dark. The room declares where its picture is supposed to end up — that is what
+        // `video_sink` is — so there is no guessing involved, and a screen already on is left
+        // alone rather than toggled.
+        if let Some(screen) = self.project.room(room).and_then(|r| r.video_sink) {
+            let already = self
+                .state_of(screen)
+                .and_then(|s| s.get("on").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if !already && self.contract_of(screen).is_some_and(|c| c.supports("on")) {
+                let label = self
+                    .project
+                    .binding(screen)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_default();
+                match self.command(screen, "on", &Args::new()) {
+                    Ok(more) => {
+                        events.extend(more);
+                        steps.push(format!("{label}: on"));
+                    }
+                    // The app is playing either way. A screen that refused is worth reporting
+                    // and not worth failing the whole request over.
+                    Err(e) => steps.push(format!("{label}: would not turn on ({e})")),
+                }
+            }
         }
+
+        Ok(Outcome {
+            steps,
+            events,
+            ..Outcome::default()
+        })
     }
 
     /// Every light in a room, together. `level` of `None` is off; `Some(n)` is on at `n`

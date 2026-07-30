@@ -217,6 +217,77 @@ fn a_route_to_where_you_already_are_is_one_room() {
     assert_eq!(walk(&rt, "Kitchen", "Kitchen"), vec!["Kitchen"]);
 }
 
+// ------------------------------------------------------------------------------------ routes
+
+#[test]
+fn the_short_way_is_offered_first_and_the_long_way_is_still_offered() {
+    let rt = houses::named("mansion", proxies()).unwrap();
+    let plan = layout::of(&rt.project);
+    let ways = plan.routes(
+        Place::Room(find(&rt, "Utility")),
+        Place::Room(find(&rt, "Principal Bedroom")),
+        3,
+    );
+    assert_eq!(ways.len(), 2, "two ways up: the back stairs and the main ones");
+
+    let named = |route: &layout::Route| {
+        route
+            .places
+            .iter()
+            .map(|p| plan.node(*p).unwrap().name.clone())
+            .collect::<Vec<_>>()
+            .join(" → ")
+    };
+    // The back stairs. Offering the length of the gallery first is how half the ground floor
+    // gets lit for somebody going to bed.
+    assert_eq!(named(&ways[0]), "Utility → Back Landing → Corridor → Principal Bedroom");
+    // …and the other way is still there, because the reason to prefer it is not in the geometry.
+    assert!(named(&ways[1]).contains("Entrance Hall"), "{}", named(&ways[1]));
+    assert!(ways[0].places.len() < ways[1].places.len());
+}
+
+#[test]
+fn a_flight_is_counted_as_a_flight() {
+    let rt = houses::named("townhouse", proxies()).unwrap();
+    let plan = layout::of(&rt.project);
+    let ways = plan.routes(
+        Place::Room(find(&rt, "Kitchen")),
+        Place::Room(find(&rt, "Study")),
+        1,
+    );
+    assert_eq!(ways[0].flights(), 2, "the top floor is two flights up");
+    assert_eq!(ways[0].steps.len(), ways[0].places.len() - 1);
+}
+
+#[test]
+fn a_detour_is_not_an_alternative() {
+    let rt = houses::named("apartment", proxies()).unwrap();
+    let plan = layout::of(&rt.project);
+    // A flat laid out off one hall has exactly one way between any two rooms. Asking for four
+    // must not manufacture three more by wandering.
+    let ways = plan.routes(
+        Place::Room(find(&rt, "Kitchen")),
+        Place::Room(find(&rt, "Bathroom")),
+        4,
+    );
+    assert_eq!(ways.len(), 1, "there is only one way across this flat");
+}
+
+#[test]
+fn asking_for_a_route_to_an_unconnected_room_gets_none_rather_than_a_wrong_one() {
+    let rt = houses::named("apartment", proxies()).unwrap();
+    let mut project = rt.project.clone();
+    // Take away the bathroom's only door. That is what an unfinished drawing looks like, and the
+    // answer has to be "no way there" rather than the way it would be if the door existed —
+    // because the second one gets walked.
+    project.floorplan.openings.retain(|o| !(o.x > 5.5 && o.y > 4.0));
+    let plan = layout::of(&project);
+    let bathroom = Place::Room(find(&rt, "Bathroom"));
+    let kitchen = Place::Room(find(&rt, "Kitchen"));
+    assert!(plan.route(kitchen, bathroom).is_none(), "the door is gone");
+    assert!(plan.routes(kitchen, bathroom, 2).is_empty());
+}
+
 #[test]
 fn a_house_with_no_plan_has_no_layout_rather_than_a_wrong_one() {
     // The demo house is deliberately undrawn. Nothing here should invent a graph for it — an

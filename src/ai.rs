@@ -6,7 +6,7 @@
 //!
 //! # Why this is so small
 //!
-//! Ten tools, not four hundred. Because every device already speaks a proxy contract, the
+//! Eleven tools, not four hundred. Because every device already speaks a proxy contract, the
 //! model needs one vocabulary rather than one per vendor. Adding a Lutron dimmer to a house
 //! that had Hue adds *nothing* to the prompt.
 //!
@@ -755,6 +755,17 @@ pub struct Tool {
     /// `json!` is not const; it is called once per listing, not per turn.
     pub schema: fn() -> Value,
     pub run: Handler,
+    /// Whether this only *reads* the house. A question, not a command.
+    ///
+    /// Here because a caller running the tool loop cannot otherwise tell the difference, and the
+    /// difference decides whether the turn is over. An agent that lets a model say its line
+    /// alongside its calls — which saves a round on "dim the lamp", where the sentence and the
+    /// action are the same thought — has to *not* do that when the call was a question: the
+    /// model has not acted yet, it has only announced what it will do once it hears back.
+    ///
+    /// The symptom was an assistant that asked the way to the kitchen, said "I'll light the way
+    /// for you", and stopped. Every call had succeeded, so the loop believed the turn was done.
+    pub reads: bool,
 }
 
 /// `current_room` is the room the request came from — the speaker's location, or the app's
@@ -769,6 +780,7 @@ pub const TOOLS: &[Tool] = &[
         description: "List every room in the house with its aliases.",
         schema: || json!({ "type": "object", "properties": {} }),
         run: list_rooms,
+        reads: true,
     },
     Tool {
         name: "get_room",
@@ -780,6 +792,7 @@ pub const TOOLS: &[Tool] = &[
                 "required": ["room"] })
         },
         run: get_room,
+        reads: true,
     },
     Tool {
         name: "device_command",
@@ -793,6 +806,7 @@ pub const TOOLS: &[Tool] = &[
               "required": ["device", "command"] })
         },
         run: device_command,
+        reads: false,
     },
     Tool {
         name: "room_command",
@@ -809,12 +823,32 @@ pub const TOOLS: &[Tool] = &[
               "required": ["room", "command"] })
         },
         run: room_command,
+        reads: false,
+    },
+    Tool {
+        name: "route",
+        description: "The ways to walk from one room to another, shortest first. Use before \
+                      lighting somebody's way anywhere that is not next door: it returns every \
+                      room on each way, in order, so you can light all of them. Each way says \
+                      how many flights of stairs are on it, which rooms on it have no light you \
+                      can switch, and anything the household has written about those rooms — \
+                      which is what tells you when a longer way is the better one.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "to": { "type": "string", "description": "Where they are going. Room name or alias." },
+                "from": { "type": "string", "description": "Where they are starting. Defaults to the current room." },
+                "ways": { "type": "integer", "description": "How many alternatives to return, 1-4. Defaults to 2." } },
+              "required": ["to"] })
+        },
+        run: route,
+        reads: true,
     },
     Tool {
         name: "discover",
         description: "Find devices on the network that are not set up yet. Use before adopting anything.",
         schema: || json!({ "type": "object", "properties": {} }),
         run: discover,
+        reads: true,
     },
     Tool {
         name: "adopt",
@@ -828,6 +862,7 @@ pub const TOOLS: &[Tool] = &[
               "required": ["found", "room"] })
         },
         run: adopt,
+        reads: false,
     },
     Tool {
         name: "create_automation",
@@ -853,12 +888,14 @@ pub const TOOLS: &[Tool] = &[
               "required": ["name", "then"] })
         },
         run: create_automation,
+        reads: false,
     },
     Tool {
         name: "list_automations",
         description: "Every rule, with whether it is on and when it last ran.",
         schema: || json!({ "type": "object", "properties": {} }),
         run: list_automations,
+        reads: true,
     },
     Tool {
         name: "delete_automation",
@@ -869,6 +906,7 @@ pub const TOOLS: &[Tool] = &[
                 "required": ["automation"] })
         },
         run: delete_automation,
+        reads: false,
     },
     Tool {
         name: "list_devices",
@@ -880,6 +918,7 @@ pub const TOOLS: &[Tool] = &[
                 "kind": { "type": "string" } } })
         },
         run: list_devices,
+        reads: true,
     },
 ];
 
@@ -930,10 +969,18 @@ pub struct ToolCall {
 
 /// Run a tool call.
 pub fn execute(rt: &mut Runtime, call: &ToolCall, current_room: Option<RoomId>) -> Value {
-    match tool(&call.name) {
-        Some(t) => (t.run)(rt, &call.arguments, current_room),
-        None => json!({ "error": format!("no such tool `{}`", call.name) }),
+    let Some(t) = tool(&call.name) else {
+        return json!({ "error": format!("no such tool `{}`", call.name) });
+    };
+    let mut result = (t.run)(rt, &call.arguments, current_room);
+    // Say so in the result, not just in the registry. Whoever is running the loop has the result
+    // and not the registry — see [`Tool::reads`] for what goes wrong when it cannot tell.
+    if t.reads && !failed(&result) {
+        if let Some(map) = result.as_object_mut() {
+            map.insert("reading".into(), json!(true));
+        }
     }
+    result
 }
 
 /// Whether a result is a refusal. Every handler reports failure the same way — a top-level
@@ -1092,6 +1139,133 @@ fn room_command(rt: &mut Runtime, a: &Value, _current_room: Option<RoomId>) -> V
 // Setup is a conversation with the driver, which can need a link button pressed or an id
 // typed in — more than a voice turn can carry. Point at the configurator rather than
 // pretending a device appeared.
+/// The ways from one room to another, with what taking each involves.
+///
+/// Answers with alternatives rather than one route, because the reason to prefer a longer way is
+/// never geometric — it is a note somebody wrote on a room, or the hour, or what was just said.
+/// See [`crate::layout::Layout::routes`]. Everything a caller would need to make that judgement
+/// travels with each way, so choosing between them costs no further calls.
+fn route(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> Value {
+    use crate::layout::{Place, Step};
+
+    let Some(wanted) = str_arg(a, "to") else {
+        return json!({ "error": "where to?" });
+    };
+    let to = match resolve_room(&rt.project, &wanted) {
+        Ok(id) => id,
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+    let from = match str_arg(a, "from") {
+        Some(said) => match resolve_room(&rt.project, &said) {
+            Ok(id) => id,
+            Err(e) => return json!({ "error": e.to_string() }),
+        },
+        None => match current_room {
+            Some(id) => id,
+            None => return json!({ "error": "from where? No room came with this request." }),
+        },
+    };
+
+    let plan = crate::layout::of(&rt.project);
+    if plan.is_empty() {
+        // No plan drawn, so there is no way to know what adjoins what. Said plainly rather than
+        // guessed at: an invented route is worse than none, because it will be walked.
+        return json!({
+            "error": "no floorplan has been drawn for this house, so the way between rooms is \
+                      not known. Light the rooms you were asked about."
+        });
+    }
+
+    let want = a
+        .get("ways")
+        .and_then(Value::as_u64)
+        .unwrap_or(2)
+        .clamp(1, 4) as usize;
+    let ways = plan.routes(Place::Room(from), Place::Room(to), want);
+    if ways.is_empty() {
+        return json!({
+            "ok": true,
+            "from": rt.project.room(from).map(|r| r.title.clone()),
+            "to": rt.project.room(to).map(|r| r.title.clone()),
+            "ways": [],
+            "note": "nothing on the plan joins those two rooms — there may be no door between \
+                     them, or the plan may be unfinished."
+        });
+    }
+
+    let described: Vec<Value> = ways
+        .iter()
+        .map(|way| {
+            let mut rooms = Vec::new();
+            let mut unlit = Vec::new();
+            let mut notes = Vec::new();
+
+            for (i, place) in way.places.iter().enumerate() {
+                let name = plan
+                    .node(*place)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_default();
+                rooms.push(name.clone());
+
+                let room = match place {
+                    Place::Room(id) => rt.project.room(*id),
+                    Place::Drawn(_) => None,
+                };
+                // A room with no light in it is a gap in the way, and the assistant has to know
+                // which one it is: it cannot light it, and it must not say it did.
+                let switchable = room.is_some_and(|r| {
+                    r.bindings.iter().any(|b| {
+                        rt.project
+                            .binding(*b)
+                            .is_some_and(|b| b.proxy_type == "light")
+                    })
+                });
+                if !switchable {
+                    unlit.push(name.clone());
+                }
+                // What the household wrote. This is the whole reason for offering a choice, so
+                // it travels with the way rather than waiting for another call.
+                if let Some(r) = room {
+                    let mut said: Vec<String> = Vec::new();
+                    if !r.context.description.is_empty() {
+                        said.push(r.context.description.trim().to_string());
+                    }
+                    said.extend(r.context.notes.iter().cloned());
+                    for note in said {
+                        notes.push(format!("{name}: {note}"));
+                    }
+                }
+                // Which way each move goes, said once per move rather than per room.
+                if let Some(step) = way.steps.get(i) {
+                    if let Some(next) = way.places.get(i + 1) {
+                        let onward = plan.node(*next).map(|n| n.name.as_str()).unwrap_or("");
+                        if matches!(step, Step::Up | Step::Down) {
+                            notes.push(format!(
+                                "{name}: stairs {} to {onward}",
+                                if *step == Step::Up { "up" } else { "down" }
+                            ));
+                        }
+                    }
+                }
+            }
+
+            json!({
+                "rooms": rooms,
+                "flights": way.flights(),
+                "no_light_here": unlit,
+                "notes": notes,
+            })
+        })
+        .collect();
+
+    json!({
+        "ok": true,
+        "from": rt.project.room(from).map(|r| r.title.clone()),
+        "to": rt.project.room(to).map(|r| r.title.clone()),
+        "ways": described,
+    })
+}
+
 fn discover(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
     let drivers = rt.discoverable();
     json!({
@@ -1232,12 +1406,28 @@ pub fn system_prompt(
          for the night.\n\
          Light a destination with one call: room_command all_lights_on and a level. Do not go \
          looking at what is in it; one lamp you happened to hear about is not the room.\n\
-         The way there is written down, not guessed. Every room in THE HOUSE below lists what it \
-         opens onto and which stairs leave it, so follow those exits from where they are to \
-         where they are going, and light every room along the way — the one they are standing in, \
-         and every hall, landing and corridor between. The room you left out because the sentence \
-         did not name it is the one they cross in the dark. A room on the way marked `drawn only` \
-         has nothing in it to light: step over it, and do not say you lit it.\n\
+         The way there is worked out, not guessed. Unless the destination is one door away, call \
+         route with where they are going — it answers with the rooms to walk through, in order, \
+         and you light every one of them: the room they are standing in, and every hall, landing \
+         and corridor between. The room you left out because the sentence did not name it is the \
+         one they cross in the dark.\n\
+         route offers more than one way, and the first is the shortest. Take it unless something \
+         about the others is better, and the reason will be in what it tells you rather than in \
+         the number of rooms: `no_light_here` names rooms on that way you cannot light, so a way \
+         with none of those beats a shorter way with a dark landing in it. `notes` is what the \
+         household has written — somebody asleep, a dog, a room used for something at this hour — \
+         and at night a longer way round a sleeping child is the right way. If you take a way \
+         with a room in `no_light_here`, step over that room and never say you lit it.\n\
+         Every room in THE HOUSE below also lists what it opens onto, so a destination next door \
+         needs no call at all.\n\
+         The rooms route gives you start with the one they are standing in, and that one is lit \
+         like all the others: somebody who cannot see their own doorway has not been helped. \
+         Light every room it names — first to last — and only skip one listed in \
+         `no_light_here`.\n\
+         route is a lookup, not a subject. One call, then every light in the next message — not a \
+         call, a sentence about what you are going to do, and another call. Never read the way \
+         back to them, never say which of the ways you took or why, and never name a room you did \
+         not light. \"Kitchen's lit\" is the whole of it; they are walking, not reading a map.\n\
          Never touch a TV, receiver or speaker unless the request is about watching or \
          listening: nobody asking for a snack wants the television to change input.\n\
          Scope follows the activity. Leaving, arriving, everyone to bed, done for the night are \
@@ -1246,14 +1436,16 @@ pub fn system_prompt(
          control that\" and stop. Doing a different thing you can do is worse than nothing, \
          because it looks like an answer: light is not warmth.\n\
          \n\
-         Worked, all in the middle of the night, in a house where the bedroom opens onto a \
-         landing, the landing goes down to a hall, and the hall opens onto the kitchen. In the \
-         bedroom, \"I want to get a snack\" — the whole way, in one message:\n\
+         Worked, all in the middle of the night. In the bedroom, \"I want to get a snack\" — one \
+         call to find the way:\n\
+           route {\"to\": \"Kitchen\"}\n\
+         which answers, say, rooms Bedroom, Landing, Hall, Kitchen. Then the whole of it in ONE \
+         message:\n\
            room_command {\"room\": \"Kitchen\", \"command\": \"all_lights_on\", \"args\": {\"level\": 25}}\n\
            room_command {\"room\": \"Hall\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
            room_command {\"room\": \"Landing\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
            room_command {\"room\": \"Bedroom\", \"command\": \"all_lights_on\", \"args\": {\"level\": 20}}\n\
-         and you say \"Kitchen's lit.\" Four calls and five words: they asked for a snack, not for \
+         and you say \"Kitchen's lit.\" Four calls and two words: they asked for a snack, not for \
          an account of the landing. Asked for a snack *and* something to watch, add launch_app in \
          the room with the screen in it — light goes where they are going, what they watch goes \
          where they will watch it.\n\
@@ -1294,7 +1486,9 @@ pub fn system_prompt(
          Every device is already listed with its id, its state and the commands it takes, in \
          every room — so you never have to look a room up before acting in it, and there is no \
          such thing as a device you have not been shown. list_rooms and get_room are for reading \
-         something back after it changed, not for finding out what exists.\n\
+         something back after it changed, not for finding out what exists. route is the one \
+         lookup worth making: it works out a way through several rooms, which reading a list of \
+         exits one at a time does not.\n\
          The `room` argument names the room you act ON, which is not always the room you are in \
          — if your answer says kitchen, the call had better say kitchen too.\n\
          A room's lights spoken of as a group — \"the kitchen lights\", \"lights out \

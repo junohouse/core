@@ -317,6 +317,37 @@ impl Layout {
     }
 }
 
+/// One way through the house, and what taking it involves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    /// Every place on it, both ends included.
+    pub places: Vec<Place>,
+    /// How each move is made. One shorter than `places`.
+    pub steps: Vec<Step>,
+}
+
+impl Route {
+    /// How many flights of stairs are on it.
+    pub fn flights(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| matches!(s, Step::Up | Step::Down))
+            .count()
+    }
+}
+
+/// How much longer than the shortest way a route may be and still be worth offering.
+///
+/// Two rooms. One is not an alternative, it is the same route with a detour; much more and the
+/// list fills with ways round the house nobody would walk, and every one of them costs tokens
+/// the assistant has to read.
+const DETOUR: usize = 2;
+
+/// A cap on the search, because a mansion's corridor is a hub and the number of simple paths
+/// through a hub grows the way you would expect. Reached only by houses far larger than any of
+/// the fixtures, and reaching it means the shortest routes are already found.
+const EFFORT: usize = 50_000;
+
 /// What a household calls a storey, when nobody has said.
 ///
 /// A naming convention rather than a fact about the building, and the fallback rather than the
@@ -331,6 +362,87 @@ pub fn storey_name(level: i32) -> &'static str {
         2 => "second floor",
         3 => "third floor",
         _ => "top floor",
+    }
+}
+
+impl Layout {
+    /// Several ways from one place to another, shortest first.
+    ///
+    /// # Why more than one
+    ///
+    /// Because the shortest way is not always the right one, and the reason it is not is never in
+    /// the geometry. A route through the nursery is shorter and wrong at ten at night. A route
+    /// through a room with no light in it leaves a gap. A route past the boot room where the dogs
+    /// sleep is one somebody would rather not take at two in the morning.
+    ///
+    /// None of that is knowable here — it is in what the household wrote about its rooms, and in
+    /// what the person just said. So this offers the ways and declines to choose, which is the
+    /// same division of labour as everywhere else in this file: core says what the building is,
+    /// and the assistant decides what to do about it.
+    ///
+    /// Only routes within [`DETOUR`] rooms of the shortest are offered — beyond that they stop
+    /// being alternatives and start being detours.
+    pub fn routes(&self, from: Place, to: Place, want: usize) -> Vec<Route> {
+        if want == 0 || !self.places.contains_key(&from) || !self.places.contains_key(&to) {
+            return Vec::new();
+        }
+        if from == to {
+            return vec![Route { places: vec![from], steps: Vec::new() }];
+        }
+        let Some(shortest) = self.route(from, to) else {
+            return Vec::new();
+        };
+        let limit = shortest.len() + DETOUR;
+
+        // Depth-first over simple paths, pruned at `limit`. A house is tens of rooms and the
+        // graph is sparse, so this is cheaper than it looks and simpler than Yen's algorithm —
+        // which needs edge weights this graph does not have, every door being one door.
+        let mut found: Vec<Route> = Vec::new();
+        let mut effort = 0usize;
+        let mut path = vec![from];
+        let mut steps: Vec<Step> = Vec::new();
+        // One cursor per level of the path: how far through that place's exits we have looked.
+        let mut cursor = vec![0usize];
+
+        while let Some(&at) = path.last() {
+            effort += 1;
+            if effort > EFFORT {
+                break;
+            }
+            let exits = &self.places[&at].exits;
+            let i = *cursor.last().expect("a cursor per place on the path");
+
+            if i >= exits.len() || path.len() >= limit {
+                path.pop();
+                cursor.pop();
+                steps.pop();
+                continue;
+            }
+            *cursor.last_mut().expect("a cursor per place") += 1;
+            let (next, step) = exits[i];
+
+            if next == to {
+                let mut places = path.clone();
+                places.push(to);
+                let mut how = steps.clone();
+                how.push(step);
+                found.push(Route { places, steps: how });
+                continue;
+            }
+            // Simple paths only. Walking through a room twice is not a route.
+            if path.contains(&next) {
+                continue;
+            }
+            path.push(next);
+            steps.push(step);
+            cursor.push(0);
+        }
+
+        // Shortest first, then by the fewest flights — given two ways of equal length, the one
+        // with less stair on it is the one somebody carrying a cup of tea would pick.
+        found.sort_by_key(|r| (r.places.len(), r.flights()));
+        found.truncate(want);
+        found
     }
 }
 
