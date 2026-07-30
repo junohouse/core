@@ -609,6 +609,7 @@ dependencies = [
  "anyhow",
  "clap",
  "driver-sdk",
+ "libc",
  "libloading",
  "mdns-sd",
  "num-bigint",

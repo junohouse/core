@@ -18,6 +18,7 @@
 //!   flow against whatever they turn up.
 
 pub mod mdns;
+pub mod sddp;
 pub mod survey;
 pub mod ssdp;
 

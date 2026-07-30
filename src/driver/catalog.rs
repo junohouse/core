@@ -54,11 +54,143 @@ pub struct DiscoveryHints {
     pub mdns: Vec<String>,
     #[serde(default)]
     pub ssdp: Vec<String>,
+    /// What an SDDP announcement has to look like. See [`SddpMatch`].
     #[serde(default)]
-    pub sddp: Vec<String>,
+    pub sddp: Vec<SddpMatch>,
     /// First three octets of the MAC, any separator style.
     #[serde(default)]
     pub mac_oui: Vec<String>,
+}
+
+/// What a driver claims from an SDDP announcement.
+///
+/// Every field is optional and every one that is set must match — so a rule is as loose or as
+/// tight as the driver author needs, from "any Sony display" to one exact model. Values are
+/// globs: `*` stands for any run of characters, because the thing most worth matching on is a
+/// driver filename and those carry the model in them.
+///
+/// A bare string is shorthand for `{ type = "..." }`, which is what the hints were before
+/// there was anything else to match on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SddpMatchRepr", into = "SddpMatchRepr")]
+pub struct SddpMatch {
+    /// `Type`, e.g. `sony:display`.
+    pub ty: Option<String>,
+    /// `Driver` — the filename the device says a controller should hold for it.
+    ///
+    /// The most specific thing a device volunteers, and the reason this exists: a great deal
+    /// of AV hardware announces a Control4 driver filename whether or not a Control4 system is
+    /// listening, and that filename names the exact model. Matching it is how our own driver
+    /// claims a device we would otherwise have no way to recognise.
+    ///
+    /// It is an opaque label. Nothing reads, ships or derives from the file it names.
+    pub driver: Option<String>,
+    pub manufacturer: Option<String>,
+    pub model: Option<String>,
+    /// `Primary-Proxy` — the device class it wants driving as.
+    pub primary_proxy: Option<String>,
+}
+
+/// How a match is written down: either a bare type string, or a table of fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SddpMatchRepr {
+    Type(String),
+    Fields {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+        ty: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manufacturer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        primary_proxy: Option<String>,
+    },
+}
+
+impl From<SddpMatchRepr> for SddpMatch {
+    fn from(r: SddpMatchRepr) -> Self {
+        match r {
+            SddpMatchRepr::Type(ty) => SddpMatch { ty: Some(ty), ..Default::default() },
+            SddpMatchRepr::Fields { ty, driver, manufacturer, model, primary_proxy } => {
+                SddpMatch { ty, driver, manufacturer, model, primary_proxy }
+            }
+        }
+    }
+}
+
+impl From<SddpMatch> for SddpMatchRepr {
+    fn from(m: SddpMatch) -> Self {
+        SddpMatchRepr::Fields {
+            ty: m.ty,
+            driver: m.driver,
+            manufacturer: m.manufacturer,
+            model: m.model,
+            primary_proxy: m.primary_proxy,
+        }
+    }
+}
+
+impl SddpMatch {
+    /// Whether an announcement satisfies every field this rule sets.
+    ///
+    /// A rule with no fields set matches nothing. Matching everything would mean one careless
+    /// driver claiming every device in the house.
+    pub fn matches(&self, seen: &crate::discovery::sddp::Found) -> bool {
+        let checks = [
+            (self.ty.as_deref(), seen.ty.as_str()),
+            (self.driver.as_deref(), seen.driver.as_str()),
+            (self.manufacturer.as_deref(), seen.manufacturer.as_str()),
+            (self.model.as_deref(), seen.model.as_str()),
+            (self.primary_proxy.as_deref(), seen.primary_proxy.as_str()),
+        ];
+        let mut asked = false;
+        for (pattern, value) in checks {
+            let Some(pattern) = pattern else { continue };
+            asked = true;
+            // A field the device did not send cannot satisfy a rule that asks about it —
+            // not even `*`. Otherwise a rule reading "any model" would claim a device that
+            // never mentioned a model, which is the opposite of what it says.
+            if value.is_empty() || !glob_match(pattern, value) {
+                return false;
+            }
+        }
+        asked
+    }
+}
+
+/// `*` stands for any run of characters; everything else is literal and case-insensitive.
+///
+/// Enough for driver filenames and model numbers, which is all this matches. A full regex
+/// would let a driver author write one that takes exponential time on an attacker-supplied
+/// announcement, and nothing here needs the expressiveness.
+fn glob_match(pattern: &str, value: &str) -> bool {
+    let (pattern, value) = (pattern.to_ascii_lowercase(), value.to_ascii_lowercase());
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else { return false };
+    if !value.starts_with(first) {
+        return false;
+    }
+    let mut rest = &value[first.len()..];
+    let mut last: Option<&str> = None;
+    for part in parts {
+        last = Some(part);
+        if part.is_empty() {
+            continue;
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    // A pattern not ending in `*` has to reach the end of the value.
+    match last {
+        None => rest.is_empty(),
+        Some(part) if !pattern.ends_with('*') => rest.is_empty() || part.is_empty(),
+        Some(_) => true,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,7 +247,9 @@ impl Origin {
 pub struct Discovered {
     pub mdns: Vec<String>,
     pub ssdp: Vec<String>,
-    pub sddp: Vec<String>,
+    /// Whole announcements, not just their type — matching happens across several of their
+    /// fields at once, so the fields have to survive this far.
+    pub sddp: Vec<crate::discovery::sddp::Found>,
     pub mac: Option<String>,
 }
 
@@ -260,7 +394,7 @@ impl Index {
                 };
                 service_hit(&h.mdns, &found.mdns)
                     || service_hit(&h.ssdp, &found.ssdp)
-                    || service_hit(&h.sddp, &found.sddp)
+                    || h.sddp.iter().any(|rule| found.sddp.iter().any(|a| rule.matches(a)))
                     || mac.as_ref().is_some_and(|m| {
                         h.mac_oui
                             .iter()
@@ -362,5 +496,72 @@ impl InstalledSet {
 
     pub fn sideloaded(&self) -> impl Iterator<Item = &Installed> {
         self.drivers.values().filter(|i| !i.origin.is_certified())
+    }
+}
+
+#[cfg(test)]
+mod sddp_tests {
+    use super::*;
+    use crate::discovery::sddp::Found;
+
+    fn sony() -> Found {
+        Found {
+            address: "10.0.0.42".into(),
+            host: "SONY-KDL50W800B".into(),
+            ty: "sony:display".into(),
+            primary_proxy: "display".into(),
+            manufacturer: "Sony".into(),
+            model: "KDL-50W800B".into(),
+            driver: "sony_display_ip_kdl50w800b.c4i".into(),
+            ..Default::default()
+        }
+    }
+
+    fn rule(toml_value: &str) -> SddpMatch {
+        toml::from_str::<BTreeMap<String, Vec<SddpMatch>>>(&format!("sddp = [{toml_value}]"))
+            .expect("rule parses")
+            .remove("sddp")
+            .unwrap()
+            .remove(0)
+    }
+
+    /// The headline case: a device announces the filename of somebody else's driver, and ours
+    /// claims it by recognising the name. The filename carries the model, so the pattern has
+    /// to be a glob rather than an equality.
+    #[test]
+    fn a_driver_claims_a_device_by_the_driver_file_it_announces() {
+        assert!(rule(r#"{ driver = "sony_display_ip*" }"#).matches(&sony()));
+        assert!(rule(r#"{ driver = "*kdl50w800b.c4i" }"#).matches(&sony()));
+        assert!(rule(r#"{ driver = "sony_display_ip_kdl50w800b.c4i" }"#).matches(&sony()));
+        // Case is not something a vendor is consistent about.
+        assert!(rule(r#"{ driver = "SONY_Display_IP*" }"#).matches(&sony()));
+
+        assert!(!rule(r#"{ driver = "samsung*" }"#).matches(&sony()));
+        // Without a trailing star the whole value has to be consumed, or one model's driver
+        // would claim every longer filename that starts the same way.
+        assert!(!rule(r#"{ driver = "sony_display_ip" }"#).matches(&sony()));
+    }
+
+    #[test]
+    fn every_field_a_rule_sets_has_to_match() {
+        assert!(rule(r#"{ manufacturer = "Sony", primary_proxy = "display" }"#).matches(&sony()));
+        // Right manufacturer, wrong class.
+        assert!(!rule(r#"{ manufacturer = "Sony", primary_proxy = "receiver" }"#).matches(&sony()));
+    }
+
+    /// A bare string stays shorthand for a type, so hints written before there was anything
+    /// else to match on keep working.
+    #[test]
+    fn a_bare_string_still_means_the_type() {
+        assert!(rule(r#""sony:display""#).matches(&sony()));
+        assert!(!rule(r#""roku:ecp""#).matches(&sony()));
+    }
+
+    /// An empty rule matching everything would be one careless driver claiming the house.
+    #[test]
+    fn a_rule_that_asks_for_nothing_claims_nothing() {
+        assert!(!SddpMatch::default().matches(&sony()));
+        // And a field the device did not send is not a wildcard.
+        assert!(!rule(r#"{ model = "*" }"#).matches(&Found::default()));
     }
 }

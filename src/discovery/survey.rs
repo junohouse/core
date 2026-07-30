@@ -14,6 +14,7 @@
 use crate::driver::catalog::{Discovered, Index};
 use crate::runtime::Runtime;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// How long to listen. Long enough for a bridge that answers slowly, short enough that
@@ -36,6 +37,13 @@ pub struct Sighting {
     pub installed: Option<String>,
     /// Certified drivers that claim it but are not installed yet.
     pub candidates: Vec<Candidate>,
+    /// Exactly what the device said about itself, when it said anything.
+    ///
+    /// Here so that a device nothing claims is still useful: the fields shown are the ones a
+    /// `[[discovery.sddp]]` rule matches on, so an integrator looking at an unclaimed row can
+    /// read off what to write. Without it, authoring a rule means running a packet capture.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub announced: BTreeMap<String, String>,
 }
 
 /// A driver the catalog says would claim this device, and what installing it would mean.
@@ -96,6 +104,48 @@ impl Runtime {
                     service: f.service,
                     installed: None,
                     candidates: Vec::new(),
+                    announced: BTreeMap::new(),
+                },
+            ));
+        }
+
+        // SDDP takes no targets: devices announce themselves and we listen to everything,
+        // then let each driver's rules decide what it claims. That is the difference from the
+        // other two — there is nothing to ask *for*.
+        for f in super::sddp::scan(WINDOW) {
+            let name = [f.host.as_str(), f.model.as_str(), f.address.as_str()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            let service = if f.ty.is_empty() { f.driver.clone() } else { f.ty.clone() };
+            let address = f.address.clone();
+            let announced = [
+                ("host", &f.host),
+                ("type", &f.ty),
+                ("primary_proxy", &f.primary_proxy),
+                ("manufacturer", &f.manufacturer),
+                ("model", &f.model),
+                ("driver", &f.driver),
+            ]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .chain(f.extra.clone())
+            .collect();
+            let seen = Discovered { sddp: vec![f], ..Default::default() };
+            out.push(self.describe(
+                index,
+                core_version.as_ref(),
+                &seen,
+                Sighting {
+                    name,
+                    address,
+                    via: "sddp".into(),
+                    service,
+                    installed: None,
+                    candidates: Vec::new(),
+                    announced,
                 },
             ));
         }
@@ -116,6 +166,7 @@ impl Runtime {
                     service: f.target,
                     installed: None,
                     candidates: Vec::new(),
+                    announced: BTreeMap::new(),
                 },
             ));
         }

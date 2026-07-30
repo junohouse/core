@@ -45,3 +45,6 @@ sha2 = "0.10"
 ring = "0.17"
 rcgen = "0.13"
 num-bigint = "0.4"
+# SO_REUSEADDR on the SDDP multicast port. std cannot set it, and a plain bind fails the
+# moment anything else on the machine is listening there.
+libc = "0.2"

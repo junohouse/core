@@ -169,8 +169,10 @@ pub struct Discovery {
     pub mdns: Vec<String>,
     #[serde(default)]
     pub ssdp: Vec<String>,
+    /// SDDP is matched across several fields at once, so an entry is either a bare type
+    /// string or a table — see [`crate::driver::catalog::SddpMatch`].
     #[serde(default)]
-    pub sddp: Vec<String>,
+    pub sddp: Vec<crate::driver::catalog::SddpMatch>,
     #[serde(default)]
     pub mac_oui: Vec<String>,
     #[serde(default)]
