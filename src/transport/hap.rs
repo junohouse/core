@@ -5,7 +5,7 @@
 //! HomeKit-capable door lock all speak it, and none of them should each ship their own copy of
 //! SRP and ChaCha20.
 //!
-//! Two pseudo-URLs, exactly mirroring `leap://` / `leaps://`:
+//! Two pseudo-URLs, the same trick a driver uses for any protocol that is not HTTP:
 //!
 //! - `hap-pair://host:port/` with an `x-hap-code` header — runs Pair Setup with the accessory's
 //!   8-digit code and answers with the long-term pairing material as JSON, for the driver to
