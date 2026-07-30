@@ -565,3 +565,4 @@ mod sddp_tests {
         assert!(!rule(r#"{ model = "*" }"#).matches(&Found::default()));
     }
 }
+

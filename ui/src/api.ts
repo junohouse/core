@@ -135,6 +135,34 @@ export type Project = {
   proxies: Proxy[];
 };
 
+/** A driver the catalog says would claim a device found on the network.
+ *  Not [`Candidate`], which is a *device* a driver's setup flow offers. */
+export type DriverCandidate = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  /** The build *this* controller can run, which is not always the newest published. */
+  version: string;
+  /** `owner/name` — the provenance behind the Certified badge, shown before anything is
+   *  fetched rather than after. */
+  repo: string;
+  size: number;
+};
+
+/** Something on the network, and what could drive it. */
+export type Sighting = {
+  name: string;
+  address: string;
+  via: "mdns" | "ssdp" | "sddp";
+  service: string;
+  /** A driver already installed that claims this — nothing to fetch. */
+  installed: string | null;
+  candidates: DriverCandidate[];
+  /** What the device announced about itself. Only SDDP says much; it is here so an unclaimed
+   *  row is still useful, because these are the fields a match rule is written against. */
+  announced?: Record<string, string>;
+};
+
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init);
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
@@ -262,6 +290,20 @@ export const api = {
     json<{ ok?: boolean; error?: string; rooms?: number; devices?: number;
            problems?: string[] }>("/import", {
       method: "POST", headers: { "content-type": "application/json" }, body: doc,
+    }),
+
+  /** Look at the network. Installs nothing — the answer says what *would* be installed.
+   *  Slow on purpose: the scan windows are real seconds of listening. */
+  discover: (channel?: "stable" | "beta") =>
+    json<{ found: Sighting[] }>(`/discover${channel === "beta" ? "?channel=beta" : ""}`),
+
+  /** Fetch and load one driver the survey offered. Separate from looking, deliberately.
+   *  Distinct from `installDriver`, which sideloads a file already on the controller. */
+  installFromRegistry: (driver_id: string, channel?: "stable" | "beta") =>
+    json<{ ok?: boolean; installed?: string[]; error?: string }>("/discover/install", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ driver_id, channel }),
     }),
 
   simulate: (device: number, sensor_id: string, detected: boolean) =>
