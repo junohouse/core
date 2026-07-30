@@ -1,0 +1,8 @@
+target
+data
+dist
+ui/node_modules
+ui/dist
+.git
+*.db
+*.db-*

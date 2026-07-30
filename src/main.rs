@@ -257,8 +257,12 @@ fn main() -> Result<()> {
                         searched.join(", ")
                     )
                 })?;
-                let ext = found.extension().unwrap().to_string_lossy().to_string();
-                std::fs::copy(&found, dir.join(format!("driver.{ext}")))?;
+                // Named for the machine that built it, which is this one. CI stages each
+                // platform's build under its own name so one package can carry them all.
+                std::fs::copy(
+                    &found,
+                    dir.join(junod::driver::package::platform_payload()),
+                )?;
             }
 
             let reg = ProxyRegistry::load_dir(&cli.proxies)?;

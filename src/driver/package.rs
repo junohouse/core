@@ -3,10 +3,10 @@
 //! ```text
 //! manifest.toml      one driver — identity, proxies, capabilities, properties, discovery
 //! manifests/*.toml   several drivers, all of them, sharing the one payload
-//! driver.dylib       } the payload, matching the manifest's runtime. A native package
-//! driver.so          } carries one per platform and the controller takes the one it can load
-//! driver.wasm        }
-//! commands.toml      }
+//! driver-<os>-<arch> } the payload, matching the manifest's runtime. A native package
+//!   .dylib .so .dll   } carries one file per platform it was built for, and the controller
+//! driver.wasm         } takes the one naming its own — architecture included, because an
+//! commands.toml       } x86-64 and an aarch64 `.so` are not interchangeable
 //! docs/README.md     shown in the driver pane
 //! icons/             128 / 256 / 512 png
 //! ```
@@ -51,15 +51,31 @@ fn lead_index(manifests: &[Manifest]) -> usize {
         .unwrap_or(0)
 }
 
-/// What a loadable plugin is called here.
-fn native_extension() -> &'static str {
-    if cfg!(target_os = "macos") {
-        ".dylib"
+/// What this machine's plugin is called inside a package: `driver-linux-aarch64.so`.
+///
+/// Architecture is in the name, not just the extension. It used to be extension alone, which
+/// cannot tell an x86-64 `.so` from an aarch64 one — so a package built on an Intel runner was
+/// handed to an ARM controller, which failed at `dlopen` with a message about a missing
+/// symbol. A controller in a house on a small ARM box is the normal case, not the exotic one.
+pub fn platform_payload() -> String {
+    let ext = if cfg!(target_os = "macos") {
+        "dylib"
     } else if cfg!(target_os = "windows") {
-        ".dll"
+        "dll"
     } else {
-        ".so"
-    }
+        "so"
+    };
+    format!(
+        "driver-{}-{}.{ext}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+/// Every compiled payload in a package, whatever platform it was built for.
+pub fn is_payload(name: &str) -> bool {
+    name.starts_with("driver-")
+        && (name.ends_with(".dylib") || name.ends_with(".so") || name.ends_with(".dll"))
 }
 
 /// A package that has been opened and checked, but whose code has not run yet.
@@ -155,35 +171,30 @@ impl Package {
         // platform — so take the one this machine can actually load rather than the first
         // one in the archive, which is how a macOS build ends up being handed to Linux.
         if payload.is_empty() && manifest.driver.runtime == RuntimeKind::Native {
-            let ours = native_extension();
+            let ours = platform_payload();
             let names: Vec<String> = (0..zip.len())
                 .filter_map(|i| {
                     let n = zip.by_index(i).ok()?.name().to_string();
-                    n.starts_with("driver.").then_some(n)
+                    is_payload(&n).then_some(n)
                 })
                 .collect();
 
-            let native = names.iter().find(|n| n.ends_with(ours));
-            match native {
+            match names.iter().find(|n| **n == ours) {
                 Some(n) => {
                     let n = n.clone();
                     zip.by_name(&n)?.read_to_end(&mut payload)?;
                     payload_name = n;
                 }
                 None => {
-                    let others: Vec<&str> = names
-                        .iter()
-                        .filter(|n| {
-                            n.ends_with(".dylib") || n.ends_with(".so") || n.ends_with(".dll")
-                        })
-                        .map(String::as_str)
-                        .collect();
-                    if !others.is_empty() {
+                    if !names.is_empty() {
+                        // Naming what it *does* have is the whole point: "no build for your
+                        // platform" sends someone looking at their controller, when the answer
+                        // is that the driver's CI does not build for it yet.
                         bail!(
-                            "{} was built for another platform: the package has {} but this \
-                             machine needs a `{ours}`",
+                            "{} has no build for this machine: it needs `{ours}` and the \
+                             package carries {}",
                             manifest.driver.id,
-                            others.join(", ")
+                            names.join(", ")
                         );
                     }
                 }
@@ -282,11 +293,11 @@ impl Package {
                 wrote_payload = true;
             }
         }
-        // A compiled plugin, wherever the build put it.
+        // Every compiled plugin staged beside the manifest — one per platform the driver was
+        // built for, each naming its own.
         for entry in std::fs::read_dir(dir)?.filter_map(std::result::Result::ok) {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("driver.")
-                && (name.ends_with(".dylib") || name.ends_with(".so") || name.ends_with(".dll"))
+            if is_payload(&name)
             {
                 zip.start_file(&name, opts)?;
                 zip.write_all(&std::fs::read(entry.path())?)?;
