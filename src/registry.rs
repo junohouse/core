@@ -133,6 +133,10 @@ fn norm_mac(s: &str) -> String {
 /// The public mirror, not the registry repo: the registry is private and holds the source of
 /// truth, and publishes these two files to a repo anyone can read. A controller in someone's
 /// house has no token and must never need one.
+///
+/// `raw.githubusercontent.com` caches for a few minutes, so a driver released a moment ago
+/// can be missing from a catalog fetched right after. That is the CDN, not a lost release —
+/// worth knowing before going looking for a bug in the index.
 pub const STABLE_INDEX_URL: &str =
     "https://raw.githubusercontent.com/Juno-Certified-Drivers/artifacts/main/index.json";
 pub const BETA_INDEX_URL: &str =
