@@ -103,6 +103,9 @@ impl Package {
             RuntimeKind::Declarative => &["commands.toml"],
             RuntimeKind::Wasm => &["driver.wasm"],
             RuntimeKind::Python => &["driver.py"],
+            // Named per platform inside the archive, and resolved below — one package
+            // carries every platform it was built for.
+            RuntimeKind::Native => &[],
         };
 
         let mut payload_name = String::new();
@@ -117,7 +120,7 @@ impl Package {
         // A native plugin is platform-specific. A package may carry several — one per
         // platform — so take the one this machine can actually load rather than the first
         // one in the archive, which is how a macOS build ends up being handed to Linux.
-        if payload.is_empty() && manifest.driver.runtime == RuntimeKind::Wasm {
+        if payload.is_empty() && manifest.driver.runtime == RuntimeKind::Native {
             let ours = native_extension();
             let names: Vec<String> = (0..zip.len())
                 .filter_map(|i| {

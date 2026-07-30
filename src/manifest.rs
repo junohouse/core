@@ -19,6 +19,14 @@ pub enum Runtime {
     Declarative,
     Python,
     Wasm,
+    /// A compiled library the controller dlopens: `.dylib`, `.so`, `.dll`.
+    ///
+    /// Distinct from [`Runtime::Wasm`] because it is not sandboxed. A native plugin runs
+    /// in-process with the controller's privileges, which is acceptable for drivers built by
+    /// our own CI and is exactly why the registry marks anything else third-party. Calling
+    /// these "wasm" — as every first-party manifest used to — meant the catalog advertised a
+    /// sandbox that was not there.
+    Native,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]

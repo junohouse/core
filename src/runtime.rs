@@ -225,12 +225,19 @@ impl Runtime {
                         Kind::Declarative,
                     )
                 }
-                _ => (
+                crate::manifest::Runtime::Native => (
                     Arc::new(
                         crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
                             .for_driver(&id),
                     ),
                     Kind::Native,
+                ),
+                // Named in the manifest format, but nothing here runs them yet. Saying so is
+                // the point: the catch-all this replaces handed a `.py` to the native plugin
+                // loader, which failed as "not a valid library" — a message about the wrong
+                // thing entirely.
+                other => anyhow::bail!(
+                    "{id} declares runtime `{other:?}`, which this controller cannot run yet"
                 ),
             };
 

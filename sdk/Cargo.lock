@@ -501,14 +501,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "juno-driver-lutron"
-version = "1.0.0"
-dependencies = [
- "juno-driver-sdk",
- "serde_json",
-]
-
-[[package]]
 name = "juno-driver-sdk"
 version = "0.1.0"
 dependencies = [

@@ -128,10 +128,104 @@ fn norm_mac(s: &str) -> String {
         .collect()
 }
 
+/// Where a controller looks for the catalog.
+///
+/// The public mirror, not the registry repo: the registry is private and holds the source of
+/// truth, and publishes these two files to a repo anyone can read. A controller in someone's
+/// house has no token and must never need one.
+pub const STABLE_INDEX_URL: &str =
+    "https://raw.githubusercontent.com/Juno-Certified-Drivers/artifacts/main/index.json";
+pub const BETA_INDEX_URL: &str =
+    "https://raw.githubusercontent.com/Juno-Certified-Drivers/artifacts/main/beta.json";
+
+/// Which catalog a controller is following. Beta is opt-in per controller and never the
+/// default: an installation that did not ask to test things must not be handed a build that
+/// exists because someone pushed to a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl Channel {
+    pub fn url(self) -> &'static str {
+        match self {
+            Channel::Stable => STABLE_INDEX_URL,
+            Channel::Beta => BETA_INDEX_URL,
+        }
+    }
+}
+
 impl Index {
     pub fn parse(src: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(src)
     }
+
+    /// Fetch and parse a catalog.
+    pub fn fetch(url: &str) -> Result<Index, String> {
+        let body = crate::io::Http::fetch_url(url)?;
+        let src = String::from_utf8(body).map_err(|_| format!("{url} is not UTF-8"))?;
+        let index = Index::parse(&src).map_err(|e| format!("{url} is not a valid index: {e}"))?;
+        index.check_schema()?;
+        Ok(index)
+    }
+}
+
+impl Release {
+    /// Download this build into `dir` and return where it landed.
+    ///
+    /// The digest is checked before the file is written, not after: a package that failed
+    /// verification must never exist on disk, because the next thing to walk that directory
+    /// would install it without asking where it came from.
+    pub fn download_to(&self, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let bytes = crate::io::Http::fetch_url(&self.url)?;
+
+        if self.sha256.trim().is_empty() {
+            // An index row without a digest is the registry's bug. Refusing is the only safe
+            // reading: the alternative is running unverified code off the internet.
+            return Err(format!(
+                "the registry lists {} with no sha256, so it cannot be verified",
+                self.url
+            ));
+        }
+        let got = sha256_hex(&bytes);
+        if !got.eq_ignore_ascii_case(self.sha256.trim()) {
+            return Err(format!(
+                "{} does not match the digest the registry published \
+                 (expected {}, got {got}) — refusing to install it",
+                self.url,
+                self.sha256.trim()
+            ));
+        }
+
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        let name = self
+            .url
+            .rsplit('/')
+            .next()
+            .filter(|n| n.ends_with(".junodrv"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("driver-{}.junodrv", self.version));
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        Ok(path)
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Index {
 
     /// Refuse an index from a newer format rather than showing a partial catalog.
     pub fn check_schema(&self) -> Result<(), String> {
