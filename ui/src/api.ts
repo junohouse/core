@@ -163,6 +163,22 @@ export type Sighting = {
   announced?: Record<string, string>;
 };
 
+/** A driver in the search list — one this controller has, or one it could fetch. */
+export type CatalogDriver = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  proxies: string[];
+  version: string;
+  parent: string | null;
+  devices: number;
+  /** `local` is installed and draggable; `remote` has to be fetched first. */
+  where: "local" | "remote";
+  origin?: string;
+  repo?: string;
+  size?: number;
+};
+
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init);
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
@@ -291,6 +307,12 @@ export const api = {
            problems?: string[] }>("/import", {
       method: "POST", headers: { "content-type": "application/json" }, body: doc,
     }),
+
+  /** Every driver that exists, installed or not, with `where` saying which. The merge is the
+   *  controller's, so "installed" means what it means to the thing doing the installing. */
+  catalog: (channel?: "stable" | "beta") =>
+    json<{ drivers: CatalogDriver[] }>(
+      `/catalog${channel === "beta" ? "?channel=beta" : ""}`),
 
   /** Whatever the last scan found, immediately. Never blocks on the network: a listen window
    *  is seconds long, so the controller scans in the background and this reads the result.

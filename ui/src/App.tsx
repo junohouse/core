@@ -1,20 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type Project } from "./api";
 import { AutomationsPane } from "./automations";
-import { DiscoveryPane } from "./discovery";
 import { Toaster } from "sonner";
-import { DriversPane } from "./panes";
 import { SystemDesign } from "./composer";
 
-type View = "design" | "automations" | "discovery" | "drivers";
+// Drivers and Discovery both live in the System Design panel now: choosing a driver
+// and finding the hardware it drives are the same job, and were two tabs away from
+// each other and from the room you were putting it in.
+type View = "design" | "automations";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "automations", label: "Automations" },
-  // Before Drivers on purpose: a controller out of the box has none, and the answer to
-  // "what do I do first" is to look at the network rather than to go shopping in a catalog.
-  { id: "discovery", label: "Discovery" },
-  { id: "drivers", label: "Drivers" },
 ];
 
 export default function App() {
@@ -65,12 +62,9 @@ export default function App() {
       </div>
 
       <div className="work">
-        {view === "design" ? <SystemDesign project={project} refresh={refresh} />
-         : view === "automations"
-           ? <div className="pane"><AutomationsPane project={project} refresh={refresh} /></div>
-         : view === "discovery"
-           ? <div className="pane"><DiscoveryPane refresh={refresh} /></div>
-           : <div className="pane"><DriversPane project={project} refresh={refresh} /></div>}
+        {view === "design"
+          ? <SystemDesign project={project} refresh={refresh} />
+          : <div className="pane"><AutomationsPane project={project} refresh={refresh} /></div>}
       </div>
 
       <footer className="status">

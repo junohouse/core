@@ -397,6 +397,57 @@ fn route(
             out
         }
 
+        // Every driver that exists, installed or not, in one list.
+        //
+        // The configurator's driver search reads this: someone looking for "Roku" wants to
+        // find it whether or not this controller has it yet, and wants to be told which.
+        // Merged here rather than in the browser so "installed" means what the controller
+        // says it means.
+        ("GET", "/catalog") => {
+            let channel = if param("channel").as_deref() == Some("beta") {
+                crate::driver::catalog::Channel::Beta
+            } else {
+                crate::driver::catalog::Channel::Stable
+            };
+            let index = crate::driver::catalog::Index::fetch(&channel.url()).ok();
+            let rt = rt.lock().unwrap();
+            let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+
+            let mut out: Vec<Value> = rt
+                .available_drivers()
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "driver_id": d.driver_id, "name": d.name,
+                        "manufacturer": d.manufacturer, "proxies": d.proxies,
+                        "version": d.version, "parent": d.parent, "devices": d.devices,
+                        "where": "local", "origin": d.origin,
+                    })
+                })
+                .collect();
+
+            if let Some(index) = index {
+                for e in &index.drivers {
+                    if rt.driver_loaded(&e.id) {
+                        continue;
+                    }
+                    // Only what this controller could actually run. Offering a build it would
+                    // refuse to install is worse than not listing it.
+                    let Some(release) = core_version.as_ref().and_then(|v| e.best_for(v)) else {
+                        continue;
+                    };
+                    out.push(json!({
+                        "driver_id": e.id, "name": e.name, "manufacturer": e.manufacturer,
+                        "proxies": e.proxies, "version": release.version, "parent": null,
+                        "devices": 0, "where": "remote", "repo": e.repo,
+                        "size": release.size,
+                    }));
+                }
+            }
+            out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            json!({ "drivers": out })
+        }
+
         // Ask again now.
         ("POST", "/discover/scan") => {
             let beta = serde_json::from_slice::<Value>(body)

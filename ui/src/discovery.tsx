@@ -20,7 +20,7 @@ function size(bytes: number): string {
  * every row says what it *would* install — which driver, which version, how big, and from
  * which repo — and waits to be asked.
  */
-export function DiscoveryPane({ refresh }: { refresh: () => void }) {
+export function DiscoveryPanel({ refresh }: { refresh: () => void }) {
   const [found, setFound] = useState<Sighting[] | null>(null);
   const [scanning, setScanning] = useState(false);
   const [beta, setBeta] = useState(false);
@@ -98,12 +98,6 @@ export function DiscoveryPane({ refresh }: { refresh: () => void }) {
 
   return (
     <>
-      <h1>Discovery</h1>
-      <p className="lede">
-        What is announcing itself on this network, and which driver would claim it — including
-        drivers this controller does not have yet. Nothing is downloaded until you ask.
-      </p>
-
       <div className="card">
         <div className="row">
           <button className="act primary" onClick={scan} disabled={scanning}>
@@ -132,8 +126,8 @@ export function DiscoveryPane({ refresh }: { refresh: () => void }) {
           <h3>Nothing answered</h3>
           <p>
             Multicast is blocked on plenty of networks, and a controller on a different VLAN
-            from its devices will hear none of them. Devices can still be added by hand from
-            Drivers.
+            from its devices will hear none of them. Devices can still be added by hand: pick
+            a driver under Items and drop it onto a room.
           </p>
         </div>
       )}

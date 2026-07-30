@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, useCallback, useEffect } from "react";
 import {
   Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
   Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, type Device, type Driver, type Project, type Room } from "./api";
+import { DiscoveryPanel } from "./discovery";
+import { api, type Device, type Driver, type Project, type Room, type CatalogDriver } from "./api";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
 import { SetupWizard } from "./setup";
@@ -422,7 +423,7 @@ export function SystemDesign({ project, refresh }: {
       {/* ---- items ----------------------------------------------------------------- */}
       <div className="panel items">
         <div className="panel-head"><span className="panel-title">Items</span></div>
-        <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
+        <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked} refresh={refresh}
                       onMenu={menu.show} />
         <div className="toolbar">
           <button className="act primary" style={{ width: "100%" }}
@@ -530,44 +531,124 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   );
 }
 
-function ItemsBrowser({ project, picked, setPicked, onMenu }: {
+function ItemsBrowser({ project, picked, setPicked, onMenu, refresh }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
+  refresh: () => void;
 }) {
+  const [tab, setTab] = useState<"items" | "discovery">("items");
   const [q, setQ] = useState("");
+  const [catalog, setCatalog] = useState<CatalogDriver[] | null>(null);
+  const [installing, setInstalling] = useState<string | null>(null);
+
+  // The catalog is installed drivers plus everything the registry offers. Someone searching
+  // for "Roku" wants to find it whether or not this controller has it yet.
+  const load = useCallback(async () => {
+    try {
+      setCatalog((await api.catalog("beta")).drivers);
+    } catch {
+      // No registry is not an error: fall back to what is installed, which still works.
+      setCatalog(project.drivers.map((d) => ({
+        driver_id: d.driver_id, name: d.name, manufacturer: d.manufacturer,
+        proxies: d.proxies, version: d.version, parent: d.parent,
+        devices: d.devices, where: "local" as const, origin: d.origin,
+      })));
+    }
+  }, [project.drivers]);
+
+  useEffect(() => { load(); }, [load]);
+
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return project.drivers.filter((d) =>
+    return (catalog ?? []).filter((d) =>
       !needle || `${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`.toLowerCase().includes(needle));
-  }, [project.drivers, q]);
+  }, [catalog, q]);
+
+  async function install(d: CatalogDriver) {
+    setInstalling(d.driver_id);
+    try {
+      const r = await api.installFromRegistry(d.driver_id, "beta");
+      if (r.error) toast.error(`${d.name}: ${r.error}`);
+      else {
+        toast.success(`Installed ${(r.installed ?? [d.driver_id]).join(", ")}`);
+        refresh();
+        await load();
+      }
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setInstalling(null);
+    }
+  }
 
   return (
     <>
-      <div className="items-search">
-        <input placeholder="Search drivers" value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className="panel-tabs">
+        <button className={tab === "items" ? "on" : ""} onClick={() => setTab("items")}>Items</button>
+        <button className={tab === "discovery" ? "on" : ""} onClick={() => setTab("discovery")}>
+          Discovery
+        </button>
       </div>
-      <div className="panel-body">
-        {shown.map((d) => (
-          <div key={d.driver_id}
-               className={"item" + (picked === d.driver_id ? " sel" : "") + (d.parent ? " child" : "")}
-               draggable={!d.parent}
-               onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
-               role="option" tabIndex={d.parent ? -1 : 0}
-               aria-selected={picked === d.driver_id}
-               aria-disabled={!!d.parent}
-               onKeyDown={(e) => !d.parent && activate(e, () => setPicked(d.driver_id))}
-               onContextMenu={(e) => onMenu(e, { kind: "driver", driver: d })}
-               onClick={() => !d.parent && setPicked(d.driver_id)}
-               title={d.parent ? `Comes with ${d.parent}` : "Drag onto a room, or select and Add"}>
-            <div className="item-name">{d.name}</div>
-            <div className="item-meta">
-              {d.parent ? `comes with ${d.parent.split(".").slice(-1)}` : d.proxies.join(", ")}
-              {d.devices > 0 && ` · ${d.devices} in use`}
-            </div>
+
+      {tab === "discovery" ? (
+        <DiscoveryPanel refresh={() => { refresh(); load(); }} />
+      ) : (
+        <>
+          <div className="items-search">
+            <input placeholder="Search drivers" value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
-        ))}
-        {shown.length === 0 && <p className="hint" style={{ paddingTop: 12 }}>Nothing matches.</p>}
-      </div>
+          <div className="panel-body">
+            {shown.map((d) => {
+              const remote = d.where === "remote";
+              return (
+                <div key={d.driver_id}
+                     className={"item" + (picked === d.driver_id ? " sel" : "")
+                                + (d.parent ? " child" : "") + (remote ? " remote" : "")}
+                     // Only an installed driver can be dropped onto a room. A remote one has
+                     // to be fetched first, which is what the button is for.
+                     draggable={!d.parent && !remote}
+                     onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
+                     role="option" tabIndex={d.parent || remote ? -1 : 0}
+                     aria-selected={picked === d.driver_id}
+                     aria-disabled={!!d.parent || remote}
+                     onKeyDown={(e) => !d.parent && !remote && activate(e, () => setPicked(d.driver_id))}
+                     onContextMenu={(e) => {
+                       const installed = project.drivers.find((x) => x.driver_id === d.driver_id);
+                       if (installed) onMenu(e, { kind: "driver", driver: installed });
+                     }}
+                     onClick={() => !d.parent && !remote && setPicked(d.driver_id)}
+                     title={remote ? "In the registry — install to use it"
+                            : d.parent ? `Comes with ${d.parent}`
+                            : "Drag onto a room, or select and Add"}>
+                  <div className="item-name">
+                    {d.name}
+                    {/* Which side of the download this is. The whole question someone has
+                        when they see a driver listed: do I already have this? */}
+                    <span className={"tag " + (remote ? "" : "accent")}>
+                      {remote ? "registry" : "installed"}
+                    </span>
+                  </div>
+                  <div className="item-meta">
+                    {d.parent ? `comes with ${d.parent.split(".").slice(-1)}` : d.proxies.join(", ")}
+                    {d.devices > 0 && ` · ${d.devices} in use`}
+                    {remote && ` · v${d.version}`}
+                  </div>
+                  {remote && (
+                    <button className="act" style={{ marginTop: 6 }}
+                            disabled={installing !== null}
+                            onClick={(e) => { e.stopPropagation(); install(d); }}>
+                      {installing === d.driver_id ? "Installing…" : "Install"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            {catalog === null && <p className="hint" style={{ paddingTop: 12 }}>Loading…</p>}
+            {catalog !== null && shown.length === 0 &&
+              <p className="hint" style={{ paddingTop: 12 }}>Nothing matches.</p>}
+          </div>
+        </>
+      )}
     </>
   );
 }

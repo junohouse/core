@@ -205,3 +205,14 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .tstat-set button:hover:not(:disabled) { background: var(--hover, rgba(127,127,127,0.10)); }
 .tstat-set button:disabled { opacity: 0.4; cursor: default; }
 
+
+/* The right panel's two jobs: pick a driver, or find the hardware for one. */
+.panel-tabs { display: flex; border-bottom: 1px solid var(--line); }
+.panel-tabs button {
+  flex: 1; padding: 8px 10px; font: inherit; font-size: 0.85em; cursor: pointer;
+  background: none; border: 0; border-bottom: 2px solid transparent; color: var(--dim);
+}
+.panel-tabs button.on { color: var(--fg); border-bottom-color: var(--accent); }
+/* A registry driver cannot be dragged onto a room until it is installed, so it must not
+   look like it can. */
+.item.remote { opacity: 0.82; cursor: default; }
