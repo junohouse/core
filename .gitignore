@@ -8,3 +8,5 @@ node_modules/
 # Packaged drivers are built from source, not tracked. Drivers themselves now live in their
 # own repos under Juno-Certified-Drivers; this is only where a local `junod pack` puts them.
 /dist
+/data
+/drivers

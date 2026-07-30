@@ -66,7 +66,11 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "stable")]
         channel: ChannelArg,
         /// Where downloaded packages are kept.
-        #[arg(long, default_value = "dist")]
+        ///
+        /// Defaults to the directory the controller loads from, so installing and then
+        /// restarting is the whole story. It used to default to `dist`, which downloaded
+        /// successfully into a directory nothing reads.
+        #[arg(long, default_value = "drivers")]
         out: PathBuf,
     },
     /// Emit the registry index entries for a built .junodrv, as JSON.

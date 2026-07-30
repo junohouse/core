@@ -5,21 +5,26 @@
 #
 # Then http://localhost:7420/health, or the configurator at http://localhost:7420/ui.
 #
-# Drivers are not baked in. Three ways to get some:
+# Drivers are not baked in. Normally the controller fetches its own from the registry:
 #
-#   # 1. Let the controller fetch them. Nothing mounted.
-#   docker exec <container> junod --proxies /app/proxies install roku.tv --out /var/lib/juno/drivers
+#   docker exec <container> junod --proxies /app/proxies install roku.tv
 #
-#   # 2. Mount packaged .junodrv files.
-#   docker run --rm -p 7420:7420 -v ./dist:/var/lib/juno/drivers:ro juno-core
-#
-#   # 3. Working on a driver: mount its source directory. No packing, no copying — `cargo
-#   #    build` for linux and restart the container. Loaded as `sideloaded`, because a local
-#   #    build is exactly that.
-#   docker run --rm -p 7420:7420 -v ~/Juno/drivers:/var/lib/juno/drivers:ro juno-core
+# Anything dropped in the mounted drivers directory is also loaded at start — a packaged
+# `.junodrv`, or a driver's own source directory while you are writing it. Either way it is
+# marked `sideloaded`: a local build is not one anybody certified.
 #
 # Discovery needs to see the LAN, which a bridged container cannot. Add `--network host` for
 # mDNS, SSDP and SDDP to find anything.
+
+# --------------------------------------------------------------------------------------
+# The configurator
+# --------------------------------------------------------------------------------------
+FROM node:24-bookworm-slim AS ui
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci
+COPY ui ./
+RUN npm run build
 
 # --------------------------------------------------------------------------------------
 # Build
@@ -64,6 +69,12 @@ COPY --from=build /src/target/release/junod /usr/local/bin/junod
 # resolves a path from the machine that *built* the binary, which is never this one.
 COPY proxies /app/proxies
 ENV JUNO_PROXIES=/app/proxies
+
+# The configurator is served from disk, not compiled in — `serve_ui` looks for a directory,
+# and without one `/ui` is simply not a route, which reads as a broken build rather than a
+# missing asset.
+COPY --from=ui /ui/dist /app/ui
+ENV JUNO_UI=/app/ui
 
 # Which catalog this controller follows. GitHub Pages on the public artifacts repo by
 # default — free and anonymous. Override to point at a staging catalog, or at a custom domain
