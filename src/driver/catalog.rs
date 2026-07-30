@@ -169,7 +169,7 @@ impl Index {
 
     /// Fetch and parse a catalog.
     pub fn fetch(url: &str) -> Result<Index, String> {
-        let body = crate::io::Http::fetch_url(url)?;
+        let body = crate::transport::Http::fetch_url(url)?;
         let src = String::from_utf8(body).map_err(|_| format!("{url} is not UTF-8"))?;
         let index = Index::parse(&src).map_err(|e| format!("{url} is not a valid index: {e}"))?;
         index.check_schema()?;
@@ -184,7 +184,7 @@ impl Release {
     /// verification must never exist on disk, because the next thing to walk that directory
     /// would install it without asking where it came from.
     pub fn download_to(&self, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        let bytes = crate::io::Http::fetch_url(&self.url)?;
+        let bytes = crate::transport::Http::fetch_url(&self.url)?;
 
         if self.sha256.trim().is_empty() {
             // An index row without a digest is the registry's bug. Refusing is the only safe

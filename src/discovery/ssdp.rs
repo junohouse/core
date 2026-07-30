@@ -4,7 +4,7 @@
 //! nothing over multicast DNS, so a controller that only browses mDNS would never find a
 //! television sitting on the same switch.
 //!
-//! Like [`crate::mdns`] this is a *transport* capability rather than a driver's business. A
+//! Like [`crate::discovery::mdns`] this is a *transport* capability rather than a driver's business. A
 //! driver declares the search target it answers to in its manifest — `[discovery] ssdp` — and
 //! core does the looking. Drivers still never open a socket.
 //!

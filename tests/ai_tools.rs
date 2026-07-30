@@ -5,7 +5,7 @@
 //! Both look, from the outside, exactly like the model hallucinating — and both stay hidden
 //! until someone says the one sentence that reaches them.
 
-use junod::ai;
+use junod::api::ai;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::Value;

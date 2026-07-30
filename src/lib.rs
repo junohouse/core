@@ -9,61 +9,45 @@
 //!                                                    │
 //!   Project (rooms, devices, bindings, wiring) ──────┼──> Runtime ──> Event
 //!                                                    │
-//!   DriverModule (declarative / python / wasm) ──────┘
+//!   DriverModule (declarative / native / wasm) ──────┘
 //! ```
 //!
-//! - [`proxy`] defines device *classes*. One contract per class, shared by every driver.
-//! - [`manifest`] is what a driver package declares about itself.
-//! - [`project`] is the installed system: devices, bindings, wiring, rooms. Pure data.
-//! - [`driver`] is the host side of a driver, and the runtimes that implement it.
-//! - [`runtime`] dispatches commands and routes control connections between drivers.
-//! - [`ai`] is the assistant's tool surface — ~10 tools over the proxy contracts, and the
-//!   room digests that keep a local model's context small.
-//! - [`mcp`] serves that same surface as the Model Context Protocol, for clients that are
-//!   not the `ai` repo.
-//! - [`path`] solves AV routes: source to room, through whatever is in the way.
-//! - [`discovery`] runs each driver's own setup flow and adopts what it confirms.
-//! - [`io`] is the wire — where an HTTP or TCP intention becomes packets.
-//! - [`automation`] is the rule engine — one format for the UI, the assistant, and a text
-//!   editor.
-//! - [`room`] is room-level control: watch, listen, off, volume — resolved through [`path`].
-//! - [`store`] persists the project, state, and history — three SQLite files.
-//! - [`registry`] is the driver *catalog* — distribution, provenance, updates. Distinct
-//!   from [`proxy::ProxyRegistry`], which is device-class contracts.
-//! - [`docgen`] renders the proxy contracts into the public docs.
+//! # The six areas
 //!
-//! Two invariants hold everything together:
+//! - [`proxy`] — device *classes*. One contract per class, shared by every driver, and the
+//!   docs generated from them.
+//! - [`driver`] — the things that speak a device protocol: the manifest that describes one,
+//!   the package that ships it, the runtimes that load it, and the catalog it comes from.
+//! - [`discovery`] — finding hardware on the network, and running each driver's own setup
+//!   flow to adopt what it confirms.
+//! - [`transport`] — the wire. Where an HTTP or TCP intention becomes packets, plus the
+//!   protocols that are not HTTP: LEAP, HomeKit.
+//! - [`house`] — the model of the home. Devices, wiring, rooms, AV routes, rules, and the
+//!   persistence under all of it. Pure data; nothing here opens a socket.
+//! - [`api`] — what is served: the HTTP API, the assistant's tool surface, MCP, and the
+//!   resident-facing dashboard.
+//!
+//! [`runtime`] sits in the middle of all six and belongs to none of them: it is what turns a
+//! command on a binding into whatever actually has to happen.
+//!
+//! # Two invariants hold it together
 //!
 //! 1. **Nothing outside [`driver`] speaks a device protocol.** Commands cross the proxy
 //!    boundary or they do not happen.
 //! 2. **A driver is loaded once, not once per device.** Per-device state lives in
 //!    [`driver::Instance`].
+//!
+//! # Paths are not flattened
+//!
+//! There are deliberately no re-exports at the crate root. `driver::catalog::Index` and
+//! `proxy::registry::ProxyRegistry` say which registry they are; `Index` and `ProxyRegistry`
+//! sitting side by side at the top did not, and the doc comments had to disambiguate each
+//! other for it.
 
-pub mod ai;
 pub mod api;
-pub mod automation;
-pub mod bundle;
-pub mod dashboard;
 pub mod discovery;
-pub mod docgen;
 pub mod driver;
-pub mod hap;
-pub mod io;
-pub mod manifest;
-pub mod mcp;
-pub mod mdns;
-pub mod path;
-pub mod project;
+pub mod house;
 pub mod proxy;
-pub mod registry;
-pub mod room;
 pub mod runtime;
-pub mod ssdp;
-pub mod store;
-
-pub use driver::{DriverModule, HostCall, Instance};
-pub use manifest::Manifest;
-pub use project::Project;
-pub use registry::Index;
-pub use proxy::{Proxy, ProxyRegistry, Resolved};
-pub use runtime::{Event, Runtime};
+pub mod transport;

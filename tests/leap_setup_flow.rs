@@ -7,7 +7,7 @@ mod common;
 
 use junod::driver::host::SetupStep;
 use junod::proxy::ProxyRegistry;
-use junod::Runtime;
+use junod::runtime::Runtime;
 
 fn rt_with_leap_driver() -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));

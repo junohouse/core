@@ -9,8 +9,10 @@
 use junod::driver::host::HttpRequest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::runtime::Event;
-use junod::store::Store;
-use junod::{Manifest, ProxyRegistry, Runtime};
+use junod::house::store::Store;
+use junod::driver::manifest::Manifest;
+use junod::proxy::ProxyRegistry;
+use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;
 

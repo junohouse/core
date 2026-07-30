@@ -9,7 +9,9 @@ mod common;
 use common::*;
 use junod::driver::Declarative;
 use junod::runtime::{DispatchError, Event};
-use junod::{Manifest, ProxyRegistry, Runtime};
+use junod::driver::manifest::Manifest;
+use junod::proxy::ProxyRegistry;
+use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;
 

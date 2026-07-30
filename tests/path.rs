@@ -6,9 +6,11 @@
 //! ```
 
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::manifest::LocalId;
-use junod::path::{self, Signal};
-use junod::{Manifest, ProxyRegistry, Runtime};
+use junod::driver::manifest::LocalId;
+use junod::house::path::{self, Signal};
+use junod::driver::manifest::Manifest;
+use junod::proxy::ProxyRegistry;
+use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -154,13 +156,13 @@ fn rack() -> Rack {
     let tv = rt.add_device("test.tv", "Living Room TV").unwrap();
 
     // The cables an installer actually ran.
-    rt.project.link_signal(junod::project::SignalLink {
+    rt.project.link_signal(junod::house::project::SignalLink {
         from_device: roku, from_connection: 1, to_device: receiver, to_connection: 1,
     });
-    rt.project.link_signal(junod::project::SignalLink {
+    rt.project.link_signal(junod::house::project::SignalLink {
         from_device: appletv, from_connection: 1, to_device: receiver, to_connection: 2,
     });
-    rt.project.link_signal(junod::project::SignalLink {
+    rt.project.link_signal(junod::house::project::SignalLink {
         from_device: receiver, from_connection: 10, to_device: tv, to_connection: 1,
     });
 
@@ -309,7 +311,7 @@ fn adding_a_receiver_re_solves_every_existing_route() {
 
     // Rip the receiver out: plug the Roku straight into the TV.
     r.rt.project.signal_links.clear();
-    r.rt.project.link_signal(junod::project::SignalLink {
+    r.rt.project.link_signal(junod::house::project::SignalLink {
         from_device: r.roku, from_connection: 1, to_device: r.tv, to_connection: 2,
     });
 

@@ -4,7 +4,7 @@
 //! about is the driver not offering someone else's hardware. HomeKit pairing is exclusive and
 //! a wrong one is undone with a factory reset, so "found something" is not good enough.
 
-use junod::Runtime;
+use junod::runtime::Runtime;
 use junod::driver::host::SetupStep;
 use junod::proxy::ProxyRegistry;
 use serde_json::{Value, json};

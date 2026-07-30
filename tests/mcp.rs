@@ -5,7 +5,7 @@
 //! handshake, the listing, and the distinction between a tool that refused and a request that
 //! was malformed.
 
-use junod::mcp::dispatch;
+use junod::api::mcp::dispatch;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
@@ -61,7 +61,7 @@ fn tools_list_matches_the_registry() {
     let reply = ask(&rt, "tools/list", json!({}));
     let tools = reply["result"]["tools"].as_array().expect("a tools array");
 
-    assert_eq!(tools.len(), junod::ai::TOOLS.len());
+    assert_eq!(tools.len(), junod::api::ai::TOOLS.len());
     for t in tools {
         assert!(t["name"].is_string());
         assert!(t["description"].is_string());

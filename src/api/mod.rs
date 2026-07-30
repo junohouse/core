@@ -12,7 +12,7 @@
 //!   GET  /prompt?room=...       the system prompt for a room
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
-//!   POST /mcp                   Model Context Protocol — see [`crate::mcp`]
+//!   POST /mcp                   Model Context Protocol — see [`crate::api::mcp`]
 //!   GET  /                      the live dashboard
 //!   GET  /ui                    the React configurator
 //!   GET  /project               everything the configurator draws
@@ -27,8 +27,13 @@
 //!
 //! ponytail: one thread per connection, no TLS, no auth. It is a LAN service on a trusted
 //! network, and the request rate is "a person talking". Revisit when it fronts the internet.
+//! - [`ai`] the assistant's tool surface, [`mcp`] the same surface as MCP, and
+//!   [`dashboard`] the resident-facing page this server also hosts.
 
-use crate::ai;
+pub mod ai;
+pub mod dashboard;
+pub mod mcp;
+
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -51,10 +56,10 @@ pub fn serve(rt: Arc<Mutex<Runtime>>, addr: &str) -> std::io::Result<()> {
 pub fn serve_with(
     rt: Arc<Mutex<Runtime>>,
     addr: &str,
-    store: Option<Arc<Mutex<crate::store::Store>>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    let io: Arc<Mutex<crate::io::Io>> = Arc::new(Mutex::new(crate::io::Io::new()));
+    let io: Arc<Mutex<crate::transport::Io>> = Arc::new(Mutex::new(crate::transport::Io::new()));
 
     // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
     // something reading the open sockets, the house only ever learns what it did itself.
@@ -95,8 +100,8 @@ pub fn serve_with(
 fn handle(
     mut stream: TcpStream,
     rt: Arc<Mutex<Runtime>>,
-    io: Arc<Mutex<crate::io::Io>>,
-    store: Option<Arc<Mutex<crate::store::Store>>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -148,7 +153,7 @@ fn handle(
     }
 
     if method == "GET" && (path == "/" || path == "/index.html") {
-        let page = crate::dashboard::HTML;
+        let page = crate::api::dashboard::HTML;
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
@@ -162,7 +167,7 @@ fn handle(
     // array — so it cannot go through `route`, which always answers with one JSON object. It
     // settles for itself too, which is why `store` goes with it.
     if path == "/mcp" {
-        return crate::mcp::serve(&mut stream, &method, &rt, &io, store.as_ref(), &param, &body);
+        return crate::api::mcp::serve(&mut stream, &method, &rt, &io, store.as_ref(), &param, &body);
     }
 
     // Artwork answers with an image, not JSON, so it cannot go through `route` either.
@@ -321,7 +326,7 @@ fn route(
                 .and_then(Value::as_u64)
                 .map(|i| i as u32)
                 .filter(|i| *i != 0);
-            let rule: crate::automation::Automation = match serde_json::from_value(doc) {
+            let rule: crate::house::automation::Automation = match serde_json::from_value(doc) {
                 Ok(a) => a,
                 Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
             };
@@ -408,7 +413,7 @@ fn route(
             project_json(&rt)
         }
 
-        // The whole house as one file — see [`crate::bundle`]. This carries live credentials,
+        // The whole house as one file — see [`crate::house::bundle`]. This carries live credentials,
         // so it is exactly as sensitive as the controller, and the same LAN-only assumption
         // that lets everything else here go unauthenticated applies to it.
         ("GET", "/export") => {
@@ -419,7 +424,7 @@ fn route(
 
         // Replace this controller's project with an exported one.
         ("POST", "/import") => {
-            let bundle = match crate::bundle::Bundle::parse(body) {
+            let bundle = match crate::house::bundle::Bundle::parse(body) {
                 Ok(b) => b,
                 Err(e) => return json!({ "error": e.to_string() }),
             };
@@ -763,8 +768,8 @@ fn route(
 /// of what should survive.
 pub(crate) fn settle(
     rt: &Arc<Mutex<Runtime>>,
-    io: &Arc<Mutex<crate::io::Io>>,
-    store: Option<&Arc<Mutex<crate::store::Store>>>,
+    io: &Arc<Mutex<crate::transport::Io>>,
+    store: Option<&Arc<Mutex<crate::house::store::Store>>>,
     persist: bool,
 ) {
     {
@@ -791,7 +796,7 @@ pub(crate) fn settle(
 // ---------------------------------------------------------------------------------------
 //
 // `route` answers every request the same way: 200, one JSON object. These are for the
-// handlers that cannot — today that is [`crate::mcp`], which has to answer a notification
+// handlers that cannot — today that is [`crate::api::mcp`], which has to answer a notification
 // with no body at all and a batch with an array.
 
 pub(crate) fn write_json(
@@ -862,7 +867,7 @@ fn serve_artwork(
         return write_status(stream, 404, "Not Found", b"no artwork there", "text/plain");
     };
 
-    match crate::io::Http::fetch_binary(&url) {
+    match crate::transport::Http::fetch_binary(&url) {
         Ok((200, mime, bytes)) => {
             // A channel logo changes about as often as the channel is renamed. Let the browser
             // keep it, so opening a remote is one request rather than twenty.

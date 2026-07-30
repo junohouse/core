@@ -1,6 +1,6 @@
 //! The Model Context Protocol, over HTTP.
 //!
-//! The same ten tools as [`crate::ai`], spoken as MCP, so a client that already knows the
+//! The same ten tools as [`crate::api::ai`], spoken as MCP, so a client that already knows the
 //! protocol — Claude, an SDK agent, an IDE — points at `http://controller:7420/mcp` and has
 //! the house with no Juno-specific integration in between. The `ai` repo does not use this:
 //! it has `/tools` and `/calls`, which are cheaper, and the token budget is why. Everything
@@ -19,7 +19,7 @@
 //! whose whole job is to stay up should not be holding conversation state for a client that
 //! may never come back.
 
-use crate::ai;
+use crate::api::ai;
 use crate::api::{write_json, write_status};
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
@@ -43,8 +43,8 @@ pub fn serve(
     stream: &mut TcpStream,
     method: &str,
     rt: &Arc<Mutex<Runtime>>,
-    io: &Arc<Mutex<crate::io::Io>>,
-    store: Option<&Arc<Mutex<crate::store::Store>>>,
+    io: &Arc<Mutex<crate::transport::Io>>,
+    store: Option<&Arc<Mutex<crate::house::store::Store>>>,
     param: &dyn Fn(&str) -> Option<String>,
     body: &[u8],
 ) -> std::io::Result<()> {

@@ -5,9 +5,11 @@
 //! in the driver's per-device scratch, and an export that carries the room names but loses
 //! either of those looks like a backup and is not one.
 
-use junod::bundle::{Bundle, FORMAT, ImportError};
+use junod::house::bundle::{Bundle, FORMAT, ImportError};
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::{Manifest, ProxyRegistry, Runtime};
+use junod::driver::manifest::Manifest;
+use junod::proxy::ProxyRegistry;
+use junod::runtime::Runtime;
 use serde_json::{Value, json};
 use std::sync::Arc;
 

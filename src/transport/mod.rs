@@ -10,6 +10,10 @@
 //!   normally.
 //! - **Blocking, with timeouts.** A bridge that stops answering must not wedge the house, so
 //!   every socket has a deadline and a failure is reported, never swallowed.
+//! - [`hap`] is HomeKit, which is not HTTP on the wire and so lives beside this rather
+//!   than inside it.
+
+pub mod hap;
 
 use crate::driver::{Args, DeviceId};
 use crate::driver::host::HttpRequest;
@@ -42,12 +46,12 @@ impl Http {
             return Self::request_leap(rest, req, false);
         }
         // HomeKit. Same idea as LEAP: not HTTP on the wire, so the pseudo-URL is what tells us
-        // to hand it to a transport that knows the protocol. See `crate::hap`.
+        // to hand it to a transport that knows the protocol. See `crate::transport::hap`.
         if let Some(rest) = url.strip_prefix("hap-pair://") {
-            return crate::hap::pair(rest, req);
+            return crate::transport::hap::pair(rest, req);
         }
         if let Some(rest) = url.strip_prefix("hap://") {
-            return crate::hap::request(rest, req);
+            return crate::transport::hap::request(rest, req);
         }
         let (secure, rest) = match url.strip_prefix("https://") {
             Some(r) => (true, r),

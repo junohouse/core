@@ -22,8 +22,8 @@
 //! plant.
 
 use crate::driver::{Args, DeviceId};
-use crate::manifest::{ConnectionDecl, Direction, LocalId};
-use crate::project::BindingId;
+use crate::driver::manifest::{ConnectionDecl, Direction, LocalId};
+use crate::house::project::BindingId;
 use crate::runtime::Runtime;
 use serde::Serialize;
 use serde_json::json;
@@ -263,7 +263,7 @@ impl PartialOrd for Visit {
 pub fn route(
     rt: &Runtime,
     source: DeviceId,
-    room: crate::project::RoomId,
+    room: crate::house::project::RoomId,
     signal: Signal,
 ) -> Result<Plan, RouteError> {
     let room_obj = rt
@@ -495,7 +495,7 @@ fn volume_owner(rt: &Runtime, hops: &[Hop]) -> Option<BindingId> {
 pub fn route_both(
     rt: &Runtime,
     source: DeviceId,
-    room: crate::project::RoomId,
+    room: crate::house::project::RoomId,
 ) -> BTreeMap<&'static str, Result<Plan, RouteError>> {
     let mut out = BTreeMap::new();
     out.insert("video", route(rt, source, room, Signal::Video));

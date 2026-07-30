@@ -9,7 +9,7 @@
 use junod::api;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
-use junod::store::Store;
+use junod::house::store::Store;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -85,7 +85,7 @@ fn the_whole_surface_answers_over_http() {
     let (status, text) = request(port, "GET", "/tools", None);
     assert_eq!(status, 200);
     let tools: Value = serde_json::from_str(&text).expect("tools are JSON");
-    assert_eq!(tools.as_array().unwrap().len(), junod::ai::TOOLS.len());
+    assert_eq!(tools.as_array().unwrap().len(), junod::api::ai::TOOLS.len());
 
     // -- a batch ------------------------------------------------------------------------
     let reply = post_json(
@@ -153,7 +153,7 @@ fn mcp_answers_a_real_client_handshake() {
     );
     assert_eq!(
         reply["result"]["tools"].as_array().unwrap().len(),
-        junod::ai::TOOLS.len()
+        junod::api::ai::TOOLS.len()
     );
 
     let reply = post_json(
@@ -272,7 +272,7 @@ fn artwork_comes_back_byte_for_byte() {
     let port = serve_once(image.clone());
 
     let (status, mime, body) =
-        junod::io::Http::fetch_binary(&format!("http://127.0.0.1:{port}/query/icon/12"))
+        junod::transport::Http::fetch_binary(&format!("http://127.0.0.1:{port}/query/icon/12"))
             .expect("the device answers");
 
     assert_eq!(status, 200);

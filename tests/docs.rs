@@ -5,7 +5,8 @@
 //! header is perfectly good TOML that silently binds to the wrong table. Syntax checking
 //! passed; the example was still wrong. So we deserialize into the real types.
 
-use junod::{Manifest, Proxy};
+use junod::driver::manifest::Manifest;
+use junod::proxy::Proxy;
 use std::path::{Path, PathBuf};
 
 fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -135,7 +136,7 @@ fn manifest_examples_deserialize_as_manifests() {
 
 #[test]
 fn manifest_examples_validate_against_the_real_proxy_contracts() {
-    let registry = junod::ProxyRegistry::bundled().unwrap();
+    let registry = junod::proxy::ProxyRegistry::bundled().unwrap();
     let mut failures = Vec::new();
 
     for (file, line, body) in all_blocks() {

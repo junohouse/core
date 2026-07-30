@@ -25,7 +25,7 @@
 //! when it is written, in front of the person who asked for it, not at 2am.
 
 use crate::driver::Args;
-use crate::project::{BindingId, RoomId};
+use crate::house::project::{BindingId, RoomId};
 use crate::runtime::{Event, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -685,7 +685,7 @@ impl DraftAutomation {
                 days: self.when_days.clone(),
             },
             (None, Some(device)) => {
-                let binding = crate::ai::resolve_device(rt, device, room)
+                let binding = crate::api::ai::resolve_device(rt, device, room)
                     .map_err(|e| e.to_string())?;
 
                 // "when the motion sensor is triggered" does not name a state key. Infer it
@@ -722,7 +722,7 @@ impl DraftAutomation {
         let mut actions = Vec::new();
         for a in &self.then {
             if a.is_room {
-                let room_id = crate::ai::resolve_room(&rt.project, &a.device)
+                let room_id = crate::api::ai::resolve_room(&rt.project, &a.device)
                     .map_err(|e| e.to_string())?;
                 actions.push(Action::Room {
                     room: room_id,
@@ -730,7 +730,7 @@ impl DraftAutomation {
                     args: a.args.clone(),
                 });
             } else {
-                let binding = crate::ai::resolve_device(rt, &a.device, room)
+                let binding = crate::api::ai::resolve_device(rt, &a.device, room)
                     .map_err(|e| e.to_string())?;
                 actions.push(Action::Device {
                     binding,
@@ -738,7 +738,7 @@ impl DraftAutomation {
                     // A rule is written in the words someone spoke — "set it to seventy" on
                     // a Fahrenheit thermostat — and stored for months. Convert now, or it
                     // misbehaves the first night it fires and nobody is awake to hear why.
-                    args: crate::ai::to_wire_units(&a.args),
+                    args: crate::api::ai::to_wire_units(&a.args),
                 });
             }
         }

@@ -26,9 +26,9 @@
 //! Drivers are named by id and version instead, and an import says plainly which ones are
 //! missing rather than quietly dropping the devices that need them.
 
-use crate::automation::Automation;
+use crate::house::automation::Automation;
 use crate::driver::{Args, DeviceId};
-use crate::project::{BindingId, Project};
+use crate::house::project::{BindingId, Project};
 use crate::runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

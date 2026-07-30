@@ -10,8 +10,8 @@
 
 use crate::driver::host::HttpRequest;
 use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
-use crate::manifest::{LocalId, Manifest};
-use crate::project::{BindingId, Project};
+use crate::driver::manifest::{LocalId, Manifest};
+use crate::house::project::{BindingId, Project};
 use crate::proxy::{CallError, ProxyRegistry, Resolved};
 use serde::Serialize;
 use serde_json::Value;
@@ -111,15 +111,15 @@ pub struct Runtime {
     state: BTreeMap<BindingId, Args>,
     /// Room-level state. Rooms have no driver, so this is core's own bookkeeping: which
     /// source is selected, which device owns the volume, whether the room is on.
-    pub(crate) rooms: BTreeMap<crate::project::RoomId, Args>,
-    pub(crate) automations: Vec<crate::automation::Automation>,
+    pub(crate) rooms: BTreeMap<crate::house::project::RoomId, Args>,
+    pub(crate) automations: Vec<crate::house::automation::Automation>,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
     pub(crate) next_session: u32,
     /// Requests and bytes waiting to go on the wire.
     ///
     /// Dispatch stays synchronous and pure — it decides *what* should happen and puts it
-    /// here. [`crate::io::Io`] drains this and does the blocking part, so one slow bridge
+    /// here. [`crate::transport::Io`] drains this and does the blocking part, so one slow bridge
     /// cannot stall a command, and every path (voice, UI, a rule firing) gets its I/O
     /// performed without having to remember to ask.
     outbox: Vec<Event>,
@@ -214,7 +214,7 @@ impl Runtime {
         }
         let (module, module_kind): (Arc<dyn DriverModule>, Kind) =
             match pkg.manifest.driver.runtime {
-                crate::manifest::Runtime::Declarative => {
+                crate::driver::manifest::Runtime::Declarative => {
                     let spec = String::from_utf8_lossy(&payload).to_string();
                     let primary = pkg.manifest.primary_proxy().unwrap_or(1);
                     (
@@ -225,7 +225,7 @@ impl Runtime {
                         Kind::Declarative,
                     )
                 }
-                crate::manifest::Runtime::Native => (
+                crate::driver::manifest::Runtime::Native => (
                     Arc::new(
                         crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
                             .for_driver(&id),
@@ -407,7 +407,7 @@ impl Runtime {
             .retain(|l| l.from_device != device && l.to_device != device);
         // A rule pointing at a device that no longer exists would fail on every run.
         self.automations
-            .retain(|a| !crate::automation::mentions(a, &bindings));
+            .retain(|a| !crate::house::automation::mentions(a, &bindings));
 
         for b in &bindings {
             self.state.remove(b);
@@ -601,7 +601,7 @@ impl Runtime {
         self.state = state;
     }
 
-    pub(crate) fn put_automation(&mut self, a: crate::automation::Automation) {
+    pub(crate) fn put_automation(&mut self, a: crate::house::automation::Automation) {
         self.automations.push(a);
     }
 

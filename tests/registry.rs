@@ -1,7 +1,7 @@
 //! The driver catalog: version resolution, discovery matching, and the certified/sideloaded
 //! distinction that must survive installation.
 
-use junod::registry::{Discovered, Index, Installed, InstalledSet, Origin};
+use junod::driver::catalog::{Discovered, Index, Installed, InstalledSet, Origin};
 use semver::Version;
 
 const INDEX: &str = r#"{

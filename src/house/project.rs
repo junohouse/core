@@ -11,7 +11,7 @@
 //! properties, their bindings, and their room.
 
 use crate::driver::DeviceId;
-use crate::manifest::{ControlKind, Direction, LocalId, Manifest};
+use crate::driver::manifest::{ControlKind, Direction, LocalId, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -329,7 +329,7 @@ impl Project {
     pub fn endpoints(
         manifest: &Manifest,
         dir: Direction,
-    ) -> impl Iterator<Item = &crate::manifest::ConnectionDecl> {
+    ) -> impl Iterator<Item = &crate::driver::manifest::ConnectionDecl> {
         manifest.connection.iter().filter(move |c| c.dir == dir)
     }
 }

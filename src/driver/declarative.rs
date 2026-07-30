@@ -5,7 +5,7 @@
 //! beyond what the [`Instance`] carries.
 
 use crate::driver::{Args, DriverModule, HostCall, Instance};
-use crate::manifest::LocalId;
+use crate::driver::manifest::LocalId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

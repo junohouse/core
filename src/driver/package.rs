@@ -19,7 +19,7 @@
 //! It is a zip. Core opens it, validates every manifest against the proxy contracts *before*
 //! loading any code, and only then hands the payload to a runtime.
 
-use crate::manifest::{Manifest, Runtime as RuntimeKind};
+use crate::driver::manifest::{Manifest, Runtime as RuntimeKind};
 use crate::proxy::ProxyRegistry;
 use anyhow::{Context, Result, bail};
 use std::io::Read;

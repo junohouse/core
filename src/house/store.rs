@@ -14,9 +14,9 @@
 //! watch TV at night — want me to do that for you?" is a query over that table. It exists
 //! from day one or that feature never ships.
 
-use crate::automation::Automation;
+use crate::house::automation::Automation;
 use crate::driver::{Args, DeviceId};
-use crate::project::{BindingId, Project};
+use crate::house::project::{BindingId, Project};
 use crate::runtime::{Event, Runtime};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -391,8 +391,8 @@ impl Runtime {
     /// eventually rebuild only one of them.
     pub(crate) fn replace_project(
         &mut self,
-        project: crate::project::Project,
-        automations: Vec<crate::automation::Automation>,
+        project: crate::house::project::Project,
+        automations: Vec<crate::house::automation::Automation>,
         state: BTreeMap<BindingId, Args>,
         scratch: BTreeMap<DeviceId, BTreeMap<String, Value>>,
     ) -> Vec<String> {

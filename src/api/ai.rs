@@ -23,7 +23,7 @@
 
 use crate::driver::Args;
 use crate::driver::DeviceId;
-use crate::project::{BindingId, Project, RoomId};
+use crate::house::project::{BindingId, Project, RoomId};
 use crate::runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -922,7 +922,7 @@ fn adopt(_rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
 }
 
 fn create_automation(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> Value {
-    let draft: crate::automation::DraftAutomation = match serde_json::from_value(a.clone()) {
+    let draft: crate::house::automation::DraftAutomation = match serde_json::from_value(a.clone()) {
         Ok(d) => d,
         Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
     };
@@ -1163,8 +1163,8 @@ impl Daypart {
 
 
 /// One sentence describing a rule, for the assistant to read back and the UI to list.
-pub fn describe(rt: &Runtime, a: &crate::automation::Automation) -> String {
-    use crate::automation::{Action, Trigger};
+pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> String {
+    use crate::house::automation::{Action, Trigger};
 
     let name_of = |b| {
         rt.project

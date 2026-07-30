@@ -14,11 +14,16 @@
 //!
 //! Nothing is ever offered that did not answer. A controller listing hardware you do not own
 //! is worse than one listing nothing.
+//! - [`mdns`] and [`ssdp`] find the hardware; this module runs the driver's own setup
+//!   flow against whatever they turn up.
+
+pub mod mdns;
+pub mod ssdp;
 
 use crate::driver::host::{Candidate, Request, SetupStep};
 use crate::driver::{Args, DeviceId};
-use crate::io::Http;
-use crate::project::RoomId;
+use crate::transport::Http;
+use crate::house::project::RoomId;
 use crate::runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,7 +60,7 @@ impl Runtime {
         let ssdp = if ssdp_targets.is_empty() {
             Vec::new()
         } else {
-            crate::ssdp::scan(&ssdp_targets, std::time::Duration::from_secs(3))
+            crate::discovery::ssdp::scan(&ssdp_targets, std::time::Duration::from_secs(3))
         };
 
         let types = manifest
@@ -72,7 +77,7 @@ impl Runtime {
         // address is a second exchange. A real Hue bridge routinely takes three. This runs
         // once when someone opens the wizard, so the wait is affordable and a miss is not —
         // it sends them off to find an IP address by hand.
-        let found = crate::mdns::scan(&types, std::time::Duration::from_secs(5));
+        let found = crate::discovery::mdns::scan(&types, std::time::Duration::from_secs(5));
         if found.is_empty() && ssdp.is_empty() {
             return Value::Null;
         }

@@ -1,7 +1,7 @@
 //! Shared fixtures for the integration tests.
 
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::manifest::LocalId;
+use junod::driver::manifest::LocalId;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -102,7 +102,7 @@ args    = { on = "$closed" }
 "#;
 
 /// Pull the state value for one key, for terser assertions.
-pub fn state(rt: &junod::Runtime, binding: u32, key: &str) -> Value {
+pub fn state(rt: &junod::runtime::Runtime, binding: u32, key: &str) -> Value {
     rt.state_of(binding)
         .and_then(|s| s.get(key))
         .cloned()

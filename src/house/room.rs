@@ -1,15 +1,15 @@
 //! Room-level control.
 //!
 //! A room is the unit of intent. "Watch the Roku" is not a device command — it is a request
-//! that resolves, through [`crate::path`], into powering things on, switching inputs, and
+//! that resolves, through [`crate::house::path`], into powering things on, switching inputs, and
 //! deciding which box now owns the volume. Nobody programs that sequence.
 //!
 //! Keypad and remote presses land here too, not on a device, which is what lets the same
 //! button mean the right thing in every room.
 
 use crate::driver::{Args, DeviceId};
-use crate::path::{self, Plan, Signal};
-use crate::project::{BindingId, RoomId};
+use crate::house::path::{self, Plan, Signal};
+use crate::house::project::{BindingId, RoomId};
 use crate::runtime::{Event, Runtime};
 use serde::Serialize;
 use serde_json::{Value, json};

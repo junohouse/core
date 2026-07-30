@@ -19,7 +19,7 @@
 //! module's interface is already the one it will use.
 
 use super::host::{Args, DriverModule, HostCall, Instance, Request, Response, SetupStep};
-use crate::manifest::LocalId;
+use crate::driver::manifest::LocalId;
 use anyhow::{Context, Result, bail};
 use libloading::{Library, Symbol};
 use serde_json::Value;

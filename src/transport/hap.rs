@@ -34,7 +34,7 @@
 //! event push a held-open session would also give (state only arrives when polled today).
 
 use crate::driver::host::HttpRequest;
-use crate::io::{HttpResponse, READ_TIMEOUT, connect_tcp};
+use crate::transport::{HttpResponse, READ_TIMEOUT, connect_tcp};
 use num_bigint::BigUint;
 use ring::rand::SecureRandom;
 use ring::signature::KeyPair;
@@ -609,7 +609,7 @@ impl Session {
         // An ecobee answers `/accessories` chunked — its accessory database is several
         // kilobytes — so the size prefixes have to come off before anyone tries to parse it.
         let body = if is_chunked(&head) {
-            crate::io::dechunk(&body)
+            crate::transport::dechunk(&body)
         } else {
             body
         };

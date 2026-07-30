@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use junod::{Index, Manifest, ProxyRegistry, docgen};
+use junod::driver::catalog::Index;
+use junod::driver::manifest::Manifest;
+use junod::proxy::{ProxyRegistry, docgen};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -115,11 +117,11 @@ enum ChannelArg {
     Beta,
 }
 
-impl From<ChannelArg> for junod::registry::Channel {
+impl From<ChannelArg> for junod::driver::catalog::Channel {
     fn from(c: ChannelArg) -> Self {
         match c {
-            ChannelArg::Stable => junod::registry::Channel::Stable,
-            ChannelArg::Beta => junod::registry::Channel::Beta,
+            ChannelArg::Stable => junod::driver::catalog::Channel::Stable,
+            ChannelArg::Beta => junod::driver::catalog::Channel::Beta,
         }
     }
 }
@@ -295,7 +297,7 @@ fn main() -> Result<()> {
         }
 
         Cmd::Catalog { channel } => {
-            let channel: junod::registry::Channel = channel.into();
+            let channel: junod::driver::catalog::Channel = channel.into();
             let index = Index::fetch(channel.url()).map_err(|e| anyhow::anyhow!(e))?;
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
 
@@ -322,7 +324,7 @@ fn main() -> Result<()> {
             channel,
             out,
         } => {
-            let channel: junod::registry::Channel = channel.into();
+            let channel: junod::driver::catalog::Channel = channel.into();
             let index = Index::fetch(channel.url()).map_err(|e| anyhow::anyhow!(e))?;
             let entry = index
                 .get(&driver_id)
@@ -369,9 +371,9 @@ fn main() -> Result<()> {
             let pkg = junod::driver::Package::open(&package, &reg)?;
             let size = std::fs::metadata(&package).map(|m| m.len()).unwrap_or(0);
 
-            let entries: Vec<junod::registry::Entry> = std::iter::once(&pkg.manifest)
+            let entries: Vec<junod::driver::catalog::Entry> = std::iter::once(&pkg.manifest)
                 .chain(pkg.extra.iter())
-                .map(|m| junod::registry::Entry {
+                .map(|m| junod::driver::catalog::Entry {
                     id: m.driver.id.clone(),
                     name: m.driver.name.clone(),
                     manufacturer: m.driver.manufacturer.clone(),
@@ -379,13 +381,13 @@ fn main() -> Result<()> {
                     proxies: m.proxy.iter().map(|p| p.ty.clone()).collect(),
                     runtime: format!("{:?}", m.driver.runtime).to_lowercase(),
                     description: description.clone(),
-                    discovery: junod::registry::DiscoveryHints {
+                    discovery: junod::driver::catalog::DiscoveryHints {
                         mdns: m.discovery.mdns.clone(),
                         ssdp: m.discovery.ssdp.clone(),
                         sddp: m.discovery.sddp.clone(),
                         mac_oui: m.discovery.mac_oui.clone(),
                     },
-                    versions: vec![junod::registry::Release {
+                    versions: vec![junod::driver::catalog::Release {
                         // Every driver in a package ships at the package's version. Letting
                         // them differ would mean one artifact claiming two versions of itself.
                         version: version
@@ -407,7 +409,8 @@ fn main() -> Result<()> {
             data,
             drivers,
         } => {
-            use junod::{Runtime, store::Store};
+            use junod::house::store::Store;
+            use junod::runtime::Runtime;
             use std::sync::{Arc, Mutex};
 
             let reg = ProxyRegistry::load_dir(&cli.proxies)?;

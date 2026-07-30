@@ -9,7 +9,9 @@
 //! Python and WASM runtimes plug in behind the same [`DriverModule`] trait, so core has one
 //! dispatch path rather than three.
 
+pub mod catalog;
 pub mod declarative;
+pub mod manifest;
 pub mod package;
 pub mod plugin;
 

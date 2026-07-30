@@ -1,7 +1,8 @@
 //! Driver manifests: what a package declares, and what core refuses to install.
 
-use junod::manifest::ControlKind;
-use junod::{Manifest, ProxyRegistry};
+use junod::driver::manifest::ControlKind;
+use junod::driver::manifest::Manifest;
+use junod::proxy::ProxyRegistry;
 
 fn registry() -> ProxyRegistry {
     ProxyRegistry::bundled().unwrap()
