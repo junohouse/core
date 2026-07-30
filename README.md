@@ -18,11 +18,11 @@ cargo run -- validate-index  ../registry/index.json  # used by the registry CI
 
 ## The AI surface
 
-Ten tools over the proxy contracts, defined once in [`src/ai.rs`](src/ai.rs) as `ai::TOOLS` —
+Ten tools over the proxy contracts, defined once in [`src/api/ai.rs`](src/api/ai.rs) as `ai::TOOLS` —
 name, description, schema, and handler in one value. Everything else is a rendering of that
 list, so a tool cannot be advertised with nothing behind it.
 
-Two ways to reach it — [`src/api.rs`](src/api.rs) owns the listener, [`src/mcp.rs`](src/mcp.rs)
+Two ways to reach it — [`src/api/mod.rs`](src/api/mod.rs) owns the listener, [`src/api/mcp.rs`](src/api/mcp.rs)
 the Model Context Protocol:
 
 ```bash

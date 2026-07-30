@@ -30,11 +30,11 @@ else depends on.
 | I want to… | Change |
 | --- | --- |
 | Add a device class, or a command/capability to one | `proxies/*.toml`, then `cargo run -- docs` |
-| Change what a driver package may declare | `src/manifest.rs` |
+| Change what a driver package may declare | `src/driver/manifest.rs` |
 | Change how commands reach devices | `src/runtime.rs` |
 | Add a driver runtime (Python, WASM) | `src/driver/`, implementing `DriverModule` |
-| Change what an installer can wire | `src/project.rs` |
-| Change how drivers are found, installed, or updated | `src/registry.rs` |
+| Change what an installer can wire | `src/house/project.rs` |
+| Change how drivers are found, installed, or updated | `src/driver/catalog.rs` |
 
 ## Tests live in `tests/`, not beside the code
 
