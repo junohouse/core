@@ -205,21 +205,3 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .tstat-set button:hover:not(:disabled) { background: var(--hover, rgba(127,127,127,0.10)); }
 .tstat-set button:disabled { opacity: 0.4; cursor: default; }
 
-/* Toasts — bottom right, above everything, never over the status bar. */
-.toasts {
-  position: fixed; right: 16px; bottom: 40px; z-index: 100;
-  display: flex; flex-direction: column-reverse; gap: 8px; max-width: 460px;
-}
-.toast {
-  display: flex; align-items: flex-start; gap: 10px; cursor: pointer;
-  padding: 10px 12px; border-radius: 8px; font-size: 0.9em; line-height: 1.4;
-  border: 1px solid var(--line); background: var(--card);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.35);
-}
-.toast.err { border-color: #a33; background: #2a1a1a; }
-.toast.ok  { border-color: #3a6; background: #16241c; }
-.toast button {
-  background: none; border: 0; color: inherit; opacity: 0.6;
-  cursor: pointer; font-size: 1.1em; line-height: 1; padding: 0 2px;
-}
-.toast button:hover { opacity: 1; }

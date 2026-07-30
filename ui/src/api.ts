@@ -292,10 +292,20 @@ export const api = {
       method: "POST", headers: { "content-type": "application/json" }, body: doc,
     }),
 
-  /** Look at the network. Installs nothing — the answer says what *would* be installed.
-   *  Slow on purpose: the scan windows are real seconds of listening. */
+  /** Whatever the last scan found, immediately. Never blocks on the network: a listen window
+   *  is seconds long, so the controller scans in the background and this reads the result.
+   *  `scanning` says one is in flight; `age_secs` how stale the answer is. */
   discover: (channel?: "stable" | "beta") =>
-    json<{ found: Sighting[] }>(`/discover${channel === "beta" ? "?channel=beta" : ""}`),
+    json<{ found: Sighting[]; scanning: boolean; age_secs: number | null }>(
+      `/discover${channel === "beta" ? "?channel=beta" : ""}`),
+
+  /** Ask again now. Returns as soon as the scan is started, not when it finishes. */
+  rescan: (channel?: "stable" | "beta") =>
+    json<{ ok: boolean; scanning: boolean; started: boolean }>("/discover/scan", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ channel }),
+    }),
 
   /** Fetch and load one driver the survey offered. Separate from looking, deliberately.
    *  Distinct from `installDriver`, which sideloads a file already on the controller. */

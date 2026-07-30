@@ -60,6 +60,9 @@ pub fn serve_with(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let io: Arc<Mutex<crate::transport::Io>> = Arc::new(Mutex::new(crate::transport::Io::new()));
+    // The last network scan. Shared rather than per-request so the configurator gets an answer
+    // the moment it asks, and one scan serves everyone looking at the same page.
+    let survey: Arc<Mutex<crate::discovery::survey::SurveyCache>> = Arc::new(Mutex::new(Default::default()));
 
     // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
     // something reading the open sockets, the house only ever learns what it did itself.
@@ -86,10 +89,11 @@ pub fn serve_with(
         let Ok(stream) = stream else { continue };
         let rt = Arc::clone(&rt);
         let io = Arc::clone(&io);
+        let survey = Arc::clone(&survey);
         let store = store.clone();
         // A panic while handling one request must not take the house down with it.
         std::thread::spawn(move || {
-            if let Err(e) = handle(stream, rt, io, store) {
+            if let Err(e) = handle(stream, rt, io, survey, store) {
                 eprintln!("api: {e}");
             }
         });
@@ -101,6 +105,7 @@ fn handle(
     mut stream: TcpStream,
     rt: Arc<Mutex<Runtime>>,
     io: Arc<Mutex<crate::transport::Io>>,
+    survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -175,7 +180,7 @@ fn handle(
         return serve_artwork(&mut stream, &rt, &param);
     }
 
-    let response = route(&rt, &method, path, &param, &body);
+    let response = route(&rt, &survey, &method, path, &param, &body);
 
     // Only a non-GET can have changed anything, so a dashboard polling `/snapshot` four times
     // a second costs nothing.
@@ -193,6 +198,7 @@ fn handle(
 
 fn route(
     rt: &Arc<Mutex<Runtime>>,
+    survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     method: &str,
     path: &str,
     param: &dyn Fn(&str) -> Option<String>,
@@ -374,24 +380,32 @@ fn route(
         // What is on the network and what could drive it — including drivers that are not
         // installed. Looking installs nothing: the answer says what *would* be fetched, and
         // the decision stays with whoever is reading it.
+        // Whatever the last scan found, straight away. A listen window is seconds long, so
+        // asking the network on every request would mean the configurator could not draw its
+        // own page until it finished — and doing it under the runtime lock, as this used to,
+        // stalled every other request in the house for the same seconds.
         ("GET", "/discover") => {
-            let channel = if param("channel").as_deref() == Some("beta") {
-                crate::driver::catalog::Channel::Beta
-            } else {
-                crate::driver::catalog::Channel::Stable
-            };
-            // No catalog is not an error. A controller with no internet still surveys, and
-            // still matches whatever it already has installed.
-            let index = crate::driver::catalog::Index::fetch(&channel.url()).unwrap_or_else(|e| {
-                eprintln!("registry unreachable, surveying with installed drivers only: {e}");
-                crate::driver::catalog::Index {
-                    schema: crate::driver::catalog::SUPPORTED_SCHEMA,
-                    generated: String::new(),
-                    drivers: Vec::new(),
-                }
-            });
-            let rt = rt.lock().unwrap();
-            json!({ "found": rt.survey(&index) })
+            let cache = survey.lock().unwrap();
+            let mut out = cache.snapshot();
+            // A controller that has never scanned should start one by being asked, so the
+            // configurator loading is enough to fill the pane.
+            if cache.finished_at.is_none() && !cache.scanning {
+                drop(cache);
+                start_scan(rt, survey, param("channel").as_deref() == Some("beta"));
+                out = json!({ "found": [], "scanning": true, "age_secs": null });
+            }
+            out
+        }
+
+        // Ask again now.
+        ("POST", "/discover/scan") => {
+            let beta = serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("channel").and_then(Value::as_str).map(str::to_string))
+                .as_deref()
+                == Some("beta");
+            let started = start_scan(rt, survey, beta);
+            json!({ "ok": true, "scanning": true, "started": started })
         }
 
         // Fetch and install one driver the survey offered. Separate from the survey on
@@ -936,6 +950,55 @@ fn serve_artwork(
 }
 
 /// Serve the built configurator, when there is one. `/ui` is its root; `/ui/...` its assets.
+/// Start a scan on its own thread, unless one is already running.
+///
+/// Everything slow happens with no lock held: the runtime is locked briefly to work out what
+/// to listen for, released for the listening, and locked again to match what came back.
+/// Returns whether this call is what started it.
+fn start_scan(
+    rt: &Arc<Mutex<Runtime>>,
+    survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    beta: bool,
+) -> bool {
+    {
+        let mut cache = survey.lock().unwrap();
+        if cache.scanning {
+            return false;
+        }
+        cache.scanning = true;
+    }
+
+    let rt = Arc::clone(rt);
+    let survey = Arc::clone(survey);
+    std::thread::spawn(move || {
+        let channel = if beta {
+            crate::driver::catalog::Channel::Beta
+        } else {
+            crate::driver::catalog::Channel::Stable
+        };
+        // No catalog is not an error. A controller with no internet still surveys, and still
+        // matches whatever it already has installed.
+        let index = crate::driver::catalog::Index::fetch(&channel.url()).unwrap_or_else(|e| {
+            eprintln!("registry unreachable, surveying with installed drivers only: {e}");
+            crate::driver::catalog::Index {
+                schema: crate::driver::catalog::SUPPORTED_SCHEMA,
+                generated: String::new(),
+                drivers: Vec::new(),
+            }
+        });
+
+        let (mdns, ssdp) = { rt.lock().unwrap().survey_targets(&index) };
+        let raw = crate::discovery::survey::scan(&mdns, &ssdp);
+        let found = { rt.lock().unwrap().describe_scan(&index, raw) };
+
+        let mut cache = survey.lock().unwrap();
+        cache.found = found;
+        cache.finished_at = Some(std::time::Instant::now());
+        cache.scanning = false;
+    });
+    true
+}
+
 fn serve_ui(path: &str) -> Option<(Vec<u8>, &'static str)> {
     let rest = path.strip_prefix("/ui")?;
     let root = std::env::var("JUNO_UI").unwrap_or_else(|_| {

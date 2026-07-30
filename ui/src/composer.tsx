@@ -3,7 +3,7 @@ import {
   Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
   Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
 } from "lucide-react";
-import { useToast } from "./toast";
+import { toast } from "sonner";
 import { api, type Device, type Driver, type Project, type Room } from "./api";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
@@ -50,7 +50,6 @@ export function SystemDesign({ project, refresh }: {
   project: Project; refresh: () => void;
 }) {
   const [sel, setSel] = useState<Sel>({ kind: "project" });
-  const toast = useToast();
 
   // Whatever is selected can be deleted out from under this — from the context menu, from a
   // bulk remove, or by another tab. Reading it back with a `!` was a lie that blanked the
@@ -185,8 +184,8 @@ export function SystemDesign({ project, refresh }: {
     setMarked(new Set());
     setAnchor(null);
     setSel({ kind: "project" });
-    if (failed.length) failed.forEach((f) => toast("err", f));
-    else toast("ok", `Removed ${ids.length} device${ids.length === 1 ? "" : "s"}`);
+    if (failed.length) failed.forEach((f) => toast.error(f));
+    else toast.success(`Removed ${ids.length} device${ids.length === 1 ? "" : "s"}`);
     refresh();
   }
 
@@ -212,8 +211,8 @@ export function SystemDesign({ project, refresh }: {
         { label: "Remove room", icon: <Trash2 size={14} />, danger: true, onSelect: async () => {
             if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
             const r = await api.removeRoom(room.id);
-            if (r.error) toast("err", `${room.title}: ${r.error}`);
-            else toast("ok", `Removed ${room.title}`);
+            if (r.error) toast.error(`${room.title}: ${r.error}`);
+            else toast.success(`Removed ${room.title}`);
             refresh();
           } },
       ];
@@ -264,8 +263,8 @@ export function SystemDesign({ project, refresh }: {
           disabled: device.children.length > 0,
           onSelect: async () => {
             const r = await api.removeDevice(device.id);
-            if (r.error) toast("err", `${device.name}: ${r.error}`);
-            else toast("ok", `Removed ${device.name}`);
+            if (r.error) toast.error(`${device.name}: ${r.error}`);
+            else toast.success(`Removed ${device.name}`);
             refresh();
           } },
       ];
@@ -676,7 +675,6 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
 function RoomProperties({ room, project, refresh }: {
   room: Room; project: Project; refresh: () => void;
 }) {
-  const toast = useToast();
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -716,8 +714,8 @@ function RoomProperties({ room, project, refresh }: {
           <button className="act danger" onClick={async () => {
             if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
             const r = await api.removeRoom(room.id);
-            if (r.error) toast("err", `${room.title}: ${r.error}`);
-            else toast("ok", `Removed ${room.title}`);
+            if (r.error) toast.error(`${room.title}: ${r.error}`);
+            else toast.success(`Removed ${room.title}`);
             refresh();
           }}>Remove room</button>
         </div>

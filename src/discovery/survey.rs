@@ -60,17 +60,63 @@ pub struct Candidate {
     pub size: u64,
 }
 
-impl Runtime {
-    /// Look at the network and say what could drive what.
-    ///
-    /// Takes the catalog rather than fetching it, so a controller with no internet still
-    /// surveys and simply offers nothing to install — the drivers it already has still match.
-    pub fn survey(&self, index: &Index) -> Vec<Sighting> {
-        let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+/// What the network said, before anything has been matched against it.
+///
+/// The product of the slow half — listening — and the input to the fast half. Keeping them
+/// apart is what lets the listening happen without the runtime lock held.
+#[derive(Debug, Default)]
+pub struct RawScan {
+    pub mdns: Vec<super::mdns::Found>,
+    pub sddp: Vec<super::sddp::Found>,
+    pub ssdp: Vec<super::ssdp::Found>,
+}
 
-        // Ask for every service any known driver cares about, installed or not. Asking only
-        // about installed drivers is the trap: a controller with nothing installed would scan
-        // for nothing and report an empty network.
+/// Listen. Holds no lock and touches no shared state, which is the point.
+pub fn scan(mdns_types: &[String], ssdp_targets: &[String]) -> RawScan {
+    RawScan {
+        mdns: super::mdns::scan(mdns_types, WINDOW),
+        // SDDP takes no targets: devices announce themselves and we listen to everything,
+        // then let each driver's rules decide what it claims.
+        sddp: super::sddp::scan(WINDOW),
+        ssdp: super::ssdp::scan(ssdp_targets, WINDOW),
+    }
+}
+
+/// The last scan, and whether one is running.
+///
+/// The configurator asks for this the moment it loads and gets whatever is known immediately,
+/// rather than waiting out a listen window before it can draw anything.
+#[derive(Debug, Default, Serialize)]
+pub struct SurveyCache {
+    pub found: Vec<Sighting>,
+    /// Seconds since the last scan finished. `None` means none has.
+    pub age_secs: Option<u64>,
+    pub scanning: bool,
+    #[serde(skip)]
+    pub finished_at: Option<std::time::Instant>,
+}
+
+impl SurveyCache {
+    pub fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "found": self.found,
+            "scanning": self.scanning,
+            "age_secs": self.finished_at.map(|t| t.elapsed().as_secs()),
+        })
+    }
+}
+
+impl Runtime {
+    /// Every service any known driver cares about, installed or not.
+    ///
+    /// Asking only about installed drivers is the trap: a controller with nothing installed
+    /// would scan for nothing and report an empty network.
+    ///
+    /// Split out from the scan on purpose. This reads the runtime and is instant; the scan
+    /// is seconds of listening and must not hold the lock while it does — a survey used to
+    /// stall every other request in the house for the length of a scan, including the ones
+    /// the configurator makes to draw the page you started it from.
+    pub fn survey_targets(&self, index: &Index) -> (Vec<String>, Vec<String>) {
         let (mut mdns_types, mut ssdp_targets) = (Vec::new(), Vec::new());
         for entry in &index.drivers {
             mdns_types.extend(entry.discovery.mdns.iter().cloned());
@@ -84,10 +130,18 @@ impl Runtime {
         mdns_types.dedup();
         ssdp_targets.sort();
         ssdp_targets.dedup();
+        (mdns_types, ssdp_targets)
+    }
 
+    /// Work out who could drive what, given a scan somebody else performed.
+    ///
+    /// Fast: it only reads the catalog and what is loaded. The listening already happened.
+    pub fn describe_scan(&self, index: &Index, raw: RawScan) -> Vec<Sighting> {
+        let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+        let RawScan { mdns, sddp, ssdp } = raw;
         let mut out = Vec::new();
 
-        for f in super::mdns::scan(&mdns_types, WINDOW) {
+        for f in mdns {
             let seen = Discovered {
                 mdns: vec![f.service.clone()],
                 mac: f.txt.get("id").cloned(),
@@ -112,7 +166,7 @@ impl Runtime {
         // SDDP takes no targets: devices announce themselves and we listen to everything,
         // then let each driver's rules decide what it claims. That is the difference from the
         // other two — there is nothing to ask *for*.
-        for f in super::sddp::scan(WINDOW) {
+        for f in sddp {
             let name = [f.host.as_str(), f.model.as_str(), f.address.as_str()]
                 .into_iter()
                 .find(|s| !s.is_empty())
@@ -150,7 +204,7 @@ impl Runtime {
             ));
         }
 
-        for f in super::ssdp::scan(&ssdp_targets, WINDOW) {
+        for f in ssdp {
             let seen = Discovered {
                 ssdp: vec![f.target.clone()],
                 ..Default::default()

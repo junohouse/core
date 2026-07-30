@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { api, type DriverCandidate, type Sighting } from "./api";
 
 /** Kilobytes, so "how big is this download" is answerable at a glance. */
@@ -28,14 +29,51 @@ export function DiscoveryPane({ refresh }: { refresh: () => void }) {
   const [err, setErr] = useState<string | null>(null);
   const [shown, setShown] = useState<Set<string>>(new Set());
 
-  async function scan() {
-    setErr(null); setMsg(null); setScanning(true);
+  const [age, setAge] = useState<number | null>(null);
+  const polling = useRef<number | null>(null);
+
+  // Read whatever the controller already knows, and keep reading while a scan is running.
+  // The scan happens on the controller's own thread — asking never waits on the network, so
+  // this pane draws immediately whether or not anything has been found yet.
+  async function read() {
     try {
-      setFound((await api.discover(beta ? "beta" : "stable")).found);
+      const r = await api.discover(beta ? "beta" : "stable");
+      setFound(r.found);
+      setScanning(r.scanning);
+      setAge(r.age_secs);
+      return r.scanning;
     } catch (e) {
       setErr(String(e));
-    } finally {
       setScanning(false);
+      return false;
+    }
+  }
+
+  useEffect(() => {
+    let live = true;
+    const tick = async () => {
+      const busy = await read();
+      if (!live) return;
+      // Only poll while something is happening. A finished scan is a static answer, and
+      // polling it forever would be a request a second for nothing.
+      polling.current = window.setTimeout(tick, busy ? 1000 : 15000);
+    };
+    tick();
+    return () => {
+      live = false;
+      if (polling.current) window.clearTimeout(polling.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [beta]);
+
+  async function scan() {
+    setErr(null); setMsg(null);
+    try {
+      await api.rescan(beta ? "beta" : "stable");
+      setScanning(true);
+      read();
+    } catch (e) {
+      setErr(String(e));
     }
   }
 
@@ -45,11 +83,11 @@ export function DiscoveryPane({ refresh }: { refresh: () => void }) {
     setErr(null); setMsg(null); setInstalling(c.driver_id);
     try {
       const r = await api.installFromRegistry(c.driver_id, beta ? "beta" : "stable");
-      if (r.error) setErr(String(r.error));
+      if (r.error) toast.error(`${c.name}: ${r.error}`);
       else {
-        setMsg(`Installed ${(r.installed ?? [c.driver_id]).join(", ")}`);
+        toast.success(`Installed ${(r.installed ?? [c.driver_id]).join(", ")}`);
         refresh();
-        await scan();
+        await read();
       }
     } catch (e) {
       setErr(String(e));
@@ -71,6 +109,11 @@ export function DiscoveryPane({ refresh }: { refresh: () => void }) {
           <button className="act primary" onClick={scan} disabled={scanning}>
             {scanning ? "Listening…" : found ? "Scan again" : "Scan the network"}
           </button>
+          {age !== null && !scanning && (
+            <span style={{ opacity: 0.6 }}>
+              last looked {age < 60 ? `${age}s` : `${Math.round(age / 60)}m`} ago
+            </span>
+          )}
           <label className="row" style={{ gap: 6 }}>
             <input type="checkbox" checked={beta} onChange={(e) => setBeta(e.target.checked)} />
             Include beta builds

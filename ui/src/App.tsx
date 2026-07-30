@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, type Project } from "./api";
 import { AutomationsPane } from "./automations";
 import { DiscoveryPane } from "./discovery";
-import { Toasts } from "./toast";
+import { Toaster } from "sonner";
 import { DriversPane } from "./panes";
 import { SystemDesign } from "./composer";
 
@@ -50,7 +50,6 @@ export default function App() {
   if (!project) return <div className="pane"><p className="empty">Loading…</p></div>;
 
   return (
-    <Toasts>
     <div className="app">
       <div className="tabs">
         {VIEWS.map((v) => (
@@ -81,7 +80,8 @@ export default function App() {
         <span>{project.automations.length} automations</span>
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
+      {/* Dark to match the configurator; rich colours so a failure reads as one at a glance. */}
+      <Toaster theme="dark" richColors position="bottom-right" closeButton />
     </div>
-    </Toasts>
   );
 }
