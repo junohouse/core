@@ -3,6 +3,7 @@ import {
   Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
   Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
 } from "lucide-react";
+import { useToast } from "./toast";
 import { api, type Device, type Driver, type Project, type Room } from "./api";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
@@ -49,6 +50,15 @@ export function SystemDesign({ project, refresh }: {
   project: Project; refresh: () => void;
 }) {
   const [sel, setSel] = useState<Sel>({ kind: "project" });
+  const toast = useToast();
+
+  // Whatever is selected can be deleted out from under this — from the context menu, from a
+  // bulk remove, or by another tab. Reading it back with a `!` was a lie that blanked the
+  // whole page on every delete. Resolve it, and fall back when it is gone.
+  const selectedDevice =
+    sel.kind === "device" ? project.devices.find((d) => d.id === sel.id) ?? null : null;
+  // Deliberately not calling setSel here. Everything below reads the resolved values, so a
+  // stale id harms nothing, and writing state during render is its own class of bug.
   const [open, setOpen] = useState<Set<number>>(new Set(project.rooms.map((r) => r.id)));
   const [dropRoom, setDropRoom] = useState<number | null>(null);
   const [openBridges, setOpenBridges] = useState(true);
@@ -175,7 +185,8 @@ export function SystemDesign({ project, refresh }: {
     setMarked(new Set());
     setAnchor(null);
     setSel({ kind: "project" });
-    setErr(failed.length ? failed.join("; ") : null);
+    if (failed.length) failed.forEach((f) => toast("err", f));
+    else toast("ok", `Removed ${ids.length} device${ids.length === 1 ? "" : "s"}`);
     refresh();
   }
 
@@ -200,7 +211,10 @@ export function SystemDesign({ project, refresh }: {
         { divider: true, label: "" },
         { label: "Remove room", icon: <Trash2 size={14} />, danger: true, onSelect: async () => {
             if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
-            await api.removeRoom(room.id); refresh();
+            const r = await api.removeRoom(room.id);
+            if (r.error) toast("err", `${room.title}: ${r.error}`);
+            else toast("ok", `Removed ${room.title}`);
+            refresh();
           } },
       ];
     }
@@ -250,7 +264,9 @@ export function SystemDesign({ project, refresh }: {
           disabled: device.children.length > 0,
           onSelect: async () => {
             const r = await api.removeDevice(device.id);
-            if (r.error) setErr(r.error); else refresh();
+            if (r.error) toast("err", `${device.name}: ${r.error}`);
+            else toast("ok", `Removed ${device.name}`);
+            refresh();
           } },
       ];
     }
@@ -266,8 +282,8 @@ export function SystemDesign({ project, refresh }: {
 
   const selectedRoom =
     sel.kind === "room" ? project.rooms.find((r) => r.id === sel.id) ?? null
-    : sel.kind === "device"
-      ? roomOf(project.devices.find((d) => d.id === sel.id)!) ?? null
+    : selectedDevice
+      ? roomOf(selectedDevice) ?? null
       : null;
 
   return (
@@ -393,8 +409,8 @@ export function SystemDesign({ project, refresh }: {
         {err && <p className="err" style={{ padding: "10px 14px 0" }}>{err}</p>}
         {sel.kind === "room" && selectedRoom
           ? <RoomProperties room={selectedRoom} project={project} refresh={refresh} />
-          : sel.kind === "device"
-            ? <DeviceProperties device={project.devices.find((d) => d.id === sel.id)!}
+          : selectedDevice
+            ? <DeviceProperties device={selectedDevice}
                                 project={project} refresh={refresh}
                                 room={selectedRoom}
                                 onBrowse={(d, driver) =>
@@ -660,6 +676,7 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
 function RoomProperties({ room, project, refresh }: {
   room: Room; project: Project; refresh: () => void;
 }) {
+  const toast = useToast();
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -698,7 +715,10 @@ function RoomProperties({ room, project, refresh }: {
         <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
           <button className="act danger" onClick={async () => {
             if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
-            await api.removeRoom(room.id); refresh();
+            const r = await api.removeRoom(room.id);
+            if (r.error) toast("err", `${room.title}: ${r.error}`);
+            else toast("ok", `Removed ${room.title}`);
+            refresh();
           }}>Remove room</button>
         </div>
       </div>
