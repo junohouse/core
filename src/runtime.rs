@@ -312,11 +312,27 @@ impl Runtime {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return (loaded, failed);
         };
-        let mut dirs: Vec<_> = entries
-            .filter_map(std::result::Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_dir() && Self::looks_like_a_driver(p))
-            .collect();
+        // One level down as well: a repo shipping more than one driver keeps each in its own
+        // subdirectory and has no manifest of its own, so stopping at the top would silently
+        // skip exactly the repos with the most in them.
+        let mut dirs = Vec::new();
+        for path in entries.filter_map(std::result::Result::ok).map(|e| e.path()) {
+            if !path.is_dir() {
+                continue;
+            }
+            if Self::looks_like_a_driver(&path) {
+                dirs.push(path);
+                continue;
+            }
+            if let Ok(inner) = std::fs::read_dir(&path) {
+                dirs.extend(
+                    inner
+                        .filter_map(std::result::Result::ok)
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir() && Self::looks_like_a_driver(p)),
+                );
+            }
+        }
         dirs.sort();
         for path in dirs {
             match self.install_unpacked(&path) {
@@ -333,43 +349,80 @@ impl Runtime {
         dir.join("manifest.toml").is_file() || dir.join("manifests").is_dir()
     }
 
-    /// Install a driver straight from a directory, without packaging it first.
+    /// Install a driver straight from its source directory, without packaging it first.
     ///
-    /// Zips it in memory rather than teaching the loader a second way in: one code path means
-    /// the dev loop cannot accept something the packaged loader would reject, which is exactly
-    /// the failure a shortcut like this invites.
+    /// Assembled somewhere else, never in the driver's own directory. That directory is
+    /// someone's working copy and is often mounted read-only — a dev loop that writes into
+    /// your source tree in order to read it back is one that breaks the moment you protect it.
+    ///
+    /// It packages in memory and hands the result to the ordinary loader, so the shortcut
+    /// cannot accept a driver the packaged path would reject.
     pub fn install_unpacked(&mut self, dir: &std::path::Path) -> anyhow::Result<String> {
-        // `cargo build` leaves `libjuno_driver_roku.so` in target/release, which is not what
-        // the package format looks for. Staging it under the platform name here is what makes
-        // the loop `cargo build` and restart, with nothing to pack and nothing to copy.
-        let staged = Self::stage_built_library(dir);
+        use anyhow::Context;
+
+        let staging = std::env::temp_dir().join(format!(
+            "juno-dev-{}",
+            dir.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(staging.join("manifests"))?;
+
+        let mut manifests = 0;
+        if dir.join("manifest.toml").is_file() {
+            std::fs::copy(dir.join("manifest.toml"), staging.join("manifest.toml"))?;
+            manifests += 1;
+        }
+        if dir.join("README.md").is_file() {
+            std::fs::copy(dir.join("README.md"), staging.join("README.md"))?;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir.join("manifests")) {
+            for entry in entries.filter_map(std::result::Result::ok) {
+                let path = entry.path();
+                if path.extension().is_some_and(|x| x == "toml") {
+                    std::fs::copy(&path, staging.join("manifests").join(entry.file_name()))?;
+                    manifests += 1;
+                }
+            }
+        }
+        if manifests == 0 {
+            anyhow::bail!("no manifest.toml and no manifests/*.toml");
+        }
+
+        // Whatever cargo last built, under the name this platform looks for. This is the step
+        // that makes the loop "cargo build, restart": cargo writes `libjuno_driver_roku.so`
+        // and the package format wants `driver-linux-aarch64.so`.
+        let payload = crate::driver::package::platform_payload();
+        if dir.join(&payload).is_file() {
+            std::fs::copy(dir.join(&payload), staging.join(&payload))?;
+        } else if let Some(built) = Self::newest_built_library(dir) {
+            std::fs::copy(&built, staging.join(&payload))?;
+        } else {
+            anyhow::bail!(
+                "nothing built for this machine — expected {payload}, or a cdylib in \
+                 target/release. Has `cargo build --release` run for this platform?"
+            );
+        }
 
         let out = std::env::temp_dir();
-        let result = crate::driver::Package::build(dir, &out).and_then(|built| {
-            let id = self.install_package(&built, "sideloaded")?;
-            let _ = std::fs::remove_file(&built);
-            Ok(id)
-        });
-
-        // The driver's own directory is the developer's working copy, not ours to leave
-        // things in.
-        if let Some(path) = staged {
-            let _ = std::fs::remove_file(path);
-        }
-        result
+        let built = crate::driver::Package::build(&staging, &out)
+            .with_context(|| format!("packaging {}", dir.display()))?;
+        let id = self.install_package(&built, "sideloaded");
+        let _ = std::fs::remove_file(&built);
+        let _ = std::fs::remove_dir_all(&staging);
+        id
     }
 
-    /// Copy the newest cdylib cargo produced into the driver directory, named for this
-    /// platform. Returns what it wrote, so the caller can clean up after itself.
-    fn stage_built_library(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        let name = crate::driver::package::platform_payload();
-        if dir.join(&name).is_file() {
-            return None; // already staged, by CI or by hand
-        }
-        let ext = name.rsplit('.').next()?;
+    /// The most recently built cdylib belonging to this driver.
+    ///
+    /// Looks in the crate's own `target/` and its workspace's, because a driver in a
+    /// multi-package repo shares one — and takes the newest, since a stale per-crate target
+    /// left from before the workspace existed would otherwise shadow the build that just ran.
+    fn newest_built_library(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let ext = crate::driver::package::platform_payload()
+            .rsplit('.')
+            .next()?
+            .to_string();
 
-        // A driver in a multi-package repo shares its workspace's target directory, so look
-        // one level up as well.
         let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
         for target in [dir.join("target/release"), dir.join("../target/release")] {
             let Ok(entries) = std::fs::read_dir(&target) else {
@@ -377,10 +430,7 @@ impl Runtime {
             };
             for entry in entries.filter_map(std::result::Result::ok) {
                 let path = entry.path();
-                if path.extension().is_some_and(|x| x == ext)
-                    && path.file_name().is_some_and(|n| {
-                        n.to_string_lossy().starts_with("lib") || cfg!(target_os = "windows")
-                    })
+                if path.extension().is_some_and(|x| x == ext.as_str())
                     && crate::driver::package::belongs_to(&path, dir)
                 {
                     let when = entry
@@ -393,10 +443,7 @@ impl Runtime {
                 }
             }
         }
-
-        let (_, found) = best?;
-        let dest = dir.join(&name);
-        std::fs::copy(&found, &dest).ok().map(|_| dest)
+        best.map(|(_, p)| p)
     }
 
     /// Every driver this controller can use — the list the configurator adds devices from.
