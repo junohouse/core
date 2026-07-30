@@ -596,8 +596,8 @@ dependencies = [
 [[package]]
 name = "juno-driver-sdk"
 version = "0.1.0"
+source = "git+https://github.com/junohouse/juno-driver-sdk?tag=v0.1.0#a806b55161ba21dc1df044aac88fa9035389cd68"
 dependencies = [
- "junod",
  "serde",
  "serde_json",
 ]
@@ -608,6 +608,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "juno-driver-sdk",
  "libloading",
  "mdns-sd",
  "num-bigint",

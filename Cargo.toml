@@ -1,5 +1,4 @@
-# This repo is its own workspace root, holding the controller and the SDK drivers build
-# against.
+# This repo is its own workspace root, holding the controller.
 #
 # The `[workspace]` table is not optional. Driver CI checks this repo out *inside* a driver's
 # own checkout, and every driver repo declares a workspace of its own. Without a root here,
@@ -7,7 +6,6 @@
 # of its members, and refuses to build with "current package believes it's in a workspace when
 # it's not" — an error about the wrong repository entirely.
 [workspace]
-members = ["sdk"]
 
 # Drivers are dynamic libraries loaded at runtime; optimising them is worth the build time,
 # and a debug-sized dylib is several times larger to ship.
@@ -23,6 +21,11 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
+# The driver contract. A separate public crate rather than a module here: drivers depend on
+# it too, and making them reach into this private repository for three structs was the reason
+# every driver build needed a token.
+juno-driver-sdk = { git = "https://github.com/junohouse/juno-driver-sdk", tag = "v0.1.0" }
+
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

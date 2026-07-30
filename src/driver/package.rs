@@ -1,15 +1,22 @@
 //! `.junodrv` packages — a driver as one file you can hand someone.
 //!
 //! ```text
-//! manifest.toml      required — identity, proxies, capabilities, properties, discovery
-//! driver.dylib       } exactly one payload, matching manifest.runtime
+//! manifest.toml      one driver — identity, proxies, capabilities, properties, discovery
+//! manifests/*.toml   several drivers, all of them, sharing the one payload
+//! driver.dylib       } the payload, matching the manifest's runtime. A native package
+//! driver.so          } carries one per platform and the controller takes the one it can load
 //! driver.wasm        }
 //! commands.toml      }
 //! docs/README.md     shown in the driver pane
 //! icons/             128 / 256 / 512 png
 //! ```
 //!
-//! It is a zip. Core opens it, validates the manifest against the proxy contracts *before*
+//! A package declaring several drivers puts *all* of them in `manifests/` rather than leading
+//! with one at the root and hiding the rest in a directory — there is one place to look, and
+//! no file is privileged by where it sits. Which one leads is then said outright, by `primary`
+//! or by a `parent` relationship: see [`lead_index`].
+//!
+//! It is a zip. Core opens it, validates every manifest against the proxy contracts *before*
 //! loading any code, and only then hands the payload to a runtime.
 
 use crate::manifest::{Manifest, Runtime as RuntimeKind};
@@ -17,6 +24,32 @@ use crate::proxy::ProxyRegistry;
 use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Which of a package's manifests names the package.
+///
+/// Only comes up when the drivers all live in `manifests/`, since a lone `manifest.toml`
+/// leads by definition. In order:
+///
+/// 1. Whichever says `primary = true`. Siblings — a Roku TV and a Roku player — have no other
+///    way to express which is the headline, so the package says.
+/// 2. A root device, over the children that name it as their `parent`. A Hue bridge leads its
+///    bulbs without anyone having to write it down, because the relationship already says so.
+/// 3. The first that is nobody's child, then simply the first. Arbitrary, but stable across
+///    builds, which is what a filename needs.
+fn lead_index(manifests: &[Manifest]) -> usize {
+    manifests
+        .iter()
+        .position(|m| m.driver.primary)
+        .or_else(|| {
+            manifests.iter().position(|m| {
+                manifests
+                    .iter()
+                    .any(|c| c.driver.parent.as_deref() == Some(m.driver.id.as_str()))
+            })
+        })
+        .or_else(|| manifests.iter().position(|m| m.driver.parent.is_none()))
+        .unwrap_or(0)
+}
 
 /// What a loadable plugin is called here.
 fn native_extension() -> &'static str {
@@ -64,38 +97,39 @@ impl Package {
     pub fn read<R: Read + std::io::Seek>(reader: R, proxies: &ProxyRegistry) -> Result<Package> {
         let mut zip = zip::ZipArchive::new(reader).context("not a valid .junodrv archive")?;
 
-        let mut manifest_src = String::new();
-        zip.by_name("manifest.toml")
-            .context("the archive has no manifest.toml")?
-            .read_to_string(&mut manifest_src)?;
-        let manifest = Manifest::parse(&manifest_src).context("manifest.toml is malformed")?;
-
-        let errs = manifest.validate(proxies);
-        if !errs.is_empty() {
-            bail!(
-                "{} is not a valid driver:\n  {}",
-                manifest.driver.id,
-                errs.join("\n  ")
-            );
-        }
-
-        let extra_names: Vec<String> = (0..zip.len())
+        // A package with one driver keeps it in `manifest.toml`; a package with several puts
+        // them all in `manifests/`. Both are read the same way — collect every manifest, then
+        // work out which one leads.
+        let mut names: Vec<String> = (0..zip.len())
             .filter_map(|i| {
                 let name = zip.by_index(i).ok()?.name().to_string();
                 (name.starts_with("manifests/") && name.ends_with(".toml")).then_some(name)
             })
             .collect();
-        let mut extra = Vec::new();
-        for name in extra_names {
+        names.sort();
+        let has_root = zip.by_name("manifest.toml").is_ok();
+        if has_root {
+            names.insert(0, "manifest.toml".to_string());
+        }
+        if names.is_empty() {
+            bail!("the archive declares no drivers: no manifest.toml and no manifests/*.toml");
+        }
+
+        let mut manifests = Vec::new();
+        for name in &names {
             let mut src = String::new();
-            zip.by_name(&name)?.read_to_string(&mut src)?;
+            zip.by_name(name)?.read_to_string(&mut src)?;
             let m = Manifest::parse(&src).with_context(|| format!("{name} is malformed"))?;
             let errs = m.validate(proxies);
             if !errs.is_empty() {
                 bail!("{} is not a valid driver:\n  {}", m.driver.id, errs.join("\n  "));
             }
-            extra.push(m);
+            manifests.push(m);
         }
+
+        let lead = if has_root { 0 } else { lead_index(&manifests) };
+        let manifest = manifests.remove(lead);
+        let extra = manifests;
 
         // The payload has to match what the manifest claims, or a `declarative` driver could
         // ship a binary and get it loaded.
@@ -184,9 +218,46 @@ impl Package {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
 
-        let manifest_src = std::fs::read_to_string(dir.join("manifest.toml"))
-            .with_context(|| format!("{}/manifest.toml", dir.display()))?;
-        let manifest = Manifest::parse(&manifest_src)?;
+        // Same two layouts `read` accepts: one driver in `manifest.toml`, or several in
+        // `manifests/`. Collected here in archive-name order so the package is byte-stable
+        // between builds.
+        let mut sources: Vec<(String, String)> = Vec::new();
+        let root = dir.join("manifest.toml");
+        if root.is_file() {
+            sources.push(("manifest.toml".into(), std::fs::read_to_string(&root)?));
+        }
+        let extra_dir = dir.join("manifests");
+        if extra_dir.is_dir() {
+            let mut paths: Vec<_> = std::fs::read_dir(&extra_dir)?
+                .filter_map(std::result::Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                sources.push((format!("manifests/{name}"), std::fs::read_to_string(&p)?));
+            }
+        }
+        if sources.is_empty() {
+            bail!(
+                "{} declares no drivers: expected manifest.toml or manifests/*.toml",
+                dir.display()
+            );
+        }
+
+        let manifests = sources
+            .iter()
+            .map(|(name, src)| {
+                Manifest::parse(src).with_context(|| format!("{}/{name}", dir.display()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let lead = if sources[0].0 == "manifest.toml" {
+            0
+        } else {
+            lead_index(&manifests)
+        };
+        let manifest = &manifests[lead];
 
         std::fs::create_dir_all(out)?;
         let path = out.join(format!(
@@ -197,20 +268,9 @@ impl Package {
         let mut zip = zip::ZipWriter::new(file);
         let opts = SimpleFileOptions::default();
 
-        zip.start_file("manifest.toml", opts)?;
-        zip.write_all(manifest_src.as_bytes())?;
-
-        // Additional drivers that ship with this one.
-        let extra_dir = dir.join("manifests");
-        if extra_dir.is_dir() {
-            for entry in std::fs::read_dir(&extra_dir)?.filter_map(std::result::Result::ok) {
-                let path = entry.path();
-                if path.extension().is_some_and(|x| x == "toml") {
-                    let name = path.file_name().unwrap().to_string_lossy().to_string();
-                    zip.start_file(format!("manifests/{name}"), opts)?;
-                    zip.write_all(&std::fs::read(&path)?)?;
-                }
-            }
+        for (name, src) in &sources {
+            zip.start_file(name, opts)?;
+            zip.write_all(src.as_bytes())?;
         }
 
         let mut wrote_payload = false;
@@ -266,4 +326,50 @@ pub struct Available {
     /// How many devices currently use it.
     pub devices: usize,
     pub readme: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(id: &str, primary: bool, parent: Option<&str>) -> Manifest {
+        let mut src = format!(
+            "[driver]\nid = \"{id}\"\nname = \"x\"\nversion = \"1.0.0\"\n\
+             runtime = \"native\"\nprimary = {primary}\n"
+        );
+        if let Some(p) = parent {
+            src.push_str(&format!("parent = \"{p}\"\n"));
+        }
+        src.push_str("\n[[proxy]]\nid = 1\ntype = \"light\"\n");
+        Manifest::parse(&src).expect("fixture parses")
+    }
+
+    /// Which driver leads decides the artifact's name and what the installer reports back, so
+    /// a package that silently led with a remote sensor instead of the thermostat it belongs
+    /// to was wrong in a way nobody would think to check.
+    #[test]
+    fn the_lead_is_declared_then_inferred_then_stable() {
+        // Siblings with nothing to distinguish them: the package says which.
+        let siblings = [manifest("roku.player", false, None), manifest("roku.tv", true, None)];
+        assert_eq!(lead_index(&siblings), 1);
+
+        // A bridge leads its children without anyone writing it down, because `parent`
+        // already says so — and it does that even when it sorts second.
+        let bridged = [
+            manifest("signify.hue.bulb", false, Some("signify.hue.bridge")),
+            manifest("signify.hue.bridge", false, None),
+        ];
+        assert_eq!(lead_index(&bridged), 1);
+
+        // An explicit primary outranks the parent relationship rather than tying with it.
+        let both = [
+            manifest("a.child", true, Some("a.bridge")),
+            manifest("a.bridge", false, None),
+        ];
+        assert_eq!(lead_index(&both), 0);
+
+        // Nothing to go on: first, which is arbitrary but must not vary between builds.
+        let flat = [manifest("z.one", false, None), manifest("z.two", false, None)];
+        assert_eq!(lead_index(&flat), 0);
+    }
 }

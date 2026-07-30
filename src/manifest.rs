@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Ids are driver-local and chosen by the driver author. They must be stable across versions:
 /// a project remembers what it was bound to by this number.
-pub type LocalId = u32;
+pub use juno_driver_sdk::LocalId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +78,15 @@ pub struct DriverMeta {
     #[serde(default = "default_api")]
     pub api: u32,
     pub min_core: Option<String>,
+    /// Marks the driver a multi-driver package leads with — the one that names the artifact
+    /// and that the installer reports.
+    ///
+    /// Only needed when a package's drivers are siblings, like a Roku TV and a Roku player:
+    /// where one is another's `parent` the bridge leads on its own, and where there is a lone
+    /// `manifest.toml` it leads by definition. Left unset everywhere, the choice would fall to
+    /// alphabetical order, which is stable but says nothing.
+    #[serde(default)]
+    pub primary: bool,
     /// Driver id of the bridge these devices live behind, if they do.
     ///
     /// A child inherits its parent's properties, so a Hue bulb does not carry its own copy of
