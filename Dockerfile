@@ -5,14 +5,21 @@
 #
 # Then http://localhost:7420/health, or the configurator at http://localhost:7420/ui.
 #
-# Drivers are not baked in. Mount a directory of `.junodrv` files to load some at start:
+# Drivers are not baked in. Three ways to get some:
 #
+#   # 1. Let the controller fetch them. Nothing mounted.
+#   docker exec <container> junod --proxies /app/proxies install roku.tv --out /var/lib/juno/drivers
+#
+#   # 2. Mount packaged .junodrv files.
 #   docker run --rm -p 7420:7420 -v ./dist:/var/lib/juno/drivers:ro juno-core
 #
-# ...or let the controller fetch them itself, which needs nothing mounted:
+#   # 3. Working on a driver: mount its source directory. No packing, no copying — `cargo
+#   #    build` for linux and restart the container. Loaded as `sideloaded`, because a local
+#   #    build is exactly that.
+#   docker run --rm -p 7420:7420 -v ~/Juno/drivers:/var/lib/juno/drivers:ro juno-core
 #
-#   docker exec <container> junod --proxies /app/proxies catalog
-#   docker exec <container> junod --proxies /app/proxies install roku.tv --out /var/lib/juno/drivers
+# Discovery needs to see the LAN, which a bridged container cannot. Add `--network host` for
+# mDNS, SSDP and SDDP to find anything.
 
 # --------------------------------------------------------------------------------------
 # Build
@@ -57,6 +64,13 @@ COPY --from=build /src/target/release/junod /usr/local/bin/junod
 # resolves a path from the machine that *built* the binary, which is never this one.
 COPY proxies /app/proxies
 ENV JUNO_PROXIES=/app/proxies
+
+# Which catalog this controller follows. GitHub Pages on the public artifacts repo by
+# default — free and anonymous. Override to point at a staging catalog, or at a custom domain
+# later, without rebuilding:
+#
+#   docker run -e JUNO_REGISTRY=https://registry.juno.house ... juno-core
+ENV JUNO_REGISTRY=https://juno-certified-drivers.github.io/artifacts
 
 # The house lives here: three SQLite files, the unpacked plugins, and any drivers installed
 # from the registry. One volume so a container can be replaced without losing the install.

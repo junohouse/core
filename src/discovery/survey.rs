@@ -232,7 +232,7 @@ impl Runtime {
         driver_id: &str,
         channel: crate::driver::catalog::Channel,
     ) -> Result<Vec<String>, String> {
-        let index = Index::fetch(channel.url())?;
+        let index = Index::fetch(&channel.url())?;
         let entry = index
             .get(driver_id)
             .ok_or_else(|| format!("no driver `{driver_id}` in the catalog"))?;

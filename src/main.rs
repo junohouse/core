@@ -237,8 +237,7 @@ fn main() -> Result<()> {
                             .extension()
                             .is_some_and(|x| x == "dylib" || x == "so" || x == "dll");
                         // Several drivers share one workspace target, so match on name.
-                        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                        if is_lib && matches_package(&stem, &dir) {
+                        if is_lib && junod::driver::package::belongs_to(&path, &dir) {
                             let when = entry
                                 .metadata()
                                 .and_then(|m| m.modified())
@@ -302,7 +301,7 @@ fn main() -> Result<()> {
 
         Cmd::Catalog { channel } => {
             let channel: junod::driver::catalog::Channel = channel.into();
-            let index = Index::fetch(channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let index = Index::fetch(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
 
             println!("{} drivers ({})", index.drivers.len(), channel.url());
@@ -329,7 +328,7 @@ fn main() -> Result<()> {
             out,
         } => {
             let channel: junod::driver::catalog::Channel = channel.into();
-            let index = Index::fetch(channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let index = Index::fetch(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
             let entry = index
                 .get(&driver_id)
                 .ok_or_else(|| anyhow::anyhow!("no driver `{driver_id}` in the catalog"))?;
@@ -484,49 +483,6 @@ fn workspace_release(dir: &Path) -> PathBuf {
 }
 
 /// `libjuno_driver_hue.dylib` belongs to `core/drivers/hue`.
-/// Whether a compiled library in a shared `target/` belongs to the driver in `dir`.
-///
-/// The library's name comes from the package's own `Cargo.toml`, not from the directory it
-/// sits in. Those used to be the same word and are not any more: a driver's repo is named for
-/// the product (`signify-hue`, `lutron-caseta/leap`) while its crate is named for what it
-/// exports (`juno_driver_hue`). Guessing from the directory silently found nothing, and the
-/// error that produced — "run cargo build --release first", right after a successful build —
-/// pointed at the wrong thing entirely.
-fn matches_package(stem: &str, dir: &Path) -> bool {
-    let stem = stem.trim_start_matches("lib");
-
-    if let Some(lib) = lib_name(dir) {
-        return stem == lib;
-    }
-
-    // No Cargo.toml: a declarative driver, which has no compiled library to match anyway.
-    // Falling back to the directory name keeps the old behaviour for anything hand-assembled.
-    let Some(name) = dir
-        .canonicalize()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-    else {
-        return true;
-    };
-    let wanted = name.replace('-', "_");
-    stem.ends_with(&wanted) || stem == format!("juno_driver_{wanted}")
-}
-
-/// The library name cargo will produce for the package in `dir`: `[lib] name` if it sets one,
-/// otherwise the package name with dashes turned into underscores.
-fn lib_name(dir: &Path) -> Option<String> {
-    let src = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
-    let toml: toml::Value = src.parse().ok()?;
-    if let Some(name) = toml.get("lib").and_then(|l| l.get("name")).and_then(toml::Value::as_str) {
-        return Some(name.to_string());
-    }
-    let name = toml
-        .get("package")?
-        .get("name")?
-        .as_str()?
-        .replace('-', "_");
-    Some(name)
-}
 
 fn check_docs(out: &Path, files: &[(String, String)]) -> Result<()> {
     let stale: Vec<_> = files

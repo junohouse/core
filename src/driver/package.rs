@@ -72,6 +72,45 @@ pub fn platform_payload() -> String {
     )
 }
 
+/// Whether a compiled library in a shared `target/` belongs to the driver in `dir`.
+///
+/// The library's name comes from the package's own `Cargo.toml`, not from the directory it
+/// sits in. Those used to be the same word and are not any more: a driver's repo is named for
+/// the product (`signify-hue`, `lutron-caseta/leap`) while its crate is named for what it
+/// exports (`juno_driver_hue`). Guessing from the directory silently found nothing.
+pub fn belongs_to(lib: &Path, dir: &Path) -> bool {
+    let Some(stem) = lib.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+        return false;
+    };
+    let stem = stem.trim_start_matches("lib");
+
+    if let Some(name) = lib_name(dir) {
+        return stem == name;
+    }
+
+    // No Cargo.toml: a declarative driver, which has no compiled library to match anyway.
+    let Some(name) = dir
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+    else {
+        return true;
+    };
+    let wanted = name.replace('-', "_");
+    stem.ends_with(&wanted) || stem == format!("juno_driver_{wanted}")
+}
+
+/// The library name cargo will produce for the package in `dir`: `[lib] name` if it sets one,
+/// otherwise the package name with dashes turned into underscores.
+pub fn lib_name(dir: &Path) -> Option<String> {
+    let src = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let toml: toml::Value = src.parse().ok()?;
+    if let Some(name) = toml.get("lib").and_then(|l| l.get("name")).and_then(toml::Value::as_str) {
+        return Some(name.to_string());
+    }
+    Some(toml.get("package")?.get("name")?.as_str()?.replace('-', "_"))
+}
+
 /// Every compiled payload in a package, whatever platform it was built for.
 pub fn is_payload(name: &str) -> bool {
     name.starts_with("driver-")

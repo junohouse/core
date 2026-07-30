@@ -271,10 +271,12 @@ fn norm_mac(s: &str) -> String {
 /// `raw.githubusercontent.com` caches for a few minutes, so a driver released a moment ago
 /// can be missing from a catalog fetched right after. That is the CDN, not a lost release —
 /// worth knowing before going looking for a bug in the index.
-pub const STABLE_INDEX_URL: &str =
-    "https://raw.githubusercontent.com/Juno-Certified-Drivers/artifacts/main/index.json";
-pub const BETA_INDEX_URL: &str =
-    "https://raw.githubusercontent.com/Juno-Certified-Drivers/artifacts/main/beta.json";
+/// Where the catalog lives, unless a controller is told otherwise.
+///
+/// GitHub Pages on the public artifacts repo — free, anonymous, and not a domain anybody has
+/// to renew. A custom domain would be a nicer address and is deliberately not baked in: see
+/// [`Channel::url`], which lets an installation point somewhere else without a new build.
+pub const DEFAULT_REGISTRY: &str = "https://juno-certified-drivers.github.io/artifacts";
 
 /// Which catalog a controller is following. Beta is opt-in per controller and never the
 /// default: an installation that did not ask to test things must not be handed a build that
@@ -288,10 +290,21 @@ pub enum Channel {
 }
 
 impl Channel {
-    pub fn url(self) -> &'static str {
+    /// The file this channel reads, under whichever registry this controller follows.
+    ///
+    /// `JUNO_REGISTRY` overrides the base, so a container points at a staging catalog with an
+    /// environment variable and moving to a custom domain later is a setting rather than a
+    /// release. A trailing slash is tolerated because half the people who set this will add
+    /// one.
+    pub fn url(self) -> String {
+        let base = std::env::var("JUNO_REGISTRY")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_REGISTRY.to_string());
         match self {
-            Channel::Stable => STABLE_INDEX_URL,
-            Channel::Beta => BETA_INDEX_URL,
+            Channel::Stable => format!("{base}/index.json"),
+            Channel::Beta => format!("{base}/beta.json"),
         }
     }
 }

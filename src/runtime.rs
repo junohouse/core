@@ -300,7 +300,103 @@ impl Runtime {
                 Err(e) => failed.push(format!("{}: {e}", path.display())),
             }
         }
+
+        // A driver *directory* — a manifest and a compiled library, not zipped. This is the
+        // working copy of a driver being written: `cargo build` and restart, with no pack step
+        // and nothing to copy. It is the same validation and the same loader; only the
+        // container differs, so a driver that works here works packaged.
+        //
+        // Marked `sideloaded` whatever the caller said, because that is what it is: a local
+        // build nobody has certified, and a controller must never present one as though we
+        // vouched for it.
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return (loaded, failed);
+        };
+        let mut dirs: Vec<_> = entries
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && Self::looks_like_a_driver(p))
+            .collect();
+        dirs.sort();
+        for path in dirs {
+            match self.install_unpacked(&path) {
+                Ok(id) => loaded.push(id),
+                Err(e) => failed.push(format!("{}: {e:#}", path.display())),
+            }
+        }
+
         (loaded, failed)
+    }
+
+    /// A directory holding a manifest and at least one payload.
+    fn looks_like_a_driver(dir: &std::path::Path) -> bool {
+        dir.join("manifest.toml").is_file() || dir.join("manifests").is_dir()
+    }
+
+    /// Install a driver straight from a directory, without packaging it first.
+    ///
+    /// Zips it in memory rather than teaching the loader a second way in: one code path means
+    /// the dev loop cannot accept something the packaged loader would reject, which is exactly
+    /// the failure a shortcut like this invites.
+    pub fn install_unpacked(&mut self, dir: &std::path::Path) -> anyhow::Result<String> {
+        // `cargo build` leaves `libjuno_driver_roku.so` in target/release, which is not what
+        // the package format looks for. Staging it under the platform name here is what makes
+        // the loop `cargo build` and restart, with nothing to pack and nothing to copy.
+        let staged = Self::stage_built_library(dir);
+
+        let out = std::env::temp_dir();
+        let result = crate::driver::Package::build(dir, &out).and_then(|built| {
+            let id = self.install_package(&built, "sideloaded")?;
+            let _ = std::fs::remove_file(&built);
+            Ok(id)
+        });
+
+        // The driver's own directory is the developer's working copy, not ours to leave
+        // things in.
+        if let Some(path) = staged {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    /// Copy the newest cdylib cargo produced into the driver directory, named for this
+    /// platform. Returns what it wrote, so the caller can clean up after itself.
+    fn stage_built_library(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let name = crate::driver::package::platform_payload();
+        if dir.join(&name).is_file() {
+            return None; // already staged, by CI or by hand
+        }
+        let ext = name.rsplit('.').next()?;
+
+        // A driver in a multi-package repo shares its workspace's target directory, so look
+        // one level up as well.
+        let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        for target in [dir.join("target/release"), dir.join("../target/release")] {
+            let Ok(entries) = std::fs::read_dir(&target) else {
+                continue;
+            };
+            for entry in entries.filter_map(std::result::Result::ok) {
+                let path = entry.path();
+                if path.extension().is_some_and(|x| x == ext)
+                    && path.file_name().is_some_and(|n| {
+                        n.to_string_lossy().starts_with("lib") || cfg!(target_os = "windows")
+                    })
+                    && crate::driver::package::belongs_to(&path, dir)
+                {
+                    let when = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if best.as_ref().is_none_or(|(b, _)| when > *b) {
+                        best = Some((when, path));
+                    }
+                }
+            }
+        }
+
+        let (_, found) = best?;
+        let dest = dir.join(&name);
+        std::fs::copy(&found, &dest).ok().map(|_| dest)
     }
 
     /// Every driver this controller can use — the list the configurator adds devices from.
