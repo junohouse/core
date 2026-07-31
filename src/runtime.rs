@@ -91,21 +91,27 @@ impl std::fmt::Display for DispatchError {
 impl std::error::Error for DispatchError {}
 
 /// A loaded driver plus the manifest it came from. Shared by every device using it.
-struct LoadedDriver {
-    manifest: Manifest,
+pub(crate) struct LoadedDriver {
+    pub(crate) manifest: Manifest,
     module: Arc<dyn DriverModule>,
     /// Resolved contract per declared proxy, computed once at load.
     contracts: BTreeMap<LocalId, Resolved>,
     /// `built-in`, `package`, or `sideloaded` — shown beside the driver in the configurator.
-    origin: String,
-    readme: Option<String>,
+    pub(crate) origin: String,
+    pub(crate) readme: Option<String>,
+    /// The `.junodrv` this came from, when it came from one.
+    ///
+    /// Kept so an export can carry the driver as well as the project. A house restored onto a
+    /// fresh controller without its drivers is a list of devices nothing can talk to, and the
+    /// version that was running is not always the version the registry offers today.
+    pub(crate) source: Option<std::path::PathBuf>,
 }
 
 pub struct Runtime {
     pub proxies: ProxyRegistry,
     pub project: Project,
     /// One entry per *driver*, not per device. Five Roku TVs share one.
-    drivers: BTreeMap<String, LoadedDriver>,
+    pub(crate) drivers: BTreeMap<String, LoadedDriver>,
     /// One entry per device — the thing that makes those five TVs different.
     instances: BTreeMap<DeviceId, Instance>,
     state: BTreeMap<BindingId, Args>,
@@ -175,6 +181,18 @@ impl Runtime {
         origin: &str,
         readme: Option<String>,
     ) -> Result<Vec<String>, Vec<String>> {
+        self.load_driver_sourced(manifest, module, origin, readme, None)
+    }
+
+    /// As [`Self::load_driver_from`], remembering which package it came from.
+    pub fn load_driver_sourced(
+        &mut self,
+        manifest: Manifest,
+        module: Arc<dyn DriverModule>,
+        origin: &str,
+        readme: Option<String>,
+        source: Option<std::path::PathBuf>,
+    ) -> Result<Vec<String>, Vec<String>> {
         let errs = manifest.validate(&self.proxies);
         if !errs.is_empty() {
             return Err(errs);
@@ -189,6 +207,7 @@ impl Runtime {
                 contracts,
                 origin: origin.to_string(),
                 readme,
+                source: source.clone(),
             },
         );
         Ok(warnings)
@@ -259,7 +278,13 @@ impl Runtime {
                         .for_driver(&this),
                 ),
             };
-            self.load_driver_from(manifest, handle, origin, pkg.readme.clone())
+            self.load_driver_sourced(
+                manifest,
+                handle,
+                origin,
+                pkg.readme.clone(),
+                pkg.source.clone(),
+            )
                 .map_err(|e| anyhow::anyhow!("{this}: {}", e.join("; ")))?;
         }
         Ok(id)

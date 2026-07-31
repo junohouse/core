@@ -42,6 +42,13 @@ use std::sync::{Arc, Mutex};
 
 /// Serve without writing anything down. The demo house is rebuilt from code each start, so
 /// there is nothing worth keeping; a real controller uses [`serve_with`].
+/// The largest request this will read into memory.
+///
+/// Sized for what actually arrives: a driver package is around a megabyte, and a project
+/// exported with its drivers bundled in is a few tens. Generous enough not to be met in
+/// normal use, small enough that meeting it is not fatal.
+const MAX_BODY: usize = 128 * 1024 * 1024;
+
 pub fn serve(rt: Arc<Mutex<Runtime>>, addr: &str) -> std::io::Result<()> {
     serve_with(rt, addr, None)
 }
@@ -128,6 +135,21 @@ fn handle(
             content_length = v.trim().parse().unwrap_or(0);
         }
     }
+    // A claimed length is not a promise. Uploads made this reachable with a file on the other
+    // end, and allocating whatever a client says it is about to send is how a typo in a header
+    // becomes an out-of-memory kill.
+    if content_length > MAX_BODY {
+        let msg = format!(
+            "{{\"error\":\"body of {content_length} bytes exceeds the {MAX_BODY} byte limit\"}}"
+        );
+        write!(
+            stream,
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+            msg.len()
+        )?;
+        return stream.flush();
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader.read_exact(&mut body)?;
@@ -178,6 +200,44 @@ fn handle(
     // Artwork answers with an image, not JSON, so it cannot go through `route` either.
     if method == "GET" && path == "/artwork" {
         return serve_artwork(&mut stream, &rt, &param);
+    }
+
+    // A project archive is a zip, so it cannot go through `route`, which answers with JSON.
+    // The filename is set here rather than left to the browser: a download called `export`
+    // with no extension is one nobody can open six months later.
+    if method == "GET" && path == "/export" {
+        let archive = { rt.lock().unwrap().export_archive() };
+        return match archive {
+            Ok(bytes) => {
+                let name = format!(
+                    "juno-{}.junoproj",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                     Content-Disposition: attachment; filename=\"{name}\"\r\n\
+                     Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    bytes.len()
+                )?;
+                stream.write_all(&bytes)?;
+                stream.flush()
+            }
+            Err(e) => {
+                let msg = json!({ "error": e.to_string() }).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                    msg.len()
+                )?;
+                stream.flush()
+            }
+        };
     }
 
     let response = route(&rt, &survey, &method, path, &param, &body);
@@ -488,6 +548,75 @@ fn route(
 
         // Install a package already on the controller — what the configurator calls after an
         // upload lands, and what a registry download uses.
+        // A `.junodrv` sent as bytes, rather than a path on the controller.
+        //
+        // /drivers/install takes a path, which is only useful to someone with a shell on the
+        // box. Dragging a file onto the configurator is the same act performed by someone who
+        // has a browser, so the file has to arrive over the wire.
+        //
+        // Validated before it is written: `Package::read` checks the manifest against the
+        // proxy contracts, so a file that would not install never lands on disk. Marked
+        // sideloaded — nobody certified this — and never auto-updated.
+        ("POST", "/drivers/upload") => {
+            let proxies = { rt.lock().unwrap().proxies.clone() };
+            let pkg = match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
+                Ok(p) => p,
+                Err(e) => return json!({ "error": format!("{e:#}") }),
+            };
+
+            let name = format!("{}-{}.junodrv", pkg.manifest.driver.id, pkg.manifest.driver.version);
+            let mut rt = rt.lock().unwrap();
+            let dir = rt.driver_dir();
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return json!({ "error": format!("creating {}: {e}", dir.display()) });
+            }
+            let path = dir.join(&name);
+            if let Err(e) = std::fs::write(&path, body) {
+                return json!({ "error": format!("writing {}: {e}", path.display()) });
+            }
+            match rt.install_package(&path, "sideloaded") {
+                Ok(id) => json!({
+                    "ok": true, "driver_id": id, "file": name,
+                    // Every driver the package carried — a Hue bulb arrives with its bridge.
+                    "installed": std::iter::once(pkg.manifest.driver.id.clone())
+                        .chain(pkg.extra.iter().map(|m| m.driver.id.clone()))
+                        .collect::<Vec<_>>(),
+                }),
+                Err(e) => {
+                    // It validated but would not load — a platform mismatch, most likely.
+                    // Leaving it on disk would mean it failing again at every restart.
+                    let _ = std::fs::remove_file(&path);
+                    json!({ "error": format!("{e:#}") })
+                }
+            }
+        }
+
+        // What a `.junodrv` contains, without installing it. What the drop prompt reads.
+        ("POST", "/drivers/inspect") => {
+            let proxies = { rt.lock().unwrap().proxies.clone() };
+            match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
+                Ok(pkg) => {
+                    let rt = rt.lock().unwrap();
+                    json!({
+                        "ok": true,
+                        "name": pkg.manifest.driver.name,
+                        "version": pkg.manifest.driver.version,
+                        "manufacturer": pkg.manifest.driver.manufacturer,
+                        "drivers": std::iter::once(&pkg.manifest).chain(pkg.extra.iter())
+                            .map(|m| json!({
+                                "driver_id": m.driver.id,
+                                "name": m.driver.name,
+                                "proxies": m.proxy.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                                "replaces": rt.driver_loaded(&m.driver.id),
+                            }))
+                            .collect::<Vec<_>>(),
+                        "size": body.len(),
+                    })
+                }
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            }
+        }
+
         ("POST", "/drivers/install") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -526,30 +655,29 @@ fn route(
         // The whole house as one file — see [`crate::house::bundle`]. This carries live credentials,
         // so it is exactly as sensitive as the controller, and the same LAN-only assumption
         // that lets everything else here go unauthenticated applies to it.
-        ("GET", "/export") => {
-            let rt = rt.lock().unwrap();
-            serde_json::to_value(rt.export())
-                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
-        }
 
         // Replace this controller's project with an exported one.
+        // Takes an archive or a bare project.json — every export before archives existed was
+        // one, and refusing to read your own backups is not an upgrade.
         ("POST", "/import") => {
-            let bundle = match crate::house::bundle::Bundle::parse(body) {
-                Ok(b) => b,
-                Err(e) => return json!({ "error": e.to_string() }),
-            };
             let mut rt = rt.lock().unwrap();
-            let (rooms, devices) = (bundle.project.rooms.len(), bundle.project.devices.len());
-            match rt.import(bundle) {
-                // `problems` is drivers the project needs and this controller has not got.
-                // Those devices are still imported — their credentials are the point of the
-                // file — so this is something to act on, not a failure.
-                Ok(problems) => json!({
-                    "ok": true, "rooms": rooms, "devices": devices, "problems": problems,
+            let into = rt.driver_dir();
+            match rt.import_archive(body, &into) {
+                Ok((problems, installed)) => json!({
+                    "ok": true,
+                    "rooms": rt.project.rooms.len(),
+                    "devices": rt.project.devices.len(),
+                    // Drivers the project needs and this controller has not got. Those devices
+                    // are still imported — their credentials are the point of the file — so
+                    // this is something to act on, not a failure.
+                    "problems": problems,
+                    // Drivers the archive carried and this controller now has.
+                    "installed": installed,
                 }),
                 Err(e) => json!({ "error": e.to_string() }),
             }
         }
+
 
         // Attach a device to a bridge, or move it to a different one.
         ("POST", "/device/parent") => {

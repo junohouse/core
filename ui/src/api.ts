@@ -179,6 +179,22 @@ export type CatalogDriver = {
   size?: number;
 };
 
+/** What is inside a package someone dropped, so they can be told before it is installed. */
+export type InspectedPackage = {
+  ok?: boolean;
+  name: string;
+  version: string;
+  manufacturer: string;
+  size: number;
+  drivers: {
+    driver_id: string;
+    name: string;
+    proxies: string[];
+    /** Already installed — this would replace it. Worth saying out loud. */
+    replaces: boolean;
+  }[];
+};
+
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init);
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
@@ -298,15 +314,34 @@ export const api = {
       body: JSON.stringify({ room }),
     }),
 
-  /** The whole house as one file. Fetched as text rather than parsed: it is being saved,
-   *  not read, and re-serialising it would only risk changing it on the way through. */
-  exportProject: () => fetch("/export").then((r) => r.text()),
+  /** The whole house as one file: the project, plus the driver packages it needs.
+   *
+   *  Bytes, not text — it is a zip now. A project restored without its drivers is a list of
+   *  devices nothing can talk to, and the registry's newest build is not always the build
+   *  that was running. */
+  exportProject: () => fetch("/export").then((r) => r.blob()),
 
-  importProject: (doc: string) =>
+  /** Accepts an archive or a bare project.json — every export before archives existed was
+   *  one, and refusing to read your own backups is not an upgrade. */
+  importProject: (file: File | Blob) =>
     json<{ ok?: boolean; error?: string; rooms?: number; devices?: number;
-           problems?: string[] }>("/import", {
-      method: "POST", headers: { "content-type": "application/json" }, body: doc,
+           problems?: string[]; installed?: string[] }>("/import", {
+      method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
     }),
+
+  /** What a `.junodrv` contains, without installing it. What the drop prompt reads. */
+  inspectPackage: (file: File) =>
+    json<InspectedPackage & { error?: string }>("/drivers/inspect", {
+      method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
+    }),
+
+  /** Send a `.junodrv` over the wire. `installDriver` takes a path on the controller, which
+   *  is only useful to someone with a shell on it. */
+  uploadPackage: (file: File) =>
+    json<{ ok?: boolean; installed?: string[]; file?: string; error?: string }>(
+      "/drivers/upload", {
+        method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
+      }),
 
   /** Every driver that exists, installed or not, with `where` saying which. The merge is the
    *  controller's, so "installed" means what it means to the thing doing the installing. */

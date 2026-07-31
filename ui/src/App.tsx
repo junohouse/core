@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, type Project } from "./api";
 import { AutomationsPane } from "./automations";
 import { Toaster } from "sonner";
+import { DropZone } from "./dropzone";
 import { SystemDesign } from "./composer";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
@@ -74,6 +75,7 @@ export default function App() {
         <span>{project.automations.length} automations</span>
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
+      <DropZone refresh={refresh} />
       {/* Dark to match the configurator; rich colours so a failure reads as one at a glance. */}
       <Toaster theme="dark" richColors position="bottom-right" closeButton />
     </div>

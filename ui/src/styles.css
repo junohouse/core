@@ -216,3 +216,24 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 /* A registry driver cannot be dragged onto a room until it is installed, so it must not
    look like it can. */
 .item.remote { opacity: 0.82; cursor: default; }
+
+/* Drag a .junodrv anywhere. Only visible while something is being dragged in. */
+.dropzone {
+  position: fixed; inset: 0; z-index: 90; display: grid; place-items: center;
+  background: rgb(0 0 0 / 0.55); backdrop-filter: blur(2px);
+  border: 2px dashed var(--accent); pointer-events: none; text-align: center;
+}
+.dropzone p { color: var(--dim); margin-top: 6px; }
+
+/* The prompt before anything installs. */
+.modal-back {
+  position: fixed; inset: 0; z-index: 95; display: grid; place-items: center;
+  background: rgb(0 0 0 / 0.6);
+}
+.modal {
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+  padding: 18px 20px; max-width: 520px; width: calc(100% - 40px);
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.5);
+}
+.modal h3 { margin: 0 0 4px; }
+.modal ul { font-size: 0.9em; line-height: 1.6; }

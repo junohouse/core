@@ -695,11 +695,14 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
       const doc = await api.exportProject();
       const stamp = new Date().toISOString().slice(0, 10);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([doc], { type: "application/json" }));
+      a.href = URL.createObjectURL(doc);
       a.download = `juno-${stamp}.junoproj`;
       a.click();
       URL.revokeObjectURL(a.href);
-      setMsg(`Saved ${project.devices.length} devices and ${project.rooms.length} rooms.`);
+      const mb = (doc.size / 1024 / 1024).toFixed(1);
+      toast.success(
+        `Saved ${project.devices.length} devices, ${project.rooms.length} rooms ` +
+        `and their drivers (${mb} MB).`);
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
@@ -714,13 +717,16 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
 
     setBusy(true); setErr(null); setMsg(null);
     try {
-      const r = await api.importProject(await file.text());
-      if (r.error) { setErr(r.error); return; }
-      setMsg(`Imported ${r.devices ?? 0} devices into ${r.rooms ?? 0} rooms.`);
+      const r = await api.importProject(file);
+      if (r.error) { toast.error(r.error); return; }
+      toast.success(
+        `Imported ${r.devices ?? 0} devices into ${r.rooms ?? 0} rooms` +
+        (r.installed?.length ? `, with ${r.installed.length} driver package(s).` : "."));
       // Drivers this controller has not got. The devices are still here — installing the
       // driver is what fixes them — so this is a to-do, not a failure.
+      // Drivers the archive did not carry and this controller has not got.
       if (r.problems?.length) {
-        setErr(`Install these drivers to finish: ${r.problems.join("; ")}`);
+        toast.error(`Install these drivers to finish: ${r.problems.join("; ")}`);
       }
       refresh();
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
@@ -739,7 +745,7 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
         <button className="act" disabled={busy} onClick={() => file.current?.click()}>
           Import…
         </button>
-        <input ref={file} type="file" accept=".junoproj,.json" hidden
+        <input ref={file} type="file" accept=".junoproj,.json,application/zip" hidden
                onChange={(e) => {
                  const f = e.target.files?.[0];
                  // Cleared so choosing the same file twice fires again.
