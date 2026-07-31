@@ -3,6 +3,7 @@ import { api, type Project } from "./api";
 import { AutomationsPane } from "./automations";
 import { Toaster } from "sonner";
 import { DropZone } from "./dropzone";
+import { Dialogs } from "./dialog";
 import { SystemDesign } from "./composer";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
@@ -48,6 +49,7 @@ export default function App() {
   if (!project) return <div className="pane"><p className="empty">Loading…</p></div>;
 
   return (
+    <Dialogs>
     <div className="app">
       <div className="tabs">
         {VIEWS.map((v) => (
@@ -79,5 +81,6 @@ export default function App() {
       {/* Dark to match the configurator; rich colours so a failure reads as one at a glance. */}
       <Toaster theme="dark" richColors position="bottom-right" closeButton />
     </div>
+    </Dialogs>
   );
 }

@@ -247,10 +247,47 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .item-name .dot.near { background: var(--accent); }
 .item-name .dot.far  { background: transparent; border: 1px solid var(--dim); }
 
-/* An icon-only button in a panel header. Square, quiet until hovered. */
-.icon-btn {
-  display: grid; place-items: center; width: 24px; height: 24px; padding: 0;
-  border: 1px solid transparent; border-radius: 6px;
-  background: transparent; color: var(--dim); cursor: pointer;
+/* An icon-only control in a panel header. No chrome at all — the glyph is the button.
+   `grid`/`place-items` rather than padding: an SVG sitting on the text baseline is what made
+   the plus look a pixel high and off to one side. */
+/* `.panel-head button` sets a border and 2px/7px padding, which both out-specifies a bare
+   `.icon-btn` and is what pushed the glyph off centre — 8px of padding on the left of a 22px
+   box. Matched on the element too, so this wins without !important. */
+.panel-head button.icon-btn,
+button.icon-btn {
+  display: grid; place-items: center; width: 22px; height: 22px;
+  padding: 0; border: 0; background: none;
+  color: var(--dim); cursor: pointer; line-height: 0;
 }
-.icon-btn:hover { color: var(--fg); border-color: var(--line); background: var(--card); }
+.panel-head button.icon-btn:hover,
+button.icon-btn:hover { color: var(--fg); background: none; border: 0; }
+.panel-head button.icon-btn > svg,
+button.icon-btn > svg { display: block; }
+
+/* Dialogs. Radix owns focus, Escape and scroll locking; this is only how they look. */
+.dlg-overlay {
+  position: fixed; inset: 0; z-index: 96;
+  background: rgb(0 0 0 / 0.6); backdrop-filter: blur(2px);
+}
+.dlg {
+  position: fixed; z-index: 97; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: min(440px, calc(100vw - 40px));
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+  padding: 18px 20px; box-shadow: 0 14px 44px rgb(0 0 0 / 0.55);
+}
+.dlg-title { font-size: 1.05em; font-weight: 600; margin: 0; }
+.dlg-desc { color: var(--dim); font-size: 0.9em; margin: 6px 0 0; line-height: 1.5; }
+.dlg-input {
+  width: 100%; margin-top: 14px; padding: 8px 10px;
+  background: var(--bg); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 6px; font: inherit;
+}
+.dlg-input:focus { outline: none; border-color: var(--accent); }
+.dlg-row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+
+/* Present for screen readers, absent on screen. Radix requires a description; a fabricated
+   sentence read aloud is worse than the title repeated. */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}

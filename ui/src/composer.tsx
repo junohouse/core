@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { RoomIcon } from "./roomicons";
+import { useDialog } from "./dialog";
 import { DiscoveryPanel } from "./discovery";
 import { api, type Device, type Driver, type Project, type Room, type CatalogDriver } from "./api";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
@@ -51,6 +52,7 @@ type Sel =
 export function SystemDesign({ project, refresh }: {
   project: Project; refresh: () => void;
 }) {
+  const dialog = useDialog();
   const [sel, setSel] = useState<Sel>({ kind: "project" });
 
   // Whatever is selected can be deleted out from under this — from the context menu, from a
@@ -193,7 +195,11 @@ export function SystemDesign({ project, refresh }: {
     if (ids.length === 0) return;
     const named = ids
       .map((id) => project.devices.find((d) => d.id === id)?.name ?? String(id));
-    if (!confirm(`Remove ${ids.length} devices?\n\n${named.join("\n")}`)) return;
+    if (!await dialog.confirm({
+      title: `Remove ${ids.length} devices?`,
+      description: named.join(", "),
+      confirmLabel: "Remove", danger: true,
+    })) return;
 
     // Children first: core refuses to remove a bridge while anything is still behind it, so
     // removing a bridge and its bulbs together only works in that order.
@@ -220,7 +226,9 @@ export function SystemDesign({ project, refresh }: {
       const room = target.room;
       return [
         { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
-            const title = prompt("Room name", room.title);
+            const title = await dialog.ask({
+              title: "Rename room", initial: room.title, confirmLabel: "Rename",
+            });
             if (title && title !== room.title) {
               await api.updateRoom(room.id, { title }); refresh();
             }
@@ -232,7 +240,11 @@ export function SystemDesign({ project, refresh }: {
           } },
         { divider: true, label: "" },
         { label: "Remove room", icon: <Trash2 size={14} />, danger: true, onSelect: async () => {
-            if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
+            if (!await dialog.confirm({
+              title: `Remove ${room.title}?`,
+              description: "Its devices stay, but end up in no room.",
+              confirmLabel: "Remove", danger: true,
+            })) return;
             const r = await api.removeRoom(room.id);
             if (r.error) toast.error(`${room.title}: ${r.error}`);
             else toast.success(`Removed ${room.title}`);
@@ -256,7 +268,9 @@ export function SystemDesign({ project, refresh }: {
       const isBridge = device.bindings.some((b) => b.kind === "bridge");
       return [
         { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
-            const name = prompt("Device name", device.name);
+            const name = await dialog.ask({
+              title: "Rename device", initial: device.name, confirmLabel: "Rename",
+            });
             if (name && name !== device.name) {
               await api.renameDevice(device.id, name); refresh();
             }
@@ -274,8 +288,11 @@ export function SystemDesign({ project, refresh }: {
         // Moving a device between rooms without dragging, for anyone who would rather not.
         ...(project.rooms.length > 1
           ? [{ label: "Move to…", icon: <PanelsTopLeft size={14} />, onSelect: async () => {
-                const names = project.rooms.map((r) => r.title).join(", ");
-                const to = prompt(`Move ${device.name} to which room?\n${names}`);
+                const to = await dialog.ask({
+                  title: `Move ${device.name}`,
+                  description: `Rooms: ${project.rooms.map((r) => r.title).join(", ")}`,
+                  placeholder: "Room name", confirmLabel: "Move",
+                });
                 if (!to) return;
                 const r = await api.setDeviceRoom(device.id, to);
                 if (r.error) setErr(r.error); else refresh();
@@ -317,7 +334,9 @@ export function SystemDesign({ project, refresh }: {
           <span style={{ marginLeft: "auto" }} />
           <button className="icon-btn" title="Add room" aria-label="Add room"
                   onClick={async () => {
-                    const title = prompt("Room name");
+                    const title = await dialog.ask({
+                      title: "New room", placeholder: "Kitchen", confirmLabel: "Add",
+                    });
                     if (!title) return;
                     const r = await api.addRoom(title);
                     if (r.error) toast.error(r.error);
@@ -687,6 +706,7 @@ function ProjectProperties({ project, refresh }: { project: Project; refresh: ()
  *  This is the backup an installer takes before touching a working system, and the thing that
  *  moves a project onto replacement hardware. */
 function ProjectFile({ project, refresh }: { project: Project; refresh: () => void }) {
+  const dialog = useDialog();
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -712,11 +732,13 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
   async function load(file: File) {
     // Importing replaces everything. There is no undo short of the file they hopefully took
     // first, so the count of what is about to be lost goes in the question.
-    if (!confirm(
-      `Replace this project with ${file.name}?\n\n` +
-      `${project.rooms.length} rooms, ${project.devices.length} devices and ` +
-      `${project.automations.length} automations here now will be discarded.`
-    )) return;
+    if (!await dialog.confirm({
+      title: `Replace this project with ${file.name}?`,
+      description:
+        `${project.rooms.length} rooms, ${project.devices.length} devices and ` +
+        `${project.automations.length} automations here now will be discarded.`,
+      confirmLabel: "Replace", danger: true,
+    })) return;
 
     setBusy(true); setErr(null); setMsg(null);
     try {
@@ -765,6 +787,7 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
 function RoomProperties({ room, project, refresh }: {
   room: Room; project: Project; refresh: () => void;
 }) {
+  const dialog = useDialog();
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -802,7 +825,11 @@ function RoomProperties({ room, project, refresh }: {
 
         <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
           <button className="act danger" onClick={async () => {
-            if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
+            if (!await dialog.confirm({
+              title: `Remove ${room.title}?`,
+              description: "Its devices stay, but end up in no room.",
+              confirmLabel: "Remove", danger: true,
+            })) return;
             const r = await api.removeRoom(room.id);
             if (r.error) toast.error(`${room.title}: ${r.error}`);
             else toast.success(`Removed ${room.title}`);

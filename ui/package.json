@@ -9,6 +9,8 @@
     "check": "node src/doc.check.ts"
   },
   "dependencies": {
+    "@radix-ui/react-alert-dialog": "^1.1.23",
+    "@radix-ui/react-dialog": "^1.1.23",
     "lucide-react": "^1.27.0",
     "monaco-editor": "^0.56.0",
     "react": "^19.1.0",
