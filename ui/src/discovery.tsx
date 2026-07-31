@@ -113,24 +113,10 @@ export function DiscoveryPanel({ refresh }: { refresh: () => void }) {
             Include beta builds
           </label>
         </div>
-        <p style={{ marginTop: 8 }}>
-          Takes a few seconds. Devices answer mDNS and SSDP when asked; SDDP devices announce
-          on their own schedule, so a second scan sometimes finds more than the first.
-        </p>
         {msg && <p style={{ marginTop: 8, color: "var(--on)" }}>{msg}</p>}
         {err && <p className="err" style={{ marginTop: 8 }}>{err}</p>}
       </div>
 
-      {found?.length === 0 && (
-        <div className="card">
-          <h3>Nothing answered</h3>
-          <p>
-            Multicast is blocked on plenty of networks, and a controller on a different VLAN
-            from its devices will hear none of them. Devices can still be added by hand: pick
-            a driver under Items and drop it onto a room.
-          </p>
-        </div>
-      )}
 
       {found?.map((s) => {
         const key = `${s.address}/${s.via}`;
