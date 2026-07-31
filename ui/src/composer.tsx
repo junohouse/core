@@ -4,6 +4,7 @@ import {
   Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { RoomIcon } from "./roomicons";
 import { DiscoveryPanel } from "./discovery";
 import { api, type Device, type Driver, type Project, type Room, type CatalogDriver } from "./api";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
@@ -314,10 +315,16 @@ export function SystemDesign({ project, refresh }: {
         <div className="panel-head">
           <span className="panel-title">System</span>
           <span style={{ marginLeft: "auto" }} />
-          <button onClick={async () => {
-            const title = prompt("Room name");
-            if (title) { await api.addRoom(title); refresh(); }
-          }}>Add room</button>
+          <button className="icon-btn" title="Add room" aria-label="Add room"
+                  onClick={async () => {
+                    const title = prompt("Room name");
+                    if (!title) return;
+                    const r = await api.addRoom(title);
+                    if (r.error) toast.error(r.error);
+                    else refresh();
+                  }}>
+            <Plus size={15} strokeWidth={2} />
+          </button>
         </div>
         <div className="panel-body">
           <div className="tw" role="tree" aria-label="System" tabIndex={-1}
@@ -389,7 +396,7 @@ export function SystemDesign({ project, refresh }: {
                       {devices.length ? (isOpen ? "▾" : "▸") : ""}
                     </span>
                     <span className="tw-ic">
-                      <PanelsTopLeft size={14} strokeWidth={1.8} />
+                      <RoomIcon title={room.title} />
                     </span>
                     <span className="tw-label">{room.title}</span>
                     <span className="tw-meta">{devices.length}</span>

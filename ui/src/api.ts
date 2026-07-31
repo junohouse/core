@@ -235,7 +235,7 @@ export const api = {
     }),
 
   addRoom: (title: string) =>
-    json<Record<string, unknown>>("/room", {
+    json<{ error?: string; id?: number }>("/room", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ title }),

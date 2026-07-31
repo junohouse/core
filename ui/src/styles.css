@@ -246,3 +246,11 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 }
 .item-name .dot.near { background: var(--accent); }
 .item-name .dot.far  { background: transparent; border: 1px solid var(--dim); }
+
+/* An icon-only button in a panel header. Square, quiet until hovered. */
+.icon-btn {
+  display: grid; place-items: center; width: 24px; height: 24px; padding: 0;
+  border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--dim); cursor: pointer;
+}
+.icon-btn:hover { color: var(--fg); border-color: var(--line); background: var(--card); }

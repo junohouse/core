@@ -19,6 +19,18 @@ services:
     build:
       context: .
     ports: ["7420:7420"]
+    # Discovery does not work in here, and cannot be made to on macOS or Windows.
+    #
+    # mDNS, SSDP and SDDP are all multicast. A bridged container is on its own network and
+    # hears none of it, so the survey comes back empty however many drivers are installed —
+    # which looks like broken discovery rather than a container that cannot see your LAN.
+    #
+    # `network_mode: host` is the fix on Linux. On macOS and Windows it is not: Docker runs in
+    # a VM, so "host" is the VM's network, which gets you no LAN multicast *and* no way to
+    # reach 7420 from your own machine. Verified, not assumed.
+    #
+    # To exercise discovery on this machine, run the controller on it:
+    #   cargo run --release -- --proxies proxies run --data data --drivers drivers
     environment:
       # Where the catalog lives. GitHub Pages on the public artifacts repo; point somewhere
       # else to test against a staging index. The address is a setting, not a build.
