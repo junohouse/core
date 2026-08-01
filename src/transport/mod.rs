@@ -47,7 +47,8 @@ pub(crate) fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
         .map_err(|e| format!("cannot resolve {host}: {e}"))?
         .next()
         .ok_or_else(|| format!("cannot resolve {host}"))?;
-    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("cannot reach {host}:{port}: {e}"))
+    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| format!("cannot reach {host}:{port}: {e}"))
 }
 
 /// Carries out what the drivers asked for, and feeds the answers back.
@@ -248,8 +249,8 @@ fn parse_body(body: &str) -> Value {
 /// LEAP matches these fixtures; only hardware can confirm that.
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::tls::crypto_provider;
+    use super::*;
     use crate::driver::host::HttpRequest;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -280,7 +281,9 @@ mod tests {
     fn a_held_connection_hears_a_device_that_speaks_first() {
         crypto_provider();
         let (_cert_pem, key_pem, cert_der) = self_signed();
-        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
+        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+            .unwrap()
+            .unwrap();
         let (listener, port) = listen();
 
         let server = std::thread::spawn(move || {
@@ -316,8 +319,9 @@ mod tests {
         crypto_provider();
         let (_server_cert_pem, server_key_pem, server_cert_der) = self_signed();
         let (client_cert_pem, client_key_pem, client_cert_der) = self_signed();
-        let server_key_der =
-            rustls_pemfile::private_key(&mut server_key_pem.as_bytes()).unwrap().unwrap();
+        let server_key_der = rustls_pemfile::private_key(&mut server_key_pem.as_bytes())
+            .unwrap()
+            .unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(client_cert_der).unwrap();

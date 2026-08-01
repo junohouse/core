@@ -82,7 +82,9 @@ pub fn scan(targets: &[String], window: Duration) -> Vec<Found> {
             text.lines()
                 .find_map(|l| {
                     let (k, v) = l.split_once(':')?;
-                    k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    k.trim()
+                        .eq_ignore_ascii_case(name)
+                        .then(|| v.trim().to_string())
                 })
                 .unwrap_or_default()
         };
@@ -127,9 +129,18 @@ mod tests {
     #[test]
     fn the_window_bounds_how_long_a_scan_takes() {
         let started = Instant::now();
-        let _ = scan(&["juno:nothing-answers-this".into()], Duration::from_millis(600));
+        let _ = scan(
+            &["juno:nothing-answers-this".into()],
+            Duration::from_millis(600),
+        );
         let took = started.elapsed();
-        assert!(took >= Duration::from_millis(500), "returned early: {took:?}");
-        assert!(took < Duration::from_secs(3), "overran the window: {took:?}");
+        assert!(
+            took >= Duration::from_millis(500),
+            "returned early: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(3),
+            "overran the window: {took:?}"
+        );
     }
 }

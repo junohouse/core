@@ -7,11 +7,11 @@
 //! you set an address that has been set all along.
 
 use junod::driver::host::HttpRequest;
-use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::runtime::Event;
-use junod::house::store::Store;
 use junod::driver::manifest::Manifest;
+use junod::driver::{Args, DriverModule, HostCall, Instance};
+use junod::house::store::Store;
 use junod::proxy::ProxyRegistry;
+use junod::runtime::Event;
 use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;
@@ -23,7 +23,9 @@ impl DriverModule for Bulb {
     fn on_command(&self, inst: &mut Instance, _: u32, cmd: &str, _: &Args) -> Vec<HostCall> {
         let (Some(address), Some(key), Some(id)) = (
             inst.property("Bridge address").as_str().map(str::to_string),
-            inst.property("Application key").as_str().map(str::to_string),
+            inst.property("Application key")
+                .as_str()
+                .map(str::to_string),
             inst.property("Light id").as_str().map(str::to_string),
         ) else {
             return vec![HostCall::warn(
@@ -153,12 +155,23 @@ fn the_restored_instance_carries_what_it_inherits_not_just_its_own() {
 
     let inst = after.instance(bulb).expect("the bulb came back");
     assert_eq!(inst.property("Light id"), &json!("abc-123"), "its own");
-    assert_eq!(inst.property("Bridge address"), &json!("10.0.0.27"), "the bridge's");
-    assert_eq!(inst.property("Application key"), &json!("s3cret"), "the bridge's");
+    assert_eq!(
+        inst.property("Bridge address"),
+        &json!("10.0.0.27"),
+        "the bridge's"
+    );
+    assert_eq!(
+        inst.property("Application key"),
+        &json!("s3cret"),
+        "the bridge's"
+    );
     // The project itself must still record only what the device owns, or editing the bridge
     // would stop reaching the children that copied it.
     let stored = after.project.device(bulb).unwrap();
-    assert!(!stored.properties.contains_key("Bridge address"), "inherited was copied down");
+    assert!(
+        !stored.properties.contains_key("Bridge address"),
+        "inherited was copied down"
+    );
 }
 
 #[test]
@@ -224,8 +237,13 @@ fn what_a_driver_was_issued_at_pairing_survives_a_restart() {
         .unwrap();
     let dev = before.add_device("test.bulb", "Caseta Dimmer").unwrap();
     let b = before.project.binding_of(dev, 1).unwrap();
-    before.command(b, "on", &Args::new()).expect("the driver ran");
-    assert!(before.instance(dev).unwrap().scratch.contains_key("cert"), "fixture");
+    before
+        .command(b, "on", &Args::new())
+        .expect("the driver ran");
+    assert!(
+        before.instance(dev).unwrap().scratch.contains_key("cert"),
+        "fixture"
+    );
     before.save(&store).unwrap();
 
     let mut after = Runtime::new(ProxyRegistry::bundled().unwrap());
@@ -253,6 +271,9 @@ fn restoring_reports_a_driver_that_is_no_longer_installed() {
     let problems = bare.restore(&store).unwrap();
 
     assert_eq!(problems.len(), 2, "{problems:?}");
-    assert!(problems.iter().any(|p| p.contains("Reading Light")), "{problems:?}");
+    assert!(
+        problems.iter().any(|p| p.contains("Reading Light")),
+        "{problems:?}"
+    );
     assert_eq!(bare.project.devices.len(), 2, "devices were dropped");
 }

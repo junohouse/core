@@ -223,7 +223,11 @@ impl Http {
                 && v.to_ascii_lowercase().contains("chunked")
         });
 
-        Ok((status, headers, if chunked { dechunk_bytes(&body)? } else { body }))
+        Ok((
+            status,
+            headers,
+            if chunked { dechunk_bytes(&body)? } else { body },
+        ))
     }
 
     /// Fetch something that is not text: artwork, a thumbnail, an icon.
@@ -281,13 +285,13 @@ impl Http {
             .lines()
             .find_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-type").then(|| v.trim().to_string())
+                k.eq_ignore_ascii_case("content-type")
+                    .then(|| v.trim().to_string())
             })
             .unwrap_or_else(|| "application/octet-stream".into());
 
         Ok((status, mime, body))
     }
-
 }
 
 pub(crate) fn dechunk(body: &str) -> String {

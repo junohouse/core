@@ -105,10 +105,19 @@ pub fn belongs_to(lib: &Path, dir: &Path) -> bool {
 pub fn lib_name(dir: &Path) -> Option<String> {
     let src = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
     let toml: toml::Value = src.parse().ok()?;
-    if let Some(name) = toml.get("lib").and_then(|l| l.get("name")).and_then(toml::Value::as_str) {
+    if let Some(name) = toml
+        .get("lib")
+        .and_then(|l| l.get("name"))
+        .and_then(toml::Value::as_str)
+    {
         return Some(name.to_string());
     }
-    Some(toml.get("package")?.get("name")?.as_str()?.replace('-', "_"))
+    Some(
+        toml.get("package")?
+            .get("name")?
+            .as_str()?
+            .replace('-', "_"),
+    )
 }
 
 /// Every compiled payload in a package, whatever platform it was built for.
@@ -141,10 +150,10 @@ impl Package {
     /// Validation happens before anything is loaded, so a package with a typo'd capability is
     /// rejected without its code ever running.
     pub fn open(path: &Path, proxies: &ProxyRegistry) -> Result<Package> {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        let mut pkg = Package::read(file, proxies)
-            .with_context(|| format!("reading {}", path.display()))?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut pkg =
+            Package::read(file, proxies).with_context(|| format!("reading {}", path.display()))?;
         pkg.source = Some(path.to_path_buf());
         Ok(pkg)
     }
@@ -177,7 +186,11 @@ impl Package {
             let m = Manifest::parse(&src).with_context(|| format!("{name} is malformed"))?;
             let errs = m.validate(proxies);
             if !errs.is_empty() {
-                bail!("{} is not a valid driver:\n  {}", m.driver.id, errs.join("\n  "));
+                bail!(
+                    "{} is not a valid driver:\n  {}",
+                    m.driver.id,
+                    errs.join("\n  ")
+                );
             }
             manifests.push(m);
         }
@@ -336,8 +349,7 @@ impl Package {
         // built for, each naming its own.
         for entry in std::fs::read_dir(dir)?.filter_map(std::result::Result::ok) {
             let name = entry.file_name().to_string_lossy().to_string();
-            if is_payload(&name)
-            {
+            if is_payload(&name) {
                 zip.start_file(&name, opts)?;
                 zip.write_all(&std::fs::read(entry.path())?)?;
                 wrote_payload = true;
@@ -400,7 +412,10 @@ mod tests {
     #[test]
     fn the_lead_is_declared_then_inferred_then_stable() {
         // Siblings with nothing to distinguish them: the package says which.
-        let siblings = [manifest("roku.player", false, None), manifest("roku.tv", true, None)];
+        let siblings = [
+            manifest("roku.player", false, None),
+            manifest("roku.tv", true, None),
+        ];
         assert_eq!(lead_index(&siblings), 1);
 
         // A bridge leads its children without anyone writing it down, because `parent`
@@ -419,7 +434,10 @@ mod tests {
         assert_eq!(lead_index(&both), 0);
 
         // Nothing to go on: first, which is arbitrary but must not vary between builds.
-        let flat = [manifest("z.one", false, None), manifest("z.two", false, None)];
+        let flat = [
+            manifest("z.one", false, None),
+            manifest("z.two", false, None),
+        ];
         assert_eq!(lead_index(&flat), 0);
     }
 }

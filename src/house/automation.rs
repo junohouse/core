@@ -26,7 +26,8 @@
 
 use crate::driver::Args;
 use crate::house::project::{BindingId, RoomId};
-use crate::runtime::{Event, Runtime};
+use crate::house::sun::SunEvent;
+use crate::runtime::{Event, Pending, Runtime, Timer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -46,12 +47,29 @@ pub enum Trigger {
         /// Only fire when it becomes this. Absent means any change.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<Value>,
+        /// How `to` is compared. `eq` unless said otherwise, so every rule written before this
+        /// existed still means what it did — and "when the temperature goes above 24" is now
+        /// sayable without a condition doing the real work.
+        #[serde(default, skip_serializing_if = "is_default_cmp")]
+        op: Cmp,
+    },
+    /// A state value has *held* for a while — "no motion for ten minutes".
+    ///
+    /// The only way to say "when they leave", because leaving is not an event any sensor
+    /// sends: a room reports motion, and then reports nothing, and the difference between
+    /// "stepped out of the beam" and "went to work" is entirely how long the nothing lasts.
+    ///
+    /// Armed when the state enters the value and **disarmed the moment it leaves**, so a rule
+    /// that waits ten minutes is reset by motion at minute nine rather than firing anyway.
+    /// See [`Runtime::tick_timers`].
+    StateFor {
+        binding: BindingId,
+        key: String,
+        to: Value,
+        for_seconds: u32,
     },
     /// A notification, whether or not it changed state — a button press.
-    Event {
-        binding: BindingId,
-        name: String,
-    },
+    Event { binding: BindingId, name: String },
     /// A time of day, `HH:MM`. Nothing in the house has to happen for this to fire, so it is
     /// driven by [`Runtime::tick_schedules`] rather than by an event.
     Time {
@@ -60,6 +78,25 @@ pub enum Trigger {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         days: Vec<u8>,
     },
+    /// Sunrise or sunset, give or take some minutes. "Half an hour before sunset" is
+    /// `{ event = "sunset", offset = -30 }`.
+    ///
+    /// Also on the clock, so also driven by [`Runtime::tick_schedules`] — but the minute it
+    /// means moves through the year, which is the entire reason to prefer it over `Time` for
+    /// anything about dusk.
+    Sun {
+        event: SunEvent,
+        #[serde(default)]
+        offset: i32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        days: Vec<u8>,
+    },
+}
+
+/// `op` is left out of a serialised rule when it is the default, so the format stays the one
+/// people were already writing by hand.
+fn is_default_cmp(op: &Cmp) -> bool {
+    *op == Cmp::Eq
 }
 
 /// How a condition compares. Equality is what most rules want; a thermostat is the reason the
@@ -77,6 +114,15 @@ pub enum Cmp {
 }
 
 impl Cmp {
+    /// Whether `left <op> right` holds, for anything outside this module.
+    ///
+    /// The backtester replays conditions against recorded state and has to compare them exactly
+    /// the way the live engine does — a second implementation of "is this above that" would
+    /// eventually disagree with the first, and the disagreement would be invisible.
+    pub fn holds_public(self, left: &Value, right: &Value) -> bool {
+        self.holds(left, right)
+    }
+
     /// Whether `left <op> right` holds. Ordering only means something for numbers; anything
     /// else compares equal or not, because "is this string greater" is a bug, not a question.
     fn holds(self, left: &Value, right: &Value) -> bool {
@@ -115,11 +161,32 @@ pub enum Condition {
     /// Between two times of day, `HH:MM`. Wraps midnight, because "after 10pm" usually means
     /// "until morning".
     TimeRange { after: String, before: String },
+    /// Between two solar events, with optional minute offsets. `after = "sunset"`,
+    /// `before = "sunrise"` is "while it is dark", and stays true all year without anybody
+    /// editing it in October.
+    ///
+    /// Where the sun does neither — a polar summer — the window is treated as not holding
+    /// rather than as holding always: a rule that waits for dark should wait, not fire at noon
+    /// because the arithmetic ran out of answers.
+    SunRange {
+        after: SunEvent,
+        #[serde(default)]
+        after_offset: i32,
+        before: SunEvent,
+        #[serde(default)]
+        before_offset: i32,
+    },
     /// Every one of these must hold. The top-level list is already an `all`; this exists so a
     /// rule can say "A, and either B or C" without a second rule.
-    All { #[serde(default)] of: Vec<Condition> },
+    All {
+        #[serde(default)]
+        of: Vec<Condition>,
+    },
     /// Any one of these is enough.
-    Any { #[serde(default)] of: Vec<Condition> },
+    Any {
+        #[serde(default)]
+        of: Vec<Condition>,
+    },
     /// The opposite of what is inside it.
     Not { of: Box<Condition> },
 }
@@ -179,40 +246,29 @@ impl Automation {
     }
 }
 
-/// Minutes to add to UTC to get this house's wall clock.
+/// Minutes to add to UTC to reach this house's wall clock **at a given instant**.
 ///
-/// ponytail: `JUNO_TZ_OFFSET` (minutes, e.g. `-300`), read once. std has no local-time API and
-/// a real timezone database is a dependency and a data file; a fixed offset is wrong twice a
-/// year in DST countries. The knob exists because "at 22:00" has to mean the clock on the wall
-/// — swap this for a tz crate when someone is bitten by the March change.
-fn tz_offset() -> i64 {
-    use std::sync::OnceLock;
-    static OFFSET: OnceLock<i64> = OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        std::env::var("JUNO_TZ_OFFSET")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-    })
+/// Instant-specific, because in a DST country it is a different number in June than in December.
+/// The old fixed-offset shortcut lived here with a `ponytail:` note; it was cashed in when the
+/// miner started *deriving* clock times and `moment` started deciding what hour it was polite to
+/// speak — two features standing on an offset that is wrong twice a year. See
+/// [`crate::house::clock`].
+pub(crate) fn tz_offset_at(unix: i64) -> i64 {
+    crate::house::clock::offset_minutes(unix)
 }
 
-/// Local seconds since the epoch — UTC shifted onto the wall clock.
-fn local_now() -> i64 {
-    let secs = std::time::SystemTime::now()
+/// Seconds since the epoch, UTC. The one place the clock is read, so everything that needs the
+/// time — schedules, timers, history, the sun — agrees on what it is.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    secs + tz_offset() * 60
+        .unwrap_or(0)
 }
 
 /// Current wall-clock minutes since midnight. Split out so the time condition is testable.
 fn minutes_now() -> u32 {
-    ((local_now().rem_euclid(86_400)) / 60) as u32
-}
-
-/// Day of the week, `0` Sunday to `6` Saturday. The epoch was a Thursday.
-fn weekday(local_secs: i64) -> u8 {
-    ((local_secs.div_euclid(86_400) + 4).rem_euclid(7)) as u8
+    crate::house::clock::minute_of_day(unix_now())
 }
 
 fn parse_hhmm(s: &str) -> Option<u32> {
@@ -221,10 +277,27 @@ fn parse_hhmm(s: &str) -> Option<u32> {
 }
 
 /// Whether a trigger is the clock striking `of_day` on `day`. Nothing else is ever due.
-fn is_due(t: &Trigger, of_day: u32, day: u8) -> bool {
+///
+/// `sun` is the day's solar times, already computed for the house's position — passed in rather
+/// than looked up so this stays a pure function of "what time is it".
+fn is_due(t: &Trigger, of_day: u32, day: u8, sun: &crate::house::sun::SunDay) -> bool {
     match t {
         Trigger::Time { at, days } => {
             parse_hhmm(at) == Some(of_day) && (days.is_empty() || days.contains(&day))
+        }
+        Trigger::Sun {
+            event,
+            offset,
+            days,
+        } => {
+            if !(days.is_empty() || days.contains(&day)) {
+                return false;
+            }
+            // No sunset today means nothing is due. A polar-summer rule waits.
+            let Some(minutes) = sun.get(*event) else {
+                return false;
+            };
+            (minutes as i64 + *offset as i64).rem_euclid(24 * 60) == of_day as i64
         }
         _ => false,
     }
@@ -234,7 +307,28 @@ fn in_range(now: u32, after: &str, before: &str) -> bool {
     let (Some(a), Some(b)) = (parse_hhmm(after), parse_hhmm(before)) else {
         return true; // an unparseable window should not silently disable a rule
     };
-    if a <= b { now >= a && now < b } else { now >= a || now < b }
+    in_minute_range(now, a, b)
+}
+
+/// Whether `now` is in `[after, before)`, wrapping midnight. Split out because a solar window
+/// wraps for exactly the same reason a typed one does, and two copies of this would eventually
+/// disagree about the boundary minute.
+fn in_minute_range(now: u32, after: u32, before: u32) -> bool {
+    if after <= before {
+        now >= after && now < before
+    } else {
+        now >= after || now < before
+    }
+}
+
+/// Whether a condition, or anything nested inside it, needs to know where the house is.
+fn mentions_sun(c: &Condition) -> bool {
+    match c {
+        Condition::SunRange { .. } => true,
+        Condition::State { .. } | Condition::TimeRange { .. } => false,
+        Condition::All { of } | Condition::Any { of } => of.iter().any(mentions_sun),
+        Condition::Not { of } => mentions_sun(of),
+    }
 }
 
 /// What happened when the engine ran. Surfaced to the UI so a person can see their rule fire.
@@ -318,22 +412,65 @@ impl Runtime {
             problems.push("an automation with no action would do nothing".into());
         }
 
+        let bad_days = |days: &[u8], problems: &mut Vec<String>| {
+            if let Some(d) = days.iter().find(|d| **d > 6) {
+                problems.push(format!("`{d}` is not a day — 0 is Sunday, 6 is Saturday"));
+            }
+        };
+
         for t in &a.triggers {
             let binding = match t {
                 Trigger::State { binding, .. } | Trigger::Event { binding, .. } => *binding,
+                Trigger::StateFor {
+                    binding,
+                    for_seconds,
+                    ..
+                } => {
+                    // A zero wait is a plain `State` trigger wearing a costume, and it would
+                    // arm a timer that is already due — so say which one was meant.
+                    if *for_seconds == 0 {
+                        problems.push(
+                            "a `state_for` trigger that waits no time at all is a `state` trigger"
+                                .into(),
+                        );
+                    }
+                    *binding
+                }
                 Trigger::Time { at, days } => {
                     // A schedule that cannot be read is a rule that silently never runs.
                     if parse_hhmm(at).is_none_or(|m| m >= 24 * 60) {
                         problems.push(format!("`{at}` is not a time of day — use HH:MM"));
                     }
-                    if let Some(d) = days.iter().find(|d| **d > 6) {
-                        problems.push(format!("`{d}` is not a day — 0 is Sunday, 6 is Saturday"));
+                    bad_days(days, &mut problems);
+                    continue;
+                }
+                Trigger::Sun { offset, days, .. } => {
+                    if offset.unsigned_abs() > 12 * 60 {
+                        problems.push(format!(
+                            "{offset} minutes from sunrise or sunset is more than half a day away"
+                        ));
+                    }
+                    bad_days(days, &mut problems);
+                    if !self.project.has_position() {
+                        problems.push(
+                            "this rule is about the sun, but the house has no location set yet"
+                                .into(),
+                        );
                     }
                     continue;
                 }
             };
             if self.project.binding(binding).is_none() {
                 problems.push(format!("trigger refers to unknown device {binding}"));
+            }
+        }
+
+        for c in &a.conditions {
+            if mentions_sun(c) && !self.project.has_position() {
+                problems.push(
+                    "this rule is about the sun, but the house has no location set yet".into(),
+                );
+                break;
             }
         }
 
@@ -375,13 +512,18 @@ impl Runtime {
     fn matches(&self, trigger: &Trigger, event: &Event) -> bool {
         match (trigger, event) {
             (
-                Trigger::State { binding, key, to },
+                Trigger::State {
+                    binding,
+                    key,
+                    to,
+                    op,
+                },
                 Event::State {
                     binding: b,
                     key: k,
                     value,
                 },
-            ) => binding == b && key == k && to.as_ref().is_none_or(|want| want == value),
+            ) => binding == b && key == k && to.as_ref().is_none_or(|want| op.holds(value, want)),
             (
                 Trigger::Event { binding, name },
                 Event::Notification {
@@ -406,6 +548,25 @@ impl Runtime {
                 .and_then(|s| s.get(key))
                 .is_some_and(|v| op.holds(v, value)),
             Condition::TimeRange { after, before } => in_range(minutes_now(), after, before),
+            Condition::SunRange {
+                after,
+                after_offset,
+                before,
+                before_offset,
+            } => {
+                let sun = self.sun_today();
+                // Both ends have to exist. A polar summer has no sunset, so "while it is dark"
+                // is not a window that is always open — it is a window that never opens.
+                let (Some(a), Some(b)) = (sun.get(*after), sun.get(*before)) else {
+                    return false;
+                };
+                let shift = |m: u32, by: i32| (m as i64 + by as i64).rem_euclid(24 * 60) as u32;
+                in_minute_range(
+                    minutes_now(),
+                    shift(a, *after_offset),
+                    shift(b, *before_offset),
+                )
+            }
             // An empty group holds: "all of nothing" is true, and a rule is not blocked by a
             // box someone has not filled in yet.
             Condition::All { of } => of.iter().all(|c| self.holds(c)),
@@ -427,6 +588,13 @@ impl Runtime {
             if pending.is_empty() {
                 break;
             }
+            // Every round re-arms, because a rule's own actions can satisfy or break another
+            // rule's waiting period — a light coming on is exactly what a "has been dark for
+            // ten minutes" rule needs to hear about.
+            self.arm_timers(&pending);
+            // Who is about, from the same events. The engine wants to know a sensor changed;
+            // `moment` wants to know what that means about the house.
+            self.track_presence(&pending);
             let mut next_round = Vec::new();
 
             let candidates: Vec<AutomationId> = self
@@ -472,6 +640,7 @@ impl Runtime {
             problems: Vec::new(),
         };
         let mut caused = Vec::new();
+        self.journal_fired(id, &a.name);
 
         for action in &a.actions {
             match action {
@@ -485,7 +654,10 @@ impl Runtime {
                         .binding(*binding)
                         .map(|b| b.name.clone())
                         .unwrap_or_default();
-                    match self.command(*binding, command, args) {
+                    // Everything this action sets off is the rule's doing, not a person's.
+                    // History has to say so, or the miner reads it back as fresh evidence for
+                    // the rule that produced it.
+                    match self.as_rule(id, |rt| rt.command(*binding, command, args)) {
                         Ok(evts) => {
                             record.actions.push(format!("{name}: {command}"));
                             caused.extend(evts);
@@ -503,7 +675,7 @@ impl Runtime {
                         .room(*room)
                         .map(|r| r.title.clone())
                         .unwrap_or_default();
-                    match self.room_command(*room, command, args) {
+                    match self.as_rule(id, |rt| rt.room_command(*room, command, args)) {
                         Ok(outcome) => {
                             record.actions.push(format!("{name}: {command}"));
                             caused.extend(outcome.events);
@@ -525,8 +697,10 @@ impl Runtime {
     /// Run anything scheduled for the wall-clock minute we are now in, and whatever that sets
     /// off. Call it often — it does nothing until the minute changes.
     pub fn tick_schedules(&mut self) -> Vec<Fired> {
-        let now = local_now();
-        let minute = now.div_euclid(60);
+        let now = unix_now();
+        // The *local* minute, so a rule set for 07:00 fires when the wall clock says so — which
+        // on the morning the clocks change is not 3600 seconds after it was yesterday.
+        let minute = (now + crate::house::clock::offset_minutes(now) * 60).div_euclid(60);
         if self.last_schedule_minute == Some(minute) {
             return Vec::new();
         }
@@ -539,12 +713,18 @@ impl Runtime {
             return Vec::new();
         }
 
-        let (of_day, day) = ((now.rem_euclid(86_400) / 60) as u32, weekday(now));
+        let (of_day, day) = (
+            crate::house::clock::minute_of_day(now),
+            crate::house::clock::weekday(now),
+        );
+        // Computed once for the minute, not once per rule: every sun trigger in the house is
+        // asking about the same sunset.
+        let sun = self.sun_today();
         let due: Vec<AutomationId> = self
             .automations
             .iter()
             .filter(|a| a.enabled)
-            .filter(|a| a.triggers.iter().any(|t| is_due(t, of_day, day)))
+            .filter(|a| a.triggers.iter().any(|t| is_due(t, of_day, day, &sun)))
             .map(|a| a.id)
             .collect();
 
@@ -557,6 +737,164 @@ impl Runtime {
             }
         }
         fired
+    }
+
+    /// The sun's times for today, at this house's position.
+    pub(crate) fn sun_today(&self) -> crate::house::sun::SunDay {
+        self.sun_on(unix_now())
+    }
+
+    /// The sun's times on the local day containing an instant.
+    pub(crate) fn sun_on(&self, unix: i64) -> crate::house::sun::SunDay {
+        let (lat, lon) = self.project.position();
+        crate::house::sun::times(lat, lon, unix, tz_offset_at(unix))
+    }
+
+    /// Today's sunrise and sunset as `HH:MM`, for showing back to whoever set the position.
+    /// Confirming the location by reading the times out is how a typo in a longitude gets
+    /// caught, rather than by a porch light behaving oddly for a week.
+    pub fn sun_times_today(&self) -> (Option<String>, Option<String>) {
+        let day = self.sun_today();
+        let hhmm = |m: Option<u32>| m.map(|m| format!("{:02}:{:02}", m / 60, m % 60));
+        (hhmm(day.sunrise), hhmm(day.sunset))
+    }
+
+    // -- waiting -----------------------------------------------------------------------------
+    //
+    // `StateFor` and a self-clearing sensor are the same shape of problem: something has to
+    // happen if nothing else happens first. Both are cancellable timers rather than delays,
+    // because the interesting case is the cancellation — motion at minute nine of a ten-minute
+    // wait must reset it, not be ignored.
+
+    /// Arm and disarm timers in response to state changes.
+    fn arm_timers(&mut self, events: &[Event]) {
+        let now = self.now();
+        for event in events {
+            let Event::State {
+                binding,
+                key,
+                value,
+            } = event
+            else {
+                continue;
+            };
+
+            // `StateFor` triggers on every enabled rule.
+            let mut arm: Vec<(i64, Timer)> = Vec::new();
+            let mut disarm: Vec<Timer> = Vec::new();
+            for a in self.automations.iter().filter(|a| a.enabled) {
+                for (index, t) in a.triggers.iter().enumerate() {
+                    let Trigger::StateFor {
+                        binding: b,
+                        key: k,
+                        to,
+                        for_seconds,
+                    } = t
+                    else {
+                        continue;
+                    };
+                    if b != binding || k != key {
+                        continue;
+                    }
+                    let timer = Timer::StateFor {
+                        automation: a.id,
+                        trigger: index,
+                    };
+                    if to == value {
+                        arm.push((now + *for_seconds as i64, timer));
+                    } else {
+                        // Left the value it was waiting on. This is the line that makes
+                        // "no motion for ten minutes" mean what it says.
+                        disarm.push(timer);
+                    }
+                }
+            }
+
+            // A boolean sensor whose contract says it self-clears.
+            if key == "detected" {
+                let seconds = self
+                    .contract_of(*binding)
+                    .and_then(|c| c.cap("auto_clear_seconds").as_u64())
+                    .filter(|s| *s > 0);
+                if let Some(seconds) = seconds {
+                    let timer = Timer::AutoClear { binding: *binding };
+                    if value == &json!(true) {
+                        arm.push((now + seconds as i64, timer));
+                    } else {
+                        // It reported its own clear after all — nothing left to do for it.
+                        disarm.push(timer);
+                    }
+                }
+            }
+
+            for timer in disarm {
+                self.timers.retain(|p| p.what != timer);
+            }
+            for (due, what) in arm {
+                // Re-arming replaces rather than stacks: entering the value again restarts the
+                // clock, and two timers for one trigger would fire the rule twice.
+                self.timers.retain(|p| p.what != what);
+                self.timers.push(Pending { due, what });
+            }
+        }
+    }
+
+    /// Run anything whose wait is over. Call it often; it does nothing until something is due.
+    pub fn tick_timers(&mut self) -> Vec<Fired> {
+        self.tick_timers_at(unix_now())
+    }
+
+    /// The same, at a given time — so a test can watch a ten-minute rule fire without waiting
+    /// ten minutes.
+    pub fn tick_timers_at(&mut self, now: i64) -> Vec<Fired> {
+        let due: Vec<Timer> = self
+            .timers
+            .iter()
+            .filter(|p| p.due <= now)
+            .map(|p| p.what.clone())
+            .collect();
+        if due.is_empty() {
+            return Vec::new();
+        }
+        self.timers.retain(|p| p.due > now);
+
+        // Pinned for the whole cascade: a sensor cleared by this tick arms its rule's wait from
+        // *this* moment, not from whenever the arithmetic ran.
+        self.at_time(now, |rt| {
+            let mut fired = Vec::new();
+            for what in due {
+                match what {
+                    Timer::StateFor { automation, .. } => {
+                        // Disabling a rule does not reach into the timer list, so a rule turned
+                        // off while it was counting down still has an entry here. Checked at
+                        // firing time rather than cleaned up at disable time, because that is
+                        // the one place it cannot be got wrong.
+                        if !rt.automation(automation).is_some_and(|a| a.enabled) {
+                            continue;
+                        }
+                        // The state is still what it was when this armed — leaving it would have
+                        // disarmed us — so there is nothing more to check than the conditions,
+                        // which `run_automation` does.
+                        if let Some((record, caused)) = rt.run_automation(automation) {
+                            fired.push(record);
+                            fired.extend(rt.fire(&caused));
+                        }
+                    }
+                    Timer::AutoClear { binding } => {
+                        // Core writes the clear the device never sent. Attributed to the device,
+                        // because that is whose reading this stands in for.
+                        let events = rt.clear_sensor(binding);
+                        fired.extend(rt.fire(&events));
+                    }
+                }
+            }
+            fired
+        })
+    }
+
+    /// Write `detected = false` for a sensor that does not report its own clear.
+    fn clear_sensor(&mut self, binding: BindingId) -> Vec<Event> {
+        self.force_state(binding, "detected", json!(false))
     }
 
     /// Issue a command and run whatever it sets off. What a keypad, the UI, and the assistant
@@ -590,10 +928,10 @@ impl Runtime {
 /// rule pointing at nothing would just fail every time it fired.
 pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
     let trigger = a.triggers.iter().any(|t| match t {
-        Trigger::State { binding, .. } | Trigger::Event { binding, .. } => {
-            bindings.contains(binding)
-        }
-        Trigger::Time { .. } => false,
+        Trigger::State { binding, .. }
+        | Trigger::StateFor { binding, .. }
+        | Trigger::Event { binding, .. } => bindings.contains(binding),
+        Trigger::Time { .. } | Trigger::Sun { .. } => false,
     });
     let action = a.actions.iter().any(|act| match act {
         Action::Device { binding, .. } => bindings.contains(binding),
@@ -607,7 +945,7 @@ pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
 fn mentions_condition(c: &Condition, bindings: &[BindingId]) -> bool {
     match c {
         Condition::State { binding, .. } => bindings.contains(binding),
-        Condition::TimeRange { .. } => false,
+        Condition::TimeRange { .. } | Condition::SunRange { .. } => false,
         Condition::All { of } | Condition::Any { of } => {
             of.iter().any(|x| mentions_condition(x, bindings))
         }
@@ -616,10 +954,7 @@ fn mentions_condition(c: &Condition, bindings: &[BindingId]) -> bool {
 }
 
 pub fn now_iso() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = unix_now() as u64;
     // Enough for display and ordering without pulling in a date library.
     let days = secs / 86_400;
     let (h, m, s) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
@@ -648,8 +983,20 @@ pub struct DraftAutomation {
     /// Value it must become.
     #[serde(default)]
     pub when_becomes: Option<Value>,
+    /// Seconds it must stay that way first. "When the kitchen has been empty for ten minutes"
+    /// is `when_becomes = false`, `when_for_seconds = 600`.
+    #[serde(default)]
+    pub when_for_seconds: Option<u32>,
+    /// Sunrise or sunset instead of a clock time, with `when_offset_minutes`.
+    #[serde(default)]
+    pub when_sun: Option<SunEvent>,
+    #[serde(default)]
+    pub when_offset_minutes: i32,
     #[serde(default)]
     pub only_between: Option<(String, String)>,
+    /// `["sunset", "sunrise"]` — only while it is dark, all year, without editing.
+    #[serde(default)]
+    pub only_between_sun: Option<(SunEvent, SunEvent)>,
     pub then: Vec<DraftAction>,
     /// Who wrote it — `ai` when the assistant did, `ui` when someone built it by hand.
     /// Shown in the editor so nobody has to wonder where a rule came from.
@@ -673,20 +1020,39 @@ pub struct DraftAction {
 }
 
 impl DraftAutomation {
+    /// Every device this draft names, as its author wrote them.
+    ///
+    /// So a caller can check the names against the house *before* [`Self::compile`] resolves them
+    /// generously. A person saying roughly the right thing should be understood; a machine naming a
+    /// device that does not exist should be told so.
+    pub fn device_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(device) = &self.when_device {
+            out.push(device.clone());
+        }
+        for action in &self.then {
+            if !action.is_room {
+                out.push(action.device.clone());
+            }
+        }
+        out
+    }
+
     /// Resolve names to bindings and pick a sensible default trigger key.
-    pub fn compile(
-        &self,
-        rt: &Runtime,
-        room: Option<RoomId>,
-    ) -> Result<Automation, String> {
-        let trigger = match (&self.when_time, &self.when_device) {
-            (Some(at), _) => Trigger::Time {
+    pub fn compile(&self, rt: &Runtime, room: Option<RoomId>) -> Result<Automation, String> {
+        let trigger = match (&self.when_sun, &self.when_time, &self.when_device) {
+            (Some(event), _, _) => Trigger::Sun {
+                event: *event,
+                offset: self.when_offset_minutes,
+                days: self.when_days.clone(),
+            },
+            (None, Some(at), _) => Trigger::Time {
                 at: at.clone(),
                 days: self.when_days.clone(),
             },
-            (None, Some(device)) => {
-                let binding = crate::api::ai::resolve_device(rt, device, room)
-                    .map_err(|e| e.to_string())?;
+            (None, None, Some(device)) => {
+                let binding =
+                    crate::api::ai::resolve_device(rt, device, room).map_err(|e| e.to_string())?;
 
                 // "when the motion sensor is triggered" does not name a state key. Infer it
                 // from what the device actually reports rather than making the model guess.
@@ -708,14 +1074,26 @@ impl DraftAutomation {
                         .to_string()
                     }
                 };
-                Trigger::State {
-                    binding,
-                    key,
-                    to: self.when_becomes.clone().or(Some(json!(true))),
+                let to = self.when_becomes.clone().unwrap_or(json!(true));
+                match self.when_for_seconds.filter(|s| *s > 0) {
+                    Some(for_seconds) => Trigger::StateFor {
+                        binding,
+                        key,
+                        to,
+                        for_seconds,
+                    },
+                    None => Trigger::State {
+                        binding,
+                        key,
+                        to: Some(to),
+                        op: Cmp::Eq,
+                    },
                 }
             }
-            (None, None) => {
-                return Err("a rule needs something to start it: a device or a time".into());
+            (None, None, None) => {
+                return Err(
+                    "a rule needs something to start it: a device, a time, or the sun".into(),
+                );
             }
         };
 
@@ -743,16 +1121,21 @@ impl DraftAutomation {
             }
         }
 
-        let conditions = self
-            .only_between
-            .as_ref()
-            .map(|(after, before)| {
-                vec![Condition::TimeRange {
-                    after: after.clone(),
-                    before: before.clone(),
-                }]
-            })
-            .unwrap_or_default();
+        let mut conditions = Vec::new();
+        if let Some((after, before)) = &self.only_between {
+            conditions.push(Condition::TimeRange {
+                after: after.clone(),
+                before: before.clone(),
+            });
+        }
+        if let Some((after, before)) = &self.only_between_sun {
+            conditions.push(Condition::SunRange {
+                after: *after,
+                after_offset: 0,
+                before: *before,
+                before_offset: 0,
+            });
+        }
 
         Ok(Automation {
             id: 0,
@@ -770,32 +1153,133 @@ impl DraftAutomation {
 
 #[cfg(test)]
 mod time_tests {
-    use super::{Cmp, Trigger, in_range, is_due, weekday};
+    use super::{Cmp, SunEvent, Trigger, in_minute_range, in_range, is_due};
+    use crate::house::clock::weekday;
     use serde_json::json;
 
     #[test]
     fn a_schedule_knows_what_day_it_is() {
-        // The epoch was a Thursday, and Sunday is 0.
+        // The epoch was a Thursday, and Sunday is 0. Now answered by the real calendar rather
+        // than by dividing seconds, which is what makes it right the week the clocks change.
         assert_eq!(weekday(0), 4);
         assert_eq!(weekday(3 * 86_400), 0);
-        // Just before midnight is still the same day; a negative offset must not wrap wrong.
         assert_eq!(weekday(86_399), 4);
-        assert_eq!(weekday(-1), 3);
+    }
+
+    /// A day with the sun where the tests want it: up at 06:00, down at 21:00.
+    fn a_day() -> crate::house::sun::SunDay {
+        crate::house::sun::SunDay {
+            sunrise: Some(6 * 60),
+            sunset: Some(21 * 60),
+        }
     }
 
     #[test]
     fn a_schedule_is_due_on_its_own_days_only() {
-        let weekdays = Trigger::Time { at: "07:00".into(), days: vec![1, 2, 3, 4, 5] };
-        let daily = Trigger::Time { at: "07:00".into(), days: vec![] };
+        let sun = a_day();
+        let weekdays = Trigger::Time {
+            at: "07:00".into(),
+            days: vec![1, 2, 3, 4, 5],
+        };
+        let daily = Trigger::Time {
+            at: "07:00".into(),
+            days: vec![],
+        };
         // 07:00 is minute 420. Monday is 1, Sunday is 0.
-        assert!(is_due(&weekdays, 420, 1));
-        assert!(!is_due(&weekdays, 420, 0));
-        assert!(!is_due(&weekdays, 419, 1));
-        assert!(is_due(&daily, 420, 0));
+        assert!(is_due(&weekdays, 420, 1, &sun));
+        assert!(!is_due(&weekdays, 420, 0, &sun));
+        assert!(!is_due(&weekdays, 419, 1, &sun));
+        assert!(is_due(&daily, 420, 0, &sun));
         // A time nobody can read is never due, rather than due every minute.
-        assert!(!is_due(&Trigger::Time { at: "seven".into(), days: vec![] }, 420, 1));
+        assert!(!is_due(
+            &Trigger::Time {
+                at: "seven".into(),
+                days: vec![]
+            },
+            420,
+            1,
+            &sun
+        ));
         // And nothing else is ever on the clock.
-        assert!(!is_due(&Trigger::Event { binding: 1, name: "x".into() }, 420, 1));
+        assert!(!is_due(
+            &Trigger::Event {
+                binding: 1,
+                name: "x".into()
+            },
+            420,
+            1,
+            &sun
+        ));
+    }
+
+    #[test]
+    fn a_sun_trigger_is_due_at_the_suns_minute_not_a_fixed_one() {
+        let sun = a_day();
+        let at_sunset = Trigger::Sun {
+            event: SunEvent::Sunset,
+            offset: 0,
+            days: vec![],
+        };
+        assert!(is_due(&at_sunset, 21 * 60, 3, &sun));
+        assert!(!is_due(&at_sunset, 21 * 60 + 1, 3, &sun));
+
+        // Half an hour before, and half an hour after.
+        let before = Trigger::Sun {
+            event: SunEvent::Sunset,
+            offset: -30,
+            days: vec![],
+        };
+        assert!(is_due(&before, 20 * 60 + 30, 3, &sun));
+        let after = Trigger::Sun {
+            event: SunEvent::Sunrise,
+            offset: 45,
+            days: vec![],
+        };
+        assert!(is_due(&after, 6 * 60 + 45, 3, &sun));
+
+        // An offset that crosses midnight wraps rather than falling off the end of the day.
+        let late = Trigger::Sun {
+            event: SunEvent::Sunset,
+            offset: 200,
+            days: vec![],
+        };
+        assert!(
+            is_due(&late, 20, 3, &sun),
+            "21:00 plus 200 minutes is 00:20"
+        );
+    }
+
+    #[test]
+    fn a_sun_trigger_waits_when_the_sun_does_not_set() {
+        // A polar summer. Firing at whatever minute the arithmetic produced would put a
+        // "turn the lights on at dusk" rule at an arbitrary hour of a bright night.
+        let midnight_sun = crate::house::sun::SunDay {
+            sunrise: None,
+            sunset: None,
+        };
+        let at_sunset = Trigger::Sun {
+            event: SunEvent::Sunset,
+            offset: 0,
+            days: vec![],
+        };
+        for minute in [0, 6 * 60, 12 * 60, 21 * 60, 23 * 60 + 59] {
+            assert!(
+                !is_due(&at_sunset, minute, 3, &midnight_sun),
+                "minute {minute}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_solar_window_wraps_midnight_like_a_typed_one() {
+        // Sunset 21:00 to sunrise 06:00 — dark is the window that crosses midnight, and it is
+        // the one nearly every suggestion about lighting will carry.
+        assert!(in_minute_range(23 * 60, 21 * 60, 6 * 60));
+        assert!(in_minute_range(2 * 60, 21 * 60, 6 * 60));
+        assert!(!in_minute_range(12 * 60, 21 * 60, 6 * 60));
+        // The boundary minute belongs to the window it opens, not the one it closes.
+        assert!(in_minute_range(21 * 60, 21 * 60, 6 * 60));
+        assert!(!in_minute_range(6 * 60, 21 * 60, 6 * 60));
     }
 
     #[test]
@@ -812,11 +1296,13 @@ mod time_tests {
 
     #[test]
     fn a_rule_written_before_comparisons_still_loads() {
-        let old: super::Condition =
-            toml::from_str(r#"kind = "state"
+        let old: super::Condition = toml::from_str(
+            r#"kind = "state"
 binding = 3
 key = "detected"
-equals = true"#).expect("old spelling parses");
+equals = true"#,
+        )
+        .expect("old spelling parses");
         assert_eq!(
             old,
             super::Condition::State {

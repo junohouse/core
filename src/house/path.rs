@@ -21,8 +21,8 @@
 //! endpoints, not thousands — this is microseconds. Revisit if someone wires a 64×64 Dante
 //! plant.
 
-use crate::driver::{Args, DeviceId};
 use crate::driver::manifest::{ConnectionDecl, Direction, LocalId};
+use crate::driver::{Args, DeviceId};
 use crate::house::project::BindingId;
 use crate::runtime::Runtime;
 use serde::Serialize;
@@ -107,9 +107,14 @@ pub struct Plan {
 #[derive(Debug, PartialEq)]
 pub enum RouteError {
     NoSource(DeviceId),
-    NoSink { room: String, signal: Signal },
+    NoSink {
+        room: String,
+        signal: Signal,
+    },
     /// The graph is connected but nothing carries this kind of signal to that sink.
-    Unreachable { signal: Signal },
+    Unreachable {
+        signal: Signal,
+    },
 }
 
 impl std::fmt::Display for RouteError {
@@ -184,9 +189,7 @@ impl<'a> Graph<'a> {
             let from = (link.from_device, link.from_connection);
             let to = (link.to_device, link.to_connection);
             // Only follow a cable that carries what we are routing.
-            let ok = endpoints
-                .get(&from)
-                .is_some_and(|c| signal.ok(&c.class))
+            let ok = endpoints.get(&from).is_some_and(|c| signal.ok(&c.class))
                 && endpoints.get(&to).is_some_and(|c| signal.ok(&c.class));
             if ok {
                 cables.entry(from).or_default().push(to);
@@ -266,13 +269,10 @@ pub fn route(
     room: crate::house::project::RoomId,
     signal: Signal,
 ) -> Result<Plan, RouteError> {
-    let room_obj = rt
-        .project
-        .room(room)
-        .ok_or_else(|| RouteError::NoSink {
-            room: room.to_string(),
-            signal,
-        })?;
+    let room_obj = rt.project.room(room).ok_or_else(|| RouteError::NoSink {
+        room: room.to_string(),
+        signal,
+    })?;
     let sink_binding = match signal {
         Signal::Video => room_obj.video_sink,
         Signal::Audio => room_obj.audio_sink,
@@ -296,9 +296,7 @@ pub fn route(
     let starts: Vec<Node> = graph
         .endpoints
         .iter()
-        .filter(|((d, _), c)| {
-            *d == source && c.dir == Direction::Provider && signal.ok(&c.class)
-        })
+        .filter(|((d, _), c)| *d == source && c.dir == Direction::Provider && signal.ok(&c.class))
         .map(|(n, _)| *n)
         .collect();
     if starts.is_empty() {
@@ -422,10 +420,7 @@ fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> Vec<Step> {
             if already {
                 continue;
             }
-            let warmup = contract
-                .cap("warmup_ms")
-                .as_u64()
-                .unwrap_or(0) as u32;
+            let warmup = contract.cap("warmup_ms").as_u64().unwrap_or(0) as u32;
             steps.push(Step {
                 binding: binding.id,
                 command: "on".into(),

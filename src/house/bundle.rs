@@ -26,8 +26,8 @@
 //! Drivers are named by id and version instead, and an import says plainly which ones are
 //! missing rather than quietly dropping the devices that need them.
 
-use crate::house::automation::Automation;
 use crate::driver::{Args, DeviceId};
+use crate::house::automation::Automation;
 use crate::house::project::{BindingId, Project};
 use crate::runtime::Runtime;
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,10 @@ pub struct DriverRef {
 #[derive(Debug)]
 pub enum ImportError {
     /// Written by a newer Juno than this one.
-    Format { found: u32, understood: u32 },
+    Format {
+        found: u32,
+        understood: u32,
+    },
     Malformed(String),
 }
 
@@ -250,7 +253,11 @@ impl Runtime {
             let Some(source) = driver.source.as_ref() else {
                 continue;
             };
-            let name = source.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let name = source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             if !written.insert(name.clone()) {
                 continue;
             }
@@ -264,7 +271,8 @@ impl Runtime {
                 .map_err(|e| ImportError::Malformed(e.to_string()))?;
         }
 
-        zip.finish().map_err(|e| ImportError::Malformed(e.to_string()))?;
+        zip.finish()
+            .map_err(|e| ImportError::Malformed(e.to_string()))?;
         Ok(out.into_inner())
     }
 

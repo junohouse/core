@@ -5,9 +5,9 @@
 //! in the driver's per-device scratch, and an export that carries the room names but loses
 //! either of those looks like a backup and is not one.
 
-use junod::house::bundle::{Bundle, FORMAT, ImportError};
-use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::driver::manifest::Manifest;
+use junod::driver::{Args, DriverModule, HostCall, Instance};
+use junod::house::bundle::{Bundle, FORMAT, ImportError};
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
@@ -70,7 +70,12 @@ fn the_credentials_a_driver_was_issued_survive_the_round_trip() {
     // recovered by re-running a wizard — HomeKit allows one controller, so losing it means a
     // factory reset of the accessory.
     let (rt, dev) = house();
-    let cert = rt.instance(dev).unwrap().scratch.get("pairing_cert").cloned();
+    let cert = rt
+        .instance(dev)
+        .unwrap()
+        .scratch
+        .get("pairing_cert")
+        .cloned();
     assert!(cert.is_some(), "the fixture should have paired");
 
     let bundle = rt.export();
@@ -81,7 +86,10 @@ fn the_credentials_a_driver_was_issued_survive_the_round_trip() {
     assert!(problems.is_empty(), "{problems:?}");
 
     let device = other.project.devices.iter().find(|d| d.id == dev).unwrap();
-    assert_eq!(device.properties.get("Application key"), Some(&json!("s3cret-app-key")));
+    assert_eq!(
+        device.properties.get("Application key"),
+        Some(&json!("s3cret-app-key"))
+    );
     assert_eq!(
         other.instance(dev).unwrap().scratch.get("pairing_cert"),
         cert.as_ref(),
@@ -90,7 +98,11 @@ fn the_credentials_a_driver_was_issued_survive_the_round_trip() {
     // The instance has to be rebuilt with its properties too, or the driver can talk to
     // nothing even though the project looks right.
     assert_eq!(
-        other.instance(dev).unwrap().properties.get("Bridge address"),
+        other
+            .instance(dev)
+            .unwrap()
+            .properties
+            .get("Bridge address"),
         Some(&json!("10.0.0.27"))
     );
 }
@@ -109,9 +121,19 @@ fn importing_replaces_the_house_rather_than_merging_it() {
 
     target.import(bundle).unwrap();
 
-    let rooms: Vec<&str> = target.project.rooms.iter().map(|r| r.title.as_str()).collect();
+    let rooms: Vec<&str> = target
+        .project
+        .rooms
+        .iter()
+        .map(|r| r.title.as_str())
+        .collect();
     assert_eq!(rooms, ["Kitchen"], "the old house was left behind");
-    let names: Vec<&str> = target.project.devices.iter().map(|d| d.name.as_str()).collect();
+    let names: Vec<&str> = target
+        .project
+        .devices
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
     assert_eq!(names, ["Counter Lights"]);
 }
 
@@ -127,7 +149,13 @@ fn a_device_added_after_an_import_does_not_reuse_an_imported_id() {
     let added = target.add_device("test.bulb", "Another").unwrap();
     assert_ne!(added, dev, "the new device collided with an imported one");
     assert!(
-        target.project.devices.iter().filter(|d| d.id == dev).count() == 1,
+        target
+            .project
+            .devices
+            .iter()
+            .filter(|d| d.id == dev)
+            .count()
+            == 1,
         "an imported device was overwritten"
     );
 }
@@ -150,7 +178,10 @@ fn a_file_from_a_newer_juno_is_refused_rather_than_misread() {
 
 #[test]
 fn something_that_is_not_a_project_file_is_rejected_clearly() {
-    assert!(matches!(Bundle::parse(b"not json"), Err(ImportError::Malformed(_))));
+    assert!(matches!(
+        Bundle::parse(b"not json"),
+        Err(ImportError::Malformed(_))
+    ));
     // Valid JSON, but not ours — the missing version is what gives it away.
     assert!(matches!(
         Bundle::parse(br#"{"rooms": []}"#),
@@ -166,7 +197,10 @@ fn a_missing_driver_is_reported_and_its_device_is_kept() {
     let bundle = source.export();
     assert_eq!(bundle.drivers.len(), 1);
     assert_eq!(bundle.drivers[0].driver_id, "test.bulb");
-    assert_eq!(bundle.drivers[0].version, "2.1.0", "the version has to travel too");
+    assert_eq!(
+        bundle.drivers[0].version, "2.1.0",
+        "the version has to travel too"
+    );
 
     let mut bare = Runtime::new(ProxyRegistry::bundled().unwrap());
     let problems = bare.import(bundle).unwrap();
@@ -193,5 +227,8 @@ fn the_exported_document_is_something_a_person_can_read() {
     assert_eq!(doc["juno"], json!(FORMAT));
     assert!(doc["exported_at"].as_i64().unwrap() > 1_700_000_000);
     assert_eq!(doc["project"]["rooms"][0]["title"], json!("Kitchen"));
-    assert_eq!(doc["project"]["devices"][0]["name"], json!("Counter Lights"));
+    assert_eq!(
+        doc["project"]["devices"][0]["name"],
+        json!("Counter Lights")
+    );
 }

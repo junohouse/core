@@ -48,3 +48,4 @@ num-bigint = "0.4"
 # SO_REUSEADDR on the SDDP multicast port. std cannot set it, and a plain bind fails the
 # moment anything else on the machine is listening there.
 libc = "0.2"
+jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }

@@ -5,12 +5,16 @@
 //!   ours, so writing a driver needs no access to this repository. Re-exported here because
 //!   core is on the other side of the same contract.
 //! - [`declarative`] — a driver that is a `commands.toml` and no code at all.
+//! - [`lint`] — whether a driver declared itself *sensibly*, as opposed to validly. Checked at
+//!   install, because a light that forgot to say it dims produces a missing slider three layers
+//!   away from the cause, and the installer is the only person who can fix it.
 //!
 //! Python and WASM runtimes plug in behind the same [`DriverModule`] trait, so core has one
 //! dispatch path rather than three.
 
 pub mod catalog;
 pub mod declarative;
+pub mod lint;
 pub mod manifest;
 pub mod package;
 pub mod plugin;

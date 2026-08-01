@@ -32,7 +32,10 @@ impl Runtime {
     }
 
     fn set_room_state(&mut self, room: RoomId, key: &str, value: Value) {
-        self.rooms.entry(room).or_default().insert(key.into(), value);
+        self.rooms
+            .entry(room)
+            .or_default()
+            .insert(key.into(), value);
     }
 
     /// Run a room command. The single entry point for keypads, the UI, automations, and the
@@ -171,7 +174,10 @@ impl Runtime {
 
             // Lights are not part of "off" for an AV room — that is `all_lights_off`, and
             // conflating them is how a room goes dark when someone stops the music.
-            if matches!(kind.as_str(), "light" | "switch" | "thermostat" | "sensor" | "lock") {
+            if matches!(
+                kind.as_str(),
+                "light" | "switch" | "thermostat" | "sensor" | "lock"
+            ) {
                 continue;
             }
             if in_use.contains(&device) {
@@ -256,7 +262,9 @@ impl Runtime {
                 self.project
                     .binding(*b)
                     .is_some_and(|x| x.proxy_type == "media_player")
-                    && self.contract_of(*b).is_some_and(|c| c.supports("launch_app"))
+                    && self
+                        .contract_of(*b)
+                        .is_some_and(|c| c.supports("launch_app"))
             })
             .ok_or_else(|| {
                 // A dead end that names the way out. The assistant asked the wrong room —
@@ -328,9 +336,7 @@ impl Runtime {
                 continue;
             }
             let name = binding.name.clone();
-            let dims = self
-                .contract_of(b)
-                .is_some_and(|c| c.supports("set_level"));
+            let dims = self.contract_of(b).is_some_and(|c| c.supports("set_level"));
 
             let (command, args, said) = match level {
                 None => ("off", Args::new(), "off".to_string()),
@@ -338,7 +344,9 @@ impl Runtime {
                 // light coming on. On is the honest approximation.
                 Some(pct) if dims => (
                     "set_level",
-                    [("level".to_string(), Value::from(pct))].into_iter().collect(),
+                    [("level".to_string(), Value::from(pct))]
+                        .into_iter()
+                        .collect(),
                     format!("{pct}%"),
                 ),
                 Some(_) => ("on", Args::new(), "on".to_string()),
@@ -384,7 +392,10 @@ impl Runtime {
             "set_mute" => {
                 if contract.supports("set_mute") {
                     let mut a = Args::new();
-                    a.insert("mute".into(), args.get("mute").cloned().unwrap_or(json!(true)));
+                    a.insert(
+                        "mute".into(),
+                        args.get("mute").cloned().unwrap_or(json!(true)),
+                    );
                     ("set_mute", a)
                 } else {
                     ("mute_toggle", Args::new())

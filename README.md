@@ -16,11 +16,64 @@ cargo run -- validate-driver path/to/manifest.toml   # used by the driver releas
 cargo run -- validate-index  ../registry/index.json  # used by the registry CI
 ```
 
+## What the house notices
+
+Core watches what people do and works out the rules they already follow by hand:
+
+```bash
+curl localhost:7420/suggestions            # what it noticed, with the evidence for each
+curl localhost:7420/suggestions/accept -d '{"suggestion":1}'
+```
+
+Mining is a scheduled SQL-and-arithmetic job in [`src/house/insight.rs`](src/house/insight.rs) —
+never a model task. See [ARCHITECTURE.md §8a](ARCHITECTURE.md) for the detectors and for the four
+properties that keep this from being an annoyance.
+
+**Nothing is put to the household unreviewed.** A mined routine waits at `review = pending` while
+something checks it against the rooms it actually touches — the reviewer lives in the `ai` repo and
+runs Claude Opus 5, because judging whether a routine suits a house is a different job from finding
+the pattern:
+
+```bash
+curl localhost:7420/suggestions/unreviewed     # what is waiting, with the house as context
+curl localhost:7420/suggestions/review -d '{"routine":1,"verdict":"amend","notes":"the hall is a
+      through-route","spoken":"Shall I turn the hall light off a few minutes after it empties?",
+      "amend":{"for_seconds":180,"only_when_dark":true}}'
+```
+
+An amendment may change timing, days, windows and the name — there is no field for a device or a
+command, so a confused reviewer cannot point a routine somewhere new, and core re-validates
+whatever comes back.
+
+Routines can also be raised **out loud, with no screen at all** — when somebody gets home, or at
+another opportune time. Core answers *when*:
+
+```bash
+curl localhost:7420/moment
+# {"moment":{"good":true,"kind":"arrival","room_title":"Hall",
+#            "why":"they got in a few minutes ago and nothing else is going on"},
+#  "offer":{"id":1,"say":"You turn the hall light off about ten minutes after ..."}}
+```
+
+It needs `history.db` to have something in it, so a new controller has nothing to say for the
+first fortnight and says *that* rather than showing an empty list. `JUNO_HISTORY_DAYS` sets how
+long history is kept (ninety days).
+
+Rules about daylight need to know where the house is:
+
+```bash
+curl localhost:7420/position -d '{"latitude":51.5074,"longitude":-0.1278}'
+# {"ok":true,"sunrise":"04:22","sunset":"19:51"}
+```
+
+The times come back so a mistyped longitude is caught now rather than by a porch light behaving
+oddly for a week.
+
 ## The AI surface
 
-Ten tools over the proxy contracts, defined once in [`src/api/ai.rs`](src/api/ai.rs) as `ai::TOOLS` —
-name, description, schema, and handler in one value. Everything else is a rendering of that
-list, so a tool cannot be advertised with nothing behind it.
+Sixteen tools over the proxy contracts, defined once in [`src/api/ai.rs`](src/api/ai.rs) as
+`ai::TOOLS` — name, description, schema, and handler in one value. Everything else is a rendering
+of that list, so a tool cannot be advertised with nothing behind it.
 
 Two ways to reach it — [`src/api/mod.rs`](src/api/mod.rs) owns the listener, [`src/api/mcp.rs`](src/api/mcp.rs)
 the Model Context Protocol:

@@ -65,7 +65,11 @@ fn all_blocks() -> Vec<(String, usize, String)> {
     let mut out = Vec::new();
     for file in &files {
         let src = std::fs::read_to_string(file).unwrap();
-        let name = file.strip_prefix(root).unwrap_or(file).display().to_string();
+        let name = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .display()
+            .to_string();
         for (line, body) in toml_blocks(&src) {
             // Snippets that deliberately elide content mark it with `…`.
             if body.contains('…') {

@@ -8,10 +8,10 @@ mod common;
 
 use common::*;
 use junod::driver::Declarative;
-use junod::runtime::{DispatchError, Event};
 use junod::driver::manifest::Manifest;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
+use junod::runtime::{DispatchError, Event};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -29,12 +29,15 @@ fn wired() -> (Runtime, u32, u32) {
         Arc::new(Declarative::parse(FIREPLACE_COMMANDS, 1).unwrap()),
     )
     .unwrap();
-    let fire_dev = rt.add_device("generic.fireplace.relay", "Living Room Fireplace").unwrap();
+    let fire_dev = rt
+        .add_device("generic.fireplace.relay", "Living Room Fireplace")
+        .unwrap();
 
     let relay3 = rt.project.binding_of(board_dev, 3).unwrap();
     let fire = rt.project.binding_of(fire_dev, 1).unwrap();
 
-    rt.wire(fire_dev, 1, relay3).expect("valve wired to relay 3");
+    rt.wire(fire_dev, 1, relay3)
+        .expect("valve wired to relay 3");
     (rt, fire, relay3)
 }
 
@@ -154,7 +157,9 @@ fn wiring_the_wrong_kind_of_provider_is_refused() {
 
     // The valve is a relay consumer. Pointing it at a `switch` binding must be rejected on
     // type — the installer finds out while drawing the line, not when the fire won't light.
-    let dev2 = rt.add_device("generic.fireplace.relay", "Second Fireplace").unwrap();
+    let dev2 = rt
+        .add_device("generic.fireplace.relay", "Second Fireplace")
+        .unwrap();
     let err = rt.wire(dev2, 1, fire).unwrap_err();
     assert!(
         err.contains("relay") && err.contains("switch"),
@@ -171,7 +176,9 @@ fn wiring_the_wrong_kind_of_provider_is_refused() {
 fn two_devices_can_follow_the_same_relay() {
     // Nothing stops an installer wiring two consumers to one provider, and both must hear it.
     let (mut rt, fire, relay3) = wired();
-    let dev2 = rt.add_device("generic.fireplace.relay", "Second Fireplace").unwrap();
+    let dev2 = rt
+        .add_device("generic.fireplace.relay", "Second Fireplace")
+        .unwrap();
     let fire2 = rt.project.binding_of(dev2, 1).unwrap();
     rt.wire(dev2, 1, relay3).unwrap();
 
@@ -192,7 +199,8 @@ fn the_proxy_contract_still_gates_commands_at_the_far_end() {
 
     // `pulse` needs supports_pulse, which this board declared.
     assert!(rt.contract_of(relay3).unwrap().supports("pulse"));
-    rt.command(relay3, "pulse", &args(&[("ms", json!(500))])).unwrap();
+    rt.command(relay3, "pulse", &args(&[("ms", json!(500))]))
+        .unwrap();
 
     // ...and its argument is range-checked against the contract.
     assert!(matches!(
@@ -207,7 +215,12 @@ fn rooms_carry_authored_context_for_the_assistant() {
     let living = rt.project.add_room("living_room", "Living Room");
     rt.project.assign(living, fire);
 
-    let room = rt.project.rooms.iter_mut().find(|r| r.id == living).unwrap();
+    let room = rt
+        .project
+        .rooms
+        .iter_mut()
+        .find(|r| r.id == living)
+        .unwrap();
     room.aliases = vec!["den".into(), "family room".into()];
     room.context.description = "Open-plan, opens onto the kitchen.".into();
     room.context.notes = vec!["The fireplace is under the TV".into()];

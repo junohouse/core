@@ -70,6 +70,15 @@ pub struct RoomContext {
     pub description: String,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// What the house worked out about this room by itself, and something approved.
+    ///
+    /// Kept apart from `notes` — which somebody typed — rather than merged into it, for two
+    /// reasons. An installer looking at a room must be able to tell what they said from what the
+    /// house decided; and taking back a wrong belief has to be possible without disturbing what a
+    /// person wrote. See [`crate::house::memory`] for the gate these come through, and for why
+    /// prose needs one at all.
+    #[serde(default)]
+    pub learned: Vec<String>,
     /// Arbitrary structured facts, passed through verbatim.
     #[serde(default)]
     pub facts: BTreeMap<String, Value>,
@@ -107,21 +116,41 @@ pub struct Project {
     pub signal_links: Vec<SignalLink>,
     #[serde(default)]
     pub rooms: Vec<Room>,
+    /// Where the house is, for the rules that are really about daylight.
+    ///
+    /// One position for the whole project rather than one per room: a house does not span a
+    /// timezone, and sunset is the same minute in every room of it. Absent until an installer
+    /// sets it, and a sun-based rule is refused rather than guessed at until then — a porch
+    /// light that comes on at the wrong hour is worse than one that says why it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Position>,
     #[serde(default)]
     next_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Position {
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum WiringError {
     NoSuchDevice(DeviceId),
     NoSuchBinding(BindingId),
-    NoSuchControl { device: DeviceId, control: LocalId },
+    NoSuchControl {
+        device: DeviceId,
+        control: LocalId,
+    },
     /// The installer tried to wire, say, a relay consumer to a serial port.
     WrongProviderType {
         expected: &'static str,
         found: String,
     },
-    AlreadyLinked { device: DeviceId, control: LocalId },
+    AlreadyLinked {
+        device: DeviceId,
+        control: LocalId,
+    },
 }
 
 impl std::fmt::Display for WiringError {
@@ -133,7 +162,10 @@ impl std::fmt::Display for WiringError {
                 write!(f, "device {device} has no control connection {control}")
             }
             WiringError::WrongProviderType { expected, found } => {
-                write!(f, "needs a `{expected}` provider, but that binding is a `{found}`")
+                write!(
+                    f,
+                    "needs a `{expected}` provider, but that binding is a `{found}`"
+                )
             }
             WiringError::AlreadyLinked { device, control } => {
                 write!(f, "device {device} control {control} is already wired")
@@ -145,6 +177,22 @@ impl std::fmt::Display for WiringError {
 impl std::error::Error for WiringError {}
 
 impl Project {
+    /// Whether a sun-based rule can be worked out here yet.
+    pub fn has_position(&self) -> bool {
+        self.position.is_some()
+    }
+
+    /// Latitude and longitude, defaulting to the prime meridian at the equator.
+    ///
+    /// Callers that care whether it was actually set ask [`Self::has_position`] first; this
+    /// exists so the solar arithmetic always has numbers to work with rather than an `Option`
+    /// threaded through it.
+    pub fn position(&self) -> (f64, f64) {
+        self.position
+            .map(|p| (p.latitude, p.longitude))
+            .unwrap_or((0.0, 0.0))
+    }
+
     fn next(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
@@ -192,9 +240,7 @@ impl Project {
         let decl = manifest
             .control(control)
             .ok_or(WiringError::NoSuchControl { device, control })?;
-        let target = self
-            .binding(to)
-            .ok_or(WiringError::NoSuchBinding(to))?;
+        let target = self.binding(to).ok_or(WiringError::NoSuchBinding(to))?;
 
         let expected = decl.kind.provider_proxy();
         if target.proxy_type != expected {
@@ -206,7 +252,11 @@ impl Project {
         if self.control_target(device, control).is_some() {
             return Err(WiringError::AlreadyLinked { device, control });
         }
-        self.control_links.push(ControlLink { device, control, to });
+        self.control_links.push(ControlLink {
+            device,
+            control,
+            to,
+        });
         Ok(())
     }
 
@@ -248,7 +298,9 @@ impl Project {
 
     /// Everything living behind a bridge.
     pub fn children_of(&self, parent: DeviceId) -> impl Iterator<Item = &Device> {
-        self.devices.iter().filter(move |d| d.parent == Some(parent))
+        self.devices
+            .iter()
+            .filter(move |d| d.parent == Some(parent))
     }
 
     /// A device's own properties with its bridge's underneath, so a child reads the bridge's
@@ -277,6 +329,17 @@ impl Project {
 
     pub fn room_by_key(&self, key: &str) -> Option<&Room> {
         self.rooms.iter().find(|r| r.key == key)
+    }
+
+    /// Which room a binding is in, if any.
+    ///
+    /// The reverse of `Room::bindings`, which is the direction stored — a binding does not name
+    /// its room, because a room is a set of bindings and the installer edits it that way.
+    pub fn room_of(&self, binding: BindingId) -> Option<RoomId> {
+        self.rooms
+            .iter()
+            .find(|r| r.bindings.contains(&binding))
+            .map(|r| r.id)
     }
 
     /// The binding for one proxy of one device.

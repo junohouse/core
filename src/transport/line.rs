@@ -31,9 +31,16 @@ impl Line {
 
     /// A mutual-TLS connection, authenticated with the client certificate a pairing flow
     /// obtained — this is what a Caséta LEAP bridge's port 8081 requires.
-    pub fn connect_tls(host: &str, port: u16, cert_pem: &str, key_pem: &str) -> Result<Line, String> {
+    pub fn connect_tls(
+        host: &str,
+        port: u16,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<Line, String> {
         let stream = connect_tcp(host, port)?;
-        Ok(Line::Tls(Tls::connect_mutual(stream, host, cert_pem, key_pem)?))
+        Ok(Line::Tls(Tls::connect_mutual(
+            stream, host, cert_pem, key_pem,
+        )?))
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<(), String> {

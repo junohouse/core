@@ -170,8 +170,8 @@ fn main() -> Result<()> {
             let reg = ProxyRegistry::load_dir(&cli.proxies)?;
             let src = std::fs::read_to_string(&manifest)
                 .with_context(|| format!("reading {}", manifest.display()))?;
-            let m = Manifest::parse(&src)
-                .with_context(|| format!("parsing {}", manifest.display()))?;
+            let m =
+                Manifest::parse(&src).with_context(|| format!("parsing {}", manifest.display()))?;
 
             let errs = m.validate(&reg);
             if !errs.is_empty() {
@@ -186,7 +186,11 @@ fn main() -> Result<()> {
                 m.driver.id,
                 m.driver.version,
                 m.proxy.len(),
-                if m.proxy.len() == 1 { "proxy" } else { "proxies" },
+                if m.proxy.len() == 1 {
+                    "proxy"
+                } else {
+                    "proxies"
+                },
                 m.control.len()
             );
         }
@@ -262,10 +266,7 @@ fn main() -> Result<()> {
                 })?;
                 // Named for the machine that built it, which is this one. CI stages each
                 // platform's build under its own name so one package can carry them all.
-                std::fs::copy(
-                    &found,
-                    dir.join(junod::driver::package::platform_payload()),
-                )?;
+                std::fs::copy(&found, dir.join(junod::driver::package::platform_payload()))?;
             }
 
             let reg = ProxyRegistry::load_dir(&cli.proxies)?;
@@ -291,7 +292,11 @@ fn main() -> Result<()> {
             println!("  name        {}", m.driver.name);
             println!("  manufacturer{:>1} {}", "", m.driver.manufacturer);
             println!("  runtime     {:?}", m.driver.runtime);
-            println!("  payload     {} ({} bytes)", pkg.payload_name, pkg.payload.len());
+            println!(
+                "  payload     {} ({} bytes)",
+                pkg.payload_name,
+                pkg.payload.len()
+            );
             for p in &m.proxy {
                 println!("  proxy {}     {}", p.id, p.ty);
             }
@@ -439,9 +444,16 @@ fn main() -> Result<()> {
                 for problem in &failed {
                     eprintln!("driver package failed to load: {problem}");
                 }
-                println!("{} driver package(s) from {}", loaded.len(), drivers.display());
+                println!(
+                    "{} driver package(s) from {}",
+                    loaded.len(),
+                    drivers.display()
+                );
             } else {
-                eprintln!("no driver packages at {} — nothing to drive", drivers.display());
+                eprintln!(
+                    "no driver packages at {} — nothing to drive",
+                    drivers.display()
+                );
             }
 
             for problem in rt.restore(&store)? {

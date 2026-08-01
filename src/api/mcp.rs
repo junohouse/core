@@ -80,9 +80,15 @@ pub fn serve(
     let messages = batch.clone().unwrap_or_else(|| vec![incoming]);
 
     let mut replies = Vec::new();
-    for message in &messages {
-        if let Some(reply) = dispatch(rt, message, default_room.as_deref()) {
-            replies.push(reply);
+    {
+        // Held across the whole batch rather than per message: the tools in one batch should
+        // all see the same history, and re-locking between them would let a write land in the
+        // middle of a round.
+        let held = store.map(|s| s.lock().unwrap());
+        for message in &messages {
+            if let Some(reply) = dispatch(rt, message, default_room.as_deref(), held.as_deref()) {
+                replies.push(reply);
+            }
         }
     }
 
@@ -126,6 +132,7 @@ pub fn dispatch(
     rt: &Arc<Mutex<Runtime>>,
     message: &Value,
     default_room: Option<&str>,
+    store: Option<&crate::house::store::Store>,
 ) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     // No `id` means a notification. `initialized` is the one that matters and it wants
@@ -165,7 +172,18 @@ pub fn dispatch(
                 .and_then(Value::as_str)
                 .or(default_room)
                 .and_then(|r| ai::resolve_room(&rt.project, r).ok());
-            let outcome = ai::execute(&mut rt, &call, room);
+            let outcome = ai::execute(&mut rt, &call, &ai::Ctx { room, store });
+
+            // The same intent log the HTTP call path writes. Recorded here too because an MCP
+            // client is a person's assistant just as much as the built-in one is, and a request
+            // that failed is worth the same amount whichever door it came in by. `said` is empty:
+            // MCP carries the arguments, never the sentence.
+            if let Some(store) = store {
+                let intent = ai::intent_of(&call, &outcome, room, "", "voice");
+                if let Err(e) = store.record_intent(&intent) {
+                    eprintln!("history: intent: {e:#}");
+                }
+            }
 
             // A tool that refused is a *result*, not a protocol error — the model is meant
             // to read it and try again. Only a malformed request earns an RPC error, and

@@ -89,6 +89,58 @@ export type Automation = {
   doc: Doc;
 };
 
+/** A rule the household already follows by hand, noticed in the history of the house.
+ *
+ *  `doc` is the compiled rule, and it is here for a reason: the point of one automation format
+ *  is that you can open what the miner wrote in the same editor as anything else and change it
+ *  before agreeing to it. A suggestion you can only accept or refuse is a black box. */
+export type Suggestion = {
+  id: number;
+  /** Which detector found it, so a surprising suggestion can be understood. */
+  kind: string;
+  /** The rule in words — what gets read out loud. */
+  summary: string;
+  /** Why it is being offered: "9 times out of 11". The sentence that makes it credible. */
+  evidence: string;
+  support: number;
+  days: number;
+  /** Precision as a percentage, already rounded. */
+  confidence: number;
+  doc: Doc;
+  /** `approved` or `amended` — nothing else reaches this list. */
+  review?: string;
+  /** Why the reviewer said so, and what about this house decided it. */
+  review_notes?: string;
+  /** The sentence the house will say when it raises this out loud. */
+  spoken?: string;
+};
+
+/** A routine the miner found that nothing has reviewed yet.
+ *
+ *  Not offered to anybody in this state. Shown in the configurator so an installer can see the
+ *  queue rather than wondering why a house that has been watched for a month is silent — and so a
+ *  controller with no reviewer configured is visibly stuck rather than invisibly idle. */
+export type Unreviewed = {
+  id: number;
+  kind: string;
+  rule: string;
+  evidence: string;
+  support: number;
+  days: number;
+  confidence: number;
+  doc: Doc;
+};
+
+/** A rule that keeps being reversed by hand. The honest answer to a suggestion that turned out
+ *  to be wrong: not better mining, but noticing and offering to stop. */
+export type Regret = {
+  automation: number;
+  name: string;
+  fired: number;
+  undone: number;
+  note: string;
+};
+
 /** One screen of a driver's setup flow. The configurator renders these without knowing
  *  anything about the vendor — that is the whole point. */
 export type PickRow = { value: string; cells: string[]; note: string };
@@ -372,6 +424,52 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ driver_id, channel }),
     }),
+
+  /** What the house has noticed, and how long it has been watching.
+   *
+   *  `events` and `observed_days` matter as much as the list: a new controller has nothing to
+   *  suggest because nobody has lived in front of it yet, and a UI that cannot tell that from
+   *  "no habits here" looks broken for the first fortnight. */
+  suggestions: () =>
+    json<{ suggestions: Suggestion[]; events: number; observed_days: number;
+           window_days: number; error?: string }>("/suggestions"),
+
+  /** Routines waiting for a review. Nothing here has been shown to the household. */
+  unreviewed: () =>
+    json<{ routines: Unreviewed[]; error?: string }>("/suggestions/unreviewed"),
+
+  /** Look again now rather than waiting for the hour. */
+  refreshSuggestions: () =>
+    json<{ ok?: boolean; suggestions?: Suggestion[]; error?: string }>("/suggestions/refresh", {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    }),
+
+  /** Turn a suggestion into a real rule. Re-validated on the way through, so one mined three
+   *  weeks ago that names a device since removed fails here rather than installing broken. */
+  acceptSuggestion: (suggestion: number) =>
+    json<{ ok?: boolean; automation?: number; summary?: string; error?: string }>(
+      "/suggestions/accept", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ suggestion }),
+      }),
+
+  /** Turn one down. Without `snooze_days` it is never offered again — which is the property
+   *  that decides whether this feature is welcome or a nuisance. */
+  dismissSuggestion: (suggestion: number, snooze_days?: number) =>
+    json<{ ok?: boolean; status?: string; error?: string }>("/suggestions/dismiss", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ suggestion, snooze_days }),
+    }),
+
+  /** Where the house is, for the rules that are really about daylight. Answers with today's
+   *  sunrise and sunset, because reading them back is how a mistyped longitude gets caught. */
+  setPosition: (latitude: number, longitude: number) =>
+    json<{ ok?: boolean; sunrise?: string; sunset?: string; error?: string }>("/position", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ latitude, longitude }),
+    }),
+
+  automations: () => json<{ automations: Automation[]; regrets: Regret[] }>("/automations"),
 
   simulate: (device: number, sensor_id: string, detected: boolean) =>
     json<Record<string, unknown>>("/simulate", {

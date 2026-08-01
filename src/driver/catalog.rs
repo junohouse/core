@@ -113,10 +113,23 @@ enum SddpMatchRepr {
 impl From<SddpMatchRepr> for SddpMatch {
     fn from(r: SddpMatchRepr) -> Self {
         match r {
-            SddpMatchRepr::Type(ty) => SddpMatch { ty: Some(ty), ..Default::default() },
-            SddpMatchRepr::Fields { ty, driver, manufacturer, model, primary_proxy } => {
-                SddpMatch { ty, driver, manufacturer, model, primary_proxy }
-            }
+            SddpMatchRepr::Type(ty) => SddpMatch {
+                ty: Some(ty),
+                ..Default::default()
+            },
+            SddpMatchRepr::Fields {
+                ty,
+                driver,
+                manufacturer,
+                model,
+                primary_proxy,
+            } => SddpMatch {
+                ty,
+                driver,
+                manufacturer,
+                model,
+                primary_proxy,
+            },
         }
     }
 }
@@ -169,7 +182,9 @@ impl SddpMatch {
 fn glob_match(pattern: &str, value: &str) -> bool {
     let (pattern, value) = (pattern.to_ascii_lowercase(), value.to_ascii_lowercase());
     let mut parts = pattern.split('*');
-    let Some(first) = parts.next() else { return false };
+    let Some(first) = parts.next() else {
+        return false;
+    };
     if !value.starts_with(first) {
         return false;
     }
@@ -377,7 +392,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 impl Index {
-
     /// Refuse an index from a newer format rather than showing a partial catalog.
     pub fn check_schema(&self) -> Result<(), String> {
         if self.schema > SUPPORTED_SCHEMA {
@@ -407,7 +421,9 @@ impl Index {
                 };
                 service_hit(&h.mdns, &found.mdns)
                     || service_hit(&h.ssdp, &found.ssdp)
-                    || h.sddp.iter().any(|rule| found.sddp.iter().any(|a| rule.matches(a)))
+                    || h.sddp
+                        .iter()
+                        .any(|rule| found.sddp.iter().any(|a| rule.matches(a)))
                     || mac.as_ref().is_some_and(|m| {
                         h.mac_oui
                             .iter()
@@ -578,4 +594,3 @@ mod sddp_tests {
         assert!(!rule(r#"{ model = "*" }"#).matches(&Found::default()));
     }
 }
-

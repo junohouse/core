@@ -5,7 +5,10 @@ use junod::driver::{Args, Declarative, DriverModule, HostCall, Instance};
 use serde_json::{Value, json};
 
 fn args(pairs: &[(&str, Value)]) -> Args {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 #[test]
@@ -25,7 +28,10 @@ fn templates_hit_the_formats_serial_protocols_want() {
 
     assert!(render("{missing}", &a).is_err());
     assert!(render("{input", &a).is_err(), "unterminated brace");
-    assert!(render("{name:02X}", &a).is_err(), "a string is not hex-able");
+    assert!(
+        render("{name:02X}", &a).is_err(),
+        "a string is not hex-able"
+    );
 }
 
 #[test]
@@ -68,7 +74,12 @@ fn the_fireplace_from_the_docs_works() {
 
     // The relay reports back; we mirror it as our own switch state.
     assert_eq!(
-        d.on_event(&mut inst, 1, "relay_changed", &args(&[("closed", json!(true))])),
+        d.on_event(
+            &mut inst,
+            1,
+            "relay_changed",
+            &args(&[("closed", json!(true))])
+        ),
         vec![HostCall::Notify {
             proxy: 1,
             name: "switch_changed".into(),
@@ -77,10 +88,14 @@ fn the_fireplace_from_the_docs_works() {
     );
 
     // A notification from a control connection we do not follow is ignored.
-    assert!(d.on_event(&mut inst, 9, "relay_changed", &Args::new()).is_empty());
+    assert!(
+        d.on_event(&mut inst, 9, "relay_changed", &Args::new())
+            .is_empty()
+    );
     // An unmapped command warns rather than failing silently.
     assert!(matches!(
-        d.on_command(&mut inst, 1, "set_auto_off", &Args::new()).as_slice(),
+        d.on_command(&mut inst, 1, "set_auto_off", &Args::new())
+            .as_slice(),
         [HostCall::Log { .. }]
     ));
 }
@@ -175,7 +190,8 @@ every_ms = 5000
 
 #[test]
 fn tx_commands_emit_bytes() {
-    let d = Declarative::parse(r#"command.set_input = { tx = "SOURCE {input:02X}\r" }"#, 1).unwrap();
+    let d =
+        Declarative::parse(r#"command.set_input = { tx = "SOURCE {input:02X}\r" }"#, 1).unwrap();
     let mut inst = Instance::new(1);
     assert_eq!(
         d.on_command(&mut inst, 1, "set_input", &args(&[("input", json!(3))])),

@@ -152,7 +152,11 @@ impl Runtime {
                 core_version.as_ref(),
                 &seen,
                 Sighting {
-                    name: if f.name.is_empty() { f.address.clone() } else { f.name },
+                    name: if f.name.is_empty() {
+                        f.address.clone()
+                    } else {
+                        f.name
+                    },
                     address: f.address,
                     via: "mdns".into(),
                     service: f.service,
@@ -172,7 +176,11 @@ impl Runtime {
                 .find(|s| !s.is_empty())
                 .unwrap_or_default()
                 .to_string();
-            let service = if f.ty.is_empty() { f.driver.clone() } else { f.ty.clone() };
+            let service = if f.ty.is_empty() {
+                f.driver.clone()
+            } else {
+                f.ty.clone()
+            };
             let address = f.address.clone();
             let announced = [
                 ("host", &f.host),
@@ -187,7 +195,10 @@ impl Runtime {
             .map(|(k, v)| (k.to_string(), v.clone()))
             .chain(f.extra.clone())
             .collect();
-            let seen = Discovered { sddp: vec![f], ..Default::default() };
+            let seen = Discovered {
+                sddp: vec![f],
+                ..Default::default()
+            };
             out.push(self.describe(
                 index,
                 core_version.as_ref(),
@@ -214,7 +225,11 @@ impl Runtime {
                 core_version.as_ref(),
                 &seen,
                 Sighting {
-                    name: if f.server.is_empty() { f.address.clone() } else { f.server },
+                    name: if f.server.is_empty() {
+                        f.address.clone()
+                    } else {
+                        f.server
+                    },
                     address: f.address,
                     via: "ssdp".into(),
                     service: f.target,

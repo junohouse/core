@@ -19,14 +19,14 @@
 
 pub mod mdns;
 pub mod sddp;
-pub mod survey;
 pub mod ssdp;
+pub mod survey;
 
 use crate::driver::host::{Candidate, Connect, Request, SetupStep};
 use crate::driver::{Args, DeviceId};
-use crate::transport::{Http, Line};
 use crate::house::project::RoomId;
 use crate::runtime::Runtime;
+use crate::transport::{Http, Line};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -65,7 +65,9 @@ impl Runtime {
     /// would leave half the house needing an IP address typed in by hand.
     fn mdns_seed(&self, driver_id: &str) -> Value {
         let manifest = self.manifest_of_driver(driver_id);
-        let ssdp_targets = manifest.map(|m| m.discovery.ssdp.clone()).unwrap_or_default();
+        let ssdp_targets = manifest
+            .map(|m| m.discovery.ssdp.clone())
+            .unwrap_or_default();
         let ssdp = if ssdp_targets.is_empty() {
             Vec::new()
         } else {
@@ -280,9 +282,7 @@ impl Runtime {
             None => {
                 let c = open.ok_or("a new session needs somewhere to connect")?;
                 let line = match (c.tls, c.client_cert.as_deref(), c.client_key.as_deref()) {
-                    (true, Some(cert), Some(key)) => {
-                        Line::connect_tls(&c.host, c.port, cert, key)?
-                    }
+                    (true, Some(cert), Some(key)) => Line::connect_tls(&c.host, c.port, cert, key)?,
                     (true, _, _) => Line::connect_secure(&c.host, c.port)?,
                     (false, _, _) => Line::connect(&c.host, c.port)?,
                 };

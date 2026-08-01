@@ -14,10 +14,10 @@
 //! watch TV at night — want me to do that for you?" is a query over that table. It exists
 //! from day one or that feature never ships.
 
-use crate::house::automation::Automation;
 use crate::driver::{Args, DeviceId};
+use crate::house::automation::{Automation, AutomationId};
 use crate::house::project::{BindingId, Project};
-use crate::runtime::{Event, Runtime};
+use crate::runtime::{Journalled, Runtime};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -26,7 +26,20 @@ use std::path::Path;
 
 /// Bumped when a schema change needs a migration. Refusing to open a newer file is safer than
 /// reading it wrong.
-pub const SCHEMA: i64 = 1;
+///
+/// 2 — history events carry `cause`/`actor`, and `config.db` holds mined suggestions.
+/// 3 — a mined suggestion carries the reviewer's verdict, so nothing is offered unreviewed.
+/// 4 — history records what was *asked*, not only what changed. See [`Store::record_intent`].
+/// 5 — the house can be told things about itself, review-gated. See [`Store::record_note`].
+pub const SCHEMA: i64 = 5;
+
+/// Every `cause` value that means a person did it.
+///
+/// A set rather than an equality because the person surfaces are stored separately — `voice`,
+/// `ui`, `panel`, and bare `person` for a caller that did not say. Written as SQL here so every
+/// query that means "a person did this" says the same thing; getting it wrong in one query would
+/// silently drop a whole surface's worth of evidence.
+pub const PERSON_CAUSES: &str = "('person', 'voice', 'ui', 'panel')";
 
 pub struct Store {
     config: Connection,
@@ -34,11 +47,81 @@ pub struct Store {
     history: Connection,
 }
 
+/// Something somebody asked the house for, and how it went.
+#[derive(Debug, Clone, Default)]
+pub struct Intent {
+    /// `voice`, `ui`, or `panel`.
+    pub surface: String,
+    pub room: Option<u32>,
+    /// What was said, when it was spoken. Empty for a button press.
+    pub said: String,
+    /// The tool that ran.
+    pub tool: String,
+    /// What it was aimed at — a device name, a room, a scene. As the person named it, not as core
+    /// resolved it, because when the resolution *failed* their words are the only thing there is.
+    pub target: String,
+    /// `ok`, or a short refusal.
+    pub outcome: String,
+    pub detail: String,
+}
+
+/// Something the house has been told, or would like to be told, about one of its rooms.
+///
+/// Note what is *not* here: any field a rule could be built from. A note is prose about a room —
+/// "this is a through-route to the kitchen", "the window here faces west so it is bright until
+/// late" — and it earns its keep by making everything downstream reason better: the review pass, the
+/// suggestions, the assistant's own answers. It cannot switch anything on.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Note {
+    pub id: i64,
+    pub at: i64,
+    /// The room's stable key.
+    pub room: String,
+    pub note: String,
+    /// Why the assistant believes it. Weighed by a reviewer; never presented as fact.
+    pub because: String,
+    pub source: String,
+    /// `pending`, `approved`, or `rejected`. Nothing is believed while it is pending.
+    pub review: String,
+    pub review_notes: String,
+    pub reviewed_at: i64,
+    pub fingerprint: String,
+}
+
+/// A request the house keeps refusing.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UnmetRequest {
+    pub target: String,
+    pub outcome: String,
+    pub times: i64,
+    pub last_at: i64,
+    /// How many different ways it was phrased. Several phrasings for one target is somebody
+    /// trying to find the words for something they expect to exist.
+    pub phrasings: i64,
+    pub example: String,
+}
+
+/// One row of the suggestions table.
+///
+/// A struct rather than a tuple because it grew from five columns to eight and a caller reading
+/// `row.4` was already hard to check; `row.review` is not.
+#[derive(Debug, Clone)]
+pub struct StoredSuggestion {
+    pub id: i64,
+    pub fingerprint: String,
+    pub doc: String,
+    pub status: String,
+    /// Unix seconds a snooze expires at; 0 otherwise.
+    pub until: i64,
+    pub review: String,
+    pub review_notes: String,
+    pub reviewed_at: i64,
+}
+
 impl Store {
     /// Open (or create) the three files in `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let store = Store {
             config: Connection::open(dir.join("config.db"))?,
             state: Connection::open(dir.join("state.db"))?,
@@ -79,8 +162,81 @@ impl Store {
                  driver_id TEXT PRIMARY KEY,
                  version   TEXT NOT NULL,
                  origin    TEXT NOT NULL,
-                 path      TEXT);",
+                 path      TEXT);
+             -- Mined suggestions. In `config.db` rather than `history.db` because a dismissal
+             -- is a decision the household made, and losing it means being asked the same
+             -- question again — so it belongs in the file that gets backed up.
+             CREATE TABLE IF NOT EXISTS suggestions (
+                 id      INTEGER PRIMARY KEY,
+                 -- What the miner would build. Stable across runs, so re-mining recognises a
+                 -- suggestion it has already made rather than proposing a duplicate.
+                 fingerprint TEXT NOT NULL UNIQUE,
+                 doc     TEXT NOT NULL,
+                 status  TEXT NOT NULL,
+                 -- Unix seconds a snooze expires at; 0 for every other status.
+                 until   INTEGER NOT NULL DEFAULT 0,
+                 -- What the reviewing model decided: `pending` until it has looked.
+                 -- Nothing is put to the household while this says `pending`.
+                 review  TEXT NOT NULL DEFAULT 'pending',
+                 -- Why, in a sentence, and when. A rejection's reason is the most useful
+                 -- signal there is for tuning a detector, so it is kept rather than dropped.
+                 review_notes TEXT NOT NULL DEFAULT '',
+                 reviewed_at  INTEGER NOT NULL DEFAULT 0);
+
+             -- Things the assistant has worked out about a room and would like to remember.
+             --
+             -- Prose, and therefore the one channel in this system where a model could smuggle
+             -- behaviour past the verification a routine gets: \"always turn the hall light off
+             -- at midnight\" written as a note is a routine in a disguise that nothing measures
+             -- and nobody approved. So a note goes through the same review gate as a routine,
+             -- and `memory::propose` refuses instruction-shaped prose outright.
+             --
+             -- In `config.db` with the suggestions for the same reason they are: an approved note
+             -- changes what the house believes about itself, and losing it is losing something a
+             -- household agreed to.
+             CREATE TABLE IF NOT EXISTS notes (
+                 id     INTEGER PRIMARY KEY,
+                 at     INTEGER NOT NULL,
+                 -- The room's stable key, not its id: an id is a counter, and a note that
+                 -- survives a room being renamed should not survive it being replaced.
+                 room   TEXT NOT NULL,
+                 note   TEXT NOT NULL,
+                 -- Why the assistant thinks so, for a reviewer to weigh. Never shown as fact.
+                 because TEXT NOT NULL DEFAULT '',
+                 -- Where it came from: `assistant` today. Installer notes are not in this table
+                 -- at all — they are in the project, where somebody typed them.
+                 source TEXT NOT NULL DEFAULT 'assistant',
+                 -- `pending` until something has looked at it. Nothing is believed while it says
+                 -- pending, which is the whole point of the gate.
+                 review TEXT NOT NULL DEFAULT 'pending',
+                 review_notes TEXT NOT NULL DEFAULT '',
+                 reviewed_at  INTEGER NOT NULL DEFAULT 0,
+                 -- Normalised text, so the same thought arriving twice is recognised rather than
+                 -- accumulating. Unique per room.
+                 fingerprint TEXT NOT NULL,
+                 UNIQUE (room, fingerprint));",
         )?;
+
+        // A schema-2 file has the suggestions table without the review columns. Everything in it
+        // is treated as unreviewed, which is the safe direction: those rows go to the reviewer
+        // before anybody is asked about them.
+        let suggestion_columns: Vec<String> = {
+            let mut stmt = self.config.prepare("PRAGMA table_info(suggestions)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (column, spec) in [
+            ("review", "TEXT NOT NULL DEFAULT 'pending'"),
+            ("review_notes", "TEXT NOT NULL DEFAULT ''"),
+            ("reviewed_at", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !suggestion_columns.iter().any(|c| c == column) {
+                self.config.execute(
+                    &format!("ALTER TABLE suggestions ADD COLUMN {column} {spec}"),
+                    [],
+                )?;
+            }
+        }
 
         self.state.execute_batch(
             "CREATE TABLE IF NOT EXISTS state (
@@ -100,10 +256,62 @@ impl Store {
                  binding INTEGER,
                  kind TEXT NOT NULL,
                  key TEXT,
-                 value TEXT);
+                 value TEXT,
+                 -- `person` | `automation` | `device`. See `runtime::Cause` for why this is
+                 -- not optional: mining that cannot tell a habit from a rule's own output
+                 -- confirms its own suggestions forever.
+                 cause TEXT,
+                 -- Which rule, when one is responsible.
+                 actor INTEGER);
              CREATE INDEX IF NOT EXISTS events_at ON events (at);
-             CREATE INDEX IF NOT EXISTS events_binding ON events (binding, at);",
+             CREATE INDEX IF NOT EXISTS events_binding ON events (binding, at);
+             -- The miner asks for one binding's transitions to one value, so the value belongs
+             -- in the index. Without it every detector is a scan of the whole table.
+             CREATE INDEX IF NOT EXISTS events_lookup ON events (binding, key, value, at);
+
+             -- What was *asked for*, as opposed to what changed.
+             --
+             -- History used to record only effects, and effects are the weaker half. When
+             -- somebody says \"I'm freezing\" and the heat goes up, the setpoint change is a
+             -- consequence; the sentence is the need. And a request that *failed* — \"turn on
+             -- the porch light\" against a house with no porch light — changes nothing at all,
+             -- so under an effects-only history the single clearest statement of what somebody
+             -- wants the house to do left no trace whatsoever.
+             --
+             -- Same retention window as events, same aggregate-only rule on the way out.
+             CREATE TABLE IF NOT EXISTS intents (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at INTEGER NOT NULL,
+                 -- How it arrived: `voice`, `ui`, `panel`.
+                 surface TEXT NOT NULL,
+                 room INTEGER,
+                 -- What was said, when it was said out loud. Empty for a button.
+                 said TEXT,
+                 -- The tool that ran, and what it was aimed at.
+                 tool TEXT,
+                 target TEXT,
+                 -- `ok`, or the refusal. A refusal is the interesting row.
+                 outcome TEXT NOT NULL,
+                 detail TEXT);
+             CREATE INDEX IF NOT EXISTS intents_at ON intents (at);
+             CREATE INDEX IF NOT EXISTS intents_outcome ON intents (outcome, at);",
         )?;
+
+        // A file written by schema 1 has the table without the two provenance columns. Adding
+        // them is the whole migration: the rows already there stay, with a NULL cause, and the
+        // miner treats an unattributed change as one it cannot use rather than guessing that
+        // an old row was a person.
+        let columns: Vec<String> = {
+            let mut stmt = self.history.prepare("PRAGMA table_info(events)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (column, ty) in [("cause", "TEXT"), ("actor", "INTEGER")] {
+            if !columns.iter().any(|c| c == column) {
+                self.history
+                    .execute(&format!("ALTER TABLE events ADD COLUMN {column} {ty}"), [])?;
+            }
+        }
 
         let found: Option<i64> = self
             .config
@@ -117,8 +325,10 @@ impl Store {
             Some(v) if v > SCHEMA => anyhow::bail!(
                 "this project was written by a newer Juno (schema {v}, this build reads {SCHEMA})"
             ),
-            Some(_) => {}
-            None => {
+            // An older file has just been brought forward by the statements above, all of
+            // which are `IF NOT EXISTS` or a guarded `ALTER`. Recording the new version is
+            // what stops the next open from trying again.
+            _ => {
                 self.config.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema', ?1)",
                     params![SCHEMA.to_string()],
@@ -129,6 +339,29 @@ impl Store {
     }
 
     // -- config ---------------------------------------------------------------------------
+
+    /// Read a value from `config.db`'s `meta` table.
+    ///
+    /// For the handful of scalars that are neither project nor rule — when the household was last
+    /// asked something, which is the kind of fact that has to survive a restart or the once-a-day
+    /// promise becomes once-per-process.
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .config
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.config.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
 
     pub fn save_project(&self, project: &Project) -> Result<()> {
         let doc = serde_json::to_string(project)?;
@@ -188,7 +421,13 @@ impl Store {
     }
 
     /// Which driver packages are installed, so they can be reloaded at start-up.
-    pub fn save_driver(&self, driver_id: &str, version: &str, origin: &str, path: Option<&str>) -> Result<()> {
+    pub fn save_driver(
+        &self,
+        driver_id: &str,
+        version: &str,
+        origin: &str,
+        path: Option<&str>,
+    ) -> Result<()> {
         self.config.execute(
             "INSERT INTO drivers (driver_id, version, origin, path) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(driver_id) DO UPDATE SET
@@ -202,15 +441,15 @@ impl Store {
         let mut stmt = self
             .config
             .prepare("SELECT driver_id, version, origin, path FROM drivers ORDER BY driver_id")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn forget_driver(&self, driver_id: &str) -> Result<()> {
-        self.config
-            .execute("DELETE FROM drivers WHERE driver_id = ?1", params![driver_id])?;
+        self.config.execute(
+            "DELETE FROM drivers WHERE driver_id = ?1",
+            params![driver_id],
+        )?;
         Ok(())
     }
 
@@ -232,7 +471,9 @@ impl Store {
     }
 
     pub fn load_state(&self) -> Result<BTreeMap<BindingId, Args>> {
-        let mut stmt = self.state.prepare("SELECT binding, key, value FROM state")?;
+        let mut stmt = self
+            .state
+            .prepare("SELECT binding, key, value FROM state")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, u32>(0)?,
@@ -259,7 +500,9 @@ impl Store {
     }
 
     pub fn load_scratch(&self) -> Result<BTreeMap<DeviceId, BTreeMap<String, Value>>> {
-        let mut stmt = self.state.prepare("SELECT device, scratch FROM instances")?;
+        let mut stmt = self
+            .state
+            .prepare("SELECT device, scratch FROM instances")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = BTreeMap::new();
         for row in rows {
@@ -271,23 +514,62 @@ impl Store {
 
     // -- history --------------------------------------------------------------------------
 
-    /// Append events. Only state changes are kept: notifications repeat, state changes are
-    /// the ones you can actually answer a question with.
-    pub fn record(&self, events: &[Event]) -> Result<usize> {
-        let now = unix_now();
+    /// Append what the runtime journalled. Only state changes and rule firings are kept:
+    /// notifications repeat, and state changes are the ones you can answer a question with.
+    pub fn record(&self, entries: &[Journalled]) -> Result<usize> {
+        self.record_at(unix_now(), entries)
+    }
+
+    /// Append at a given time.
+    ///
+    /// The clock is a parameter because the miner's tests have to lay down three weeks of
+    /// plausible evenings, and there is no version of that which waits three weeks.
+    pub fn record_at(&self, at: i64, entries: &[Journalled]) -> Result<usize> {
         let mut written = 0;
-        for e in events {
-            if let Event::State {
-                binding,
-                key,
-                value,
-            } = e
-            {
-                self.history.execute(
-                    "INSERT INTO events (at, binding, kind, key, value) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![now, binding, "state", key, value.to_string()],
-                )?;
-                written += 1;
+        // One transaction: a hundred state changes from one room command is one fsync, not a
+        // hundred. On a fanless box with an SD card that is the difference between keeping up
+        // and falling behind.
+        self.history.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            for entry in entries {
+                match entry {
+                    Journalled::State {
+                        binding,
+                        key,
+                        value,
+                        cause,
+                    } => {
+                        self.history.execute(
+                            "INSERT INTO events (at, binding, kind, key, value, cause, actor)
+                             VALUES (?1, ?2, 'state', ?3, ?4, ?5, ?6)",
+                            params![
+                                at,
+                                binding,
+                                key,
+                                value.to_string(),
+                                cause.tag(),
+                                cause.actor()
+                            ],
+                        )?;
+                        written += 1;
+                    }
+                    Journalled::Fired { automation, name } => {
+                        self.history.execute(
+                            "INSERT INTO events (at, binding, kind, key, value, cause, actor)
+                             VALUES (?1, NULL, 'fired', NULL, ?2, 'automation', ?3)",
+                            params![at, name, automation],
+                        )?;
+                        written += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.history.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.history.execute_batch("ROLLBACK");
+                return Err(e);
             }
         }
         Ok(written)
@@ -321,7 +603,13 @@ impl Store {
     ///
     /// The point of returning a *number* rather than rows: history must never enter the
     /// model's context raw. Aggregate in SQL, hand the assistant one line.
-    pub fn times_reached(&self, binding: BindingId, key: &str, value: &Value, days: i64) -> Result<i64> {
+    pub fn times_reached(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        days: i64,
+    ) -> Result<i64> {
         let since = unix_now() - days * 86_400;
         Ok(self.history.query_row(
             "SELECT COUNT(*) FROM events
@@ -346,14 +634,554 @@ impl Store {
             .history
             .execute("DELETE FROM events WHERE at < ?1", params![cutoff])?)
     }
+
+    // -- what was asked for ----------------------------------------------------------------
+
+    /// Record a request, whether or not it worked.
+    ///
+    /// Called for every tool call a person's turn makes. The refusals matter most: eleven attempts
+    /// at a light that does not exist is somebody telling the house exactly what they want it to
+    /// have, and it is invisible in an effects-only history.
+    pub fn record_intent(&self, intent: &Intent) -> Result<()> {
+        self.record_intent_at(unix_now(), intent)
+    }
+
+    pub fn record_intent_at(&self, at: i64, intent: &Intent) -> Result<()> {
+        self.history.execute(
+            "INSERT INTO intents (at, surface, room, said, tool, target, outcome, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                at,
+                intent.surface,
+                intent.room,
+                intent.said,
+                intent.tool,
+                intent.target,
+                intent.outcome,
+                intent.detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Requests that were refused, grouped by what was asked for, most-asked first.
+    ///
+    /// The shape a reviewer or a proposer wants: not the eleven individual failures, but "eleven
+    /// attempts at `porch light`, always `nothing here matches`". Aggregate on the way out, like
+    /// everything else that leaves this file for a model.
+    pub fn unmet_requests(&self, since: i64, limit: usize) -> Result<Vec<UnmetRequest>> {
+        let mut stmt = self.history.prepare(
+            "SELECT target, outcome, COUNT(*) AS times, MAX(at) AS last_at,
+                    COUNT(DISTINCT said) AS phrasings, MIN(said) AS example
+             FROM intents
+             WHERE at >= ?1 AND outcome <> 'ok' AND target IS NOT NULL AND target <> ''
+             GROUP BY target, outcome
+             ORDER BY times DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since, limit as i64], |r| {
+            Ok(UnmetRequest {
+                target: r.get(0)?,
+                outcome: r.get(1)?,
+                times: r.get(2)?,
+                last_at: r.get(3)?,
+                phrasings: r.get(4)?,
+                example: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// How many requests arrived, and how many were refused, over a window.
+    ///
+    /// One line for a digest: "412 requests this month, 23 of them refused" tells a reviewer
+    /// whether the house is working for the people in it.
+    pub fn intent_summary(&self, since: i64) -> Result<(i64, i64)> {
+        Ok(self.history.query_row(
+            "SELECT COUNT(*), SUM(CASE WHEN outcome <> 'ok' THEN 1 ELSE 0 END)
+             FROM intents WHERE at >= ?1",
+            params![since],
+            |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+        )?)
+    }
+
+    /// Drop intents older than a cutoff. Same window as the event stream.
+    pub fn prune_intents_before(&self, cutoff: i64) -> Result<usize> {
+        Ok(self
+            .history
+            .execute("DELETE FROM intents WHERE at < ?1", params![cutoff])?)
+    }
+
+    // -- what the house has been told about itself -------------------------------------------
+
+    /// Write a proposed note. Returns its id, or `None` if this room already has that thought.
+    ///
+    /// The duplicate case is not an error. An assistant that works out the same true thing twice
+    /// has not done anything wrong — it just has nothing new to say, and the caller should treat
+    /// that as "already known" rather than as a failure to report.
+    pub fn record_note(&self, note: &Note) -> Result<Option<i64>> {
+        let changed = self.config.execute(
+            "INSERT OR IGNORE INTO notes
+                (at, room, note, because, source, review, review_notes, reviewed_at, fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                note.at,
+                note.room,
+                note.note,
+                note.because,
+                note.source,
+                note.review,
+                note.review_notes,
+                note.reviewed_at,
+                note.fingerprint,
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.config.last_insert_rowid()))
+    }
+
+    /// Every note, newest first. `review` filters to one verdict when given.
+    pub fn notes(&self, review: Option<&str>) -> Result<Vec<Note>> {
+        let mut stmt = self.config.prepare(
+            "SELECT id, at, room, note, because, source, review, review_notes, reviewed_at,
+                    fingerprint
+             FROM notes
+             WHERE ?1 IS NULL OR review = ?1
+             ORDER BY at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![review], |r| {
+            Ok(Note {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                room: r.get(2)?,
+                note: r.get(3)?,
+                because: r.get(4)?,
+                source: r.get(5)?,
+                review: r.get(6)?,
+                review_notes: r.get(7)?,
+                reviewed_at: r.get(8)?,
+                fingerprint: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Record what a review decided about one note.
+    pub fn set_note_review(&self, id: i64, review: &str, notes: &str, at: i64) -> Result<bool> {
+        let changed = self.config.execute(
+            "UPDATE notes SET review = ?2, review_notes = ?3, reviewed_at = ?4 WHERE id = ?1",
+            params![id, review, notes, at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Forget a note entirely.
+    ///
+    /// Deleted rather than marked, unlike a dismissed suggestion. A suggestion's dismissal has to
+    /// be remembered so the household is not asked twice; a note that turned out to be wrong is
+    /// just wrong, and keeping the row would only stop a later, better-founded version of the same
+    /// thought from being proposed.
+    pub fn forget_note(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .config
+            .execute("DELETE FROM notes WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    // -- what the miner asks ---------------------------------------------------------------
+    //
+    // Every query here reduces in SQL and returns something small. The detectors in
+    // [`crate::house::insight`] compose these and do the scoring; none of them ever sees a row
+    // it did not aggregate, which is the same rule that keeps history out of model context.
+    //
+    // `cause <> 'automation'` appears in all of them and is the load-bearing part: a rule's own
+    // output is not evidence for writing that rule. `IS NOT NULL` goes with it because a row
+    // written before schema 2 has no attribution, and an unattributed change is one the miner
+    // must not read as a person's doing.
+
+    /// When a binding reached a value, over a window, excluding anything a rule did.
+    pub fn reached(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        since: i64,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.history.prepare(
+            "SELECT at FROM events
+             WHERE binding = ?1 AND key = ?2 AND value = ?3 AND at >= ?4
+               AND kind = 'state' AND cause IS NOT NULL AND cause <> 'automation'
+             ORDER BY at",
+        )?;
+        let rows = stmt.query_map(params![binding, key, value.to_string(), since], |r| {
+            r.get(0)
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The same, but only what a *person* did. A habit is something somebody chose; a sensor
+    /// tripping is the occasion for it, not the habit itself.
+    pub fn reached_by_person(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        since: i64,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.history.prepare(&format!(
+            "SELECT at FROM events
+                 WHERE binding = ?1 AND key = ?2 AND value = ?3 AND at >= ?4
+                   AND kind = 'state' AND cause IN {PERSON_CAUSES}
+                 ORDER BY at"
+        ))?;
+        let rows = stmt.query_map(params![binding, key, value.to_string(), since], |r| {
+            r.get(0)
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// How many times a rule fired, and how many of those a person undid within `grace`
+    /// seconds by putting the same binding back the other way.
+    ///
+    /// The cheapest quality signal in the system: a rule whose every firing is immediately
+    /// reversed is a rule nobody wanted, and this is a query rather than a hunch.
+    pub fn undo_rate(&self, automation: AutomationId, grace: i64) -> Result<(i64, i64)> {
+        let fired: i64 = self.history.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'fired' AND actor = ?1",
+            params![automation],
+            |r| r.get(0),
+        )?;
+        let undone: i64 = self.history.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM events a
+             WHERE a.kind = 'state' AND a.cause = 'automation' AND a.actor = ?1
+               AND EXISTS (
+                 SELECT 1 FROM events p
+                 WHERE p.binding = a.binding AND p.key = a.key AND p.kind = 'state'
+                   AND p.cause IN {PERSON_CAUSES} AND p.value <> a.value
+                   AND p.at > a.at AND p.at <= a.at + ?2)"
+            ),
+            params![automation, grace],
+            |r| r.get(0),
+        )?;
+        Ok((fired, undone))
+    }
+
+    // -- what the assistant may ask -------------------------------------------------------
+    //
+    // Still aggregates, never rows — history must not enter model context raw, and that rule is
+    // not up for renegotiation. What *was* wrong was the vocabulary: one `times_reached` count
+    // cannot answer "when did the kids get home?", "how long did the heating run last week?", or
+    // "does this ever happen when the telly is on?". Those are all aggregates too. A model that
+    // can only count cannot reason about a house; a model given last-time, per-day, duration and
+    // co-occurrence can, and the privacy shape is identical.
+
+    /// When a binding last reached a value. `None` if it never did in the window.
+    ///
+    /// Answers "when did somebody last get home", "when did I last leave the garage open".
+    pub fn last_reached(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        since: i64,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .history
+            .query_row(
+                "SELECT MAX(at) FROM events
+                 WHERE binding = ?1 AND key = ?2 AND value = ?3 AND at >= ?4 AND kind = 'state'",
+                params![binding, key, value.to_string(), since],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// How many times a binding reached a value, per local day, newest day first.
+    ///
+    /// `(day, count)` where `day` is a count of local days since the epoch — grouped in Rust
+    /// rather than SQL because "which local day" is a calendar question and a DST day is 23 or 25
+    /// hours long, which `at / 86400` gets wrong.
+    pub fn per_day(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        since: i64,
+    ) -> Result<Vec<(i64, i64)>> {
+        let times = self.reached_any(binding, key, value, since)?;
+        let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
+        for at in times {
+            *counts
+                .entry(crate::house::clock::local_day(at))
+                .or_insert(0) += 1;
+        }
+        let mut out: Vec<(i64, i64)> = counts.into_iter().collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    /// How long a binding spent at a value, in seconds, over a window.
+    ///
+    /// Answers "how long was the heating on last week", "how long is the garage usually open".
+    /// A span still open at the end of the window is counted up to the window's end, which is the
+    /// honest reading of "so far".
+    pub fn time_at_value(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        since: i64,
+        until: i64,
+    ) -> Result<i64> {
+        let mut stmt = self.history.prepare(
+            "SELECT at, value FROM events
+             WHERE binding = ?1 AND key = ?2 AND at >= ?3 AND at <= ?4 AND kind = 'state'
+             ORDER BY at",
+        )?;
+        let rows = stmt.query_map(params![binding, key, since, until], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+
+        let wanted = value.to_string();
+        let mut total = 0;
+        let mut entered: Option<i64> = None;
+        for row in rows {
+            let (at, seen) = row?;
+            match (&entered, seen == wanted) {
+                (None, true) => entered = Some(at),
+                (Some(start), false) => {
+                    total += at - start;
+                    entered = None;
+                }
+                _ => {}
+            }
+        }
+        // Still there when the window closed.
+        if let Some(start) = entered {
+            total += until - start;
+        }
+        Ok(total)
+    }
+
+    /// How often one binding reaching a value is accompanied by another already at a value.
+    ///
+    /// `(times, of)` — "the lamp went off 14 times, and on 12 of those the television was on".
+    /// The question behind "does this ever happen while I'm watching something", which is what
+    /// makes the difference between a routine somebody wants and one that interrupts them.
+    pub fn co_occurrence(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        other: BindingId,
+        other_key: &str,
+        other_value: &Value,
+        window: i64,
+        since: i64,
+    ) -> Result<(i64, i64)> {
+        let occasions = self.reached_any(binding, key, value, since)?;
+        let mut together = 0;
+        for at in &occasions {
+            // The other binding's most recent value at that moment — its *state*, not a
+            // coincident change, which is the difference between "while the TV was on" and "at
+            // the same instant the TV came on".
+            let matched: Option<String> = self
+                .history
+                .query_row(
+                    "SELECT value FROM events
+                     WHERE binding = ?1 AND key = ?2 AND at <= ?3 AND at >= ?4 AND kind = 'state'
+                     ORDER BY at DESC LIMIT 1",
+                    params![other, other_key, at, at - window],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if matched.as_deref() == Some(other_value.to_string().as_str()) {
+                together += 1;
+            }
+        }
+        Ok((together, occasions.len() as i64))
+    }
+
+    /// Every time a binding reached a value, whoever or whatever caused it.
+    ///
+    /// The unfiltered sibling of [`Self::reached`]. For questions *about the house* — "how often
+    /// does the hall light come on" — where a rule's doing counts as much as a person's. Never
+    /// used as mining evidence, which is what `reached` and `reached_by_person` are for.
+    pub fn reached_any(
+        &self,
+        binding: BindingId,
+        key: &str,
+        value: &Value,
+        since: i64,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.history.prepare(
+            "SELECT at FROM events
+             WHERE binding = ?1 AND key = ?2 AND value = ?3 AND at >= ?4 AND kind = 'state'
+             ORDER BY at",
+        )?;
+        let rows = stmt.query_map(params![binding, key, value.to_string(), since], |r| {
+            r.get(0)
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Every recorded change to one key, with the value it changed to.
+    ///
+    /// What the backtester replays. Ordered, because the `state_for` semantics depend on what
+    /// happened next — a wait cancelled by the value coming back is a firing that never was.
+    pub fn changes(&self, binding: BindingId, key: &str, since: i64) -> Result<Vec<(i64, Value)>> {
+        let mut stmt = self.history.prepare(
+            "SELECT at, value FROM events
+             WHERE binding = ?1 AND key = ?2 AND at >= ?3 AND kind = 'state'
+             ORDER BY at",
+        )?;
+        let rows = stmt.query_map(params![binding, key, since], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows
+            .filter_map(std::result::Result::ok)
+            .map(|(at, v)| (at, serde_json::from_str(&v).unwrap_or(Value::Null)))
+            .collect())
+    }
+
+    /// What a key's value was at an instant — the most recent change at or before it.
+    ///
+    /// `None` when the house had never reported that key yet, which a caller must not read as
+    /// `false`: "never said" and "said no" are different, and conflating them would let a
+    /// backtest credit a condition that nothing ever satisfied.
+    pub fn value_at(
+        &self,
+        binding: BindingId,
+        key: &str,
+        at: i64,
+        since: i64,
+    ) -> Result<Option<Value>> {
+        let raw: Option<String> = self
+            .history
+            .query_row(
+                "SELECT value FROM events
+                 WHERE binding = ?1 AND key = ?2 AND at <= ?3 AND at >= ?4 AND kind = 'state'
+                 ORDER BY at DESC LIMIT 1",
+                params![binding, key, at, since],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(|v| serde_json::from_str(&v).unwrap_or(Value::Null)))
+    }
+
+    /// When a rule's firings were undone by hand, so a proposer can see the *shape* of the
+    /// disagreement rather than just its count.
+    ///
+    /// "Undone eleven times" says a rule is wrong. "Undone eleven times, always at a weekend" says
+    /// what the amendment is.
+    pub fn undo_moments(
+        &self,
+        automation: AutomationId,
+        grace: i64,
+        since: i64,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.history.prepare(&format!(
+            "SELECT a.at FROM events a
+             WHERE a.kind = 'state' AND a.cause = 'automation' AND a.actor = ?1 AND a.at >= ?3
+               AND EXISTS (
+                 SELECT 1 FROM events p
+                 WHERE p.binding = a.binding AND p.key = a.key AND p.kind = 'state'
+                   AND p.cause IN {PERSON_CAUSES} AND p.value <> a.value
+                   AND p.at > a.at AND p.at <= a.at + ?2)
+             ORDER BY a.at"
+        ))?;
+        let rows = stmt.query_map(params![automation, grace, since], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Total rows, and the oldest timestamp — so the UI can say "watching for three days" and
+    /// mean it, rather than showing an empty list that looks broken.
+    pub fn history_span(&self) -> Result<(i64, Option<i64>)> {
+        Ok(self
+            .history
+            .query_row("SELECT COUNT(*), MIN(at) FROM events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+    }
+
+    // -- suggestions -----------------------------------------------------------------------
+
+    /// Store a mined suggestion, keeping whatever the household already decided about it.
+    ///
+    /// `ON CONFLICT … DO UPDATE` on the fingerprint rather than an insert: re-mining the same
+    /// pattern must refresh its evidence without resurrecting something that was dismissed.
+    /// That single clause is what stops this feature from being an annoyance.
+    pub fn save_suggestion(&self, fingerprint: &str, doc: &str, status: &str) -> Result<()> {
+        self.config.execute(
+            "INSERT INTO suggestions (fingerprint, doc, status, until) VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(fingerprint) DO UPDATE SET doc = excluded.doc",
+            params![fingerprint, doc, status],
+        )?;
+        Ok(())
+    }
+
+    /// Every suggestion, with its id and what was decided about it.
+    pub fn suggestions(&self) -> Result<Vec<StoredSuggestion>> {
+        let mut stmt = self.config.prepare(
+            "SELECT id, fingerprint, doc, status, until, review, review_notes, reviewed_at
+             FROM suggestions ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StoredSuggestion {
+                id: r.get(0)?,
+                fingerprint: r.get(1)?,
+                doc: r.get(2)?,
+                status: r.get(3)?,
+                until: r.get(4)?,
+                review: r.get(5)?,
+                review_notes: r.get(6)?,
+                reviewed_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Record a reviewer's verdict, and the possibly-amended document with it.
+    ///
+    /// One statement rather than two, because a stored amendment whose verdict did not land — or
+    /// the reverse — is a routine that says one thing and does another.
+    pub fn set_suggestion_review(
+        &self,
+        id: i64,
+        doc: &str,
+        review: &str,
+        notes: &str,
+    ) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE suggestions SET doc = ?2, review = ?3, review_notes = ?4, reviewed_at = ?5
+             WHERE id = ?1",
+            params![id, doc, review, notes, unix_now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_suggestion_status(&self, id: i64, status: &str, until: i64) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE suggestions SET status = ?2, until = ?3 WHERE id = ?1",
+            params![id, status, until],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Forget a suggestion entirely. Used when the devices it names have gone away — keeping a
+    /// dismissal for a rule that can no longer be written is just a row nobody can act on.
+    pub fn forget_suggestion(&self, id: i64) -> Result<()> {
+        self.config
+            .execute("DELETE FROM suggestions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
+use crate::house::automation::unix_now;
 
 impl Runtime {
     /// Write everything worth keeping.
@@ -408,7 +1236,13 @@ impl Runtime {
         self.project = project;
 
         // Instances are created from the restored project, not from `add_device`.
-        for device in self.project.devices.iter().map(|d| d.id).collect::<Vec<_>>() {
+        for device in self
+            .project
+            .devices
+            .iter()
+            .map(|d| d.id)
+            .collect::<Vec<_>>()
+        {
             let mut inst = crate::driver::Instance::new(device);
             if let Some(s) = scratch.get(&device) {
                 inst.scratch = s.clone();

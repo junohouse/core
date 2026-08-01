@@ -8,12 +8,24 @@
 //! - [`room`] — the unit of intent: "watch the Roku" is a request to a room, not a device
 //! - [`path`] — AV pathfinding, so nobody programs a button sequence by hand
 //! - [`automation`] — rules, in one format three different authors can write
+//! - [`backtest`] — what a routine would have done, replayed against history
+//! - [`insight`] — reading history back as rules the household already follows by hand
+//! - [`memory`] — telling the house something about itself, and why prose needs a gate
+//! - [`moment`] — when it is a good time to say something unprompted
+//! - [`clock`] — what time it is where the house is, DST and all
+//! - [`sun`] — where the sun is, for the rules and habits that turn out to be about dusk
 //! - [`bundle`] — a whole house as one file, credentials included
 //! - [`store`] — persistence, three SQLite files, deliberately
 
 pub mod automation;
+pub mod backtest;
 pub mod bundle;
+pub mod clock;
+pub mod insight;
+pub mod memory;
+pub mod moment;
 pub mod path;
 pub mod project;
 pub mod room;
 pub mod store;
+pub mod sun;

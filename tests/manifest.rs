@@ -145,3 +145,155 @@ runtimee = "wasm"
     );
     assert!(bad.is_err());
 }
+
+// ---------------------------------------------------------------------------------------
+// Whether a driver declared itself *sensibly*
+// ---------------------------------------------------------------------------------------
+//
+// `validate` answers "is this a legal package". These answer "is this plausible for the thing it
+// says it is", which is a different question with a different consequence: an under-declared light
+// installs perfectly and then shows up three layers away as a slider that is silently not there.
+//
+// All advisory. A device really might be a light that does not dim.
+
+#[test]
+fn a_light_that_forgot_to_say_it_dims_is_flagged() {
+    // The commonest driver mistake there is, and the one whose symptom is furthest from its cause.
+    let proxies = ProxyRegistry::bundled().unwrap();
+    let plain = Manifest::parse(
+        r#"
+[driver]
+id = "x.light"
+name = "Light"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "light"
+"#,
+    )
+    .unwrap();
+
+    let findings = junod::driver::lint::check(&plain, &proxies);
+    assert!(
+        findings.iter().any(|f| f.says.contains("dimmer")),
+        "{findings:?}"
+    );
+    assert!(junod::driver::lint::has_likely_problem(&findings));
+    // And it says what to do about it, not just that something is wrong.
+    let dimmer = findings.iter().find(|f| f.says.contains("dimmer")).unwrap();
+    assert!(dimmer.fix.contains("dimmer = true"), "{}", dimmer.fix);
+}
+
+#[test]
+fn a_light_that_did_say_so_is_quiet() {
+    let proxies = ProxyRegistry::bundled().unwrap();
+    let full = Manifest::parse(
+        r#"
+[driver]
+id = "x.light"
+name = "Light"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "light"
+capabilities = { dimmer = true }
+"#,
+    )
+    .unwrap();
+    let findings = junod::driver::lint::check(&full, &proxies);
+    assert!(
+        !findings.iter().any(|f| f.says.contains("dimmer")),
+        "a driver that declared itself should not be nagged: {findings:?}"
+    );
+}
+
+#[test]
+fn a_sensor_with_no_kind_is_flagged_because_nothing_can_find_it() {
+    // It parses, it installs, and then it is invisible: nothing looking for occupancy finds it, so
+    // it cannot light a room, cannot say whether anybody is home, and cannot be mined.
+    let proxies = ProxyRegistry::bundled().unwrap();
+    let vague = Manifest::parse(
+        r#"
+[driver]
+id = "x.sensor"
+name = "Sensor"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "sensor"
+capabilities = { is_boolean = true }
+"#,
+    )
+    .unwrap();
+    let findings = junod::driver::lint::check(&vague, &proxies);
+    assert!(
+        findings.iter().any(|f| f.says.contains("`kind`")),
+        "{findings:?}"
+    );
+    assert!(junod::driver::lint::has_likely_problem(&findings));
+}
+
+#[test]
+fn a_tunable_light_with_no_kelvin_range_is_flagged() {
+    // Says it is tunable, does not say between what — so the contract advertises the proxy's whole
+    // 1000–10000 and the hardware silently clamps whatever it is asked for.
+    let proxies = ProxyRegistry::bundled().unwrap();
+    let vague = Manifest::parse(
+        r#"
+[driver]
+id = "x.light"
+name = "Light"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "light"
+capabilities = { dimmer = true, supports_cct = true }
+"#,
+    )
+    .unwrap();
+    let findings = junod::driver::lint::check(&vague, &proxies);
+    assert!(
+        findings.iter().any(|f| f.says.contains("kelvin")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn declaring_a_capability_false_counts_as_answering_the_question() {
+    // The distinction that keeps this from crying wolf. An author who wrote `dimmer = false` has
+    // considered it; one who left it out has not. Only the second is worth a nudge — and a list
+    // that nags about settled decisions is a list installers learn to skip.
+    let proxies = ProxyRegistry::bundled().unwrap();
+    let deliberate = Manifest::parse(
+        r#"
+[driver]
+id = "x.floodlight"
+name = "Floodlight"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "light"
+capabilities = { dimmer = false, supports_color = false, supports_cct = false, supports_ramp = false, supports_target = false, has_button_events = false, load_group_support = false }
+"#,
+    )
+    .unwrap();
+    let findings = junod::driver::lint::check(&deliberate, &proxies);
+    // Still flags the dimmer, because a non-dimming light is genuinely unusual and worth one
+    // sentence — but says nothing about the pile of capabilities that were explicitly declined.
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.says.contains("capabilities unset")),
+        "explicit `false` is an answer, not an omission: {findings:?}"
+    );
+}

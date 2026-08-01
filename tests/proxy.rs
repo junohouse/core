@@ -37,7 +37,10 @@ fn light() -> Proxy {
 }
 
 fn args(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 #[test]
@@ -47,10 +50,17 @@ fn capability_gating_hides_commands_and_notifications() {
     let plain = p.resolve(&BTreeMap::new()).unwrap();
     assert_eq!(plain.commands, ["on", "set_mode"]);
     assert!(plain.notifications.is_empty());
-    assert_eq!(plain.cap("cct_min"), &json!(2700), "defaults survive resolution");
+    assert_eq!(
+        plain.cap("cct_min"),
+        &json!(2700),
+        "defaults survive resolution"
+    );
 
     let fancy = p
-        .resolve(&args(&[("dimmer", json!(true)), ("supports_color", json!(true))]))
+        .resolve(&args(&[
+            ("dimmer", json!(true)),
+            ("supports_color", json!(true)),
+        ]))
         .unwrap();
     assert_eq!(fancy.commands, ["on", "set_level", "set_mode"]);
     assert_eq!(fancy.notifications, ["color_changed"]);
@@ -59,8 +69,14 @@ fn capability_gating_hides_commands_and_notifications() {
 #[test]
 fn bad_capability_declarations_are_rejected() {
     let p = light();
-    assert!(p.resolve(&args(&[("dimner", json!(true))])).is_err(), "typo");
-    assert!(p.resolve(&args(&[("dimmer", json!("yes"))])).is_err(), "wrong type");
+    assert!(
+        p.resolve(&args(&[("dimner", json!(true))])).is_err(),
+        "typo"
+    );
+    assert!(
+        p.resolve(&args(&[("dimmer", json!("yes"))])).is_err(),
+        "wrong type"
+    );
 }
 
 #[test]
@@ -131,7 +147,9 @@ fn params_are_checked_against_the_contract() {
 fn notifications_are_gated_the_same_way_as_commands() {
     let p = light();
     let plain = p.resolve(&BTreeMap::new()).unwrap();
-    let colour = p.resolve(&args(&[("supports_color", json!(true))])).unwrap();
+    let colour = p
+        .resolve(&args(&[("supports_color", json!(true))]))
+        .unwrap();
 
     // A driver that did not declare colour must not emit colour.
     assert!(matches!(

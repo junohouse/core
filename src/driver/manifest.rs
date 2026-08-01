@@ -273,7 +273,10 @@ impl Manifest {
                 errs.push(format!("duplicate connection id {}", c.id));
             }
             if !self.proxy.iter().any(|d| d.id == c.proxy) {
-                errs.push(format!("connection {}: proxy {} is not declared", c.id, c.proxy));
+                errs.push(format!(
+                    "connection {}: proxy {} is not declared",
+                    c.id, c.proxy
+                ));
             }
         }
 
@@ -281,7 +284,10 @@ impl Manifest {
     }
 
     /// Resolve every declared proxy against the registry. Call after [`Self::validate`].
-    pub fn resolve_all(&self, registry: &ProxyRegistry) -> Result<BTreeMap<LocalId, Resolved>, Vec<String>> {
+    pub fn resolve_all(
+        &self,
+        registry: &ProxyRegistry,
+    ) -> Result<BTreeMap<LocalId, Resolved>, Vec<String>> {
         let mut out = BTreeMap::new();
         let mut errs = Vec::new();
         for p in &self.proxy {

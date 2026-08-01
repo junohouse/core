@@ -85,10 +85,15 @@ pub fn scan(window: Duration) -> Vec<Found> {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    if socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED).is_err() {
+    if socket
+        .join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED)
+        .is_err()
+    {
         return Vec::new();
     }
-    socket.set_read_timeout(Some(Duration::from_millis(300))).ok();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .ok();
 
     // Ask, for the devices that honour it. Failing to send is not fatal: the point of this
     // module is that devices announce whether or not anyone asked.
@@ -149,7 +154,9 @@ fn bind_shared() -> std::io::Result<UdpSocket> {
         let mut addr: libc::sockaddr_in = std::mem::zeroed();
         addr.sin_family = libc::AF_INET as libc::sa_family_t;
         addr.sin_port = PORT.to_be();
-        addr.sin_addr = libc::in_addr { s_addr: libc::INADDR_ANY.to_be() };
+        addr.sin_addr = libc::in_addr {
+            s_addr: libc::INADDR_ANY.to_be(),
+        };
         if libc::bind(
             socket.as_raw_fd(),
             std::ptr::addr_of!(addr).cast(),
@@ -225,11 +232,17 @@ mod tests {
         // The port belongs to SDDP, not to whatever a driver will talk to.
         assert_eq!(f.address, "10.0.0.42");
         assert_eq!(f.ty, "sony:display");
-        assert_eq!(f.manufacturer, "Sony", "unquoted values are normal in the wild");
+        assert_eq!(
+            f.manufacturer, "Sony",
+            "unquoted values are normal in the wild"
+        );
         assert_eq!(f.driver, "sony_display_ip_kdl50w800b.c4i");
         // Unrecognised headers are kept rather than dropped: the field set is a vendor's to
         // change, and a driver author may need to match on something we have not heard of.
-        assert_eq!(f.extra.get("config-url").map(String::as_str), Some("http://10.0.0.42"));
+        assert_eq!(
+            f.extra.get("config-url").map(String::as_str),
+            Some("http://10.0.0.42")
+        );
     }
 
     /// The controller's own solicitation is valid SDDP and arrives back through multicast

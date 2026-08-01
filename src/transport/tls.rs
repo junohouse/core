@@ -124,7 +124,13 @@ fn verified_builder(
 fn parse_client_identity(
     cert_pem: &str,
     key_pem: &str,
-) -> Result<(Vec<rustls_pki_types::CertificateDer<'static>>, rustls_pki_types::PrivateKeyDer<'static>), String> {
+) -> Result<
+    (
+        Vec<rustls_pki_types::CertificateDer<'static>>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ),
+    String,
+> {
     let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
         .collect::<Result<_, _>>()
         .map_err(|e| format!("bad client certificate: {e}"))?;
@@ -146,21 +152,28 @@ fn server_name(host: &str) -> Result<rustls_pki_types::ServerName<'static>, Stri
 impl Tls {
     pub fn connect(socket: TcpStream, host: &str) -> Result<Tls, String> {
         let config = verified_builder(crypto_provider(), host)?.with_no_client_auth();
-        let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
-            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        let connection =
+            rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
+                .map_err(|e| format!("TLS setup failed: {e}"))?;
         Ok(Tls { connection, socket })
     }
 
     /// TLS with a client certificate presented during the handshake — what a Caséta LEAP
     /// bridge's authenticated port requires. The bridge issued this certificate during
     /// pairing; without it the handshake is refused.
-    pub fn connect_mutual(socket: TcpStream, host: &str, cert_pem: &str, key_pem: &str) -> Result<Tls, String> {
+    pub fn connect_mutual(
+        socket: TcpStream,
+        host: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<Tls, String> {
         let (certs, key) = parse_client_identity(cert_pem, key_pem)?;
         let config = verified_builder(crypto_provider(), host)?
             .with_client_auth_cert(certs, key)
             .map_err(|e| format!("client certificate rejected: {e}"))?;
-        let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
-            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        let connection =
+            rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
+                .map_err(|e| format!("TLS setup failed: {e}"))?;
         Ok(Tls { connection, socket })
     }
 

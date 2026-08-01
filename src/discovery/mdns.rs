@@ -35,7 +35,11 @@ pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
     let receivers: Vec<_> = service_types
         .iter()
         .filter_map(|ty| {
-            let full = if ty.ends_with(".local.") { ty.clone() } else { format!("{ty}.local.") };
+            let full = if ty.ends_with(".local.") {
+                ty.clone()
+            } else {
+                format!("{ty}.local.")
+            };
             daemon.browse(&full).ok()
         })
         .collect();
@@ -56,7 +60,11 @@ pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
                         service: info
                             .get_fullname()
                             .split_once('.')
-                            .map(|(_, ty)| ty.trim_end_matches('.').trim_end_matches(".local").to_string())
+                            .map(|(_, ty)| {
+                                ty.trim_end_matches('.')
+                                    .trim_end_matches(".local")
+                                    .to_string()
+                            })
                             .unwrap_or_default(),
                         address: addr.to_string(),
                         port: info.get_port(),
@@ -73,7 +81,11 @@ pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
     }
 
     for ty in service_types {
-        let full = if ty.ends_with(".local.") { ty.clone() } else { format!("{ty}.local.") };
+        let full = if ty.ends_with(".local.") {
+            ty.clone()
+        } else {
+            format!("{ty}.local.")
+        };
         let _ = daemon.stop_browse(&full);
     }
     let _ = daemon.shutdown();
@@ -88,9 +100,7 @@ pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
 /// three copies of one bridge, two of them unreachable from anywhere else, is worse than
 /// showing one.
 fn dedupe(found: Vec<Found>) -> Vec<Found> {
-    let routable = |a: &str| {
-        !a.starts_with("127.") && !a.starts_with("169.254.") && a != "0.0.0.0"
-    };
+    let routable = |a: &str| !a.starts_with("127.") && !a.starts_with("169.254.") && a != "0.0.0.0";
     let mut best: BTreeMap<String, Found> = BTreeMap::new();
     for f in found {
         match best.get(&f.name) {

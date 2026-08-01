@@ -9,8 +9,8 @@
 //! `Tx` events; the routing logic does not change when it does.
 
 use crate::driver::host::HttpRequest;
-use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
 use crate::driver::manifest::{LocalId, Manifest};
+use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
 use crate::house::project::{BindingId, Project};
 use crate::proxy::{CallError, ProxyRegistry, Resolved};
 use serde::Serialize;
@@ -20,6 +20,125 @@ use std::sync::Arc;
 
 /// A chain of control connections deeper than this is a wiring loop, not a design.
 const MAX_DEPTH: u32 = 16;
+
+/// How many journalled changes to hold before the oldest are dropped.
+///
+/// A controller drains this every 200 ms, so it never fills in practice. The bound exists for
+/// the cases with nobody draining — a test, a `--no-store` run — where an unbounded journal is
+/// a slow leak in the one process that must not have any.
+const MAX_JOURNAL: usize = 10_000;
+
+/// Why something changed.
+///
+/// Recorded with every state change, because mining a habit out of history means telling a
+/// person's own doing from a rule's output. Without that distinction the first rule you accept
+/// starts producing the very pattern that suggested it, the miner reads its own work as fresh
+/// evidence, and proposes the same rule again forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Cause {
+    /// A person, and how they asked.
+    ///
+    /// Split by surface because the surfaces are not equally good evidence. Somebody who *said*
+    /// "turn the reading light down" chose that deliberately, out loud, standing in a room — the
+    /// strongest habit signal the house gets. Somebody dragging a slider on a dashboard may be
+    /// fiddling. A keypad press is somewhere between. Mining that cannot tell them apart is
+    /// throwing away the difference between an intention and a fidget.
+    Person(Surface),
+    /// A rule's action, and which rule. Covers scheduled rules too — the rule's own triggers
+    /// already say whether the clock or a sensor started it, so a separate `Schedule` would
+    /// record something the automation table already knows.
+    Automation(crate::house::automation::AutomationId),
+    /// The house reporting itself: a sensor firing, someone at the wall dimmer, a poll finding
+    /// the heat turned up.
+    Device,
+}
+
+/// How a person asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    /// Spoken. Deliberate, situated, and the best evidence there is.
+    Voice,
+    /// The resident dashboard or the configurator.
+    Ui,
+    /// A wall keypad or a physical control.
+    Panel,
+    /// Something asked for it and did not say what it was. Treated as `Ui` for weighting.
+    Unknown,
+}
+
+impl Surface {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Surface::Voice => "voice",
+            Surface::Ui => "ui",
+            Surface::Panel => "panel",
+            Surface::Unknown => "person",
+        }
+    }
+
+    pub fn parse(s: &str) -> Surface {
+        match s {
+            "voice" => Surface::Voice,
+            "ui" => Surface::Ui,
+            "panel" => Surface::Panel,
+            _ => Surface::Unknown,
+        }
+    }
+}
+
+impl Cause {
+    /// A person, surface unstated. Kept short because it is what most call sites want.
+    pub const PERSON: Cause = Cause::Person(Surface::Unknown);
+
+    /// The word stored in `history.db`. Short and stable — it is a query predicate, not prose.
+    ///
+    /// Every person surface stores its own word, and the miner's "was this a person?" test is
+    /// therefore a set rather than an equality — see `store::PERSON_CAUSES`.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Cause::Person(surface) => surface.tag(),
+            Cause::Automation(_) => "automation",
+            Cause::Device => "device",
+        }
+    }
+
+    /// Whether a person did this, however they asked.
+    pub fn is_person(&self) -> bool {
+        matches!(self, Cause::Person(_))
+    }
+
+    /// Which rule, when a rule is responsible.
+    pub fn actor(&self) -> Option<crate::house::automation::AutomationId> {
+        match self {
+            Cause::Automation(id) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+/// One line waiting to be written to `history.db`.
+///
+/// The journal is drained by whoever holds the store — dispatch decides what happened and puts
+/// it here, exactly as it does with `outbox` for I/O. Keeping the runtime ignorant of the disk
+/// is what lets a command, a rule, and a sensor push all get recorded without any of them
+/// having to remember to ask.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Journalled {
+    /// A state value changed, and why.
+    State {
+        binding: BindingId,
+        key: String,
+        value: Value,
+        cause: Cause,
+    },
+    /// A rule ran. Kept so "this rule fires twice a day and is undone every time" is a query
+    /// rather than a hunch.
+    Fired {
+        automation: crate::house::automation::AutomationId,
+        name: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Event {
@@ -63,7 +182,10 @@ pub enum DispatchError {
     Rejected(BindingId, CallError),
     /// A driver acted on a control connection nobody wired. The installer's problem, but the
     /// driver must not silently do nothing.
-    UnwiredControl { device: DeviceId, control: LocalId },
+    UnwiredControl {
+        device: DeviceId,
+        control: LocalId,
+    },
     /// A driver emitted a notification its declared capabilities do not cover.
     BadNotification(BindingId, CallError),
     TooDeep,
@@ -137,6 +259,64 @@ pub struct Runtime {
     /// The wall-clock minute [`Runtime::tick_schedules`] last looked at, so a rule set for
     /// 07:00 runs once and not five times a second.
     pub(crate) last_schedule_minute: Option<i64>,
+    /// State changes and rule firings waiting for the store. See [`Journalled`].
+    journal: std::collections::VecDeque<Journalled>,
+    /// Why whatever is happening right now is happening. Set for the duration of a call by
+    /// [`Runtime::attributed`]; nested calls inherit it, so an automation's room command tags
+    /// every device command it fans out to.
+    cause: Cause,
+    /// Timers that are counting down: `StateFor` triggers that have been satisfied, and
+    /// boolean sensors that never report their own clear. See [`Runtime::tick_timers`].
+    pub(crate) timers: Vec<Pending>,
+    /// When a person last asked the house for something, in unix seconds.
+    ///
+    /// Read by [`Runtime::moment`] to keep the assistant from speaking over somebody who is
+    /// mid-task. Only person-caused commands count: a rule firing is not somebody being busy.
+    last_person_command: i64,
+    /// Where somebody was last detected, and when they were first detected there.
+    ///
+    /// Not the sensor's own state, which flaps: this is the derived answer to "which room is
+    /// somebody in, and how long have they been settled in it".
+    presence: BTreeMap<crate::house::project::RoomId, i64>,
+    /// When the house last went from empty to occupied after a real absence.
+    ///
+    /// The signal behind "when they get home from work" — and the reason it is a field rather
+    /// than a query is that it depends on how long the *preceding* emptiness lasted, which
+    /// history knows but only expensively.
+    arrived: Option<i64>,
+    /// When the house last had nobody in it. `None` while somebody is home.
+    empty_since: Option<i64>,
+    /// The clock, pinned for the duration of a tick. `None` means the real one.
+    ///
+    /// Everything one tick sets off happened at that tick's instant, and has to be timed from
+    /// it: a sensor that core clears at 21:10 arms a ten-minute wait due at 21:20, not ten
+    /// minutes after whenever the arithmetic happened to run. On a real controller the two are
+    /// the same to within a millisecond; in a test they are three hundred seconds apart, which
+    /// is how this was noticed.
+    clock: Option<i64>,
+}
+
+/// A timer waiting for the clock, and what to do when it arrives.
+///
+/// Wall-clock seconds rather than an `Instant` so a test can hand the runtime a time and watch
+/// a ten-minute rule fire without waiting ten minutes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    pub due: i64,
+    pub what: Timer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Timer {
+    /// A [`crate::house::automation::Trigger::StateFor`] has held its value long enough.
+    /// Identified by trigger index as well as rule, so a rule with two of them arms each
+    /// independently.
+    StateFor {
+        automation: crate::house::automation::AutomationId,
+        trigger: usize,
+    },
+    /// A boolean sensor whose contract says it self-clears, which has not said so itself.
+    AutoClear { binding: BindingId },
 }
 
 impl Runtime {
@@ -156,6 +336,337 @@ impl Runtime {
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
             last_schedule_minute: None,
+            journal: std::collections::VecDeque::new(),
+            cause: Cause::PERSON,
+            timers: Vec::new(),
+            last_person_command: 0,
+            presence: BTreeMap::new(),
+            arrived: None,
+            empty_since: None,
+            clock: None,
+        }
+    }
+
+    // -- who is about ------------------------------------------------------------------------
+    //
+    // Derived from the same occupancy sensors the automation engine already watches, so a house
+    // that can light a hall can also tell whether anybody is in it. Read by
+    // [`crate::house::moment`].
+
+    /// When somebody last asked the house for something.
+    pub(crate) fn last_person_command_at(&self) -> i64 {
+        self.last_person_command
+    }
+
+    /// When the house last went from empty to occupied after a real absence, if it has.
+    pub(crate) fn arrived_at(&self) -> Option<i64> {
+        self.arrived
+    }
+
+    /// A room somebody is currently in, preferring the one they have been in longest — which is
+    /// where they have settled rather than the corridor they last crossed.
+    pub(crate) fn occupied_room(&self) -> Option<crate::house::project::RoomId> {
+        self.presence
+            .iter()
+            .min_by_key(|(_, since)| **since)
+            .map(|(room, _)| *room)
+    }
+
+    /// Since when somebody has been in a room.
+    pub(crate) fn present_since(&self, room: crate::house::project::RoomId) -> Option<i64> {
+        self.presence.get(&room).copied()
+    }
+
+    /// Whether anything in a room is playing — a television on, a player mid-stream.
+    ///
+    /// The check that stops the assistant talking over a film. Read from the *resolved* state, so
+    /// it is true for whatever kind of box the room happens to contain.
+    pub(crate) fn room_is_playing(&self, room: crate::house::project::RoomId) -> bool {
+        let Some(r) = self.project.room(room) else {
+            return false;
+        };
+        r.bindings.iter().any(|b| {
+            let Some(binding) = self.project.binding(*b) else {
+                return false;
+            };
+            if !matches!(binding.proxy_type.as_str(), "tv" | "media_player") {
+                return false;
+            }
+            let state = self.state.get(b);
+            let truthy = |key: &str| {
+                state
+                    .and_then(|s| s.get(key))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            truthy("on") || truthy("playing")
+        })
+    }
+
+    /// Update who is about, from state changes that have just happened.
+    ///
+    /// Called from the same place the automation engine arms its timers, because it is the same
+    /// question asked differently: the engine wants to know that a sensor changed, and this wants
+    /// to know what that means about the house.
+    pub(crate) fn track_presence(&mut self, events: &[Event]) {
+        let now = self.now();
+        for event in events {
+            let Event::State {
+                binding,
+                key,
+                value,
+            } = event
+            else {
+                continue;
+            };
+            if key != "detected" {
+                continue;
+            }
+            // Only sensors that report *people*. A door contact or a water leak says nothing
+            // about whether anybody is home.
+            let is_presence = self.contract_of(*binding).is_some_and(|c| {
+                matches!(
+                    c.cap("kind").as_str().unwrap_or_default(),
+                    "motion" | "occupancy"
+                )
+            });
+            if !is_presence {
+                continue;
+            }
+            let Some(room) = self.project.room_of(*binding) else {
+                continue;
+            };
+
+            if value == &Value::Bool(true) {
+                // Somebody is here. If the house had been empty a while, this is an arrival —
+                // the "just got home" signal, and the best moment to say anything.
+                if let Some(empty_since) = self.empty_since
+                    && now - empty_since >= crate::house::moment::ABSENCE_SECONDS
+                {
+                    self.arrived = Some(now);
+                }
+                self.empty_since = None;
+                self.presence.entry(room).or_insert(now);
+            } else {
+                self.presence.remove(&room);
+                if self.presence.is_empty() && self.empty_since.is_none() {
+                    self.empty_since = Some(now);
+                }
+            }
+        }
+    }
+
+    /// Local minutes since midnight, for the hour-of-day checks.
+    pub(crate) fn local_minute_of(&self, unix: i64) -> u32 {
+        let tz = crate::house::sun::tz_minutes();
+        (((unix + tz * 60).rem_euclid(86_400)) / 60) as u32
+    }
+
+    /// What time it is, as far as everything reacting to this tick is concerned.
+    pub(crate) fn now(&self) -> i64 {
+        self.clock
+            .unwrap_or_else(crate::house::automation::unix_now)
+    }
+
+    /// Run `f` with the clock pinned, so a chain of timers all measures from one instant.
+    pub(crate) fn at_time<T>(&mut self, now: i64, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.clock.replace(now);
+        let out = f(self);
+        self.clock = previous;
+        out
+    }
+
+    /// The same, for a test that needs to lay down a history — somebody arriving an hour ago,
+    /// a room that went quiet at six.
+    ///
+    /// Public because it is the only way to write those tests against the real code paths rather
+    /// than against a mock of them, and a mock of "when did somebody come home" would be testing
+    /// the mock.
+    pub fn at_time_for_test<T>(&mut self, now: i64, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.at_time(now, f)
+    }
+
+    /// Run `f` with everything it causes attributed to `cause`.
+    ///
+    /// Nested calls inherit, which is the whole point: an automation's `room_command` fans out
+    /// to a dozen device commands through code that has never heard of automations, and every
+    /// one of them has to land in history as the rule's doing rather than a person's.
+    fn attributed<T>(&mut self, cause: Cause, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.cause, cause);
+        let out = f(self);
+        self.cause = previous;
+        out
+    }
+
+    /// Note a state change for history, with whatever caused it.
+    fn journal_state(&mut self, binding: BindingId, key: &str, value: &Value) {
+        // A person doing something is also the signal that they are busy — noted here because
+        // this is the one place every state change already passes through with its cause.
+        if self.cause.is_person() {
+            self.last_person_command = self.now();
+        }
+        if self.journal.len() >= MAX_JOURNAL {
+            self.journal.pop_front();
+        }
+        self.journal.push_back(Journalled::State {
+            binding,
+            key: key.to_string(),
+            value: value.clone(),
+            cause: self.cause,
+        });
+    }
+
+    /// Run `f` as the doing of a person at a particular surface.
+    ///
+    /// The default is `Surface::Unknown`, which is honest for a caller that has not said. The API
+    /// layer sets it from how the request arrived.
+    pub fn as_person<T>(&mut self, surface: Surface, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.attributed(Cause::Person(surface), f)
+    }
+
+    /// Run `f` as the doing of a rule, so everything it causes is attributed to that rule.
+    pub(crate) fn as_rule<T>(
+        &mut self,
+        id: crate::house::automation::AutomationId,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.attributed(Cause::Automation(id), f)
+    }
+
+    /// Note that a rule ran.
+    pub(crate) fn journal_fired(
+        &mut self,
+        automation: crate::house::automation::AutomationId,
+        name: &str,
+    ) {
+        if self.journal.len() >= MAX_JOURNAL {
+            self.journal.pop_front();
+        }
+        self.journal.push_back(Journalled::Fired {
+            automation,
+            name: name.to_string(),
+        });
+    }
+
+    /// Take everything waiting for `history.db`. Called by whoever holds the store.
+    pub fn take_journal(&mut self) -> Vec<Journalled> {
+        self.journal.drain(..).collect()
+    }
+
+    /// Write a state value on a binding's behalf, as though the device had reported it.
+    ///
+    /// For the one thing core knows that a device has not said: a sensor whose contract
+    /// declares it self-clears, and which has gone quiet. Attributed to the device, because
+    /// this stands in for a reading rather than for anybody's request.
+    pub(crate) fn force_state(
+        &mut self,
+        binding: BindingId,
+        key: &str,
+        value: Value,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.attributed(Cause::Device, |rt| {
+            let entry = rt.state.entry(binding).or_default();
+            if entry.get(key) == Some(&value) {
+                return;
+            }
+            entry.insert(key.to_string(), value.clone());
+            rt.journal_state(binding, key, &value);
+            events.push(Event::State {
+                binding,
+                key: key.to_string(),
+                value,
+            });
+            rt.derive_state(binding, key, &mut events);
+        });
+        events
+    }
+
+    pub fn journal_len(&self) -> usize {
+        self.journal.len()
+    }
+
+    /// Which rules are counting down, and how many seconds each has left.
+    ///
+    /// A rule that is mid-wait is neither idle nor firing, and until this was visible the editor
+    /// could only show the two. "Hall light off when empty — 4 minutes left" is the difference
+    /// between a rule somebody trusts and a rule they suspect of doing nothing.
+    pub fn waiting(&self) -> Vec<(crate::house::automation::AutomationId, i64)> {
+        let now = crate::house::automation::unix_now();
+        self.timers
+            .iter()
+            .filter_map(|p| match p.what {
+                Timer::StateFor { automation, .. } => Some((automation, (p.due - now).max(0))),
+                // A sensor clearing itself is core's own bookkeeping, not a rule anybody wrote.
+                Timer::AutoClear { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Every timer armed, rules and sensor clears alike. For tests and for `/snapshot`.
+    pub fn timers_armed(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// Write any state key derived from the one that just changed.
+    ///
+    /// A light is *on* when its level is above zero. That is declared in `proxies/light.toml`
+    /// as `truthy_of = "level"` rather than decided here, so the contract stays data and a
+    /// tile, a rule, and the miner cannot each arrive at a different idea of what "on" means
+    /// for a dimmer. Derivation is one level deep on purpose — a derived key that derives
+    /// another is a contract nobody can read.
+    fn derive_state(&mut self, binding: BindingId, from: &str, events: &mut Vec<Event>) {
+        let derived: Vec<(String, Value)> = {
+            let Some(contract) = self.contract_of(binding) else {
+                return;
+            };
+            let Some(proxy) = self.proxies.get(&contract.proxy_type) else {
+                return;
+            };
+            let Some(source) = self.state.get(&binding).and_then(|s| s.get(from)) else {
+                return;
+            };
+            let truthy = Value::Bool(match source {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+                Value::String(s) => !s.is_empty(),
+                Value::Null => false,
+                _ => true,
+            });
+            let source_text = source.as_str().unwrap_or_default().to_string();
+            proxy
+                .state
+                .iter()
+                .filter_map(|(key, field)| {
+                    if field.truthy_of.as_deref() == Some(from) {
+                        return Some((key.clone(), truthy.clone()));
+                    }
+                    // "One of these values" — for the booleans where truthiness is the wrong
+                    // question. `condition = "clear"` is truthy and is not rain.
+                    let one_of = field.one_of.as_ref()?;
+                    if one_of.key != from {
+                        return None;
+                    }
+                    Some((
+                        key.clone(),
+                        Value::Bool(one_of.values.iter().any(|v| *v == source_text)),
+                    ))
+                })
+                .collect()
+        };
+
+        for (key, value) in derived {
+            let entry = self.state.entry(binding).or_default();
+            if entry.get(&key) == Some(&value) {
+                continue;
+            }
+            entry.insert(key.clone(), value.clone());
+            self.journal_state(binding, &key, &value);
+            events.push(Event::State {
+                binding,
+                key,
+                value,
+            });
         }
     }
 
@@ -235,34 +746,34 @@ impl Runtime {
             Declarative,
             Native,
         }
-        let (module, module_kind): (Arc<dyn DriverModule>, Kind) =
-            match pkg.manifest.driver.runtime {
-                crate::driver::manifest::Runtime::Declarative => {
-                    let spec = String::from_utf8_lossy(&payload).to_string();
-                    let primary = pkg.manifest.primary_proxy().unwrap_or(1);
-                    (
-                        Arc::new(
-                            crate::driver::Declarative::parse(&spec, primary)
-                                .map_err(|e| anyhow::anyhow!("commands.toml: {e}"))?,
-                        ),
-                        Kind::Declarative,
-                    )
-                }
-                crate::driver::manifest::Runtime::Native => (
+        let (module, module_kind): (Arc<dyn DriverModule>, Kind) = match pkg.manifest.driver.runtime
+        {
+            crate::driver::manifest::Runtime::Declarative => {
+                let spec = String::from_utf8_lossy(&payload).to_string();
+                let primary = pkg.manifest.primary_proxy().unwrap_or(1);
+                (
                     Arc::new(
-                        crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
-                            .for_driver(&id),
+                        crate::driver::Declarative::parse(&spec, primary)
+                            .map_err(|e| anyhow::anyhow!("commands.toml: {e}"))?,
                     ),
-                    Kind::Native,
+                    Kind::Declarative,
+                )
+            }
+            crate::driver::manifest::Runtime::Native => (
+                Arc::new(
+                    crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
+                        .for_driver(&id),
                 ),
-                // Named in the manifest format, but nothing here runs them yet. Saying so is
-                // the point: the catch-all this replaces handed a `.py` to the native plugin
-                // loader, which failed as "not a valid library" — a message about the wrong
-                // thing entirely.
-                other => anyhow::bail!(
-                    "{id} declares runtime `{other:?}`, which this controller cannot run yet"
-                ),
-            };
+                Kind::Native,
+            ),
+            // Named in the manifest format, but nothing here runs them yet. Saying so is
+            // the point: the catch-all this replaces handed a `.py` to the native plugin
+            // loader, which failed as "not a valid library" — a message about the wrong
+            // thing entirely.
+            other => anyhow::bail!(
+                "{id} declares runtime `{other:?}`, which this controller cannot run yet"
+            ),
+        };
 
         // Every driver in the package gets its own handle onto the same code, so the payload
         // is told which one it is answering as.
@@ -285,7 +796,7 @@ impl Runtime {
                 pkg.readme.clone(),
                 pkg.source.clone(),
             )
-                .map_err(|e| anyhow::anyhow!("{this}: {}", e.join("; ")))?;
+            .map_err(|e| anyhow::anyhow!("{this}: {}", e.join("; ")))?;
         }
         Ok(id)
     }
@@ -341,7 +852,10 @@ impl Runtime {
         // subdirectory and has no manifest of its own, so stopping at the top would silently
         // skip exactly the repos with the most in them.
         let mut dirs = Vec::new();
-        for path in entries.filter_map(std::result::Result::ok).map(|e| e.path()) {
+        for path in entries
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+        {
             if !path.is_dir() {
                 continue;
             }
@@ -495,6 +1009,18 @@ impl Runtime {
             .collect()
     }
 
+    /// Whether a loaded driver has declared itself sensibly, and what looks wrong if not.
+    ///
+    /// Advisory, never a refusal — see [`crate::driver::lint`]. Read at adoption and by the driver
+    /// pane, because a light that forgot to say it dims shows up three layers away as a missing
+    /// slider, and the installer standing in front of the device is the only person who can fix it.
+    pub fn driver_findings(&self, driver_id: &str) -> Vec<crate::driver::lint::Finding> {
+        self.drivers
+            .get(driver_id)
+            .map(|d| crate::driver::lint::check(&d.manifest, &self.proxies))
+            .unwrap_or_default()
+    }
+
     /// Remove a driver. Refused while devices still use it — otherwise the project would
     /// reference something that no longer exists.
     pub fn remove_driver(&mut self, driver_id: &str) -> Result<(), String> {
@@ -563,7 +1089,10 @@ impl Runtime {
             .drivers
             .get(driver_id)
             .ok_or_else(|| format!("no driver `{driver_id}` is installed"))?;
-        Ok(crate::driver::host::dispatch(loaded.module.as_ref(), request))
+        Ok(crate::driver::host::dispatch(
+            loaded.module.as_ref(),
+            request,
+        ))
     }
 
     /// Remove a device and everything core remembers about it.
@@ -572,8 +1101,7 @@ impl Runtime {
     /// behind — invisible until an id is reused and a brand new device inherits an old one's
     /// memory.
     pub fn forget_device(&mut self, device: DeviceId) {
-        let bindings: Vec<BindingId> =
-            self.project.bindings_of(device).map(|b| b.id).collect();
+        let bindings: Vec<BindingId> = self.project.bindings_of(device).map(|b| b.id).collect();
 
         for room in self.project.rooms.iter_mut() {
             room.bindings.retain(|b| !bindings.contains(b));
@@ -624,7 +1152,13 @@ impl Runtime {
     /// Run every loaded device's `on_bind`. Serial ports get configured here.
     pub fn bind_all(&mut self) -> Result<Vec<Event>, DispatchError> {
         let mut events = Vec::new();
-        for device in self.project.devices.iter().map(|d| d.id).collect::<Vec<_>>() {
+        for device in self
+            .project
+            .devices
+            .iter()
+            .map(|d| d.id)
+            .collect::<Vec<_>>()
+        {
             let Some((module, _)) = self.driver_for(device) else {
                 continue;
             };
@@ -681,7 +1215,10 @@ impl Runtime {
         for (device, seconds) in due {
             self.next_poll
                 .insert(device, now + std::time::Duration::from_secs(seconds));
-            match self.bind_device(device) {
+            // A poll asks a device where it stands. Anything it reports is the house's own
+            // news, however it was changed — usually by a person at the wall, which is
+            // precisely what a habit is made of.
+            match self.attributed(Cause::Device, |rt| rt.bind_device(device)) {
                 Ok(e) => events.extend(e),
                 // A device that cannot be reached must not stop the ones that can, and it is
                 // already due to be tried again on its own schedule.
@@ -715,7 +1252,11 @@ impl Runtime {
             return Err(DispatchError::NoDriver(device));
         };
         let calls = module.on_event(inst, 0, note, args);
-        self.process(device, calls, 0, &mut events)?;
+        // Whatever arrives this way is the house speaking for itself — a sensor tripping,
+        // someone at the wall dimmer — not anybody asking for it.
+        self.attributed(Cause::Device, |rt| {
+            rt.process(device, calls, 0, &mut events)
+        })?;
         Ok(events)
     }
 
@@ -921,11 +1462,7 @@ impl Runtime {
                     self.outbox.push(e.clone());
                     events.push(e);
                 }
-                HostCall::Log { level, msg } => events.push(Event::Log {
-                    device,
-                    level,
-                    msg,
-                }),
+                HostCall::Log { level, msg } => events.push(Event::Log { device, level, msg }),
                 HostCall::Http(request) => {
                     let e = Event::Http { device, request };
                     self.outbox.push(e.clone());
@@ -939,7 +1476,13 @@ impl Runtime {
                     let entry = self.state.entry(binding).or_default();
                     if entry.get(&key) != Some(&value) {
                         entry.insert(key.clone(), value.clone());
-                        events.push(Event::State { binding, key, value });
+                        self.journal_state(binding, &key, &value);
+                        events.push(Event::State {
+                            binding,
+                            key: key.clone(),
+                            value,
+                        });
+                        self.derive_state(binding, &key, events);
                     }
                 }
             }
@@ -992,11 +1535,13 @@ impl Runtime {
             }
         }
         for (key, value) in changed {
+            self.journal_state(binding, &key, &value);
             events.push(Event::State {
                 binding,
-                key,
+                key: key.clone(),
                 value,
             });
+            self.derive_state(binding, &key, events);
         }
 
         // Anything wired to this binding hears about it. This is the return path that lets a

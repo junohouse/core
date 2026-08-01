@@ -50,7 +50,10 @@ fn an_address_moves_to_a_button_press_prompt() {
         .setup_start_with("lutron.caseta.leap_bridge", serde_json::Value::Null)
         .unwrap();
     let session = rt
-        .setup_advance(session, &common::args(&[("Bridge address", "10.0.0.5".into())]))
+        .setup_advance(
+            session,
+            &common::args(&[("Bridge address", "10.0.0.5".into())]),
+        )
         .unwrap();
     match session.step {
         SetupStep::Instruct { body, .. } => {
@@ -68,12 +71,17 @@ fn a_single_mdns_candidate_skips_the_form() {
     let seed = serde_json::json!({
         "mdns_candidates": [{ "name": "Lutron Status._lutron._tcp.local.", "address": "10.0.0.102" }]
     });
-    let session = rt.setup_start_with("lutron.caseta.leap_bridge", seed).unwrap();
+    let session = rt
+        .setup_start_with("lutron.caseta.leap_bridge", seed)
+        .unwrap();
     match session.step {
         SetupStep::Instruct { .. } => {}
         other => panic!("a lone mDNS candidate should skip straight to pairing, got {other:?}"),
     }
-    assert_eq!(session.state.get("address").and_then(|v| v.as_str()), Some("10.0.0.102"));
+    assert_eq!(
+        session.state.get("address").and_then(|v| v.as_str()),
+        Some("10.0.0.102")
+    );
 }
 
 #[test]

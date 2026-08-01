@@ -113,10 +113,7 @@ fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
 
 /// The path a `hap://host:port/path?query` carries, defaulting to `/`.
 fn path_of(url: &str) -> String {
-    let rest = url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url);
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     match rest.find('/') {
         Some(i) => rest[i..].to_string(),
         None => "/".into(),
@@ -196,7 +193,10 @@ fn tlv_error(items: &[(u8, Vec<u8>)]) -> Option<String> {
     Some(match code {
         0x01 => "the accessory rejected the request".into(),
         0x02 => "wrong setup code".into(),
-        0x03 => "the accessory refused pairing — if it is already in Apple Home, remove it there first".into(),
+        0x03 => {
+            "the accessory refused pairing — if it is already in Apple Home, remove it there first"
+                .into()
+        }
         0x04 => "the accessory is out of pairing slots".into(),
         0x05 => "the accessory does not know this controller — pair again".into(),
         0x06 => "the accessory is busy with another pairing; try again in a moment".into(),
@@ -250,7 +250,12 @@ fn seal(key: &[u8; 32], n: ring::aead::Nonce, aad: &[u8], plain: &[u8]) -> Resul
     Ok(buf)
 }
 
-fn open(key: &[u8; 32], n: ring::aead::Nonce, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, String> {
+fn open(
+    key: &[u8; 32],
+    n: ring::aead::Nonce,
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, String> {
     let k = ring::aead::LessSafeKey::new(
         ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key)
             .map_err(|_| "bad chacha key")?,
@@ -354,8 +359,10 @@ pub fn pair_setup(host: &str, port: u16, code: &str) -> Result<Pairing, String> 
     let b_padded = pad(&b_pub, width);
     let u = BigUint::from_bytes_be(&sha512(&[&a_padded, &b_padded]));
     let k = srp::utils::compute_k::<sha2::Sha512>(group);
-    let identity =
-        srp::client::SrpClient::<sha2::Sha512>::compute_identity_hash(b"Pair-Setup", password.as_bytes());
+    let identity = srp::client::SrpClient::<sha2::Sha512>::compute_identity_hash(
+        b"Pair-Setup",
+        password.as_bytes(),
+    );
     let x = srp::client::SrpClient::<sha2::Sha512>::compute_x(identity.as_slice(), &salt);
     let premaster = client.compute_premaster_secret(&b_pub, &k, &x, &a, &u);
 
@@ -555,7 +562,10 @@ impl Session {
         to_sign.extend_from_slice(&their_pk);
         let sub = tlv_encode(&[
             (T_IDENTIFIER, pairing.controller_id.as_bytes().to_vec()),
-            (T_SIGNATURE, controller_pair.sign(&to_sign).as_ref().to_vec()),
+            (
+                T_SIGNATURE,
+                controller_pair.sign(&to_sign).as_ref().to_vec(),
+            ),
         ]);
         let sealed = seal(&encrypt_key, nonce(b"PV-Msg03"), &[], &sub)?;
 
@@ -671,7 +681,8 @@ fn http_complete(buf: &[u8]) -> bool {
         // A chunked body ends with a zero-length chunk, and nothing before that says how much
         // is still coming. Treating "headers have arrived" as done here is what truncated a
         // real ecobee's accessory database mid-object.
-        return text[head_end + 4..].contains("\r\n0\r\n") || text[head_end + 4..].starts_with("0\r\n");
+        return text[head_end + 4..].contains("\r\n0\r\n")
+            || text[head_end + 4..].starts_with("0\r\n");
     }
     let declared = head
         .lines()
@@ -957,7 +968,10 @@ mod tests {
             r#"{{"accessories":[{{"aid":1,"services":[{}]}}]}}"#,
             services.join(",")
         );
-        assert!(reply.len() > 2048, "the reply must span frames to be worth testing");
+        assert!(
+            reply.len() > 2048,
+            "the reply must span frames to be worth testing"
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

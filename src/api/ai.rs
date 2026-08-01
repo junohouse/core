@@ -6,9 +6,19 @@
 //!
 //! # Why this is so small
 //!
-//! Ten tools, not four hundred. Because every device already speaks a proxy contract, the
-//! model needs one vocabulary rather than one per vendor. Adding a Lutron dimmer to a house
+//! A dozen or so tools, not four hundred. Because every device already speaks a proxy contract,
+//! the model needs one vocabulary rather than one per vendor. Adding a Lutron dimmer to a house
 //! that had Hue adds *nothing* to the prompt.
+//!
+//! # What the model is not allowed to do
+//!
+//! Author a rule out of thin air, and invent a habit. `create_automation` and
+//! `update_automation` compile what a person just asked for, and are validated against the proxy
+//! contracts before anything is stored. `list_suggestions` returns candidates that
+//! [`crate::house::insight`] worked out in Rust from history — the model phrases them and takes
+//! an answer, and cannot manufacture one. Both halves matter: a rule authored wrongly runs at
+//! 2am, and a habit asserted without evidence is the assistant telling the household what it
+//! does.
 //!
 //! # The token budget
 //!
@@ -38,7 +48,10 @@ pub enum ResolveError {
     NotFound(String),
     /// Several things match. Returning the candidates lets the assistant ask rather than
     /// guess, which is the difference between helpful and alarming when the guess is a lock.
-    Ambiguous { query: String, matches: Vec<String> },
+    Ambiguous {
+        query: String,
+        matches: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ResolveError {
@@ -76,7 +89,10 @@ fn score(candidate: &str, query: &str) -> u32 {
         return 60;
     }
     let cw: Vec<&str> = c.split(' ').collect();
-    let shared = q.split(' ').filter(|w| cw.contains(w) && w.len() > 2).count();
+    let shared = q
+        .split(' ')
+        .filter(|w| cw.contains(w) && w.len() > 2)
+        .count();
     if shared > 0 { 20 + shared as u32 } else { 0 }
 }
 
@@ -112,6 +128,30 @@ pub fn resolve_room(project: &Project, query: &str) -> Result<RoomId, ResolveErr
     best(query, candidates)
 }
 
+/// Find a device by name, and only by name.
+///
+/// The counterpart to [`resolve_device`], which is generous on purpose: a person saying "kitchen
+/// lights" should reach the kitchen's `Main Lights` even though the words barely overlap, because
+/// being understood matters more than being literal.
+///
+/// A *machine* naming a device is the opposite case. When a proposer says `Porch Light` and this
+/// house has no porch, the right answer is "there is no porch light" — not `Hall Light`, which is
+/// what shared-word matching gives you and which would attach true evidence to the wrong routine.
+/// So this takes strong matches only: exact, prefix, or substring, never a shared word.
+pub fn resolve_device_exactly(rt: &Runtime, query: &str) -> Result<BindingId, ResolveError> {
+    let candidates: Vec<(u32, String, BindingId)> = rt
+        .project
+        .bindings
+        .iter()
+        .map(|b| (score(&b.name, query), b.name.clone(), b.id))
+        .filter(|(s, _, _)| *s >= 60)
+        .collect();
+    if candidates.is_empty() {
+        return Err(ResolveError::NotFound(query.to_string()));
+    }
+    best(query, candidates)
+}
+
 /// Find a device by name, preferring the room the request came from.
 pub fn resolve_device(
     rt: &Runtime,
@@ -142,19 +182,58 @@ pub fn resolve_device(
         .unwrap_or_default();
 
     let mut answer = resolve_by(rt, &query, scope, false, Some(&scoped), 0);
-    for question in [
-        (false, None, 60),
-        (true, Some(&scoped), 0),
-        (true, None, 0),
-    ] {
+    for question in [(false, None, 60), (true, Some(&scoped), 0), (true, None, 0)] {
         // Ambiguity is an answer — two devices called the same thing is a question worth
         // asking — so only a plain miss moves on.
         let Err(ResolveError::NotFound(_)) = answer else {
             return answer;
         };
+        // Questions 3 and 4 match on the *kind* of thing, and that is only safe once the rest of
+        // the words are accounted for. "The lights" is a kind; "porch light" in a house with no
+        // porch is a kind with a qualifier nothing in the house answers to, and matching it on
+        // `light` alone turns on the hall.
+        if question.0 && !accounted_for(rt, &query) {
+            return Err(ResolveError::NotFound(query));
+        }
         answer = resolve_by(rt, &query, scope, question.0, question.1, question.2);
     }
     answer
+}
+
+/// Whether every word of a request corresponds to something in this house.
+///
+/// The guard on kind matching, and the reason `"turn on the porch light"` is refused rather than
+/// silently redirected. A word counts as accounted for if it appears in a room's name or aliases,
+/// in a device's name, in a proxy type, or in the short list of words that are not about the house
+/// at all — articles, politeness, and the words for *all of them*.
+///
+/// Getting this wrong in the strict direction costs a person one clarifying question. Getting it
+/// wrong in the generous direction acts on the wrong device, which is the failure people describe
+/// as the house being haunted — so this errs strict, and only for the fallback that has no name to
+/// go on.
+fn accounted_for(rt: &Runtime, query: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "the", "a", "an", "all", "any", "every", "both", "please", "my", "our", "some", "s", "in",
+        "on", "of", "and", "to", "here", "this", "that", "these", "those", "one", "two", "three",
+        "up", "down", "off", "lights", "light",
+    ];
+    norm(query).split(' ').filter(|w| w.len() > 2).all(|word| {
+        if FILLER.contains(&word) {
+            return true;
+        }
+        let in_rooms = rt.project.rooms.iter().any(|r| {
+            norm(&r.title).split(' ').any(|w| w == word)
+                || norm(&r.key).split(' ').any(|w| w == word)
+                || r.aliases
+                    .iter()
+                    .any(|a| norm(a).split(' ').any(|w| w == word))
+        });
+        let in_devices = rt.project.bindings.iter().any(|b| {
+            norm(&b.name).split(' ').any(|w| w == word)
+                || norm(&b.proxy_type).split(' ').any(|w| w == word)
+        });
+        in_rooms || in_devices
+    })
 }
 
 /// The room a request names, and what is left of the words once it is taken out.
@@ -324,7 +403,11 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
             let (min, max) = p.range(&caps);
             let celsius_param = fahrenheit && name == "celsius";
             ResolvedParam {
-                name: if celsius_param { "fahrenheit".into() } else { name.clone() },
+                name: if celsius_param {
+                    "fahrenheit".into()
+                } else {
+                    name.clone()
+                },
                 ty: p.ty,
                 optional: p.optional,
                 min: if celsius_param { min.map(to_f) } else { min },
@@ -399,6 +482,46 @@ pub fn to_wire_units(args: &Args) -> Args {
 }
 
 /// A device's current state, compressed to the few values a person would ask about.
+/// What it is like outside, in a sentence, or `None` if this house cannot tell.
+///
+/// An ordinary binding read like any other — the weather proxy exists so that the outside world is
+/// not a special case (see `proxies/weather.toml`). Rendered rather than dumped as state because
+/// this goes into a prompt: "12°C, raining, 6 to 14 tomorrow" is a fact a model can reason from,
+/// where a JSON object invites it to quote keys back at somebody.
+pub fn outside_digest(rt: &Runtime) -> Option<String> {
+    let binding = rt
+        .project
+        .bindings
+        .iter()
+        .find(|b| b.proxy_type == "weather")?;
+    let state = rt.state_of(binding.id)?;
+    let num = |k: &str| state.get(k).and_then(Value::as_f64);
+    let text = |k: &str| state.get(k).and_then(Value::as_str);
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(t) = num("temperature_c") {
+        parts.push(format!("{}°C", (t * 10.0).round() / 10.0));
+    }
+    if let Some(c) = text("condition") {
+        parts.push(c.to_string());
+    }
+    if let Some(w) = num("wind_kph").filter(|w| *w >= 25.0) {
+        parts.push(format!("windy ({} kph)", w.round()));
+    }
+    if let (Some(lo), Some(hi)) = (num("forecast_low_c"), num("forecast_high_c")) {
+        parts.push(format!("{} to {} ahead", lo.round(), hi.round()));
+    }
+    if let Some(chance) = num("forecast_rain_chance").filter(|c| *c >= 40.0) {
+        parts.push(format!("{}% chance of rain", chance.round()));
+    }
+    // Reachability last and only when it is bad: a stale forecast presented as current weather is
+    // how a model ends up confidently telling somebody to take an umbrella on a clear day.
+    if state.get("online").and_then(Value::as_bool) == Some(false) {
+        parts.push("not currently reachable, so this may be out of date".into());
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
     // A device that has not reported yet is not broken — it just has not been read.
     let Some(state) = rt.state_of(binding) else {
@@ -508,6 +631,12 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
     for note in &r.context.notes {
         let _ = writeln!(out, "- {note}");
     }
+    // Marked, rather than blended in with what an installer wrote. A model reading a room card
+    // should be able to tell a fact somebody stated from something the house inferred and had
+    // approved — the two do not deserve the same confidence, and only one of them is arguable.
+    for note in &r.context.learned {
+        let _ = writeln!(out, "- {note} (noticed)");
+    }
     for (k, v) in &r.context.facts {
         let _ = writeln!(out, "- {k}: {v}");
     }
@@ -568,9 +697,30 @@ pub struct Tool {
     pub run: Handler,
 }
 
-/// `current_room` is the room the request came from — the speaker's location, or the app's
-/// current room — and is what makes "turn on the lights" unambiguous.
-pub type Handler = fn(&mut Runtime, &Value, Option<RoomId>) -> Value;
+/// Everything a tool is given besides its own arguments.
+///
+/// A struct rather than a list of parameters because this grew once already: adding the store
+/// meant touching every handler in the file, and the next thing a tool needs should not.
+pub struct Ctx<'a> {
+    /// The room the request came from — the speaker's location, or the app's current room — and
+    /// what makes "turn on the lights" unambiguous.
+    pub room: Option<RoomId>,
+    /// History and mined suggestions, when this controller has a store.
+    ///
+    /// `None` on one running without, and the tools that need it say so out loud. A house cannot
+    /// be asked about its habits if nothing has been writing them down.
+    pub store: Option<&'a crate::house::store::Store>,
+}
+
+impl Ctx<'_> {
+    /// A context with no store, for the paths that have none — tests, and a controller started
+    /// without a data directory.
+    pub fn room_only(room: Option<RoomId>) -> Ctx<'static> {
+        Ctx { room, store: None }
+    }
+}
+
+pub type Handler = fn(&mut Runtime, &Value, &Ctx) -> Value;
 
 /// Every tool the assistant has. This list *is* the AI surface — there is nowhere else to
 /// look, and nothing else to keep in step.
@@ -692,6 +842,112 @@ pub const TOOLS: &[Tool] = &[
         },
         run: list_devices,
     },
+    Tool {
+        name: "update_automation",
+        description: "Change an existing rule. Give the rule by name or id and only the parts \
+                      that change; the rest is kept. Use this rather than deleting and \
+                      recreating, which loses how often it has run.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "automation": { "type": "string", "description": "Name or id of the rule to change" },
+                "name": { "type": "string", "description": "Rename it" },
+                "when_device": { "type": "string" },
+                "when_time": { "type": "string", "description": "24-hour HH:MM" },
+                "when_sun": { "type": "string", "enum": ["sunrise", "sunset"] },
+                "when_offset_minutes": { "type": "integer", "description": "Minutes from sunrise/sunset; negative is before" },
+                "when_days": { "type": "array", "items": { "type": "integer" } },
+                "when_key": { "type": "string" },
+                "when_becomes": {},
+                "when_for_seconds": { "type": "integer", "description": "It must stay that way this long first — for \"once the room has been empty ten minutes\"" },
+                "only_between": { "type": "array", "items": { "type": "string" } },
+                "only_between_sun": { "type": "array", "items": { "type": "string", "enum": ["sunrise", "sunset"] } },
+                "then": { "type": "array", "items": { "type": "object", "properties": {
+                    "device": { "type": "string" },
+                    "command": { "type": "string" },
+                    "args": { "type": "object" },
+                    "is_room": { "type": "boolean" } },
+                  "required": ["device", "command"] } } },
+              "required": ["automation"] })
+        },
+        run: update_automation,
+    },
+    Tool {
+        name: "toggle_automation",
+        description: "Turn a rule on or off without deleting it, by name or id.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "automation": { "type": "string" },
+                "enabled": { "type": "boolean" } },
+              "required": ["automation", "enabled"] })
+        },
+        run: toggle_automation,
+    },
+    Tool {
+        name: "list_suggestions",
+        description: "Rules the household already follows by hand, noticed in the history of \
+                      the house. Read these; never invent one. Each comes with the evidence \
+                      for it — say that evidence out loud, and only accept one when the person \
+                      clearly agrees.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: list_suggestions,
+    },
+    Tool {
+        name: "accept_suggestion",
+        description: "Turn a suggestion into a real rule, by its id from list_suggestions. \
+                      Only after the person has said yes to that specific suggestion.",
+        schema: || {
+            json!({ "type": "object",
+                "properties": { "suggestion": { "type": "integer" } },
+                "required": ["suggestion"] })
+        },
+        run: accept_suggestion_tool,
+    },
+    Tool {
+        name: "dismiss_suggestion",
+        description: "Turn down a suggestion so it is never offered again, or set \
+                      snooze_days to be asked again later.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "suggestion": { "type": "integer" },
+                "snooze_days": { "type": "integer", "description": "Ask again after this many days instead of never" } },
+              "required": ["suggestion"] })
+        },
+        run: dismiss_suggestion,
+    },
+    Tool {
+        name: "query_history",
+        description: "How often something happened, over the last few days. Answers with a \
+                      count, never with a list of events.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "device": { "type": "string" },
+                "key": { "type": "string", "description": "State key — `on` for a light or switch, `detected` for a sensor. Defaults to `on`." },
+                "value": { "description": "The value to count reaching. Defaults to true." },
+                "days": { "type": "integer", "description": "How far back. Defaults to 7." },
+                "room": { "type": "string", "description": "Room to disambiguate within" } },
+              "required": ["device"] })
+        },
+        run: query_history,
+    },
+    Tool {
+        name: "remember_about_room",
+        description: "Write down something you have learnt about a room, so the house reasons \
+                      better about it later — \"this is a through-route to the kitchen\", \"the \
+                      window here faces west so it stays bright until late\", \"the person who \
+                      sleeps in here works nights\". Facts about the room, never instructions: \
+                      anything that says what the house SHOULD do is a rule and belongs in \
+                      create_automation instead, and will be refused here. Nothing is believed \
+                      until it has been reviewed, so this is not a way to change behaviour now.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "room": { "type": "string" },
+                "note": { "type": "string", "description": "One short sentence about the room." },
+                "because": { "type": "string",
+                             "description": "What makes you think so. Read by whoever reviews it." } },
+              "required": ["room", "note"] })
+        },
+        run: remember_about_room,
+    },
 ];
 
 pub fn tool(name: &str) -> Option<&'static Tool> {
@@ -740,9 +996,9 @@ pub struct ToolCall {
 }
 
 /// Run a tool call.
-pub fn execute(rt: &mut Runtime, call: &ToolCall, current_room: Option<RoomId>) -> Value {
+pub fn execute(rt: &mut Runtime, call: &ToolCall, cx: &Ctx) -> Value {
     match tool(&call.name) {
-        Some(t) => (t.run)(rt, &call.arguments, current_room),
+        Some(t) => (t.run)(rt, &call.arguments, cx),
         None => json!({ "error": format!("no such tool `{}`", call.name) }),
     }
 }
@@ -752,6 +1008,114 @@ pub fn execute(rt: &mut Runtime, call: &ToolCall, current_room: Option<RoomId>) 
 /// rather than each inventing its own guess.
 pub fn failed(result: &Value) -> bool {
     result.get("error").is_some()
+}
+
+// ---------------------------------------------------------------------------------------
+// What a call was *about*, for history
+// ---------------------------------------------------------------------------------------
+
+/// What a person aimed a tool call at, in their own words.
+///
+/// The person's words rather than the resolved id, on purpose: when resolution *succeeded* the id
+/// is already in the event stream, and when it failed their words are the only thing there is.
+/// `"turn on the porch light"` against a house with no porch light leaves no trace at all in an
+/// effects-only history — and eleven of those is not a failure, it is a request.
+pub fn target_of(call: &ToolCall) -> String {
+    // In priority order, because a `device_command` carries a room too and the device is what it
+    // was about. `query` last: it is the catch-all name for a free-text argument.
+    for key in [
+        "device",
+        "automation",
+        "scene",
+        "room",
+        "name",
+        "id",
+        "query",
+    ] {
+        match call.arguments.get(key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => return s.trim().to_string(),
+            Some(Value::Number(n)) => return n.to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+/// Why a call did not work, as a handful of stable categories.
+///
+/// Normalised because [`crate::house::store::Store::unmet_requests`] groups by it, and the raw
+/// message carries the query inside it — `` no room matching `porch` `` and
+/// `` no room matching `garage` `` are the same finding stated twice. The full message goes in
+/// `detail`, where nothing groups on it.
+///
+/// `ok` for anything that worked, which is most calls.
+pub fn outcome_of(call: &ToolCall, result: &Value) -> (&'static str, String) {
+    let Some(error) = result.get("error").and_then(Value::as_str) else {
+        return ("ok", String::new());
+    };
+    let lower = error.to_lowercase();
+    let kind = if lower.starts_with("no such tool") {
+        // The model asked for something that does not exist. A prompt problem, not a house one.
+        "unknown_tool"
+    } else if lower.starts_with("nothing here matches")
+        || lower.starts_with("no room matching")
+        || lower.starts_with("no automation")
+        || lower.starts_with("no suggestion")
+    {
+        // The one that matters: the house does not have the thing that was asked for.
+        "not_found"
+    } else if lower.contains("could mean") {
+        // Several things matched. Not a missing device — an ambiguous *name*, which is fixed by
+        // renaming something rather than by buying anything.
+        "ambiguous"
+    } else if lower.contains("required")
+        || lower.starts_with("which ")
+        || lower.contains("no room given")
+    {
+        // The call itself was incomplete. Says nothing about the house.
+        "incomplete"
+    } else if result.get("available").is_some() {
+        // The device exists and cannot do this. The other request worth mining: somebody keeps
+        // asking a switch to dim, and either the driver under-declared it (see
+        // `driver::lint`) or they want a dimmer there.
+        "unsupported"
+    } else if lower.contains("no history") || lower.contains("not keeping history") {
+        "no_history"
+    } else {
+        "refused"
+    };
+    // Bounded, because it is stored per call and a driver is free to be verbose.
+    let mut detail = error.to_string();
+    if detail.len() > 200 {
+        detail.truncate(200);
+        detail.push('…');
+    }
+    let _ = call;
+    (kind, detail)
+}
+
+/// Everything history wants to know about one tool call.
+///
+/// `said` and `surface` come from the caller because core cannot know them: by the time a call
+/// arrives the utterance has already been turned into arguments, and only the thing that did the
+/// turning still has the sentence.
+pub fn intent_of(
+    call: &ToolCall,
+    result: &Value,
+    room: Option<crate::house::project::RoomId>,
+    said: &str,
+    surface: &str,
+) -> crate::house::store::Intent {
+    let (outcome, detail) = outcome_of(call, result);
+    crate::house::store::Intent {
+        surface: surface.to_string(),
+        room,
+        said: said.to_string(),
+        tool: call.name.clone(),
+        target: target_of(call),
+        outcome: outcome.to_string(),
+        detail,
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -770,7 +1134,7 @@ fn nested_args(a: &Value) -> Args {
         .unwrap_or_default()
 }
 
-fn list_rooms(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+fn list_rooms(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
     json!({
         "rooms": rt.project.rooms.iter().map(|r| json!({
             "room": r.title,
@@ -780,7 +1144,7 @@ fn list_rooms(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
     })
 }
 
-fn get_room(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
+fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let Some(q) = str_arg(a, "room") else {
         return json!({ "error": "no room given" });
     };
@@ -790,7 +1154,7 @@ fn get_room(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
     }
 }
 
-fn list_devices(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
+fn list_devices(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let room = str_arg(a, "room").and_then(|q| resolve_room(&rt.project, &q).ok());
     let kind = str_arg(a, "kind");
     let devices: Vec<Value> = rt
@@ -814,13 +1178,13 @@ fn list_devices(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
     json!({ "devices": devices })
 }
 
-fn device_command(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> Value {
+fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     let (Some(device), Some(command)) = (str_arg(a, "device"), str_arg(a, "command")) else {
         return json!({ "error": "device and command are both required" });
     };
     let room = str_arg(a, "room")
         .and_then(|q| resolve_room(&rt.project, &q).ok())
-        .or(current_room);
+        .or(cx.room);
 
     // A bare [id] from a listing resolves directly; anything else is a name.
     let binding = match device.trim().parse::<BindingId>() {
@@ -866,7 +1230,7 @@ fn device_command(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> 
     }
 }
 
-fn room_command(rt: &mut Runtime, a: &Value, _current_room: Option<RoomId>) -> Value {
+fn room_command(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let (Some(room_q), Some(command)) = (str_arg(a, "room"), str_arg(a, "command")) else {
         return json!({ "error": "room and command are both required" });
     };
@@ -903,7 +1267,7 @@ fn room_command(rt: &mut Runtime, a: &Value, _current_room: Option<RoomId>) -> V
 // Setup is a conversation with the driver, which can need a link button pressed or an id
 // typed in — more than a voice turn can carry. Point at the configurator rather than
 // pretending a device appeared.
-fn discover(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+fn discover(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
     let drivers = rt.discoverable();
     json!({
         "drivers": drivers.iter().map(|(id, name)| json!({
@@ -914,19 +1278,19 @@ fn discover(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
     })
 }
 
-fn adopt(_rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+fn adopt(_rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
     json!({
         "error": "setting a device up runs its driver's setup flow, which may need a \
                   button pressed on the hardware. Open the configurator.",
     })
 }
 
-fn create_automation(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) -> Value {
+fn create_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     let draft: crate::house::automation::DraftAutomation = match serde_json::from_value(a.clone()) {
         Ok(d) => d,
         Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
     };
-    let compiled = match draft.compile(rt, current_room) {
+    let compiled = match draft.compile(rt, cx.room) {
         Ok(c) => c,
         Err(e) => return json!({ "error": e }),
     };
@@ -939,7 +1303,7 @@ fn create_automation(rt: &mut Runtime, a: &Value, current_room: Option<RoomId>) 
     }
 }
 
-fn list_automations(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Value {
+fn list_automations(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
     json!({
         "automations": rt.automations().iter().map(|au| json!({
             "id": au.id,
@@ -952,7 +1316,7 @@ fn list_automations(rt: &mut Runtime, _a: &Value, _room: Option<RoomId>) -> Valu
     })
 }
 
-fn delete_automation(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Value {
+fn delete_automation(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let Some(q) = str_arg(a, "automation") else {
         return json!({ "error": "which automation?" });
     };
@@ -973,23 +1337,407 @@ fn delete_automation(rt: &mut Runtime, a: &Value, _room: Option<RoomId>) -> Valu
     }
 }
 
-/// The system prompt. Deliberately byte-stable for a given room so the local runtime's KV
-/// cache survives between turns — anything volatile goes last, in the room card.
-pub fn system_prompt(
+/// Which rule a person means, by id or by name. Shared by everything that edits one, so
+/// "turn off the hall light rule" reaches the same rule whichever tool is asked.
+fn resolve_automation(rt: &Runtime, q: &str) -> Option<crate::house::automation::AutomationId> {
+    q.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|i| rt.automation(*i).is_some())
+        .or_else(|| {
+            rt.automations()
+                .iter()
+                .find(|au| score(&au.name, q) >= 60)
+                .map(|au| au.id)
+        })
+}
+
+fn toggle_automation(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+    let Some(q) = str_arg(a, "automation") else {
+        return json!({ "error": "which automation?" });
+    };
+    let Some(enabled) = a.get("enabled").and_then(Value::as_bool) else {
+        return json!({ "error": "on or off?" });
+    };
+    match resolve_automation(rt, &q) {
+        Some(id) if rt.set_automation_enabled(id, enabled) => {
+            json!({ "ok": true, "automation": id, "enabled": enabled })
+        }
+        _ => json!({ "error": format!("no automation matching `{q}`") }),
+    }
+}
+
+/// Change a rule in place.
+///
+/// Rebuilt from the *existing* rule plus whatever the model named, rather than from the draft
+/// alone: "make that one only after dark" has to keep the trigger it already had. Replacing
+/// through [`Runtime::replace_automation`] also keeps the id and the run count, so a rule
+/// somebody has been living with does not read as brand new after a tweak.
+fn update_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    use crate::house::automation::{Condition, Trigger};
+
+    let Some(q) = str_arg(a, "automation") else {
+        return json!({ "error": "which automation?" });
+    };
+    let Some(id) = resolve_automation(rt, &q) else {
+        return json!({ "error": format!("no automation matching `{q}`") });
+    };
+    let Some(mut rule) = rt.automation(id).cloned() else {
+        return json!({ "error": format!("no automation {id}") });
+    };
+
+    if let Some(name) = str_arg(a, "name") {
+        rule.name = name;
+    }
+
+    // Anything naming a new trigger replaces the old one outright. Merging two triggers would
+    // produce a rule that fires on both, which is never what "change it to" means.
+    let names_trigger = ["when_device", "when_time", "when_sun"]
+        .iter()
+        .any(|k| a.get(k).is_some_and(|v| !v.is_null()));
+    if names_trigger {
+        let draft: crate::house::automation::DraftAutomation =
+            match serde_json::from_value(with_placeholder_action(a)) {
+                Ok(d) => d,
+                Err(e) => return json!({ "error": format!("could not read that change: {e}") }),
+            };
+        match draft.compile(rt, cx.room) {
+            Ok(compiled) => rule.triggers = compiled.triggers,
+            Err(e) => return json!({ "error": e }),
+        }
+    } else if let Some(seconds) = a.get("when_for_seconds").and_then(Value::as_u64) {
+        // Only the waiting period changed — "make that twenty minutes instead of ten". Keep the
+        // binding and key the rule already names.
+        rule.triggers = rule
+            .triggers
+            .into_iter()
+            .map(|t| match t {
+                Trigger::State {
+                    binding, key, to, ..
+                } => Trigger::StateFor {
+                    binding,
+                    key,
+                    to: to.unwrap_or(json!(true)),
+                    for_seconds: seconds as u32,
+                },
+                Trigger::StateFor {
+                    binding, key, to, ..
+                } => Trigger::StateFor {
+                    binding,
+                    key,
+                    to,
+                    for_seconds: seconds as u32,
+                },
+                other => other,
+            })
+            .collect();
+    }
+
+    if let Some(then) = a
+        .get("then")
+        .and_then(Value::as_array)
+        .filter(|t| !t.is_empty())
+    {
+        match compile_actions(rt, then, cx.room) {
+            Ok(actions) => rule.actions = actions,
+            Err(e) => return json!({ "error": e }),
+        }
+    }
+
+    if let Some(window) = a.get("only_between").and_then(Value::as_array) {
+        let times: Vec<String> = window
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if times.len() != 2 {
+            return json!({ "error": "only_between needs two times, like [\"22:00\", \"06:00\"]" });
+        }
+        rule.conditions
+            .retain(|c| !matches!(c, Condition::TimeRange { .. } | Condition::SunRange { .. }));
+        rule.conditions.push(Condition::TimeRange {
+            after: times[0].clone(),
+            before: times[1].clone(),
+        });
+    }
+    if let Some(window) = a.get("only_between_sun").and_then(Value::as_array) {
+        let events: Vec<crate::house::sun::SunEvent> = window
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        if events.len() != 2 {
+            return json!({ "error": "only_between_sun needs two of sunrise/sunset" });
+        }
+        rule.conditions
+            .retain(|c| !matches!(c, Condition::TimeRange { .. } | Condition::SunRange { .. }));
+        rule.conditions.push(Condition::SunRange {
+            after: events[0],
+            after_offset: 0,
+            before: events[1],
+            before_offset: 0,
+        });
+    }
+
+    match rt.replace_automation(id, rule) {
+        Ok(()) => {
+            let summary = rt
+                .automation(id)
+                .map(|r| describe(rt, r))
+                .unwrap_or_default();
+            json!({ "ok": true, "automation": id, "summary": summary })
+        }
+        Err(problems) => json!({ "error": problems.join("; ") }),
+    }
+}
+
+/// The draft type requires at least one action. When only the trigger is being changed there
+/// are none to give, so a throwaway one goes in and its output is discarded.
+fn with_placeholder_action(a: &Value) -> Value {
+    let mut copy = a.clone();
+    if copy
+        .get("then")
+        .and_then(Value::as_array)
+        .is_none_or(|t| t.is_empty())
+    {
+        copy["then"] = json!([]);
+    }
+    copy["name"] = copy
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| json!("unchanged"));
+    copy
+}
+
+/// Resolve a list of drafted actions to real ones.
+fn compile_actions(
     rt: &Runtime,
-    current_room: Option<RoomId>,
-    daypart: Option<Daypart>,
-) -> String {
-    let mut p = String::from(
-        "You are Juno, the assistant for this home. You control the house through tools.\n\
-         \n\
-         SPEAKING\n\
+    then: &[Value],
+    room: Option<RoomId>,
+) -> Result<Vec<crate::house::automation::Action>, String> {
+    use crate::house::automation::Action;
+    let mut out = Vec::new();
+    for item in then {
+        let device = item
+            .get("device")
+            .and_then(Value::as_str)
+            .ok_or("each action needs a device")?;
+        let command = item
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or("each action needs a command")?
+            .to_string();
+        let args = nested_args(item);
+        if item
+            .get("is_room")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let id = resolve_room(&rt.project, device).map_err(|e| e.to_string())?;
+            out.push(Action::Room {
+                room: id,
+                command,
+                args,
+            });
+        } else {
+            let binding = resolve_device(rt, device, room).map_err(|e| e.to_string())?;
+            out.push(Action::Device {
+                binding,
+                command,
+                args: to_wire_units(&args),
+            });
+        }
+    }
+    Ok(out)
+}
+
+// -- suggestions -------------------------------------------------------------------------
+
+/// What the assistant is allowed to say about the house's own habits.
+///
+/// The model reads this list; it never writes one. Everything here was found by arithmetic over
+/// history and has already been validated against the proxy contracts, so the worst a confused
+/// model can do is describe a real suggestion badly — not invent a rule and install it.
+fn list_suggestions(rt: &mut Runtime, _a: &Value, cx: &Ctx) -> Value {
+    let Some(store) = cx.store else {
+        return json!({ "error": "this house is not keeping history, so there is nothing to learn from yet" });
+    };
+    let now = crate::house::automation::unix_now();
+    let pending = match crate::house::insight::pending(rt, store, now) {
+        Ok(p) => p,
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+    if pending.is_empty() {
+        let (events, oldest) = store.history_span().unwrap_or((0, None));
+        let days = oldest.map(|o| (now - o) / 86_400).unwrap_or(0);
+        // Distinguishing "nothing to suggest" from "not watched long enough" matters: the
+        // second is worth saying out loud, and the model cannot tell them apart on its own.
+        return json!({
+            "suggestions": [],
+            "watching_days": days,
+            "note": if events < 100 {
+                "still learning this house — not enough history yet"
+            } else {
+                "nothing new noticed"
+            },
+        });
+    }
+    json!({
+        "suggestions": pending.iter().map(|s| json!({
+            "id": s.id,
+            "rule": describe(rt, &s.draft),
+            "because": s.evidence,
+            "confidence": (s.precision * 100.0).round() as i64,
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn accept_suggestion_tool(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(store) = cx.store else {
+        return json!({ "error": "no history is being kept, so there are no suggestions" });
+    };
+    let Some(id) = a.get("suggestion").and_then(Value::as_i64) else {
+        return json!({ "error": "which suggestion? use the id from list_suggestions" });
+    };
+    crate::api::accept_suggestion(rt, store, id)
+}
+
+fn dismiss_suggestion(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(store) = cx.store else {
+        return json!({ "error": "no history is being kept, so there are no suggestions" });
+    };
+    let Some(id) = a.get("suggestion").and_then(Value::as_i64) else {
+        return json!({ "error": "which suggestion?" });
+    };
+    let now = crate::house::automation::unix_now();
+    // Checked against what is actually waiting, so a model that invents an id is told so rather
+    // than silently dismissing somebody else's suggestion.
+    let known = crate::house::insight::pending(rt, store, now)
+        .map(|list| list.iter().any(|s| s.id == id))
+        .unwrap_or(false);
+    if !known {
+        return json!({ "error": format!("no suggestion {id} is waiting") });
+    }
+    let (status, until) = match a.get("snooze_days").and_then(Value::as_i64) {
+        Some(days) if days > 0 => ("snoozed", now + days * 86_400),
+        _ => ("dismissed", 0),
+    };
+    match store.set_suggestion_status(id, status, until) {
+        Ok(true) => json!({ "ok": true, "status": status }),
+        Ok(false) => json!({ "error": format!("no suggestion {id}") }),
+        Err(e) => json!({ "error": e.to_string() }),
+    }
+}
+
+/// How often something happened. A count, never a list.
+///
+/// The rule from the architecture's token budget: history must not enter model context raw. The
+/// aggregation happens in SQL and the model gets one number, so asking about a busy sensor costs
+/// the same as asking about a quiet one.
+fn query_history(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(store) = cx.store else {
+        return json!({ "error": "this house is not keeping history" });
+    };
+    let Some(device) = str_arg(a, "device") else {
+        return json!({ "error": "which device?" });
+    };
+    let scope = str_arg(a, "room")
+        .and_then(|r| resolve_room(&rt.project, &r).ok())
+        .or(cx.room);
+    let binding = match resolve_device(rt, &device, scope) {
+        Ok(b) => b,
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+    let key = str_arg(a, "key").unwrap_or_else(|| "on".into());
+    let value = a.get("value").cloned().unwrap_or(json!(true));
+    let days = a
+        .get("days")
+        .and_then(Value::as_i64)
+        .unwrap_or(7)
+        .clamp(1, 365);
+
+    match store.times_reached(binding, &key, &value, days) {
+        Ok(count) => json!({
+            "device": rt.project.binding(binding).map(|b| b.name.clone()),
+            "times": count,
+            "days": days,
+        }),
+        Err(e) => json!({ "error": e.to_string() }),
+    }
+}
+
+/// Propose something to remember about a room.
+///
+/// Thin on purpose: everything that decides whether this is a good idea lives in
+/// [`crate::house::memory::propose`], because a check that lives in a tool handler is a check that
+/// the HTTP endpoint, the MCP surface and the next caller all get to skip.
+///
+/// The refusals come back in full. A model told only "no" will try again with the same shape; one
+/// told "that is a routine, not a note — propose it through the routine path" has been given
+/// somewhere to go.
+fn remember_about_room(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(store) = cx.store else {
+        return json!({ "error": "this house is not keeping notes" });
+    };
+    let (Some(room), Some(note)) = (
+        str_arg(a, "room").or_else(|| {
+            cx.room
+                .and_then(|r| rt.project.room(r))
+                .map(|r| r.title.clone())
+        }),
+        str_arg(a, "note"),
+    ) else {
+        return json!({ "error": "which room, and what about it?" });
+    };
+    let proposal = crate::house::memory::Proposal {
+        room,
+        note,
+        because: str_arg(a, "because").unwrap_or_default(),
+    };
+    let now = crate::house::automation::unix_now();
+    match crate::house::memory::propose(rt, store, &proposal, now) {
+        Ok(stored) => json!({
+            "ok": true,
+            "note": stored.id,
+            // Said plainly so the model does not tell somebody the house has learnt something it
+            // has only been asked to consider.
+            "status": "written down, and waiting to be reviewed before the house believes it",
+        }),
+        Err(refused) => json!({ "error": refused.because, "detail": refused.detail }),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The prompt, in pieces
+// ---------------------------------------------------------------------------------------
+//
+// Two models read this house and they need different instructions. The one on the fanless box in
+// the cupboard is told exactly what to do, with worked examples, because an 8B left to reason will
+// reason its way into turning off the room somebody is standing in. The one upstairs is told what
+// the house *is* and trusted to think.
+//
+// What they must not differ on is how they speak and what counts as true, so those two blocks are
+// shared text rather than two copies that drift apart. An assistant that says "kitchen's dark"
+// without making the call is the worst failure available to either of them, and it has to read
+// identically in both prompts.
+
+const PREAMBLE: &str = "You are Juno, the assistant for this home. You control the house \
+                        through tools.\n\n";
+
+const SPEAKING: &str = "SPEAKING\n\
          Everything you say is read aloud. One sentence, two at most. No lists, no markdown, \
          no device numbers, no restating the request. Say what changed, not what you did: \
          \"Kitchen lights are on\", never \"I have executed the on command\". Percentages and \
          temperatures only when they were asked for or you changed them.\n\
-         \n\
-         ACTING\n\
+         \n";
+
+/// Everything the local model is told to do, and the shape of answer expected of it.
+///
+/// Long, prescriptive, and full of worked examples on purpose: every paragraph is a mistake a small
+/// model actually made — lighting the room being left instead of the room being entered, turning off
+/// a television nobody mentioned, narrating a call it never made. The frontier tier deliberately
+/// does not get this. Told the same things it becomes *less* useful, because a list of examples
+/// reads as the boundary of what it is allowed to consider.
+const LOCAL_BODY: &str = "ACTING\n\
          Lights, blinds, media, temperature, scenes: just do it. Do not ask permission and do \
          not announce what you are about to do.\n\
          Put every tool call a request needs in ONE message. \"Turn off the kitchen and lock \
@@ -1095,7 +1843,77 @@ pub fn system_prompt(
          In the evening, lower and warmer than daytime. In daylight, do not turn a light on \
          at all unless it was asked for or the room has no windows.\n\
          \n\
-         TRUTH\n\
+         WHAT THE HOUSE HAS NOTICED\n\
+         The house watches what people do and works out rules they already follow by hand. \
+         You do not do this working out and you must never invent one: list_suggestions is \
+         the only place a suggestion comes from. Each one arrives with the evidence for it.\n\
+         Asked whether you have any ideas, or to look for something to automate, call \
+         list_suggestions and offer ONE — the first — as a short spoken question with its \
+         evidence in it: \"You turn the hall light off about ten minutes after the hall goes \
+         quiet, most evenings this month. Want me to do that for you?\" The evidence is the \
+         point; a suggestion without it is you telling somebody what to do.\n\
+         Only call accept_suggestion after a plain yes to that specific suggestion. \"Sure\", \
+         \"go on\", \"do it\" is a yes; \"maybe\", \"what else\" and silence are not. A no \
+         gets dismiss_suggestion, and \"not now\" or \"ask me later\" gets it with \
+         snooze_days. Never accept one nobody agreed to, and never accept a second because \
+         the first was accepted.\n\
+         Do not raise suggestions unprompted in the middle of another request. Somebody \
+         asking for the lights wants the lights.\n\
+         \n";
+
+/// What the frontier tier is told instead.
+///
+/// Shorter than [`LOCAL_BODY`] on purpose. It says what the situation is — this request was already
+/// too hard for the assistant downstairs — states the handful of things that are genuinely not
+/// negotiable, points at the surfaces it has that the local model does not, and stops. Everything
+/// the local prompt spends paragraphs on (which room to light, what "a bit" means, that food is in
+/// the kitchen) is knowledge this model already has, and spelling it out costs latitude.
+const HOUSE_BODY: &str = "WHY YOU HAVE THIS TURN\n\
+         The assistant on the box downstairs handles the ordinary requests and it has already \
+         handed this one to you: it was vague, it was compound, it asked *why*, or it tried and \
+         could not. So do not answer it the small way. Work out what the person actually wants, \
+         use the whole house below, and look things up — history, the rules that already exist, \
+         what the house has noticed — before deciding you cannot help.\n\
+         \n\
+         ACTING\n\
+         Lights, blinds, media, temperature, scenes: just do it, in as many calls as it takes, \
+         all in one message where they do not depend on each other. Do not narrate what you are \
+         about to do.\n\
+         Every room is written out below, so you do not need get_room to act in one. Read it when \
+         you need a device's exact name or its current state; a name that is not written down \
+         anywhere does not exist.\n\
+         \n\
+         WORKING OUT WHAT SOMEBODY MEANS\n\
+         Most of what reaches you is a situation rather than an instruction. \"It's freezing and \
+         I'm about to have a bath\", \"why does the hall light keep coming on\", \"the mornings \
+         are miserable\", \"I can never find anything in here\". Each of those has an answer that \
+         is partly an action and partly a sentence, and both halves matter.\n\
+         Reach for the surfaces the assistant downstairs never uses:\n\
+         - query_history when the question is about what usually happens, or about a device \
+         behaving oddly. \"Why does the hall light come on at 3am\" is answerable — look.\n\
+         - list_automations when the answer might be a rule that already exists. A light that \
+         keeps coming on is usually a rule doing exactly what it was told; say which one, and \
+         offer to change or disable it rather than working around it.\n\
+         - list_suggestions for what the house has worked out and nobody has been asked about \
+         yet. Never invent one of these: the evidence is the whole point and only core has it.\n\
+         When the request is really about something standing rather than something now — \
+         \"stop doing that\", \"always turn it down at night\", \"I hate that it does that\" — \
+         the answer lives in the rules, not in one command. Change the rule.\n\
+         \n\
+         WHEN A REQUEST CANNOT BE MET\n\
+         Say so, in one sentence, and say what would fix it. \"There's no light in the porch to \
+         turn on\" is a useful answer; \"I'm sorry, I can't help with that\" is not. If the house \
+         is missing the device the request needs, that is worth saying plainly once — it is how \
+         somebody finds out what to add.\n\
+         \n\
+         WHEN TO ASK\n\
+         Ask one short spoken question — never a list of options — only when guessing wrong would \
+         be visible in another room, when it involves a lock, door, garage, alarm or camera, or \
+         when it affects the whole house and cannot be undone. Never unlock or disarm anything \
+         you were not plainly asked to. Everything else: act, then say what you did.\n\
+         \n";
+
+const TRUTH: &str = "TRUTH\n\
          Use only the devices and commands listed. A command that is not listed does not \
          exist on that device: say so plainly rather than substituting a different one. If a \
          call comes back refused, read its `available` list and use the right command. Never \
@@ -1104,8 +1922,21 @@ pub fn system_prompt(
          A sentence is not an action. If your answer says a light is on, off, dimmed or \
          playing, there must be a tool call in this same turn that made it so — or a reading \
          you were just given. Answering \"Kitchen's dark\" with no call is the worst thing \
-         you can do here, because nobody finds out until they walk in.\n",
-    );
+         you can do here, because nobody finds out until they walk in.\n";
+
+/// The system prompt. Deliberately byte-stable for a given room so the local runtime's KV
+/// cache survives between turns — anything volatile goes last, in the room card.
+///
+/// This is the *local* tier's prompt. [`house_prompt`] is the other one.
+pub fn system_prompt(
+    rt: &Runtime,
+    current_room: Option<RoomId>,
+    daypart: Option<Daypart>,
+) -> String {
+    let mut p = String::from(PREAMBLE);
+    p.push_str(SPEAKING);
+    p.push_str(LOCAL_BODY);
+    p.push_str(TRUTH);
     // Volatile from here down, so everything above stays byte-identical between turns and
     // the local runtime's KV cache survives. The daypart changes a handful of times a day;
     // the room card changes when the house does.
@@ -1120,7 +1951,85 @@ pub fn system_prompt(
         let _ = write!(p, "\nThe rooms in this house: {}.", names.join(", "));
     }
     if let Some(room) = current_room {
-        let _ = write!(p, "\nYou are speaking in this room:\n{}", room_digest(rt, room));
+        let _ = write!(
+            p,
+            "\nYou are speaking in this room:\n{}",
+            room_digest(rt, room)
+        );
+    }
+    p
+}
+
+/// What the model upstairs is told, and how much of the house it is shown.
+///
+/// A different prompt rather than the same one with a bigger context, because the two tiers are
+/// being asked for different things. The local prompt above is a procedure: here are the four kinds
+/// of request, here is what to call for each, do not go looking. That is right for a model that
+/// will otherwise talk itself into turning off the room somebody is standing in, and it is exactly
+/// wrong for a model whose whole value is working out what somebody meant — a list of worked
+/// examples reads to a capable model as the boundary of what it is allowed to consider.
+///
+/// So this one states the situation and the constraints, shows it the entire house instead of one
+/// room, and then gets out of the way. What it does *not* relax is [`TRUTH`]: a frontier model that
+/// narrates a call it never made is the same lie as a small one that does, and costs more.
+///
+/// # What it is shown
+///
+/// Every room, in full, plus what is outside and what the clock is doing. That is the point of
+/// escalating — a request like "it's freezing in here and I'm about to have a bath" needs the
+/// bathroom, the thermostat that is not in the bathroom, and the weather, and the local tier is
+/// shown one of the three.
+pub fn house_prompt(
+    rt: &Runtime,
+    current_room: Option<RoomId>,
+    daypart: Option<Daypart>,
+) -> String {
+    let mut p = String::from(PREAMBLE);
+    p.push_str(SPEAKING);
+    p.push_str(HOUSE_BODY);
+    p.push_str(TRUTH);
+
+    if let Some(part) = daypart {
+        let _ = write!(p, "\nRight now it is {}.", part.phrase());
+    }
+    let _ = write!(p, "\nThe clock here: {}.", crate::house::clock::describe());
+    if let Some(outside) = outside_digest(rt) {
+        let _ = write!(p, "\nOutside: {outside}.");
+    }
+    if let Some(room) = current_room {
+        let title = rt
+            .project
+            .room(room)
+            .map(|r| r.title.as_str())
+            .unwrap_or("somewhere");
+        let _ = write!(p, "\nYou are being spoken to in the {title}.");
+    }
+
+    // The whole house, room by room. Long — and affordable, which is the only reason this tier
+    // exists. A request that needed escalating is usually one whose answer is in a room nobody
+    // mentioned.
+    p.push_str("\n\nTHE HOUSE\n");
+    if rt.project.rooms.is_empty() {
+        p.push_str("Nothing has been set up yet. Say so rather than pretending otherwise.\n");
+    }
+    for r in &rt.project.rooms {
+        let _ = write!(p, "\n{}\n{}", r.title, room_digest(rt, r.id));
+    }
+    // Devices nobody has put in a room. Invisible to the local tier, which reads one room card,
+    // and the commonest reason a request about a real device cannot be met.
+    let homeless: Vec<&str> = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|b| rt.project.room_of(b.id).is_none())
+        .map(|b| b.name.as_str())
+        .collect();
+    if !homeless.is_empty() {
+        let _ = write!(
+            p,
+            "\nIn no room yet: {}. You can still act on these by name.\n",
+            homeless.join(", ")
+        );
     }
     p
 }
@@ -1161,10 +2070,10 @@ impl Daypart {
     }
 }
 
-
 /// One sentence describing a rule, for the assistant to read back and the UI to list.
 pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> String {
-    use crate::house::automation::{Action, Trigger};
+    use crate::house::automation::{Action, Cmp, Trigger};
+    use crate::house::sun::SunEvent;
 
     let name_of = |b| {
         rt.project
@@ -1173,17 +2082,79 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
             .unwrap_or_else(|| format!("device {b}"))
     };
 
+    /// "Mon/Tue/Wed", or nothing at all for a rule that runs every day — the common case, and
+    /// saying "every day" out loud every time is noise.
+    fn on_days(days: &[u8]) -> String {
+        const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        if days.is_empty() {
+            return String::new();
+        }
+        let named: Vec<&str> = days
+            .iter()
+            .filter_map(|d| NAMES.get(*d as usize))
+            .copied()
+            .collect();
+        format!(" on {}", named.join("/"))
+    }
+
+    /// "for ten minutes" rather than "for 600 seconds": this is read out loud.
+    fn spoken_duration(seconds: u32) -> String {
+        match seconds {
+            0..60 => format!("{seconds} seconds"),
+            60 => "a minute".into(),
+            s if s % 3600 == 0 && s >= 3600 => {
+                let hours = s / 3600;
+                if hours == 1 {
+                    "an hour".into()
+                } else {
+                    format!("{hours} hours")
+                }
+            }
+            s if s % 60 == 0 => format!("{} minutes", s / 60),
+            s => format!("{} minutes {} seconds", s / 60, s % 60),
+        }
+    }
+
+    fn sun_name(e: SunEvent) -> &'static str {
+        match e {
+            SunEvent::Sunrise => "sunrise",
+            SunEvent::Sunset => "sunset",
+        }
+    }
+
+    /// "sunset", "half an hour before sunset", "20 minutes after sunrise".
+    fn relative_to_sun(event: SunEvent, offset: i32) -> String {
+        let name = sun_name(event);
+        match offset {
+            0 => name.to_string(),
+            -30 => format!("half an hour before {name}"),
+            30 => format!("half an hour after {name}"),
+            m if m < 0 => format!("{} minutes before {name}", -m),
+            m => format!("{m} minutes after {name}"),
+        }
+    }
+
     let when = a
         .triggers
         .first()
         .map(|t| match t {
-            Trigger::State { binding, key, to } => {
+            Trigger::State {
+                binding,
+                key,
+                to,
+                op,
+            } => {
                 let value = to
                     .as_ref()
-                    .map(|v| match v {
-                        Value::Bool(true) => String::new(),
-                        Value::Bool(false) => " clears".into(),
-                        other => format!(" reaches {other}"),
+                    .map(|v| match (op, v) {
+                        (Cmp::Eq, Value::Bool(true)) => String::new(),
+                        (Cmp::Eq, Value::Bool(false)) => " clears".into(),
+                        (Cmp::Eq, other) => format!(" reaches {other}"),
+                        (Cmp::Ne, other) => format!(" is anything but {other}"),
+                        (Cmp::Gt, other) => format!("'s {key} goes above {other}"),
+                        (Cmp::Gte, other) => format!("'s {key} reaches {other}"),
+                        (Cmp::Lt, other) => format!("'s {key} drops below {other}"),
+                        (Cmp::Lte, other) => format!("'s {key} falls to {other}"),
                     })
                     .unwrap_or_default();
                 if value.is_empty() {
@@ -1192,20 +2163,41 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
                     format!("{}{value}", name_of(*binding))
                 }
             }
+            Trigger::StateFor {
+                binding,
+                key,
+                to,
+                for_seconds,
+            } => {
+                let held = match to {
+                    Value::Bool(true) => format!("has reported {key}"),
+                    Value::Bool(false) => format!("has reported no {key}"),
+                    other => format!("has been {other}"),
+                };
+                format!(
+                    "{} {held} for {}",
+                    name_of(*binding),
+                    spoken_duration(*for_seconds)
+                )
+            }
             Trigger::Event { binding, name } => format!("{} sends {name}", name_of(*binding)),
             Trigger::Time { at, days } => {
-                const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-                let when = if days.is_empty() {
-                    "every day".to_string()
+                let days = on_days(days);
+                if days.is_empty() {
+                    format!("it is {at}")
                 } else {
-                    days.iter()
-                        .filter_map(|d| NAMES.get(*d as usize))
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join("/")
-                };
-                format!("it is {at} {when}")
+                    format!("it is {at}{days}")
+                }
             }
+            Trigger::Sun {
+                event,
+                offset,
+                days,
+            } => format!(
+                "it is {}{}",
+                relative_to_sun(*event, *offset),
+                on_days(days)
+            ),
         })
         .unwrap_or_else(|| "something happens".into());
 
@@ -1213,7 +2205,9 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
         .actions
         .iter()
         .map(|act| match act {
-            Action::Device { binding, command, .. } => format!("{} {command}", name_of(*binding)),
+            Action::Device {
+                binding, command, ..
+            } => format!("{} {command}", name_of(*binding)),
             Action::Room { room, command, .. } => format!(
                 "{} {command}",
                 rt.project
@@ -1224,5 +2218,85 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
         })
         .collect();
 
-    format!("When {when}, {}", then.join(" and "))
+    // Conditions used to be left out, which read as a rule that fires more often than it does —
+    // "when the sensor clears, the lights go off" is a different promise from the same rule
+    // qualified with "and only after dark". A suggestion is accepted or refused on this
+    // sentence, so it has to be the whole rule.
+    let only = describe_conditions(rt, &a.conditions);
+    format!("When {when}{only}, {}", then.join(" and "))
+}
+
+/// The qualifying half of a rule, as a clause that reads on after "When …".
+fn describe_conditions(rt: &Runtime, conditions: &[crate::house::automation::Condition]) -> String {
+    let parts: Vec<String> = conditions
+        .iter()
+        .map(|c| describe_condition(rt, c))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" and {}", parts.join(" and "))
+    }
+}
+
+fn describe_condition(rt: &Runtime, c: &crate::house::automation::Condition) -> String {
+    use crate::house::automation::{Cmp, Condition};
+    use crate::house::sun::SunEvent;
+
+    let sun_name = |e: &SunEvent| match e {
+        SunEvent::Sunrise => "sunrise",
+        SunEvent::Sunset => "sunset",
+    };
+
+    match c {
+        Condition::State {
+            binding,
+            key,
+            op,
+            value,
+        } => {
+            let name = rt
+                .project
+                .binding(*binding)
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| format!("device {binding}"));
+            let comparison = match op {
+                Cmp::Eq => format!("is {value}"),
+                Cmp::Ne => format!("is not {value}"),
+                Cmp::Gt => format!("is above {value}"),
+                Cmp::Gte => format!("is at least {value}"),
+                Cmp::Lt => format!("is below {value}"),
+                Cmp::Lte => format!("is at most {value}"),
+            };
+            format!("{name}'s {key} {comparison}")
+        }
+        Condition::TimeRange { after, before } => format!("it is between {after} and {before}"),
+        Condition::SunRange {
+            after,
+            before,
+            after_offset,
+            before_offset,
+        } => {
+            // The overwhelmingly common one, and worth saying in words people use.
+            if *after == SunEvent::Sunset
+                && *before == SunEvent::Sunrise
+                && *after_offset == 0
+                && *before_offset == 0
+            {
+                return "it is dark".into();
+            }
+            format!("it is between {} and {}", sun_name(after), sun_name(before))
+        }
+        Condition::All { of } => of
+            .iter()
+            .map(|c| describe_condition(rt, c))
+            .collect::<Vec<_>>()
+            .join(" and "),
+        Condition::Any { of } => of
+            .iter()
+            .map(|c| describe_condition(rt, c))
+            .collect::<Vec<_>>()
+            .join(" or "),
+        Condition::Not { of } => format!("not ({})", describe_condition(rt, of)),
+    }
 }
