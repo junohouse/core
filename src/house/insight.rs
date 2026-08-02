@@ -1924,20 +1924,27 @@ fn room_title(rt: &Runtime, room: RoomId) -> String {
         .unwrap_or_else(|| "the room".into())
 }
 
-fn minutes_of_day(unix: i64, tz_minutes: i64) -> u32 {
-    (((unix + tz_minutes * 60).rem_euclid(86_400)) / 60) as u32
+// These three were a second implementation of local time, built on one fixed offset taken from
+// `tz_minutes()` — which is the offset *now*. Mining reads months of history, so every timestamp
+// on the other side of a clock change came back an hour out: a lamp switched at 7am all winter
+// was mined, described and scheduled as 8am, silently, with a rule that then fired an hour wrong
+// until spring.
+//
+// `clock` already resolves each instant against the zone's own DST history. Delegating deletes
+// the parallel implementation along with the bug, and the `_tz` parameters are kept only so the
+// call sites do not all have to change in the same commit.
+
+fn minutes_of_day(unix: i64, _tz: i64) -> u32 {
+    crate::house::clock::minute_of_day(unix)
 }
 
-fn weekday_of(unix: i64, tz_minutes: i64) -> u8 {
-    (((unix + tz_minutes * 60).div_euclid(86_400) + 4).rem_euclid(7)) as u8
+fn weekday_of(unix: i64, _tz: i64) -> u8 {
+    crate::house::clock::weekday(unix)
 }
 
 /// How many different local days these timestamps fall on.
-fn distinct_days(times: &[i64], tz_minutes: i64) -> usize {
-    let mut days: Vec<i64> = times
-        .iter()
-        .map(|t| (t + tz_minutes * 60).div_euclid(86_400))
-        .collect();
+fn distinct_days(times: &[i64], _tz: i64) -> usize {
+    let mut days: Vec<i64> = times.iter().map(|t| crate::house::clock::local_day(*t)).collect();
     days.sort_unstable();
     days.dedup();
     days.len()

@@ -12,8 +12,15 @@ use junod::house::moment::OFFER_COOLOFF_SECONDS;
 use junod::house::project::Position;
 use serde_json::json;
 
-/// Monday 5 January 2026, 18:00 local — an ordinary evening, well inside the speaking window.
-const EVENING: i64 = 1_767_571_200 + 18 * 3600;
+/// Local midnight on Monday 5 January 2026 — not UTC midnight.
+///
+/// Everything in this file is about what hour of the *house's* day it is, whether 02:30 is the
+/// middle of the night. Anchored to UTC, "02:30" lands at 21:30 local and the checks these tests
+/// exist to make never fire. +5h is EST, which is what this January date is.
+const MIDNIGHT: i64 = 1_767_571_200 + 5 * 3600;
+
+/// 18:00 local — an ordinary evening, well inside the speaking window.
+const EVENING: i64 = MIDNIGHT + 18 * 3600;
 
 /// A hall with a lamp and a sensor, positioned in London so the solar checks have something to
 /// work with, and with the room's own devices in it.
@@ -138,7 +145,7 @@ fn the_middle_of_the_night_is_never_a_moment() {
     comes_home(&mut hall, EVENING);
 
     // 02:30, somebody up and about. Present, settled, not busy — and still not a moment.
-    let small_hours = 1_767_571_200 + 2 * 3600 + 30 * 60;
+    let small_hours = MIDNIGHT + 2 * 3600 + 30 * 60;
     let mut night = house();
     night.report_at(true, small_hours - 3600);
     night.report_at(false, small_hours - 3000);
@@ -152,7 +159,7 @@ fn the_middle_of_the_night_is_never_a_moment() {
     );
 
     // And late evening is out too — a question at half eleven is a question nobody wanted.
-    let late = 1_767_571_200 + 23 * 3600;
+    let late = MIDNIGHT + 23 * 3600;
     assert!(!hall.rt.moment_at(late, 0).good);
 }
 

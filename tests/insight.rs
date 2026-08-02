@@ -16,7 +16,11 @@ use junod::runtime::{Cause, Journalled};
 use serde_json::json;
 
 /// Midnight UTC on Monday 5 January 2026, so weekday arithmetic in the tests is legible.
-const MONDAY: i64 = 1_767_571_200;
+// Local midnight, not UTC midnight. Everything here is about what hour of the *house's* day a
+// thing happened at, and a fixture anchored to UTC puts its "7am" at 2am local — so the tests
+// asserted the developer's timezone rather than the mining. +5h is EST, which is what this
+// January date is.
+const MONDAY: i64 = 1_767_571_200 + 5 * 3600;
 
 /// The day of the week a timestamp falls on, `0` Sunday to `6` Saturday — the same convention
 /// the automation format uses. Worked out the same way the engine does rather than assumed, since

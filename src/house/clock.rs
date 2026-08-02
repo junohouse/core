@@ -74,16 +74,25 @@ impl Zone {
         {
             return Zone::Fixed(minutes);
         }
-        // The machine's own zone, then a stated default — never UTC.
+        // The stated default, ahead of the machine's own zone — which is not the obvious order
+        // and is the right one.
         //
-        // A controller with the wrong clock is a house whose schedules fire at the wrong hour,
-        // and the worst version of that is the one nobody notices because everything still
-        // *runs*. So the fallback is a real place rather than UTC: UTC is a zone no house is in,
-        // and a schedule that is silently four hours out looks like a broken automation rather
-        // than a misconfigured clock.
+        // `TimeZone::try_system` reads /etc/localtime, and on a machine where that resolves to a
+        // *current offset* rather than a zone with history, every past timestamp is read through
+        // today's offset. A January evening then comes back an hour late because the reader is
+        // standing in August. That is not a hypothetical: it is what made a routine mined at 7am
+        // describe itself as 8am, silently, with nothing to show for it but a rule firing an hour
+        // wrong all winter.
+        //
+        // A named zone from the bundled tzdb has the whole DST history and cannot do that. So the
+        // order is: what the operator said, then a real place, and the machine only if the name
+        // will not resolve at all. An installation somewhere else sets JUNO_TZ, which now works.
+        if let Ok(tz) = TimeZone::get(DEFAULT_ZONE) {
+            return Zone::Named(tz);
+        }
         match TimeZone::try_system() {
             Ok(tz) => Zone::Named(tz),
-            Err(_) => TimeZone::get(DEFAULT_ZONE).map(Zone::Named).unwrap_or(Zone::Fixed(0)),
+            Err(_) => Zone::Fixed(0),
         }
     }
 }
