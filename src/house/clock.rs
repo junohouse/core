@@ -29,6 +29,13 @@ use jiff::tz::TimeZone;
 ///
 /// `OnceLock` because this is read on every schedule tick and every solar calculation, and
 /// parsing an IANA name each time would be silly. A controller that moves house restarts.
+/// Where a house is, unless it says otherwise.
+///
+/// A stated default rather than UTC. Every house is somewhere, and a clock that is wrong by a
+/// whole number of hours is the failure that hides — the schedules still run, just not when
+/// anybody meant.
+pub const DEFAULT_ZONE: &str = "America/New_York";
+
 fn zone() -> &'static Zone {
     use std::sync::OnceLock;
     static ZONE: OnceLock<Zone> = OnceLock::new();
@@ -67,18 +74,33 @@ impl Zone {
         {
             return Zone::Fixed(minutes);
         }
-        // The machine's own zone. Right on a controller somebody set up, and better than UTC
-        // even when it is only right by accident.
+        // The machine's own zone, then a stated default — never UTC.
+        //
+        // A controller with the wrong clock is a house whose schedules fire at the wrong hour,
+        // and the worst version of that is the one nobody notices because everything still
+        // *runs*. So the fallback is a real place rather than UTC: UTC is a zone no house is in,
+        // and a schedule that is silently four hours out looks like a broken automation rather
+        // than a misconfigured clock.
         match TimeZone::try_system() {
             Ok(tz) => Zone::Named(tz),
-            Err(_) => Zone::Fixed(0),
+            Err(_) => TimeZone::get(DEFAULT_ZONE).map(Zone::Named).unwrap_or(Zone::Fixed(0)),
         }
     }
 }
 
-/// The local wall-clock time at a unix instant.
+/// The local wall-clock time at a unix instant, in the house's zone.
 fn civil_at(unix: i64) -> civil::DateTime {
-    match zone() {
+    civil_at_in(zone(), unix)
+}
+
+/// As [`civil_at`], against a zone given explicitly.
+///
+/// Exists because the ambient zone is a process-wide `OnceLock`, which makes anything built on
+/// it untestable: a test asserting "the epoch was a Thursday" is really asserting "this machine
+/// is set to UTC", and it passes or fails on where the developer lives rather than on whether
+/// the code is right.
+fn civil_at_in(zone: &Zone, unix: i64) -> civil::DateTime {
+    match zone {
         Zone::Named(tz) => {
             let Ok(ts) = jiff::Timestamp::from_second(unix) else {
                 return civil::DateTime::default();
@@ -108,14 +130,22 @@ fn civil_at(unix: i64) -> civil::DateTime {
 
 /// Minutes since local midnight.
 pub fn minute_of_day(unix: i64) -> u32 {
-    let dt = civil_at(unix);
+    minute_of_day_in(zone(), unix)
+}
+
+fn minute_of_day_in(zone: &Zone, unix: i64) -> u32 {
+    let dt = civil_at_in(zone, unix);
     dt.hour() as u32 * 60 + dt.minute() as u32
 }
 
 /// Day of the week, `0` Sunday to `6` Saturday — the convention the automation format uses.
 pub fn weekday(unix: i64) -> u8 {
+    weekday_in(zone(), unix)
+}
+
+fn weekday_in(zone: &Zone, unix: i64) -> u8 {
     // jiff counts Monday..Sunday as 1..7.
-    let iso = civil_at(unix).weekday().to_monday_one_offset();
+    let iso = civil_at_in(zone, unix).weekday().to_monday_one_offset();
     (iso % 7) as u8
 }
 
@@ -230,11 +260,24 @@ mod tests {
         );
     }
 
+    /// Pinned to UTC rather than the ambient zone. "The epoch was a Thursday" is only true in
+    /// UTC — in New York it was still Wednesday evening — so the ambient version of this test
+    /// asserted where the developer lives.
     #[test]
     fn weekday_uses_the_automation_formats_own_convention() {
-        // 0 is Sunday, matching `Trigger::Time { days }`. The epoch was a Thursday.
-        assert_eq!(weekday(0), 4);
-        assert_eq!(weekday(3 * 86_400), 0);
+        let utc = Zone::Named(TimeZone::UTC);
+        // 0 is Sunday, matching `Trigger::Time { days }`.
+        assert_eq!(weekday_in(&utc, 0), 4, "the epoch was a Thursday, in UTC");
+        assert_eq!(weekday_in(&utc, 3 * 86_400), 0);
+    }
+
+    /// The same instant, read in the zone a house is actually in.
+    #[test]
+    fn weekday_is_the_local_day_not_the_utc_one() {
+        let ny = Zone::Named(TimeZone::get(DEFAULT_ZONE).unwrap());
+        // 1970-01-01 00:00 UTC is 1969-12-31 19:00 in New York — still Wednesday. A schedule
+        // that fires "on Thursday" must mean the household's Thursday.
+        assert_eq!(weekday_in(&ny, 0), 3);
     }
 
     #[test]
@@ -242,10 +285,20 @@ mod tests {
         // Dropping this would silently move every existing schedule, so it stays. The test is that
         // it stays *correct*, not that it is a good idea.
         let noon_utc = utc(2026, 1, 15, 12);
-        assert_eq!(
-            minute_of_day(noon_utc),
-            12 * 60,
-            "under whatever zone is configured"
-        );
+        assert_eq!(minute_of_day_in(&Zone::Fixed(0), noon_utc), 12 * 60);
+        // Five hours behind: noon UTC is 07:00 in New York in January.
+        assert_eq!(minute_of_day_in(&Zone::Fixed(-300), noon_utc), 7 * 60);
+    }
+
+    /// The default is a place, not UTC. A clock that is wrong by a whole number of hours is the
+    /// failure that hides: the schedules still run, just not when anybody meant.
+    #[test]
+    fn the_default_zone_is_a_real_place() {
+        assert!(TimeZone::get(DEFAULT_ZONE).is_ok(), "{DEFAULT_ZONE} should resolve");
+        let ny = Zone::Named(TimeZone::get(DEFAULT_ZONE).unwrap());
+        // January is EST, five hours behind.
+        assert_eq!(minute_of_day_in(&ny, utc(2026, 1, 15, 12)), 7 * 60);
+        // July is EDT, four. The whole reason a named zone beats a fixed offset.
+        assert_eq!(minute_of_day_in(&ny, utc(2026, 7, 15, 12)), 8 * 60);
     }
 }

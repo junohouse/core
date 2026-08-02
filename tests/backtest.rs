@@ -14,7 +14,10 @@ use junod::runtime::{Cause, Journalled, Surface};
 use serde_json::json;
 
 /// Monday 5 January 2026, midnight UTC.
-const MONDAY: i64 = 1_767_571_200;
+// Local midnight, not UTC midnight. `backtest` asks whether a routine fired in the small hours
+// using the *house's* clock, so a fixture anchored to UTC puts its 02:00 events at 21:00 local
+// and the check it exists to make never triggers. +5h is EST, which is what this January date is.
+const MONDAY: i64 = 1_767_571_200 + 5 * 3600;
 
 fn now_after(days: i64) -> i64 {
     MONDAY + days * 86_400 + 23 * 3600

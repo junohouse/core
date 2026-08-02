@@ -48,4 +48,10 @@ num-bigint = "0.4"
 # SO_REUSEADDR on the SDDP multicast port. std cannot set it, and a plain bind fails the
 # moment anything else on the machine is listening there.
 libc = "0.2"
-jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
+# `tzdb-bundle-always` because a controller must resolve a zone BY NAME, everywhere.
+# jiff reads /etc/localtime for the system zone on any platform, but finding
+# "America/New_York" needs a tzdb directory it can locate — and macOS keeps one where it does
+# not look. That made JUNO_TZ silently do nothing: the name failed to resolve, the fallback ran,
+# and the house kept a plausible-looking wrong time. Bundling costs a few hundred KB and makes
+# the documented configuration path work on every machine somebody develops or ships on.
+jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }

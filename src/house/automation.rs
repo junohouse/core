@@ -1159,11 +1159,32 @@ mod time_tests {
 
     #[test]
     fn a_schedule_knows_what_day_it_is() {
-        // The epoch was a Thursday, and Sunday is 0. Now answered by the real calendar rather
-        // than by dividing seconds, which is what makes it right the week the clocks change.
-        assert_eq!(weekday(0), 4);
-        assert_eq!(weekday(3 * 86_400), 0);
-        assert_eq!(weekday(86_399), 4);
+        // Answered by the real calendar rather than by dividing seconds, which is what makes it
+        // right the week the clocks change.
+        //
+        // Asserted as a relationship rather than as fixed numbers, because `weekday` reads the
+        // *house's* zone: "the epoch was a Thursday" is only true in UTC, and pinning it made
+        // this test assert where the developer lives. `clock` covers the zone arithmetic itself
+        // against zones it names explicitly.
+        let start = weekday(0);
+        assert!(start < 7);
+
+        // Seven local days later is the same weekday, whatever zone the house is in and whether
+        // or not the clocks changed in between.
+        for week in 1..=3 {
+            assert_eq!(
+                weekday(week * 7 * 86_400),
+                start,
+                "a week later is the same day of the week"
+            );
+        }
+
+        // And consecutive days advance by one, wrapping Saturday to Sunday.
+        for day in 0..14i64 {
+            let today = weekday(day * 86_400);
+            let tomorrow = weekday((day + 1) * 86_400);
+            assert_eq!(tomorrow, (today + 1) % 7, "day {day} to {}", day + 1);
+        }
     }
 
     /// A day with the sun where the tests want it: up at 06:00, down at 21:00.
