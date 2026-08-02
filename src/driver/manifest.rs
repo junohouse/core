@@ -109,6 +109,81 @@ pub struct ProxyDecl {
     pub capabilities: BTreeMap<String, Value>,
 }
 
+/// Something a driver can do that no proxy contract describes.
+///
+/// A proxy command is a promise about a *class* of device: every `light` answers `set_level`,
+/// so an automation, the assistant and the UI can all speak to one without knowing what it is.
+/// That is the whole value of the layer and it is why a driver cannot add to it.
+///
+/// But a Zigbee coordinator has to be told to open its network for sixty seconds, and a Z-Wave
+/// controller has to be told to heal its mesh. Those are not commands on a *bridge* — they are
+/// commands on *this* bridge, and inventing `bridge.permit_join` would put a Zigbee concept in
+/// a contract that a Hue bridge and a Caséta bridge also have to satisfy.
+///
+/// So actions are the escape hatch, deliberately shaped so it cannot be mistaken for the other
+/// thing: they are addressed by driver and device rather than by binding, they never appear in
+/// a proxy contract, an automation cannot bind to one, and they are validated against *this
+/// manifest* rather than against a shared contract. Somebody reading a project can always tell
+/// which of the two they are looking at.
+/// A driver that runs in its own process. See [`crate::driver::adapter`].
+///
+/// Its presence is the entire activation rule: core spawns this process when — and only when —
+/// a device in the project uses a driver that declares one. There is no services page and
+/// nothing to remember to turn off, because a settings screen that can disagree with reality
+/// eventually will.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterDecl {
+    /// `node`, or a binary shipped in the package.
+    pub exec: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionDecl {
+    /// `permit_join`. Unique within the driver.
+    pub name: String,
+    /// What the button says. The driver's language, not ours.
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// Arguments, in the order a form should show them.
+    #[serde(default)]
+    pub arg: Vec<ArgDecl>,
+    /// Ask before running it. For anything that removes a device, rewrites a network key, or
+    /// takes the mesh down for a minute.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Free the network for joining, erase a controller — the things worth a red button and a
+    /// sentence explaining what is about to happen.
+    #[serde(default)]
+    pub danger: bool,
+}
+
+/// One argument of an [`ActionDecl`].
+///
+/// Deliberately the same small vocabulary as `[[property]]`, so a driver author learns one
+/// thing and a form renderer has one thing to render.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArgDecl {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub required: bool,
+    pub default: Option<Value>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// A closed set, rendered as a menu.
+    #[serde(default)]
+    pub values: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlDecl {
@@ -195,11 +270,59 @@ pub struct Manifest {
     pub property: Vec<PropertyDecl>,
     #[serde(default)]
     pub discovery: Discovery,
+    /// Driver-specific actions. See [`ActionDecl`] for why these are not proxy commands.
+    #[serde(default)]
+    pub action: Vec<ActionDecl>,
+    /// Present if this driver is a separate process. See [`AdapterDecl`].
+    #[serde(default)]
+    pub adapter: Option<AdapterDecl>,
+}
+
+/// Reject a driver id that could escape the directory it names.
+///
+/// Lowercase alphanumerics, dots and underscores. Not a style rule — the registry index schema
+/// handles house style for anything certified, and a sideloaded `.junodrv` never goes through
+/// CI. This is only about what can safely become a path.
+fn validate_driver_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty() {
+        return Err("it is empty");
+    }
+    if id.len() > 128 {
+        return Err("it is longer than 128 characters");
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_')
+    {
+        return Err("only lowercase letters, digits, `.` and `_` are allowed");
+    }
+    // `..` is the traversal, and a leading or trailing dot is how it gets smuggled past a
+    // check that only looks for the pair.
+    if id.contains("..") || id.starts_with('.') || id.ends_with('.') {
+        return Err("it may not contain `..` or begin or end with a dot");
+    }
+    // Deliberately NOT requiring two segments. Reverse-DNS is the convention and the registry
+    // index schema enforces it for anything certified, but a single-segment id cannot traverse
+    // anywhere, and this function's job is the filesystem, not house style.
+    Ok(())
 }
 
 impl Manifest {
     pub fn parse(src: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(src)
+        let m: Manifest = toml::from_str(src)?;
+        // A driver id reaches the filesystem: it names the unpacked plugin directory and the
+        // archive an upload is written to. `Path::join` with an absolute string *replaces* the
+        // base rather than appending to it, so an id of `/etc/cron.d/x` escapes the drivers
+        // directory entirely — and `../` gets there the slower way. Validated here, at the one
+        // place every manifest is parsed, rather than at each place an id becomes a path,
+        // because the next such place will forget.
+        if let Err(why) = validate_driver_id(&m.driver.id) {
+            return Err(serde::de::Error::custom(format!(
+                "driver.id `{}` is not usable: {why}",
+                m.driver.id
+            )));
+        }
+        Ok(m)
     }
 
     /// Whether this driver's devices must be attached to a bridge.
@@ -221,8 +344,50 @@ impl Manifest {
     }
 
     /// Every problem at once — a driver author wants the whole list, not the first line.
+    /// The action with this name, if the driver declared one.
+    pub fn action(&self, name: &str) -> Option<&ActionDecl> {
+        self.action.iter().find(|a| a.name == name)
+    }
+
     pub fn validate(&self, registry: &ProxyRegistry) -> Vec<String> {
         let mut errs = Vec::new();
+
+        // Actions are validated against this manifest rather than a shared contract, so this is
+        // the only place a mistake in one can be caught. A driver whose action shadows a proxy
+        // command is the case worth being strict about: the two dispatch differently, and a
+        // person reading "set_level" on a device should never have to work out which they got.
+        let mut action_names = BTreeSet::new();
+        for a in &self.action {
+            if !action_names.insert(a.name.as_str()) {
+                errs.push(format!("duplicate action `{}`", a.name));
+            }
+            if a.name.is_empty() || a.label.is_empty() {
+                errs.push(format!("action `{}` needs a name and a label", a.name));
+            }
+            for p in &self.proxy {
+                if let Some(proxy) = registry.get(&p.ty)
+                    && proxy.commands.contains_key(&a.name)
+                {
+                    errs.push(format!(
+                        "action `{}` has the same name as a command on the `{}` proxy — one of \
+                         them has to change, or nobody can tell which is being invoked",
+                        a.name, p.ty
+                    ));
+                }
+            }
+            let mut arg_names = BTreeSet::new();
+            for arg in &a.arg {
+                if !arg_names.insert(arg.name.as_str()) {
+                    errs.push(format!("action `{}` declares `{}` twice", a.name, arg.name));
+                }
+                if !matches!(arg.ty.as_str(), "string" | "number" | "bool" | "password") {
+                    errs.push(format!(
+                        "action `{}` argument `{}` has unknown type `{}`",
+                        a.name, arg.name, arg.ty
+                    ));
+                }
+            }
+        }
 
         if self.proxy.is_empty() {
             errs.push("driver declares no [[proxy]] — it would control nothing".into());
@@ -302,5 +467,117 @@ impl Manifest {
             }
         }
         if errs.is_empty() { Ok(out) } else { Err(errs) }
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    fn manifest_with(id: &str) -> Result<Manifest, toml::de::Error> {
+        Manifest::parse(&format!(
+            r#"
+            [driver]
+            id = "{id}"
+            name = "X"
+            version = "1.0.0"
+            runtime = "native"
+            [[proxy]]
+            id = 1
+            type = "light"
+            "#
+        ))
+    }
+
+    /// A driver id names a directory and an uploaded archive. `Path::join` with an absolute
+    /// string discards the base, so this is the difference between writing inside the drivers
+    /// directory and writing anywhere on the disk.
+    #[test]
+    fn an_id_cannot_walk_out_of_the_drivers_directory() {
+        for hostile in [
+            "../../../etc/cron.d/evil",
+            "/etc/cron.d/evil",
+            "roku/../../..",
+            "..",
+            "a..b",
+            ".hidden",
+            "trailing.",
+        ] {
+            assert!(
+                manifest_with(hostile).is_err(),
+                "`{hostile}` was accepted as a driver id"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_ids_still_parse() {
+        for good in ["roku.tv", "signify.hue.bridge", "lutron.caseta.leap_dimmer", "a.b"] {
+            assert!(manifest_with(good).is_ok(), "`{good}` was rejected");
+        }
+    }
+
+    /// Uppercase and spaces are not a traversal, but they make an id that is one thing on a
+    /// case-sensitive filesystem and another on a Mac.
+    #[test]
+    fn ids_are_lowercase_and_free_of_whitespace() {
+        assert!(manifest_with("Roku.TV").is_err());
+        assert!(manifest_with("roku tv").is_err());
+        // One segment is unconventional and perfectly safe, so it parses. The registry
+        // schema is where reverse-DNS is insisted upon.
+        assert!(manifest_with("roku").is_ok());
+    }
+}
+
+impl ActionDecl {
+    /// Check arguments before the driver sees them.
+    ///
+    /// The same job `Proxy::validate_call` does for commands, done here because an action has no
+    /// contract to be checked against. Every problem at once rather than the first, because the
+    /// caller is usually a form and a person would rather fix three fields in one go.
+    pub fn validate_args(&self, args: &BTreeMap<String, Value>) -> Result<(), String> {
+        let mut errs = Vec::new();
+
+        for arg in &self.arg {
+            let Some(value) = args.get(&arg.name) else {
+                if arg.required && arg.default.is_none() {
+                    errs.push(format!("`{}` is required", arg.name));
+                }
+                continue;
+            };
+            let ok = match arg.ty.as_str() {
+                "string" | "password" => value.is_string(),
+                "number" => value.is_number(),
+                "bool" => value.is_boolean(),
+                _ => true,
+            };
+            if !ok {
+                errs.push(format!("`{}` should be a {}", arg.name, arg.ty));
+                continue;
+            }
+            if let Some(n) = value.as_f64() {
+                if arg.min.is_some_and(|m| n < m) {
+                    errs.push(format!("`{}` is below the minimum of {}", arg.name, arg.min.unwrap()));
+                }
+                if arg.max.is_some_and(|m| n > m) {
+                    errs.push(format!("`{}` is above the maximum of {}", arg.name, arg.max.unwrap()));
+                }
+            }
+            if !arg.values.is_empty()
+                && value.as_str().is_some_and(|s| !arg.values.iter().any(|v| v == s))
+            {
+                errs.push(format!("`{}` must be one of: {}", arg.name, arg.values.join(", ")));
+            }
+        }
+
+        // An argument nobody declared is a typo in a form or a driver and a caller that failed
+        // silently is how it survives to production.
+        for name in args.keys() {
+            if !self.arg.iter().any(|a| &a.name == name) {
+                errs.push(format!("`{name}` is not an argument of `{}`", self.name));
+            }
+        }
+
+        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
     }
 }

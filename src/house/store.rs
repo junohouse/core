@@ -214,7 +214,22 @@ impl Store {
                  -- Normalised text, so the same thought arriving twice is recognised rather than
                  -- accumulating. Unique per room.
                  fingerprint TEXT NOT NULL,
-                 UNIQUE (room, fingerprint));",
+                 UNIQUE (room, fingerprint));
+
+             -- Configuration a driver owns and core does not understand: a Zigbee network key,
+             -- a Z-Wave node database. In config.db rather than state.db because losing it is
+             -- not a nuisance, it is a mesh nobody can rejoin — every securely-included device
+             -- would need pairing again, on foot, with the DSK label.
+             --
+             -- Scoped to (driver, device) rather than to the driver alone: a project may run
+             -- two Zigbee networks, and two network keys in one row is how you end up with a
+             -- restore that rejoins neither.
+             CREATE TABLE IF NOT EXISTS driver_config (
+                 driver_id TEXT NOT NULL,
+                 device    INTEGER NOT NULL,
+                 doc       TEXT NOT NULL,
+                 updated   INTEGER NOT NULL,
+                 PRIMARY KEY (driver_id, device));",
         )?;
 
         // A schema-2 file has the suggestions table without the review columns. Everything in it
@@ -1267,5 +1282,91 @@ impl Runtime {
             self.bump_automation_counter(id);
         }
         problems
+    }
+}
+
+/// The largest single driver-config document.
+///
+/// A Zigbee node database for a couple of hundred devices is tens of kilobytes; a Z-Wave cache
+/// is larger but not unboundedly so. The cap is generous enough never to be met by a working
+/// adapter and small enough that meeting it is a bug report rather than a full disk.
+pub const CONFIG_MAX: usize = 4 * 1024 * 1024;
+
+impl Store {
+    /// Read a driver's configuration for one of its devices.
+    pub fn driver_config(&self, driver_id: &str, device: u32) -> Option<serde_json::Value> {
+        self.config
+            .query_row(
+                "SELECT doc FROM driver_config WHERE driver_id = ?1 AND device = ?2",
+                rusqlite::params![driver_id, device],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|doc| serde_json::from_str(&doc).ok())
+    }
+
+    /// Write it back.
+    ///
+    /// Bounded, because a driver that grows its own configuration without limit would otherwise
+    /// grow the project — and the project is what gets exported, backed up and restored. The
+    /// refusal is loud: silently keeping the old copy would mean an adapter believing it had
+    /// persisted a key it had not.
+    pub fn set_driver_config(
+        &self,
+        driver_id: &str,
+        device: u32,
+        doc: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let text = serde_json::to_string(doc)?;
+        if text.len() > CONFIG_MAX {
+            anyhow::bail!(
+                "{driver_id} tried to store {} bytes of configuration for device {device}; the \
+                 limit is {CONFIG_MAX}",
+                text.len()
+            );
+        }
+        self.config.execute(
+            "INSERT INTO driver_config (driver_id, device, doc, updated) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (driver_id, device) DO UPDATE SET doc = ?3, updated = ?4",
+            rusqlite::params![driver_id, device, text, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget it. Called when a device is removed, so a coordinator that is gone does not leave
+    /// its network key behind in every future backup.
+    pub fn forget_driver_config(&self, driver_id: &str, device: u32) -> anyhow::Result<()> {
+        self.config.execute(
+            "DELETE FROM driver_config WHERE driver_id = ?1 AND device = ?2",
+            rusqlite::params![driver_id, device],
+        )?;
+        Ok(())
+    }
+
+    /// Everything stored, for the export path. Ordered so two exports of the same house are
+    /// byte-identical and a diff means something changed.
+    pub fn all_driver_config(&self) -> Vec<(String, u32, serde_json::Value)> {
+        let mut out = Vec::new();
+        let Ok(mut stmt) = self
+            .config
+            .prepare("SELECT driver_id, device, doc FROM driver_config ORDER BY driver_id, device")
+        else {
+            return out;
+        };
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        });
+        if let Ok(rows) = rows {
+            for (driver_id, device, doc) in rows.filter_map(Result::ok) {
+                if let Ok(v) = serde_json::from_str(&doc) {
+                    out.push((driver_id, device, v));
+                }
+            }
+        }
+        out
     }
 }

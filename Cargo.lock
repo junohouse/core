@@ -386,8 +386,8 @@ dependencies = [
 
 [[package]]
 name = "driver-sdk"
-version = "0.2.0"
-source = "git+https://github.com/junohouse/driver-sdk?tag=v0.2.0#96f809a561c7a367b41ef0960bf1c85ab77726e1"
+version = "0.3.0"
+source = "git+https://github.com/junohouse/driver-sdk?tag=v0.3.0#e4a5984a59ac4143079b18e3aae1302e573a4e0f"
 dependencies = [
  "serde",
  "serde_json",

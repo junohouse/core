@@ -176,6 +176,11 @@ pub enum Event {
 
 #[derive(Debug, PartialEq)]
 pub enum DispatchError {
+    /// The driver declares no action by that name. Naming it is the whole message: a UI built
+    /// against a newer driver is the usual cause.
+    NoAction(DeviceId, String),
+    /// The action exists and the arguments do not satisfy it.
+    BadAction(String, String),
     UnknownBinding(BindingId),
     UnknownProxy(String),
     NoDriver(DeviceId),
@@ -194,6 +199,10 @@ pub enum DispatchError {
 impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            DispatchError::NoAction(d, name) => {
+                write!(f, "device {d} has no action `{name}`")
+            }
+            DispatchError::BadAction(name, why) => write!(f, "action `{name}`: {why}"),
             DispatchError::UnknownBinding(b) => write!(f, "no binding {b}"),
             DispatchError::UnknownProxy(p) => write!(f, "no proxy `{p}` in this core"),
             DispatchError::NoDriver(d) => write!(f, "device {d} has no loaded driver"),
@@ -1426,6 +1435,40 @@ impl Runtime {
         let calls = module.on_command(inst, local, cmd, args);
 
         self.process(device, calls, depth, events)
+    }
+
+    /// Run a driver-declared action on a device.
+    ///
+    /// Addressed by device rather than by binding, and that is the point rather than an
+    /// accident: a binding is a device *as a light*, and `permit_join` is not something a light
+    /// does. Routing actions through the same door as commands would mean an automation could
+    /// bind to one, which is exactly the coupling the proxy layer exists to prevent.
+    ///
+    /// Validated against the driver's own manifest, since there is no shared contract to check
+    /// against — see [`crate::driver::manifest::ActionDecl`].
+    pub fn action(
+        &mut self,
+        device: DeviceId,
+        name: &str,
+        args: &Args,
+        events: &mut Vec<Event>,
+    ) -> Result<(), DispatchError> {
+        let decl = self
+            .manifest_of(device)
+            .ok_or(DispatchError::NoDriver(device))?
+            .action(name)
+            .ok_or_else(|| DispatchError::NoAction(device, name.to_string()))?
+            .clone();
+        decl.validate_args(args)
+            .map_err(|e| DispatchError::BadAction(name.to_string(), e))?;
+
+        let (module, _) = self.driver_for(device).ok_or(DispatchError::NoDriver(device))?;
+        let inst = self
+            .instances
+            .get_mut(&device)
+            .ok_or(DispatchError::NoDriver(device))?;
+        let calls = module.on_action(inst, name, args);
+        self.process(device, calls, 0, events)
     }
 
     fn process(

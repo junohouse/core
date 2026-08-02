@@ -1146,6 +1146,44 @@ fn route(
         // Validated before it is written: `Package::read` checks the manifest against the
         // proxy contracts, so a file that would not install never lands on disk. Marked
         // sideloaded — nobody certified this — and never auto-updated.
+        // Run a driver-declared action. Separate from /command on purpose — see
+        // `crate::driver::manifest::ActionDecl` for why these are not proxy commands.
+        ("POST", "/device/action") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(device), Some(action)) = (
+                req.get("device").and_then(Value::as_u64),
+                req.get("action").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "device and action are required" });
+            };
+            let args: crate::driver::Args = req
+                .get("args")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+
+            let mut rt = rt.lock().unwrap();
+            let mut events = Vec::new();
+            match rt.action(device as u32, action, &args, &mut events) {
+                Ok(()) => json!({ "ok": true, "events": events.len() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // What a device can be asked to do beyond its proxy contracts. The configurator renders
+        // a form from this; a driver panel reads it to know what it may invoke.
+        ("GET", "/device/actions") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            let rt = rt.lock().unwrap();
+            match rt.manifest_of(device) {
+                Some(m) => json!({ "actions": m.action }),
+                None => json!({ "error": format!("no driver for device {device}") }),
+            }
+        }
+
         ("POST", "/drivers/upload") => {
             let proxies = { rt.lock().unwrap().proxies.clone() };
             let pkg = match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {

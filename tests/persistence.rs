@@ -277,3 +277,72 @@ fn restoring_reports_a_driver_that_is_no_longer_installed() {
     );
     assert_eq!(bare.project.devices.len(), 2, "devices were dropped");
 }
+
+/// A scratch directory that cleans itself up. std has no tempdir and the tests do not need a
+/// crate for one: a name from the process id and a counter is unique enough for a test binary.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("juno-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Driver-owned configuration: a Zigbee network key, a Z-Wave node cache. Core does not
+/// understand it and must still never lose it — losing it is not a nuisance, it is a mesh
+/// nobody can rejoin.
+#[test]
+fn driver_config_survives_a_restart_and_is_scoped_per_coordinator() {
+    let dir = Scratch::new("cfg");
+    let key_a = serde_json::json!({ "network_key": "AAAA", "pan_id": 1 });
+    let key_b = serde_json::json!({ "network_key": "BBBB", "pan_id": 2 });
+
+    {
+        let store = junod::house::store::Store::open(dir.path()).unwrap();
+        store.set_driver_config("juno.zigbee", 10, &key_a).unwrap();
+        store.set_driver_config("juno.zigbee", 20, &key_b).unwrap();
+    }
+
+    let store = junod::house::store::Store::open(dir.path()).unwrap();
+    // Two networks, two keys. One row for both is how a restore rejoins neither.
+    assert_eq!(store.driver_config("juno.zigbee", 10), Some(key_a));
+    assert_eq!(store.driver_config("juno.zigbee", 20), Some(key_b.clone()));
+    assert_eq!(store.driver_config("juno.zigbee", 99), None);
+
+    // Removing a coordinator takes its key with it, rather than leaving it in every future
+    // backup of a house that no longer has that radio.
+    store.forget_driver_config("juno.zigbee", 10).unwrap();
+    assert_eq!(store.driver_config("juno.zigbee", 10), None);
+    assert_eq!(store.driver_config("juno.zigbee", 20), Some(key_b));
+}
+
+/// A driver that grows its own configuration without limit would grow the project, and the
+/// project is what gets exported and restored. The refusal is loud on purpose: silently keeping
+/// the old copy means an adapter believing it persisted a key it did not.
+#[test]
+fn an_oversized_driver_config_is_refused_rather_than_silently_dropped() {
+    let dir = Scratch::new("cfgmax");
+    let store = junod::house::store::Store::open(dir.path()).unwrap();
+
+    let small = serde_json::json!({ "ok": true });
+    store.set_driver_config("juno.zigbee", 1, &small).unwrap();
+
+    let huge = serde_json::json!({ "blob": "x".repeat(junod::house::store::CONFIG_MAX + 1) });
+    let err = store.set_driver_config("juno.zigbee", 1, &huge).unwrap_err();
+    assert!(format!("{err}").contains("limit"), "the refusal names the limit: {err}");
+
+    // And the previous value is intact, not half-written.
+    assert_eq!(store.driver_config("juno.zigbee", 1), Some(small));
+}

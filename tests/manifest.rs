@@ -297,3 +297,79 @@ capabilities = { dimmer = false, supports_color = false, supports_cct = false, s
         "explicit `false` is an answer, not an omission: {findings:?}"
     );
 }
+
+/// Actions are the escape hatch for things no proxy contract describes — `permit_join` on a
+/// Zigbee coordinator, `heal` on a Z-Wave controller. The whole reason they are a separate
+/// mechanism is that they must never be mistaken for a proxy command, so the manifest refuses
+/// the case where they could be.
+#[test]
+fn an_action_may_not_shadow_a_proxy_command() {
+    let reg = registry();
+
+    let shadowing = Manifest::parse(
+        r#"
+        [driver]
+        id = "acme.dimmer"
+        name = "Dimmer"
+        version = "1.0.0"
+        runtime = "native"
+        [[proxy]]
+        id = 1
+        type = "light"
+        [[action]]
+        name = "set_level"
+        label = "Set level"
+        "#,
+    )
+    .expect("parses");
+
+    let errs = shadowing.validate(&reg);
+    assert!(
+        errs.iter().any(|e| e.contains("same name as a command")),
+        "an action shadowing `light.set_level` should be refused, got: {errs:?}"
+    );
+}
+
+/// The Zigbee coordinator case, end to end through the manifest.
+#[test]
+fn a_bridge_can_declare_actions_a_contract_does_not() {
+    let reg = registry();
+
+    let m = Manifest::parse(
+        r#"
+        [driver]
+        id = "juno.zigbee"
+        name = "Zigbee"
+        version = "1.0.0"
+        runtime = "native"
+        [[proxy]]
+        id = 1
+        type = "bridge"
+        [[action]]
+        name = "permit_join"
+        label = "Allow devices to join"
+        confirm = true
+        [[action.arg]]
+        name = "seconds"
+        type = "number"
+        min = 0
+        max = 254
+        "#,
+    )
+    .expect("parses");
+
+    // `bridge` genuinely has no commands, which is exactly why this mechanism exists.
+    assert!(m.validate(&reg).is_empty(), "{:?}", m.validate(&reg));
+
+    let action = m.action("permit_join").expect("declared");
+    assert!(action.confirm, "opening a network for joining is worth a prompt");
+
+    let ok = serde_json::from_value(serde_json::json!({ "seconds": 60 })).unwrap();
+    assert!(action.validate_args(&ok).is_ok());
+
+    // Out of range, and an argument nobody declared — both caught before the driver sees them.
+    let high = serde_json::from_value(serde_json::json!({ "seconds": 900 })).unwrap();
+    assert!(action.validate_args(&high).is_err(), "254 is the protocol maximum");
+    let typo = serde_json::from_value(serde_json::json!({ "second": 60 })).unwrap();
+    assert!(action.validate_args(&typo).is_err(), "a typo'd argument must not pass silently");
+}
