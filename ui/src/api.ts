@@ -185,6 +185,9 @@ export type Project = {
   automations: Automation[];
   discoverable: { driver_id: string; name: string }[];
   proxies: Proxy[];
+  /** Dev mode: the dummy drivers exist and their state can be set by hand. On in the
+   *  container, off on a real controller. */
+  dev: boolean;
 };
 
 /** A driver the catalog says would claim a device found on the network.
@@ -346,6 +349,14 @@ export const api = {
     json<{ ok?: boolean; error?: string }>("/device/property", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ device, name, value }),
+    }),
+
+  /** Put a dummy device where the hardware would be: trip a sensor, open a contact, set a
+   *  temperature. Dev mode only, and only dummies — core refuses anything else. */
+  setDummyState: (binding: number, key: string, value: unknown) =>
+    json<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ binding, key, value }),
     }),
 
   renameDevice: (device: number, name: string) =>

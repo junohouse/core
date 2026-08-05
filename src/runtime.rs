@@ -994,6 +994,40 @@ impl Runtime {
         best.map(|(_, p)| p)
     }
 
+    /// Load a dummy driver for every proxy contract, plus one per sensor kind.
+    ///
+    /// Dev mode only, and the caller is the one that checks — see
+    /// [`crate::driver::dummy::dev_mode`]. Returns how many were loaded.
+    ///
+    /// They go through the ordinary loader, which validates each manifest against the
+    /// contracts exactly as it would a package off the registry: a dummy that only loaded
+    /// because it was ours would be a mock of the wrong thing.
+    pub fn load_dummies(&mut self) -> usize {
+        let mut loaded = 0;
+        for manifest in crate::driver::dummy::manifests(&self.proxies) {
+            let Some(contract) = manifest
+                .proxy
+                .first()
+                .and_then(|p| self.proxies.get(&p.ty))
+                .cloned()
+            else {
+                continue;
+            };
+            let module = Arc::new(crate::driver::dummy::Dummy::new(
+                manifest.driver.name.clone(),
+                contract,
+                1,
+            ));
+            if self
+                .load_driver_from(manifest, module, crate::driver::dummy::ORIGIN, None)
+                .is_ok()
+            {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
     /// Every driver this controller can use — the list the configurator adds devices from.
     pub fn available_drivers(&self) -> Vec<crate::driver::Available> {
         self.drivers

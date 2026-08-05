@@ -83,6 +83,17 @@ ENV JUNO_UI=/app/ui
 #   docker run -e JUNO_REGISTRY=https://registry.juno.house ... juno-core
 ENV JUNO_REGISTRY=https://juno-certified-drivers.github.io/artifacts
 
+# Dev mode, on by default *here and only here*. There is no hardware in a container, so core
+# synthesises a driver for every proxy contract — a Dummy Light that dims, a Dummy Motion
+# Sensor you can trip from the configurator — and a whole house can be laid out and its rules
+# watched firing before a single bulb exists. See src/driver/dummy.rs.
+#
+# A controller in someone's house must not offer these: a Dummy Lock that reports itself
+# locked is worse than no lock at all. Hence an image default rather than a code one.
+#
+#   docker run -e JUNO_DEV=0 ... juno-core
+ENV JUNO_DEV=1
+
 # The house lives here: three SQLite files, the unpacked plugins, and any drivers installed
 # from the registry. One volume so a container can be replaced without losing the install.
 RUN useradd --system --create-home --home-dir /var/lib/juno juno \

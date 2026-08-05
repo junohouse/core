@@ -1285,6 +1285,52 @@ fn route(
             project_json(&rt)
         }
 
+        // Put a dummy device where it would be if the hardware existed: trip a motion sensor,
+        // open a door contact, set a temperature.
+        //
+        // Only dummies, and only in dev mode. It goes in the same door a driver's own socket
+        // traffic does, so a hand-tripped sensor validates, journals and fires rules exactly as
+        // the real thing would — which is the only reason mocking a house is worth anything.
+        ("POST", "/dev/set") => {
+            if !crate::driver::dummy::dev_mode() {
+                return json!({ "error": "this controller is not in dev mode" });
+            }
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(binding), Some(key)) = (
+                req.get("binding").and_then(Value::as_u64),
+                req.get("key").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "binding and key are both required" });
+            };
+            let value = req.get("value").cloned().unwrap_or(Value::Null);
+
+            let mut rt = rt.lock().unwrap();
+            let Some(b) = rt.project.binding(binding as u32) else {
+                return json!({ "error": format!("no binding {binding}") });
+            };
+            let (device, local) = (b.device, b.local);
+            // A real driver would be handed a note it has never heard of. Refusing is cheaper
+            // than finding out what each one does with it.
+            if !rt
+                .project
+                .device(device)
+                .is_some_and(|d| d.driver_id.starts_with("dummy."))
+            {
+                return json!({ "error": "only a dummy device can be set by hand" });
+            }
+
+            let mut args = crate::driver::Args::new();
+            args.insert("proxy".into(), json!(local));
+            args.insert("key".into(), json!(key));
+            args.insert("value".into(), value);
+            match rt.deliver_and_fire(device, crate::driver::dummy::SET, &args) {
+                Ok((_, fired)) => json!({ "ok": true, "fired": fired.len() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
         // The whole house as one file — see [`crate::house::bundle`]. This carries live credentials,
         // so it is exactly as sensitive as the controller, and the same LAN-only assumption
         // that lets everything else here go unauthenticated applies to it.
@@ -2414,6 +2460,9 @@ fn project_json(rt: &Runtime) -> Value {
     json!({
         "rooms": rooms,
         "devices": devices,
+        // Whether the dummy drivers exist and can be set by hand. The configurator has no
+        // other way to know, and a Simulate panel on a real controller would be a lie.
+        "dev": crate::driver::dummy::dev_mode(),
         "drivers": rt.available_drivers(),
         "automations": automations_json(rt),
         "discoverable": rt.discoverable().iter().map(|(id, name)| json!({

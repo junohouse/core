@@ -456,6 +456,15 @@ fn main() -> Result<()> {
                 );
             }
 
+            // Fake hardware, before `restore`, for the same reason the real drivers are: a
+            // saved project referring to a driver that is not loaded yet is refused.
+            if junod::driver::dummy::dev_mode() {
+                println!(
+                    "dev mode: {} dummy driver(s) — one per contract, plus the usual sensors",
+                    rt.load_dummies()
+                );
+            }
+
             for problem in rt.restore(&store)? {
                 eprintln!("restoring: {problem}");
             }

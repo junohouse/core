@@ -69,6 +69,28 @@ curl localhost:7420/position -d '{"latitude":51.5074,"longitude":-0.1278}'
 The times come back so a mistyped longitude is caught now rather than by a porch light behaving
 oddly for a week.
 
+## A house with no hardware in it
+
+There is nothing to drive in a container, so `JUNO_DEV=1` synthesises a driver for every proxy
+contract — plus the sensors a house is actually full of: motion, occupancy, door, window, water,
+smoke, CO, and the environmental ones. On by default in the image and in `docker-compose.yml`,
+off everywhere else, because a Dummy Lock that reports itself locked is worse than no lock.
+
+They are ordinary drivers: same manifest validation, same contracts, same commands. A Dummy
+Light dims and takes a colour; a Dummy Lock locks. Sensors declare no commands — that is what a
+sensor *is* — so they are set by hand, from **Simulate** on the device's Properties tab, or:
+
+```bash
+curl localhost:7420/dev/set -d '{"binding":3,"key":"detected","value":true}'
+# {"ok":true,"fired":1}
+```
+
+The value goes in through the driver, not into the state table, so a hand-tripped motion sensor
+is validated, journalled and fires rules exactly as the real one would at 3am — which is the
+only reason mocking a house is worth anything. See [`src/driver/dummy.rs`](src/driver/dummy.rs);
+what each dummy does is read off the contract rather than written down per device class, so a
+proxy written tomorrow has a working dummy the day it lands.
+
 ## The AI surface
 
 Sixteen tools over the proxy contracts, defined once in [`src/api/ai.rs`](src/api/ai.rs) as
