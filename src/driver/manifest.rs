@@ -27,6 +27,14 @@ pub enum Runtime {
     /// these "wasm" — as every first-party manifest used to — meant the catalog advertised a
     /// sandbox that was not there.
     Native,
+    /// A protocol stack in its own process, spoken to over a pipe. See
+    /// [`crate::driver::adapter`], and [`AdapterDecl`] for the activation rule.
+    ///
+    /// The odd one out, because there is no in-process code at all: nothing is `dlopen`ed and
+    /// nothing is interpreted here. The package *is* the tree the child process runs, which is
+    /// why [`crate::driver::package`] asks it for no payload — and why a manifest saying
+    /// `adapter` without an `[adapter]` table describes nothing that can start.
+    Adapter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -351,6 +359,24 @@ impl Manifest {
 
     pub fn validate(&self, registry: &ProxyRegistry) -> Vec<String> {
         let mut errs = Vec::new();
+
+        // An adapter and its `[adapter]` table imply each other, and each without the other
+        // describes something that cannot start. Refused here — the one place every manifest goes
+        // through — rather than at spawn, where the symptom is a driver that installs and then
+        // never answers.
+        match (self.driver.runtime, self.adapter.is_some()) {
+            // The only two coherent shapes, and they are the first arms so neither falls through
+            // into the complaints below.
+            (Runtime::Adapter, true) => {}
+            (Runtime::Adapter, false) => errs.push(
+                "runtime is `adapter` but there is no [adapter] table saying what to run".into(),
+            ),
+            (other, true) => errs.push(format!(
+                "there is an [adapter] table but runtime is `{other:?}` — \
+                 an adapter's code runs in its own process, so set runtime = \"adapter\""
+            )),
+            _ => {}
+        }
 
         // Actions are validated against this manifest rather than a shared contract, so this is
         // the only place a mistake in one can be caught. A driver whose action shadows a proxy

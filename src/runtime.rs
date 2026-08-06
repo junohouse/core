@@ -775,6 +775,19 @@ impl Runtime {
                 ),
                 Kind::Native,
             ),
+            // An adapter's code is not here — it runs in a child process that
+            // `crate::driver::adapter::Adapters` spawns and supervises. Every piece of that
+            // exists and is tested; what does not exist yet is anything *driving* it, so no
+            // `RemoteModule` can be handed out and a package that installs would be a device
+            // list nothing answers for.
+            //
+            // Refused explicitly rather than loaded into a stub, because a driver that installs
+            // and then silently ignores every command is worse than one that would not install:
+            // the first costs an evening of looking at the mesh, the second costs a sentence.
+            crate::driver::manifest::Runtime::Adapter => anyhow::bail!(
+                "{id} is an adapter, and this controller has no adapter supervisor wired in yet — \
+                 the package is valid and will install once it does"
+            ),
             // Named in the manifest format, but nothing here runs them yet. Saying so is
             // the point: the catch-all this replaces handed a `.py` to the native plugin
             // loader, which failed as "not a valid library" — a message about the wrong

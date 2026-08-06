@@ -208,6 +208,11 @@ impl Package {
             // Named per platform inside the archive, and resolved below — one package
             // carries every platform it was built for.
             RuntimeKind::Native => &[],
+            // Nothing. Not "resolved below" like a native plugin, but genuinely nothing: an
+            // adapter has no in-process code, and the thing that runs is the `exec` in its
+            // `[adapter]` table against the package's own tree. Demanding a payload here is how
+            // an adapter fails to package with a message about a missing file.
+            RuntimeKind::Adapter => &[],
         };
 
         let mut payload_name = String::new();
