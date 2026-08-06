@@ -55,7 +55,7 @@ use crate::driver::manifest::LocalId;
 use crate::driver::{Args, DriverModule};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -167,8 +167,23 @@ pub struct Node {
     pub manufacturer: String,
     #[serde(default)]
     pub model: String,
-    /// Which of the driver's declared `[[child]]` shapes this node is.
+    /// Which proxy contract this node is: `light`, `switch`, `sensor`, `lock`.
     pub kind: String,
+    /// What *this particular device* can do, resolved against the contract named by `kind`.
+    ///
+    /// Per node, and that is the whole point rather than a refinement. A mesh is not a fleet of
+    /// one product: a plain white bulb and an extended-colour bulb are both `light`, and if they
+    /// resolve to the same contract then `set_cct` appears in the UI, in the automation editor
+    /// and in the assistant's tool surface for a bulb that cannot do it — and `validate_call`
+    /// waves it through to a driver that fails in silence. Somebody then spends an evening
+    /// deciding their new bulb is faulty.
+    ///
+    /// The adapter is the only thing that can fill this in honestly, because the answer lives in
+    /// `zigbee-herdsman-converters` — a decade of per-model capability data that is exactly the
+    /// driver work nobody should repeat. Core does not have it and should never learn it: that
+    /// database changes weekly, and baking it in would mean a controller release per new bulb.
+    #[serde(default)]
+    pub capabilities: BTreeMap<String, Value>,
     /// Whether the adapter can currently reach it. A battery sensor that has not reported is
     /// not a fault, so this is shown rather than acted on.
     #[serde(default = "yes")]

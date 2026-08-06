@@ -198,11 +198,11 @@ fn reconciling_one_coordinator_leaves_the_others_routes_alone() {
 
     let nodes_a = vec![Node {
         node: "n1".into(), name: "A".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), online: true,
+        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true,
     }];
     let nodes_b = vec![Node {
         node: "n1".into(), name: "B".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), online: true,
+        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true,
     }];
 
     // Coordinator 1's n1 is device 100; coordinator 2's n1 is device 200.
@@ -230,8 +230,55 @@ fn an_unadopted_node_gets_no_route() {
     let mut adapters = Adapters::new();
     let nodes = vec![Node {
         node: "stranger".into(), name: "?".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), online: true,
+        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true,
     }];
     adapters.reconcile(1, &nodes, &|_, _| None);
     assert!(adapters.node_of.lock().unwrap().is_empty());
+}
+
+/// The reason a Zigbee adapter is worth having at all: `zigbee-herdsman-converters` knows what
+/// each model can do, and that knowledge has to survive the trip into Juno's semantic layer.
+///
+/// A mesh is not a fleet of one product. If two bulbs of different capability resolve to the
+/// same contract, `set_cct` shows up in the UI and the automation editor for a bulb that cannot
+/// do it, and the command is validated through to a driver that fails in silence.
+#[test]
+fn two_bulbs_of_different_capability_do_not_collapse_into_one_contract() {
+    let present = r#"{"f":"present","coord":1,"nodes":[
+        {"node":"0x0011","name":"Hall","kind":"light","model":"LED1836G9",
+         "capabilities":{"dimmer":true,"supports_cct":true,"cct_min":2200,"cct_max":4000}},
+        {"node":"0x0022","name":"Porch","kind":"light","model":"PlainWhite",
+         "capabilities":{"dimmer":false}}
+    ]}"#;
+
+    let Up::Present { coord, nodes } = serde_json::from_str::<Up>(present).expect("parses") else {
+        panic!("expected present");
+    };
+    assert_eq!(coord, 1);
+    assert_eq!(nodes.len(), 2);
+
+    let hall = &nodes[0];
+    assert_eq!(hall.capabilities.get("supports_cct"), Some(&serde_json::json!(true)));
+    assert_eq!(hall.capabilities.get("cct_min"), Some(&serde_json::json!(2200)));
+
+    // The porch bulb says what it cannot do, which is an answer rather than an omission — the
+    // distinction the proxy layer already draws for hand-written manifests.
+    let porch = &nodes[1];
+    assert_eq!(porch.capabilities.get("dimmer"), Some(&serde_json::json!(false)));
+    assert_eq!(porch.capabilities.get("supports_cct"), None);
+
+    assert_ne!(hall.capabilities, porch.capabilities, "same kind, different contracts");
+}
+
+/// An adapter that says nothing about a node's capabilities gets the contract's own defaults,
+/// rather than being refused. Plenty of devices are exactly what their class implies.
+#[test]
+fn a_node_without_capabilities_is_still_a_node() {
+    let present = r#"{"f":"present","coord":1,"nodes":[
+        {"node":"0x0033","name":"Switch","kind":"switch"}]}"#;
+    let Up::Present { nodes, .. } = serde_json::from_str::<Up>(present).expect("parses") else {
+        panic!("expected present");
+    };
+    assert!(nodes[0].capabilities.is_empty());
+    assert!(nodes[0].online, "present unless it says otherwise");
 }
