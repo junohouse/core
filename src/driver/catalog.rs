@@ -277,21 +277,16 @@ fn norm_mac(s: &str) -> String {
         .collect()
 }
 
-/// Where a controller looks for the catalog.
+/// Where a controller looks for the catalog, unless it is told otherwise.
 ///
-/// The public mirror, not the registry repo: the registry is private and holds the source of
-/// truth, and publishes these two files to a repo anyone can read. A controller in someone's
-/// house has no token and must never need one.
+/// The published catalog, not the registry repo: the registry is private and holds the source
+/// of truth, and its `publish` workflow deploys these two files somewhere anyone can read. A
+/// controller in someone's house has no token and must never need one.
 ///
-/// `raw.githubusercontent.com` caches for a few minutes, so a driver released a moment ago
-/// can be missing from a catalog fetched right after. That is the CDN, not a lost release —
-/// worth knowing before going looking for a bug in the index.
-/// Where the catalog lives, unless a controller is told otherwise.
-///
-/// GitHub Pages on the public artifacts repo — free, anonymous, and not a domain anybody has
-/// to renew. A custom domain would be a nicer address and is deliberately not baked in: see
+/// A domain of ours rather than the host's own — moving off Cloudflare later must not strand
+/// every controller already in the field on a dead URL. This is only the default: see
 /// [`Channel::url`], which lets an installation point somewhere else without a new build.
-pub const DEFAULT_REGISTRY: &str = "https://juno-certified-drivers.github.io/artifacts";
+pub const DEFAULT_REGISTRY: &str = "https://driver.juno.house";
 
 /// Which catalog a controller is following. Beta is opt-in per controller and never the
 /// default: an installation that did not ask to test things must not be handed a build that

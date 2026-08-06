@@ -76,12 +76,11 @@ ENV JUNO_PROXIES=/app/proxies
 COPY --from=ui /ui/dist /app/ui
 ENV JUNO_UI=/app/ui
 
-# Which catalog this controller follows. GitHub Pages on the public artifacts repo by
-# default — free and anonymous. Override to point at a staging catalog, or at a custom domain
-# later, without rebuilding:
+# Which catalog this controller follows. Anonymous by default — no token in someone's house.
+# Override to point at a staging catalog without rebuilding:
 #
-#   docker run -e JUNO_REGISTRY=https://registry.juno.house ... juno-core
-ENV JUNO_REGISTRY=https://juno-certified-drivers.github.io/artifacts
+#   docker run -e JUNO_REGISTRY=https://staging.juno.house ... juno-core
+ENV JUNO_REGISTRY=https://driver.juno.house
 
 # Dev mode, on by default *here and only here*. There is no hardware in a container, so core
 # synthesises a driver for every proxy contract — a Dummy Light that dims, a Dummy Motion
