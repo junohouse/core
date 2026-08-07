@@ -46,6 +46,20 @@ impl Runtime {
         command: &str,
         args: &Args,
     ) -> Result<Outcome, String> {
+        // A room whose AV belongs to another system hands these five over and keeps the rest.
+        // Lights, scenes and every automation written against them are untouched — see
+        // `Room::av_zone`.
+        if let Some(zone) = self.project.room(room).and_then(|r| r.av_zone) {
+            match command {
+                "watch" => return self.delegate_source(room, zone, args, Signal::Video),
+                "listen" => return self.delegate_source(room, zone, args, Signal::Audio),
+                "off" => return self.delegate(room, zone, "off", Args::new()),
+                "set_volume" | "volume_up" | "volume_down" | "set_mute" => {
+                    return self.delegate(room, zone, command, args.clone());
+                }
+                _ => {}
+            }
+        }
         match command {
             "watch" => self.select_source(room, args, Signal::Video),
             "listen" => self.select_source(room, args, Signal::Audio),
@@ -67,6 +81,125 @@ impl Runtime {
             "activate_scene" => Err("scenes are not implemented yet".into()),
             other => Err(format!("no room command `{other}`")),
         }
+    }
+
+    // -- delegated AV ------------------------------------------------------------------------
+
+    /// Send one command straight to the zone that owns this room's AV.
+    fn delegate(
+        &mut self,
+        room: RoomId,
+        zone: BindingId,
+        command: &str,
+        args: Args,
+    ) -> Result<Outcome, String> {
+        let mut outcome = Outcome::default();
+        let name = self
+            .project
+            .binding(zone)
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("zone {zone}"));
+        match self.command(zone, command, &args) {
+            Ok(events) => {
+                outcome.steps.push(format!("{name}: {command}"));
+                outcome.events = events;
+                // The zone owns the volume by definition — there is no path for the
+                // pathfinder to have picked a device off.
+                outcome.volume = Some(zone);
+                if command == "off" {
+                    self.set_room_state(room, "on", Value::Bool(false));
+                }
+            }
+            Err(e) => outcome.problems.push(format!("{name}: {e}")),
+        }
+        Ok(outcome)
+    }
+
+    /// Play a source in a room whose AV belongs to somebody else.
+    ///
+    /// The translation that makes this bearable: everyone above still asks in Juno's terms —
+    /// a binding id, resolved from "the Apple TV" the way every other command is — and the id
+    /// that goes over the wire is the far system's own, read off the device it named.
+    ///
+    /// A source that system has never heard of is refused here rather than sent into the dark.
+    /// A Juno-native player in a Control4-routed room is a real mistake somebody can make, and
+    /// the honest answer is that Control4 cannot play it, not silence.
+    fn delegate_source(
+        &mut self,
+        room: RoomId,
+        zone: BindingId,
+        args: &Args,
+        signal: Signal,
+    ) -> Result<Outcome, String> {
+        let source = args
+            .get("source")
+            .and_then(Value::as_u64)
+            .ok_or("watch/listen needs a source")? as u32;
+
+        let device = self
+            .project
+            .binding(source)
+            .map(|b| b.device)
+            .or_else(|| self.project.device(source).map(|d| d.id))
+            .ok_or_else(|| format!("no source {source}"))?;
+
+        let zone_device = self
+            .project
+            .binding(zone)
+            .map(|b| b.device)
+            .ok_or_else(|| format!("no zone {zone}"))?;
+
+        // Both have to be behind the same bridge. Two Control4 processors in one house is a
+        // real arrangement, and asking one to play the other's Apple TV would be accepted here
+        // and quietly do nothing there.
+        let parent_of = |d| self.project.device(d).and_then(|d| d.parent);
+        if parent_of(device) != parent_of(zone_device) {
+            return Err(format!(
+                "{} is not on the system that routes this room",
+                self.project
+                    .device(device)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| source.to_string())
+            ));
+        }
+
+        let far = self
+            .project
+            .device(device)
+            .and_then(|d| d.properties.get(Runtime::NODE_PROPERTY).cloned())
+            .and_then(|v| v.as_str().map(str::to_string))
+            .ok_or_else(|| {
+                format!(
+                    "{} has no id on that system",
+                    self.project
+                        .device(device)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| source.to_string())
+                )
+            })?;
+
+        let mut call = Args::new();
+        call.insert("source".into(), Value::from(far));
+        call.insert(
+            "signal".into(),
+            Value::from(match signal {
+                Signal::Video => "video",
+                Signal::Audio => "audio",
+            }),
+        );
+
+        let outcome = self.delegate(room, zone, "select_source", call)?;
+        if outcome.problems.is_empty() {
+            // Kept in Juno's own terms. The zone reports the far system's id back, and a room
+            // that stored *that* could not tell the UI which device is playing.
+            let key = match signal {
+                Signal::Video => "video_source",
+                Signal::Audio => "audio_source",
+            };
+            self.set_room_state(room, key, Value::from(source));
+            self.set_room_state(room, "on", Value::Bool(true));
+        }
+        Ok(outcome)
     }
 
     /// Solve a source into this room and execute the plan.
