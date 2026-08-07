@@ -1621,7 +1621,11 @@ impl Runtime {
                     .project
                     .device(*coord)
                     .and_then(|d| d.properties.get("adapter config").cloned());
-                self.adapters.open(driver_id, *coord, &address, config);
+                // Resolved, so a coordinator behind a bridge inherits what it should. The
+                // adapter takes what it needs and ignores the rest — which properties matter
+                // is the thing its own manifest declared.
+                let props = self.project.resolved_properties(*coord);
+                self.adapters.open(driver_id, *coord, &address, config, props);
             }
         }
 

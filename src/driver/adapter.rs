@@ -245,6 +245,17 @@ pub enum Down {
         address: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         config: Option<Value>,
+        /// The coordinator's properties, as the installer set them.
+        ///
+        /// `config` is what the *adapter* last saved; this is what a person typed. Both are
+        /// needed and neither substitutes for the other: a Zigbee network key is minted by the
+        /// radio and comes back through [`Up::Config`], but a shared secret for a bridge on
+        /// somebody else's appliance is typed into a form and has no other way in.
+        ///
+        /// Sent whole rather than as a named credential field, because which properties matter
+        /// is the driver's business — the manifest declared them.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        props: BTreeMap<String, Value>,
     },
     /// Take one coordinator down, leaving the process and any other coordinators alone.
     Close { coord: u32 },
@@ -825,7 +836,14 @@ impl Adapters {
     }
 
     /// Bring a coordinator up, if it is not already.
-    pub fn open(&mut self, driver_id: &str, coord: u32, address: &str, config: Option<Value>) {
+    pub fn open(
+        &mut self,
+        driver_id: &str,
+        coord: u32,
+        address: &str,
+        config: Option<Value>,
+        props: BTreeMap<String, Value>,
+    ) {
         let already = self
             .open
             .get(driver_id)
@@ -847,6 +865,7 @@ impl Adapters {
                 coord,
                 address: address.to_string(),
                 config,
+                props,
             });
             a.flush();
         }
