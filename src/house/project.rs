@@ -103,6 +103,18 @@ pub struct Room {
     /// Where video and audio are supposed to end up. The AV router's targets.
     pub video_sink: Option<BindingId>,
     pub audio_sink: Option<BindingId>,
+    /// This room's AV is routed by somebody else, and this is the handle.
+    ///
+    /// Set to an [`crate::house::room`]-delegating binding of the `av_zone` proxy and `watch`,
+    /// `listen`, `off` and the volume commands stop running the pathfinder — they are forwarded
+    /// there instead. See `proxies/av_zone.toml` for why a house that was already commissioned
+    /// should not have its signal graph drawn twice.
+    ///
+    /// Only the AV moves. The room's lights, its sensors, its scenes and every automation
+    /// written against them are unaffected, which is what makes this a delegation rather than
+    /// a second kind of room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av_zone: Option<BindingId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -323,6 +335,7 @@ impl Project {
             bindings: Vec::new(),
             video_sink: None,
             audio_sink: None,
+            av_zone: None,
         });
         id
     }

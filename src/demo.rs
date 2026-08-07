@@ -258,6 +258,74 @@ impl Virtual {
                 Self::put(inst, proxy, "fan", args.get("mode").cloned().unwrap_or(json!("auto")));
                 Vec::new()
             }
+            // -- blinds --------------------------------------------------------------------
+            //
+            // Position is what a blind is: `open` and `close` are the ends of the same axis, not
+            // separate states. Modelling them as a flag is how a half-open blind becomes
+            // unrepresentable, and then a rule that closes the blinds at dusk cannot leave the
+            // kitchen one at 40%.
+            "open" | "close" | "set_position" => {
+                let to = match cmd {
+                    "open" => 100.0,
+                    "close" => 0.0,
+                    _ => args.get("position").and_then(Value::as_f64).unwrap_or(0.0),
+                }
+                .clamp(0.0, 100.0);
+                Self::put(inst, proxy, "position", json!(to));
+                Self::put(inst, proxy, "moving", json!(false));
+                vec![
+                    HostCall::notify(proxy, "position_changed", pair("position", json!(to))),
+                    HostCall::notify(proxy, "moving_changed", pair("moving", json!(false))),
+                ]
+            }
+            "stop" => {
+                // A real blind stops where it is, so the position is left alone deliberately —
+                // reporting it as open or closed would be the lie that makes `stop` useless.
+                Self::put(inst, proxy, "moving", json!(false));
+                vec![HostCall::notify(proxy, "moving_changed", pair("moving", json!(false)))]
+            }
+            "set_tilt" => {
+                let tilt = args.get("tilt").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0);
+                Self::put(inst, proxy, "tilt", json!(tilt));
+                vec![HostCall::notify(proxy, "tilt_changed", pair("tilt", json!(tilt)))]
+            }
+
+            // -- locks ---------------------------------------------------------------------
+            "lock" | "unlock" => {
+                let locked = cmd == "lock";
+                Self::put(inst, proxy, "locked", json!(locked));
+                vec![HostCall::notify(proxy, "lock_changed", pair("locked", json!(locked)))]
+            }
+            "set_auto_lock" => {
+                Self::put(inst, proxy, "auto_lock", args.get("enabled").cloned().unwrap_or(json!(false)));
+                Vec::new()
+            }
+
+            // -- matrix switching ----------------------------------------------------------
+            //
+            // Per output, not per device. A matrix routing one source everywhere is a matrix
+            // that is not a matrix, and pathfinding tested against it would pass on hardware
+            // that cannot do what the test assumed.
+            "set_output_input" => {
+                let out = args.get("output").and_then(Value::as_u64).unwrap_or(0);
+                let input = args.get("input").and_then(Value::as_u64).unwrap_or(0);
+                Self::put(inst, proxy, &format!("out{out}"), json!(input));
+                let mut a = Args::new();
+                a.insert("output".into(), json!(out));
+                a.insert("input".into(), json!(input));
+                vec![HostCall::notify(proxy, "input_changed", a)]
+            }
+            "disconnect_output" => {
+                let out = args.get("output").and_then(Value::as_u64).unwrap_or(0);
+                Self::put(inst, proxy, &format!("out{out}"), json!(0));
+                let mut a = Args::new();
+                a.insert("output".into(), json!(out));
+                a.insert("input".into(), json!(0));
+                vec![HostCall::notify(proxy, "input_changed", a)]
+            }
+            // A momentary pulse leaves no state behind, which is the whole point of it.
+            "pulse_input" => Vec::new(),
+
             _ => Vec::new(),
         }
     }
@@ -273,9 +341,18 @@ impl Virtual {
                 let level = Self::num(inst, proxy, "level", 0.0).round() as u64;
                 calls.push(HostCall::notify(proxy, "level_changed", pair("level", json!(level))));
             }
-            "switch" => {
+            "switch" | "relay" => {
                 let on = Self::flag(inst, proxy, "on");
                 calls.push(HostCall::notify(proxy, "switch_changed", pair("on", json!(on))));
+            }
+            "blind" => {
+                let at = Self::num(inst, proxy, "position", 0.0);
+                calls.push(HostCall::notify(proxy, "position_changed", pair("position", json!(at))));
+                calls.push(HostCall::notify(proxy, "moving_changed", pair("moving", json!(false))));
+            }
+            "lock" => {
+                let locked = Self::flag(inst, proxy, "locked");
+                calls.push(HostCall::notify(proxy, "lock_changed", pair("locked", json!(locked))));
             }
             "tv" => {
                 let on = Self::flag(inst, proxy, "on");

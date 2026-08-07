@@ -1531,6 +1531,50 @@ fn route(
             json!({ "ok": true })
         }
 
+        // Hand this room's AV to a system that is not Juno, or take it back.
+        //
+        // Its own endpoint rather than another field on /room/update, because this one has
+        // something to check: pointing a room at a binding that cannot route it would turn
+        // every `watch` in that room into a command that goes nowhere, and the moment to say so
+        // is now rather than at eight in the evening.
+        ("POST", "/room/av_zone") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("room").and_then(Value::as_u64).map(|r| r as u32) else {
+                return json!({ "error": "room is required" });
+            };
+            // Explicit null gives the room back to the pathfinder.
+            let binding = match req.get("binding") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(b) => Some(b as u32),
+                    None => return json!({ "error": "binding must be a number or null" }),
+                },
+            };
+
+            let mut rt = rt.lock().unwrap();
+            if let Some(b) = binding {
+                match rt.project.binding(b) {
+                    None => return json!({ "error": format!("no binding {b}") }),
+                    Some(binding) if binding.proxy_type != "av_zone" => {
+                        return json!({
+                            "error": format!(
+                                "binding {b} is a `{}`, and only an `av_zone` can route a room",
+                                binding.proxy_type
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+            let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id) else {
+                return json!({ "error": format!("no room {id}") });
+            };
+            room.av_zone = binding;
+            json!({ "ok": true, "av_zone": binding })
+        }
+
         ("POST", "/room/remove") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
