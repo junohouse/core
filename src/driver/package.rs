@@ -257,7 +257,10 @@ impl Package {
                 }
             }
         }
-        if payload.is_empty() {
+        // An adapter is the one runtime with nothing to load here, so an empty payload is
+        // correct rather than missing. Everything else that reaches this point asked for a file
+        // and did not get it.
+        if payload.is_empty() && manifest.driver.runtime != RuntimeKind::Adapter {
             bail!(
                 "{} declares runtime `{:?}` but the archive has no {}",
                 manifest.driver.id,
@@ -279,6 +282,55 @@ impl Package {
             readme: (!readme.is_empty()).then_some(readme),
             source: None,
         })
+    }
+
+    /// Extract the whole archive into `into`, replacing whatever was there.
+    ///
+    /// Only adapters need this. Every other runtime is a single file core reads into memory,
+    /// but an adapter's package *is* the tree its process runs — a binary, a script, whatever
+    /// it ships beside them — so it has to exist on a disk the child can be pointed at.
+    ///
+    /// Replaced rather than merged: an upgrade that leaves a deleted file behind is a process
+    /// running a mix of two versions, which is the kind of bug nobody reproduces.
+    pub fn unpack(path: &Path, into: &Path) -> Result<()> {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let mut zip = zip::ZipArchive::new(file)?;
+
+        if into.exists() {
+            std::fs::remove_dir_all(into)?;
+        }
+        std::fs::create_dir_all(into)?;
+
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            // `enclosed_name` is the whole defence against an archive containing `../../etc`.
+            // A sideloaded `.junodrv` is a file somebody downloaded, so this is a trust
+            // boundary and the entry is skipped rather than sanitised — a package that needs
+            // to escape its own directory is not one to guess the intentions of.
+            let Some(rel) = entry.enclosed_name() else {
+                bail!("{} contains an unsafe path", path.display());
+            };
+            let target = into.join(rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&target)?;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = std::fs::File::create(&target)?;
+            std::io::copy(&mut entry, &mut out)?;
+
+            // A shipped binary arrives without its mode, and a controller cannot exec what it
+            // cannot run. Carried from the archive when it has one.
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+            }
+        }
+        Ok(())
     }
 
     /// Write a `.junodrv` from a directory containing `manifest.toml` and a payload.
@@ -339,6 +391,53 @@ impl Package {
         for (name, src) in &sources {
             zip.start_file(name, opts)?;
             zip.write_all(src.as_bytes())?;
+        }
+
+        // An adapter has no payload file — its package *is* a tree, and the `exec` in its
+        // `[adapter]` table is resolved against it. So everything beside the manifest goes in,
+        // which is the only case where core cannot know in advance what the files are called.
+        let is_adapter = sources.iter().any(|(_, src)| {
+            toml::from_str::<Manifest>(src)
+                .map(|m| m.driver.runtime == RuntimeKind::Adapter)
+                .unwrap_or(false)
+        });
+        if is_adapter {
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(current) = stack.pop() {
+                for entry in std::fs::read_dir(&current)?.filter_map(std::result::Result::ok) {
+                    let p = entry.path();
+                    // The archive being written, when it is being written into the directory
+                    // it is packaging.
+                    if p == path {
+                        continue;
+                    }
+                    let Ok(rel) = p.strip_prefix(dir) else { continue };
+                    let name = rel.to_string_lossy().replace('\\', "/");
+                    // Already written above, and writing it twice makes an archive with two
+                    // entries of the same name.
+                    if name == "manifest.toml" || name.starts_with("manifests/") {
+                        continue;
+                    }
+                    if p.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    let mut opts = opts;
+                    // A shipped binary that arrives without its exec bit is a package that
+                    // installs and then cannot start.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(meta) = std::fs::metadata(&p) {
+                            opts = opts.unix_permissions(meta.permissions().mode());
+                        }
+                    }
+                    zip.start_file(&name, opts)?;
+                    zip.write_all(&std::fs::read(&p)?)?;
+                }
+            }
+            zip.finish()?;
+            return Ok(path);
         }
 
         let mut wrote_payload = false;

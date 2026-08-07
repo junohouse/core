@@ -16,7 +16,7 @@ use crate::proxy::{CallError, ProxyRegistry, Resolved};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A chain of control connections deeper than this is a wiring loop, not a design.
 const MAX_DEPTH: u32 = 16;
@@ -303,6 +303,34 @@ pub struct Runtime {
     /// the same to within a millisecond; in a test they are three hundred seconds apart, which
     /// is how this was noticed.
     clock: Option<i64>,
+    /// Protocol stacks running in their own processes. See [`crate::driver::adapter`].
+    pub adapters: crate::driver::Adapters,
+    /// Frames from every adapter's reader thread, waiting for a tick to apply them.
+    ///
+    /// The queue exists to obey the lock rule at the top of [`crate::driver::adapter`]: a
+    /// reader thread must never take the `Runtime` lock, because it is holding a pipe that
+    /// dispatch may be trying to write to. So it parks owned frames here and returns, and
+    /// [`Runtime::tick_adapters`] — which already holds `Runtime` — drains them.
+    inbox: Arc<Mutex<std::collections::VecDeque<crate::driver::Up>>>,
+    /// Nodes an adapter reported that no device claims yet, per driver.
+    ///
+    /// Offered rather than adopted, because a coordinator listing something is not consent to
+    /// put it in somebody's house. Cleared and rewritten on every `Present`, so a node that
+    /// goes away stops being offered.
+    pending: BTreeMap<String, Vec<(u32, crate::driver::Node)>>,
+    /// The resolved contract for a binding an adapter node owns.
+    ///
+    /// Every other binding takes its contract from the driver's manifest, keyed by the
+    /// `[[proxy]] id` it was declared under. An adapter node has no such declaration: its
+    /// package declares a coordinator and nothing else, because what a node *is* — a light, a
+    /// lock — and what it can do are per device and known only to the adapter. So the contract
+    /// is resolved when the node is adopted and kept here, and [`Runtime::contract_of`] looks
+    /// here first.
+    ///
+    /// This is what keeps a plain white bulb and an extended-colour bulb from resolving to the
+    /// same contract, which is the difference between a colour picker that works and one that
+    /// silently does nothing.
+    node_contracts: BTreeMap<BindingId, Resolved>,
 }
 
 /// A timer waiting for the clock, and what to do when it arrives.
@@ -353,6 +381,10 @@ impl Runtime {
             arrived: None,
             empty_since: None,
             clock: None,
+            adapters: crate::driver::Adapters::new(),
+            inbox: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            pending: BTreeMap::new(),
+            node_contracts: BTreeMap::new(),
         }
     }
 
@@ -754,6 +786,7 @@ impl Runtime {
         enum Kind {
             Declarative,
             Native,
+            Adapter,
         }
         let (module, module_kind): (Arc<dyn DriverModule>, Kind) = match pkg.manifest.driver.runtime
         {
@@ -776,18 +809,21 @@ impl Runtime {
                 Kind::Native,
             ),
             // An adapter's code is not here — it runs in a child process that
-            // `crate::driver::adapter::Adapters` spawns and supervises. Every piece of that
-            // exists and is tested; what does not exist yet is anything *driving* it, so no
-            // `RemoteModule` can be handed out and a package that installs would be a device
-            // list nothing answers for.
-            //
-            // Refused explicitly rather than loaded into a stub, because a driver that installs
-            // and then silently ignores every command is worse than one that would not install:
-            // the first costs an evening of looking at the mesh, the second costs a sentence.
-            crate::driver::manifest::Runtime::Adapter => anyhow::bail!(
-                "{id} is an adapter, and this controller has no adapter supervisor wired in yet — \
-                 the package is valid and will install once it does"
-            ),
+            // `crate::driver::adapter::Adapters` spawns and supervises. So the package is
+            // written out whole rather than read into memory: the `exec` in its `[adapter]`
+            // table is resolved against this tree, and the process is started later, by
+            // `Runtime::tick_adapters`, once somebody adopts a coordinator for it.
+            crate::driver::manifest::Runtime::Adapter => {
+                crate::driver::Package::unpack(path, &dir)?;
+                (
+                    Arc::new(crate::driver::RemoteModule::new(
+                        id.clone(),
+                        self.adapters.handles(),
+                        Arc::clone(&self.adapters.node_of),
+                    )) as Arc<dyn DriverModule>,
+                    Kind::Adapter,
+                )
+            }
             // Named in the manifest format, but nothing here runs them yet. Saying so is
             // the point: the catch-all this replaces handed a `.py` to the native plugin
             // loader, which failed as "not a valid library" — a message about the wrong
@@ -810,6 +846,13 @@ impl Runtime {
                     crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
                         .for_driver(&this),
                 ),
+                // Every driver in an adapter package addresses the same process; which one a
+                // frame is for is carried by `coord`, not by having a module each.
+                Kind::Adapter => Arc::new(crate::driver::RemoteModule::new(
+                    this.clone(),
+                    self.adapters.handles(),
+                    Arc::clone(&self.adapters.node_of),
+                )),
             };
             self.load_driver_sourced(
                 manifest,
@@ -1411,9 +1454,294 @@ impl Runtime {
     }
 
     pub fn contract_of(&self, binding: BindingId) -> Option<&Resolved> {
+        // An adapter node first: its contract was resolved against what that one device said it
+        // could do, and the manifest it would otherwise fall through to describes a coordinator.
+        if let Some(resolved) = self.node_contracts.get(&binding) {
+            return Some(resolved);
+        }
         let b = self.project.binding(binding)?;
         let driver_id = &self.project.device(b.device)?.driver_id;
         self.drivers.get(driver_id)?.contracts.get(&b.local)
+    }
+
+    // -- adapters --------------------------------------------------------------------------
+    //
+    // A protocol stack in its own process. Everything here is bookkeeping around
+    // `crate::driver::adapter`, which owns the pipe and the supervision; this decides which
+    // processes should exist, turns frames into ordinary dispatch, and adopts nodes.
+
+    /// The property an adopted node's adapter id is kept under.
+    ///
+    /// One name for every adapter, because the routing table is core's and a driver that chose
+    /// its own would be a driver core cannot route.
+    pub const NODE_PROPERTY: &'static str = "node";
+
+    /// Which coordinator devices exist, and for which adapter driver.
+    ///
+    /// A coordinator is a device on an adapter driver with no parent — the bridge itself. Its
+    /// device id doubles as the `coord` on every frame, so there is nothing to allocate and
+    /// nothing that can drift out of step with the project.
+    fn coordinators(&self) -> Vec<(String, DeviceId)> {
+        self.project
+            .devices
+            .iter()
+            .filter(|d| d.parent.is_none())
+            .filter(|d| {
+                self.drivers.get(&d.driver_id).is_some_and(|l| {
+                    l.manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter
+                })
+            })
+            .map(|d| (d.driver_id.clone(), d.id))
+            .collect()
+    }
+
+    /// Nodes an adapter has offered that nothing in the project claims.
+    pub fn pending_nodes(&self) -> &BTreeMap<String, Vec<(u32, crate::driver::Node)>> {
+        &self.pending
+    }
+
+    /// Which device, if any, is the adapter node `node` behind coordinator `coord`.
+    fn device_of_node(&self, coord: u32, node: &str) -> Option<DeviceId> {
+        self.project
+            .devices
+            .iter()
+            .find(|d| {
+                d.parent == Some(coord)
+                    && d.properties
+                        .get(Self::NODE_PROPERTY)
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n == node)
+            })
+            .map(|d| d.id)
+    }
+
+    /// Adopt one offered node into the project.
+    ///
+    /// `room` is where it goes. A node that named a room of its own gets that one — matched
+    /// strictly, created if it is genuinely new — and everything else lands where the caller
+    /// said. See [`crate::driver::adapter::Node::room`] for why a suggestion is safe and a
+    /// driver making rooms whenever it liked would not be.
+    pub fn adopt_node(
+        &mut self,
+        driver_id: &str,
+        coord: DeviceId,
+        node: &crate::driver::Node,
+        room: crate::house::project::RoomId,
+    ) -> Result<DeviceId, String> {
+        if self.drivers.get(driver_id).is_none() {
+            return Err(format!("driver `{driver_id}` is not loaded"));
+        }
+        if let Some(existing) = self.device_of_node(coord, &node.node) {
+            return Ok(existing);
+        }
+        // Resolved before anything is created, so a node claiming a proxy this controller does
+        // not have leaves no half-built device behind.
+        let proxy = self
+            .proxies
+            .get(&node.kind)
+            .ok_or_else(|| format!("`{}` is not a proxy this controller knows", node.kind))?;
+        let resolved = proxy
+            .resolve(&node.capabilities)
+            .map_err(|e| e.join("; "))?;
+
+        let target = match node.room.trim() {
+            "" => room,
+            named => match crate::api::ai::resolve_room_exactly(&self.project, named) {
+                Ok(existing) => existing,
+                Err(_) => {
+                    let key = named.to_lowercase().replace(' ', "_");
+                    self.project.add_room(&key, named)
+                }
+            },
+        };
+
+        let (device, binding) = self
+            .project
+            .install_node(driver_id, &node.name, &node.kind, coord);
+        self.node_contracts.insert(binding, resolved);
+        self.instances.insert(device, Instance::new(device));
+        self.set_property(device, Self::NODE_PROPERTY, Value::from(node.node.clone()));
+        self.project.assign(target, binding);
+
+        // Routable immediately, rather than from the next `Present`. Without this a device
+        // works only after its coordinator happens to re-inventory, so the first thing anybody
+        // does with a freshly adopted node silently does nothing.
+        if let Ok(mut map) = self.adapters.node_of.lock() {
+            map.insert(device, (coord, node.node.clone()));
+        }
+
+        // No longer something to offer.
+        if let Some(list) = self.pending.get_mut(driver_id) {
+            list.retain(|(c, n)| !(*c == coord && n.node == node.node));
+        }
+        Ok(device)
+    }
+
+    /// Start what should be running, stop what should not, and apply whatever arrived.
+    ///
+    /// Called from the 200 ms loop. The adapter's own reader threads never touch `Runtime` —
+    /// they park frames on the inbox and return — so this is the only place adapter traffic
+    /// becomes state, and it runs with the lock already held, exactly like every other tick.
+    pub fn tick_adapters(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        let coordinators = self.coordinators();
+
+        // An adapter runs if and only if some device uses it. The project is the enable state;
+        // there is no flag to drift.
+        let wanted: std::collections::BTreeSet<String> =
+            coordinators.iter().map(|(id, _)| id.clone()).collect();
+        for surplus in self.adapters.surplus(&wanted) {
+            self.adapters.stop(&surplus);
+        }
+
+        for (driver_id, coord) in &coordinators {
+            let Some(loaded) = self.drivers.get(driver_id) else {
+                continue;
+            };
+            let Some(decl) = loaded.manifest.adapter.clone() else {
+                continue;
+            };
+            let cwd = self.plugin_dir.join(driver_id);
+            let inbox = Arc::clone(&self.inbox);
+            let started = self
+                .adapters
+                .ensure(driver_id, &decl, &cwd, move |frame| {
+                    if let Ok(mut q) = inbox.lock() {
+                        q.push_back(frame);
+                    }
+                })
+                .is_some();
+            if !started {
+                continue;
+            }
+            // Idempotent: `open` returns immediately for a coordinator already up.
+            let address = self.address_of(*coord).unwrap_or_default();
+            if !address.is_empty() {
+                let config = self
+                    .project
+                    .device(*coord)
+                    .and_then(|d| d.properties.get("adapter config").cloned());
+                self.adapters.open(driver_id, *coord, &address, config);
+            }
+        }
+
+        let drained: Vec<crate::driver::Up> = match self.inbox.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for frame in drained {
+            self.apply_up(frame, &mut events);
+        }
+
+        self.adapters.flush();
+        events
+    }
+
+    /// Where a coordinator lives. The first string property whose name ends in `address`.
+    ///
+    /// A convention rather than a fixed key because the word in front of it is the driver's to
+    /// choose — "Coordinator address" reads correctly on a radio and "Controller address" on a
+    /// Control4 processor, and forcing one of them on the other would put a wrong word in the
+    /// one field an installer has to type into.
+    fn address_of(&self, device: DeviceId) -> Option<String> {
+        let d = self.project.device(device)?;
+        let manifest = self.drivers.get(&d.driver_id)?.manifest.clone();
+        manifest
+            .property
+            .iter()
+            .find(|p| p.name.to_lowercase().ends_with("address"))
+            .and_then(|p| d.properties.get(&p.name))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    /// Turn one frame from an adapter into whatever it means here.
+    fn apply_up(&mut self, frame: crate::driver::Up, events: &mut Vec<Event>) {
+        use crate::driver::Up;
+        match frame {
+            Up::Hello { .. } | Up::Result { .. } => {}
+            Up::Log { level, message } => events.push(Event::Log {
+                device: 0,
+                level,
+                msg: message,
+            }),
+            Up::Status { coord, online, .. } => {
+                // A coordinator is a device like any other, so this is an ordinary
+                // notification on its bridge binding rather than a second kind of state.
+                let local = self
+                    .project
+                    .bindings_of(coord)
+                    .find(|b| b.proxy_type == "bridge")
+                    .map(|b| b.local);
+                if let Some(local) = local {
+                    let mut args = Args::new();
+                    args.insert("online".into(), Value::Bool(online));
+                    let before = self.cause;
+                    self.cause = Cause::Device;
+                    let _ = self.process(
+                        coord,
+                        vec![HostCall::Notify {
+                            proxy: local,
+                            name: "online_changed".into(),
+                            args,
+                        }],
+                        0,
+                        events,
+                    );
+                    self.cause = before;
+                }
+            }
+            Up::Config { coord, config } => {
+                // Stored verbatim and never read here — see `Up::Config`. It comes straight
+                // back on the next `Open`.
+                self.set_property(coord, "adapter config", config);
+            }
+            Up::Present { coord, nodes } => {
+                let Some(driver_id) = self
+                    .project
+                    .device(coord)
+                    .map(|d| d.driver_id.clone())
+                else {
+                    return;
+                };
+                // The routing table first, so a command for an already-adopted node works
+                // before anybody looks at the offers.
+                let known: Vec<(u32, String, Option<DeviceId>)> = nodes
+                    .iter()
+                    .map(|n| (coord, n.node.clone(), self.device_of_node(coord, &n.node)))
+                    .collect();
+                self.adapters.reconcile(coord, &nodes, &|c, node| {
+                    known
+                        .iter()
+                        .find(|(kc, kn, _)| *kc == c && kn == node)
+                        .and_then(|(_, _, d)| *d)
+                });
+                // Rewritten rather than merged: a node that has left the mesh stops being
+                // offered, which a merge would never notice.
+                let offers: Vec<(u32, crate::driver::Node)> = nodes
+                    .into_iter()
+                    .filter(|n| self.device_of_node(coord, &n.node).is_none())
+                    .map(|n| (coord, n))
+                    .collect();
+                let entry = self.pending.entry(driver_id).or_default();
+                entry.retain(|(c, _)| *c != coord);
+                entry.extend(offers);
+            }
+            Up::Push { coord, node, calls } => {
+                let Some(device) = self.device_of_node(coord, &node) else {
+                    // A node nobody has adopted talking is normal on a mesh — it is in the
+                    // offers list, and its reports are not state until somebody says it is
+                    // theirs.
+                    return;
+                };
+                // Everything a device says about itself is the device's own doing, whatever
+                // set it off. Attribution is what the habit miner runs on.
+                let before = self.cause;
+                self.cause = Cause::Device;
+                let _ = self.process(device, calls, 0, events);
+                self.cause = before;
+            }
+        }
     }
 
     /// The module and its driver id for a device. Returns an `Arc` clone so the caller can

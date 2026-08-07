@@ -228,6 +228,46 @@ impl Project {
         device
     }
 
+    /// Install one device an adapter reported, with a single binding of the kind it says it is.
+    ///
+    /// Unlike [`Self::install`], the shape does not come from a manifest. An adapter's package
+    /// declares its coordinator and stops there, because what each node behind it *is* — a
+    /// light, a lock, a sensor — is discovered rather than declared, and a package that had to
+    /// list every kind up front would need a release for every new device.
+    ///
+    /// The binding's `local` is 1 and means nothing: a node has exactly one proxy, so there is
+    /// no second one to tell it apart from.
+    /// `parent` is the coordinator, and is set here rather than through
+    /// `Runtime::set_parent` on purpose: that checks the child's manifest declares a `parent`,
+    /// which is the right question for a Hue bulb and the wrong one here. A node and its
+    /// coordinator are the *same* driver, and the link is how frames are routed rather than a
+    /// relationship anybody declared.
+    pub fn install_node(
+        &mut self,
+        driver_id: &str,
+        name: &str,
+        kind: &str,
+        parent: DeviceId,
+    ) -> (DeviceId, BindingId) {
+        let device = self.next();
+        self.devices.push(Device {
+            id: device,
+            driver_id: driver_id.to_string(),
+            name: name.to_string(),
+            parent: Some(parent),
+            properties: BTreeMap::new(),
+        });
+        let binding = self.next();
+        self.bindings.push(Binding {
+            id: binding,
+            device,
+            local: 1,
+            proxy_type: kind.to_string(),
+            name: name.to_string(),
+        });
+        (device, binding)
+    }
+
     /// Wire a driver's control connection to a provider binding. Checks that the provider is
     /// the right *kind* — a relay consumer cannot be wired to a serial port.
     pub fn link_control(

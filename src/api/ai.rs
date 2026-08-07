@@ -128,6 +128,35 @@ pub fn resolve_room(project: &Project, query: &str) -> Result<RoomId, ResolveErr
     best(query, candidates)
 }
 
+/// Find a room by name, taking strong matches only.
+///
+/// The counterpart to [`resolve_room`], and the same argument as [`resolve_device_exactly`]
+/// one level up: a *person* saying "the den" should reach the living room, but a machine
+/// naming a room is not being loose, it is quoting.
+///
+/// This exists for the one caller that acts on a miss by **creating** a room — importing a
+/// system that already has them. Under shared-word scoring `Living Room` matches
+/// `Living Room Closet` at 60, and an import would file forty devices in a cupboard with
+/// nothing on screen to say so. Taking exact, prefix or substring only means the worst case
+/// is a duplicate room somebody merges in one click.
+pub fn resolve_room_exactly(project: &Project, query: &str) -> Result<RoomId, ResolveError> {
+    let candidates: Vec<(u32, String, RoomId)> = project
+        .rooms
+        .iter()
+        .map(|r| {
+            let s = score(&r.title, query)
+                .max(score(&r.key, query))
+                .max(r.aliases.iter().map(|a| score(a, query)).max().unwrap_or(0));
+            (s, r.title.clone(), r.id)
+        })
+        .filter(|(s, _, _)| *s >= 60)
+        .collect();
+    if candidates.is_empty() {
+        return Err(ResolveError::NotFound(query.to_string()));
+    }
+    best(query, candidates)
+}
+
 /// Find a device by name, and only by name.
 ///
 /// The counterpart to [`resolve_device`], which is generous on purpose: a person saying "kitchen

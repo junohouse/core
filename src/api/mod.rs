@@ -103,6 +103,10 @@ pub fn serve_with(
                     // And one waiting for a room to stay empty has nothing to wait for but
                     // the room staying empty.
                     rt.tick_timers();
+                    // Adapters: start what the project asks for, and turn whatever their
+                    // reader threads parked into ordinary state. Reader threads never take
+                    // this lock, so this is the only place their traffic lands.
+                    rt.tick_adapters();
                     io.pump(&mut rt);
                     io.poll_lines(&mut rt);
                 }
@@ -1679,6 +1683,95 @@ fn route(
                 // Advisory: a device really might be a light that does not dim.
                 "check": rt.driver_findings(driver),
             })
+        }
+
+        // Nodes an adapter has reported that nothing in the project claims.
+        //
+        // The mesh equivalent of the discovery list, and offered for the same reason: a
+        // coordinator listing a device is not consent to put it in somebody's house.
+        ("GET", "/adapter/nodes") => {
+            let rt = rt.lock().unwrap();
+            let offers: Vec<Value> = rt
+                .pending_nodes()
+                .iter()
+                .flat_map(|(driver, nodes)| {
+                    nodes.iter().map(move |(coord, n)| {
+                        json!({
+                            "driver": driver,
+                            "coordinator": coord,
+                            "node": n.node,
+                            "name": n.name,
+                            "kind": n.kind,
+                            "manufacturer": n.manufacturer,
+                            "model": n.model,
+                            "online": n.online,
+                            // Where the far side says it lives. A suggestion — see
+                            // `adapter::Node::room`.
+                            "room": n.room,
+                        })
+                    })
+                })
+                .collect();
+            json!({ "nodes": offers })
+        }
+
+        // Adopt offered nodes. `nodes` is a list of node ids for one coordinator; omitting it
+        // takes everything that coordinator is offering, which is what importing a system
+        // somebody already commissioned actually means.
+        ("POST", "/adapter/adopt") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(coord) = req.get("coordinator").and_then(Value::as_u64).map(|c| c as u32)
+            else {
+                return json!({ "error": "coordinator is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let Some(driver) = rt.project.device(coord).map(|d| d.driver_id.clone()) else {
+                return json!({ "error": format!("no device {coord}") });
+            };
+
+            // The room a node names wins; this is where the rest go. Falling back to the
+            // coordinator's own room would put a mesh in a cupboard, so it is asked for.
+            let fallback = match req.get("room").and_then(Value::as_str) {
+                Some(q) => match ai::resolve_room(&rt.project, q) {
+                    Ok(r) => r,
+                    Err(_) => return json!({ "error": format!("no room matching `{q}`") }),
+                },
+                None => match rt.project.rooms.first().map(|r| r.id) {
+                    Some(r) => r,
+                    None => return json!({ "error": "this project has no rooms yet" }),
+                },
+            };
+
+            let wanted: Option<Vec<String>> = req.get("nodes").and_then(|n| {
+                n.as_array().map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+            });
+            let offers: Vec<crate::driver::Node> = rt
+                .pending_nodes()
+                .get(&driver)
+                .map(|list| {
+                    list.iter()
+                        .filter(|(c, _)| *c == coord)
+                        .map(|(_, n)| n.clone())
+                        .filter(|n| wanted.as_ref().is_none_or(|w| w.contains(&n.node)))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let (mut added, mut problems) = (Vec::new(), Vec::new());
+            for node in &offers {
+                match rt.adopt_node(&driver, coord, node, fallback) {
+                    Ok(device) => added.push(json!({ "device": device, "name": node.name })),
+                    Err(e) => problems.push(format!("{}: {e}", node.name)),
+                }
+            }
+            json!({ "ok": problems.is_empty(), "added": added, "problems": problems })
         }
 
         // What every installed driver declared, and what looks off about it.

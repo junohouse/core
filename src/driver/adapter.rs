@@ -204,6 +204,21 @@ pub struct Node {
     /// not a fault, so this is shown rather than acted on.
     #[serde(default = "yes")]
     pub online: bool,
+    /// Where the far side says this device lives. Empty when it has no idea, which is the
+    /// normal case for a radio.
+    ///
+    /// A **suggestion**, and the distinction is the whole reason this is safe. Rooms belong to
+    /// the project (`house::project::Room`), and nothing here creates one: an offered node
+    /// carries the name through to the moment an installer adopts it, and core matches or
+    /// creates only then, with the list on screen. A driver still cannot make a room while
+    /// nobody is looking, rename one, or delete one.
+    ///
+    /// It exists because some systems genuinely know. A Zigbee mesh does not, but a Control4
+    /// project does — every device in it is already filed under a room somebody named — and
+    /// throwing that away would mean hand-placing several hundred devices to import a house
+    /// that had already been commissioned once.
+    #[serde(default)]
+    pub room: String,
 }
 
 fn yes() -> bool {
@@ -465,12 +480,23 @@ impl Drop for Adapter {
 /// Everything above `Runtime::process` therefore treats a Zigbee bulb exactly as it treats a Hue
 /// bulb — the dispatch path, the proxy validation, the automation trigger. That is the whole
 /// reason the proxy layer exists, and it is why adding a protocol changes no core code.
+/// Every adapter process, by driver id.
+///
+/// Shared between [`Adapters`], which decides what should be running, and every
+/// [`RemoteModule`], which needs to find the current process for its driver at the moment it
+/// has a frame to send. One map, so a restart is invisible to dispatch.
+pub type Handles = Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<Adapter>>>>>;
+
 pub struct RemoteModule {
     pub driver_id: String,
-    /// The one process for this driver. Every coordinator it holds is addressed by the `coord`
-    /// on each frame rather than by having a process of its own — see the module docs on why
-    /// runtimes are the thing that must not multiply.
-    adapter: Arc<Mutex<Adapter>>,
+    /// Every running adapter, shared with [`Adapters`] rather than copied.
+    ///
+    /// A handle rather than an `Arc<Mutex<Adapter>>` because of *when* each exists. A driver is
+    /// loaded as soon as its package installs; its process starts only once somebody adopts a
+    /// coordinator, and starts again under a new handle every time one crashes. Holding the
+    /// process itself would mean a module that is unbuildable before the first adopt and stale
+    /// after the first restart, so the module holds the registry and looks itself up.
+    adapters: Handles,
     /// Where each device lives: which coordinator, and what that coordinator calls it. Written
     /// when [`Up::Present`] is reconciled.
     ///
@@ -485,12 +511,12 @@ pub struct RemoteModule {
 impl RemoteModule {
     pub fn new(
         driver_id: String,
-        adapter: Arc<Mutex<Adapter>>,
+        adapters: Handles,
         node_of: Arc<Mutex<std::collections::BTreeMap<u32, (u32, String)>>>,
     ) -> RemoteModule {
         RemoteModule {
             driver_id,
-            adapter,
+            adapters,
             node_of,
             sent: Arc::new(AtomicU64::new(0)),
         }
@@ -505,14 +531,29 @@ impl RemoteModule {
     ///
     /// Note what this does not do: take the `Runtime` lock. It is already held by whoever called
     /// into `DriverModule`, and reaching for it here is the deadlock the module docs describe.
-    fn queue(&self, frame: &Down) {
-        // Held for exactly as long as the push takes, and released before returning. The
-        // `Runtime` lock is already held by whoever called into `DriverModule`; reaching for it
-        // here is the deadlock the module docs describe.
-        if let Ok(mut a) = self.adapter.lock() {
+    ///
+    /// A command for an adapter that is not running is dropped, and that is the honest outcome:
+    /// it is the same thing that happens to a command for a radio nobody has plugged in. The
+    /// alternative — queueing against a process that may never exist — is a house that replays
+    /// an hour of stale commands the moment somebody fixes the address.
+    fn queue(&self, frame: &Down) -> bool {
+        // Registry, then adapter, and never the other way round. `Runtime` is already held by
+        // whoever called into `DriverModule`; reaching for it here is the deadlock the module
+        // docs describe.
+        let handle = {
+            let Ok(map) = self.adapters.lock() else {
+                return false;
+            };
+            map.get(&self.driver_id).cloned()
+        };
+        let Some(handle) = handle else {
+            return false;
+        };
+        if let Ok(mut a) = handle.lock() {
             a.send(frame);
         }
         self.sent.fetch_add(1, Ordering::Relaxed);
+        true
     }
 }
 
@@ -536,14 +577,19 @@ impl DriverModule for RemoteModule {
                 self.driver_id, inst.device
             ))];
         };
-        self.queue(&Down::Command {
+        if !self.queue(&Down::Command {
             token: 0,
             coord: coordinator,
             node,
             proxy,
             cmd: cmd.to_string(),
             args: args.clone(),
-        });
+        }) {
+            return vec![HostCall::warn(format!(
+                "{}: adapter is not running, so `{cmd}` was dropped",
+                self.driver_id
+            ))];
+        }
         Vec::new()
     }
 
@@ -555,13 +601,18 @@ impl DriverModule for RemoteModule {
             // Not a node, so it is the coordinator being addressed directly.
             None => (inst.device, None),
         };
-        self.queue(&Down::Action {
+        if !self.queue(&Down::Action {
             token: 0,
             coord: coordinator,
             node,
             action: action.to_string(),
             args: args.clone(),
-        });
+        }) {
+            return vec![HostCall::warn(format!(
+                "{}: adapter is not running, so `{action}` was dropped",
+                self.driver_id
+            ))];
+        }
         Vec::new()
     }
 }
@@ -650,7 +701,7 @@ mod tests {
 /// Downloading a Zigbee driver therefore starts nothing. Adopting a coordinator starts one
 /// process. Deleting the last coordinator stops it.
 pub struct Adapters {
-    running: std::collections::BTreeMap<String, Arc<Mutex<Adapter>>>,
+    running: Handles,
     /// Where each device lives, shared with every [`RemoteModule`] so dispatch can route.
     pub node_of: Arc<Mutex<std::collections::BTreeMap<u32, (u32, String)>>>,
     /// Coordinators currently open, per driver. Diffed the same way processes are.
@@ -668,20 +719,28 @@ impl Default for Adapters {
 impl Adapters {
     pub fn new() -> Adapters {
         Adapters {
-            running: std::collections::BTreeMap::new(),
+            running: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             node_of: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             open: std::collections::BTreeMap::new(),
             backoff: std::collections::BTreeMap::new(),
         }
     }
 
+    /// The registry every [`RemoteModule`] looks itself up in.
+    pub fn handles(&self) -> Handles {
+        Arc::clone(&self.running)
+    }
+
     pub fn get(&self, driver_id: &str) -> Option<Arc<Mutex<Adapter>>> {
-        self.running.get(driver_id).cloned()
+        self.running.lock().ok()?.get(driver_id).cloned()
     }
 
     /// What each adapter is doing, for the configurator. Owned data, per the lock rule.
     pub fn health(&self) -> Vec<(String, bool, u64, u32)> {
-        self.running
+        let Ok(running) = self.running.lock() else {
+            return Vec::new();
+        };
+        running
             .iter()
             .filter_map(|(id, a)| {
                 let a = a.lock().ok()?;
@@ -703,19 +762,23 @@ impl Adapters {
         cwd: &std::path::Path,
         on_up: impl Fn(Up) + Send + 'static,
     ) -> Option<Arc<Mutex<Adapter>>> {
-        if let Some(existing) = self.running.get(driver_id) {
-            let dead = existing.lock().map(|a| a.ended()).unwrap_or(true);
-            if !dead {
-                return Some(existing.clone());
+        {
+            let mut running = self.running.lock().ok()?;
+            if let Some(existing) = running.get(driver_id) {
+                let dead = existing.lock().map(|a| a.ended()).unwrap_or(true);
+                if !dead {
+                    return Some(existing.clone());
+                }
+                let restarts = existing.lock().map(|a| a.restarts).unwrap_or(0);
+                running.remove(driver_id);
+                drop(running);
+                let wait = std::time::Duration::from_secs(2u64.saturating_pow(restarts.min(5)));
+                self.backoff
+                    .insert(driver_id.to_string(), (std::time::Instant::now() + wait, restarts + 1));
+                self.open.remove(driver_id);
+                eprintln!("{driver_id}: adapter exited, restarting in {}s", wait.as_secs());
+                return None;
             }
-            let restarts = existing.lock().map(|a| a.restarts).unwrap_or(0);
-            self.running.remove(driver_id);
-            let wait = std::time::Duration::from_secs(2u64.saturating_pow(restarts.min(5)));
-            self.backoff
-                .insert(driver_id.to_string(), (std::time::Instant::now() + wait, restarts + 1));
-            self.open.remove(driver_id);
-            eprintln!("{driver_id}: adapter exited, restarting in {}s", wait.as_secs());
-            return None;
         }
 
         if let Some((when, _)) = self.backoff.get(driver_id)
@@ -725,13 +788,28 @@ impl Adapters {
         }
         let restarts = self.backoff.get(driver_id).map(|(_, n)| *n).unwrap_or(0);
 
-        match Adapter::spawn(driver_id, std::path::Path::new(&decl.exec), &decl.args, cwd, on_up) {
+        // A package that ships its own binary names it relative to the package, and a bare
+        // relative path is resolved against the *parent's* working directory rather than the
+        // child's — so `exec = "bin/control4"` would look for it beside the controller. Joined
+        // here when it exists in the package, which leaves `node` and `python3` to be found on
+        // PATH exactly as before.
+        let shipped = cwd.join(&decl.exec);
+        let exec = if shipped.is_file() {
+            shipped
+        } else {
+            std::path::PathBuf::from(&decl.exec)
+        };
+
+        match Adapter::spawn(driver_id, &exec, &decl.args, cwd, on_up) {
             Ok(mut adapter) => {
                 adapter.restarts = restarts;
                 adapter.send(&Down::Configure { protocol: PROTOCOL });
                 adapter.flush();
                 let handle = Arc::new(Mutex::new(adapter));
-                self.running.insert(driver_id.to_string(), handle.clone());
+                self.running
+                    .lock()
+                    .ok()?
+                    .insert(driver_id.to_string(), handle.clone());
                 Some(handle)
             }
             Err(e) => {
@@ -755,8 +833,14 @@ impl Adapters {
         if already {
             return;
         }
-        let Some(adapter) = self.running.get(driver_id) else {
-            return;
+        let adapter = {
+            let Ok(running) = self.running.lock() else {
+                return;
+            };
+            let Some(a) = running.get(driver_id) else {
+                return;
+            };
+            a.clone()
         };
         if let Ok(mut a) = adapter.lock() {
             a.send(&Down::Open {
@@ -771,7 +855,7 @@ impl Adapters {
 
     /// Take a coordinator down, leaving the process and its other coordinators alone.
     pub fn close(&mut self, driver_id: &str, coord: u32) {
-        if let Some(adapter) = self.running.get(driver_id)
+        if let Some(adapter) = self.get(driver_id)
             && let Ok(mut a) = adapter.lock()
         {
             a.send(&Down::Close { coord });
@@ -784,7 +868,12 @@ impl Adapters {
 
     /// Stop an adapter that should no longer be running — the last coordinator using it is gone.
     pub fn stop(&mut self, driver_id: &str) {
-        if let Some(adapter) = self.running.remove(driver_id)
+        let removed = self
+            .running
+            .lock()
+            .ok()
+            .and_then(|mut r| r.remove(driver_id));
+        if let Some(adapter) = removed
             && let Ok(mut a) = adapter.lock()
         {
             a.stop();
@@ -795,7 +884,10 @@ impl Adapters {
 
     /// Which drivers are running but no longer wanted.
     pub fn surplus(&self, wanted: &std::collections::BTreeSet<String>) -> Vec<String> {
-        self.running
+        let Ok(running) = self.running.lock() else {
+            return Vec::new();
+        };
+        running
             .keys()
             .filter(|id| !wanted.contains(*id))
             .cloned()
@@ -804,7 +896,10 @@ impl Adapters {
 
     /// Push queued frames. Called from the tick, never under the `Runtime` lock.
     pub fn flush(&self) {
-        for adapter in self.running.values() {
+        let Ok(running) = self.running.lock() else {
+            return;
+        };
+        for adapter in running.values() {
             if let Ok(mut a) = adapter.lock() {
                 a.flush();
             }

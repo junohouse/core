@@ -25,7 +25,7 @@ pub mod plugin;
 
 pub use driver_sdk::host;
 
-pub use adapter::{Adapter, RemoteModule};
+pub use adapter::{Adapter, Adapters, Handles, Node, RemoteModule, Up};
 pub use declarative::Declarative;
 pub use host::{Args, DeviceId, DriverModule, HostCall, Instance};
 pub use package::{Available, Package};

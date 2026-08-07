@@ -198,11 +198,11 @@ fn reconciling_one_coordinator_leaves_the_others_routes_alone() {
 
     let nodes_a = vec![Node {
         node: "n1".into(), name: "A".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true,
+        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true, room: String::new(),
     }];
     let nodes_b = vec![Node {
         node: "n1".into(), name: "B".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true,
+        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true, room: String::new(),
     }];
 
     // Coordinator 1's n1 is device 100; coordinator 2's n1 is device 200.
@@ -230,7 +230,7 @@ fn an_unadopted_node_gets_no_route() {
     let mut adapters = Adapters::new();
     let nodes = vec![Node {
         node: "stranger".into(), name: "?".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true,
+        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true, room: String::new(),
     }];
     adapters.reconcile(1, &nodes, &|_, _| None);
     assert!(adapters.node_of.lock().unwrap().is_empty());
