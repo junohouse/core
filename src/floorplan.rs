@@ -27,7 +27,7 @@
 //! the house, and the first anyone would know is a designer that opens to a blank page. So
 //! they are checked here, where the document is accepted, rather than where it is drawn.
 
-use crate::project::{BindingId, RoomId};
+use crate::house::project::{BindingId, RoomId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

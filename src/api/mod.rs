@@ -1,0 +1,2616 @@
+//! A small HTTP API over the AI tool surface.
+//!
+//! Deliberately dependency-free: `std::net` only. The controller is a fanless box whose whole
+//! job is to be up, and the AI service talks to it over the LAN — an async runtime and a web
+//! framework can come later, when there is something that actually needs them.
+//!
+//! ```text
+//!   GET  /health
+//!   GET  /rooms                 every room, with aliases
+//!   GET  /room?name=...         the room digest — what the model reads
+//!   GET  /tools                 tool definitions, OpenAI function-calling shape
+//!   GET  /prompt?room=...       the system prompt for a room
+//!        &scope=house           the whole-house prompt, for the frontier tier
+//!   POST /call                  {"name":..., "arguments":{...}, "room":"...", "said":"..."}
+//!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
+//!   POST /mcp                   Model Context Protocol — see [`crate::api::mcp`]
+//!
+//!   -- what the house has worked out, and the gate in front of it --
+//!   GET  /suggestions           mined routines; /refresh, /accept, /dismiss
+//!   GET  /suggestions/unreviewed  waiting for review, with the house, unmet requests and regrets
+//!   POST /suggestions/review    a verdict; /propose takes a routine plus a checkable claim
+//!   GET  /moment                whether now is a good time to say something unprompted
+//!   GET  /notes                 prose about rooms; /unreviewed, /propose, /review, /forget
+//!   GET  /automations/regrets   rules the household keeps undoing, with the shape of it
+//!   GET  /drivers/check         whether a driver declared itself sensibly
+//!   GET  /                      the live dashboard
+//!   GET  /ui                    the React configurator
+//!   GET  /project               everything the configurator draws
+//!   GET  /export                the whole house as one file — carries live credentials
+//!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
+//!   POST /import                replace this controller's project with an exported one
+//!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
+//!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
+//!   GET  /snapshot              rooms, devices, automations — what the dashboard polls
+//!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
+//!   POST /simulate              make a sensor report, for demonstrating a rule
+//! ```
+//!
+//! ponytail: one thread per connection, no TLS, no auth. It is a LAN service on a trusted
+//! network, and the request rate is "a person talking". Revisit when it fronts the internet.
+//! - [`ai`] the assistant's tool surface, [`mcp`] the same surface as MCP, and
+//!   [`dashboard`] the resident-facing page this server also hosts.
+
+pub mod ai;
+pub mod dashboard;
+pub mod mcp;
+
+use crate::runtime::Runtime;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// Serve without writing anything down. The demo house is rebuilt from code each start, so
+/// there is nothing worth keeping; a real controller uses [`serve_with`].
+/// The largest request this will read into memory.
+///
+/// Sized for what actually arrives: a driver package is around a megabyte, and a project
+/// exported with its drivers bundled in is a few tens. Generous enough not to be met in
+/// normal use, small enough that meeting it is not fatal.
+const MAX_BODY: usize = 128 * 1024 * 1024;
+
+pub fn serve(rt: Arc<Mutex<Runtime>>, addr: &str) -> std::io::Result<()> {
+    serve_with(rt, addr, None)
+}
+
+/// Serve, persisting after anything that changes the house.
+///
+/// The store matters more than it looks. A device's properties are where a driver keeps what
+/// it was issued at setup — a Caséta client certificate, a HomeKit long-term key. Losing those
+/// is not "re-run the wizard": the accessory still believes it is paired, and on HomeKit,
+/// which allows exactly one controller, the only way back is a factory reset of the
+/// accessory. So a controller that can pair must be a controller that can save.
+pub fn serve_with(
+    rt: Arc<Mutex<Runtime>>,
+    addr: &str,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    let io: Arc<Mutex<crate::transport::Io>> = Arc::new(Mutex::new(crate::transport::Io::new()));
+    // The last network scan. Shared rather than per-request so the configurator gets an answer
+    // the moment it asks, and one scan serves everyone looking at the same page.
+    let survey: Arc<Mutex<crate::discovery::survey::SurveyCache>> =
+        Arc::new(Mutex::new(Default::default()));
+
+    // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
+    // something reading the open sockets, the house only ever learns what it did itself.
+    {
+        let rt = Arc::clone(&rt);
+        let io = Arc::clone(&io);
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let mut housekeeping = Housekeeping::default();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                {
+                    let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
+                    // Ask whatever is due where it stands, then carry out the requests that
+                    // asking queued. A thermostat behind a cloud API or a HomeKit session has no
+                    // other way to tell us someone changed it at the wall.
+                    rt.poll_due();
+                    // A rule set for 07:00 has nothing to wait for but the clock.
+                    rt.tick_schedules();
+                    // And one waiting for a room to stay empty has nothing to wait for but
+                    // the room staying empty.
+                    rt.tick_timers();
+                    // Adapters: start what the project asks for, and turn whatever their
+                    // reader threads parked into ordinary state. Reader threads never take
+                    // this lock, so this is the only place their traffic lands.
+                    rt.tick_adapters();
+                    io.pump(&mut rt);
+                    io.poll_lines(&mut rt);
+                }
+                // Locks released before touching the disk: writing history must never be the
+                // reason a light takes a moment to come on.
+                housekeeping.run(&rt, store.as_ref());
+            }
+        });
+    }
+
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let rt = Arc::clone(&rt);
+        let io = Arc::clone(&io);
+        let survey = Arc::clone(&survey);
+        let store = store.clone();
+        // A panic while handling one request must not take the house down with it.
+        std::thread::spawn(move || {
+            if let Err(e) = handle(stream, rt, io, survey, store) {
+                eprintln!("api: {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// The background thread's slow half: writing history, pruning it, and looking for habits.
+///
+/// Kept apart from the 200 ms loop because these run on their own much longer clocks, and
+/// because every one of them touches a disk. A miss costs nothing — the next tick picks it up.
+#[derive(Default)]
+struct Housekeeping {
+    last_prune: Option<std::time::Instant>,
+    last_mine: Option<std::time::Instant>,
+}
+
+impl Housekeeping {
+    /// How long history is kept. `JUNO_HISTORY_DAYS` overrides it.
+    ///
+    /// A window rather than forever, and a visible one: this table knows when the house wakes up
+    /// and when the bedroom light goes off, which makes a retention setting the honest answer
+    /// rather than a nicety.
+    fn retention_days() -> i64 {
+        std::env::var("JUNO_HISTORY_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|d| *d > 0)
+            .unwrap_or(90)
+    }
+
+    fn run(
+        &mut self,
+        rt: &Arc<Mutex<Runtime>>,
+        store: Option<&Arc<Mutex<crate::house::store::Store>>>,
+    ) {
+        let Some(store) = store else {
+            // Nothing to write to. Drop what has accumulated rather than growing a queue for a
+            // reader that does not exist.
+            rt.lock().unwrap().take_journal();
+            return;
+        };
+
+        // History first, and every tick: this is the feed everything else here reads.
+        let entries = {
+            let mut rt = rt.lock().unwrap();
+            rt.take_journal()
+        };
+        if !entries.is_empty()
+            && let Err(e) = store.lock().unwrap().record(&entries)
+        {
+            eprintln!("history: {e:#}");
+        }
+
+        let now = std::time::Instant::now();
+        let elapsed = |last: Option<std::time::Instant>| {
+            last.map(|t| now.duration_since(t))
+                .unwrap_or(std::time::Duration::MAX)
+        };
+
+        if elapsed(self.last_prune) > std::time::Duration::from_secs(6 * 3600) {
+            self.last_prune = Some(now);
+            let store = store.lock().unwrap();
+            let cutoff = crate::house::automation::unix_now() - Self::retention_days() * 86_400;
+            match store.prune_before(cutoff) {
+                Ok(0) => {}
+                Ok(n) => println!("history: pruned {n} event(s) past the retention window"),
+                Err(e) => eprintln!("history: could not prune: {e:#}"),
+            }
+            // The same window, deliberately. What was *asked for* is at least as personal as what
+            // changed — more, since it is the sentence — so it must not outlive it.
+            match store.prune_intents_before(cutoff) {
+                Ok(0) => {}
+                Ok(n) => println!("history: pruned {n} request(s) past the retention window"),
+                Err(e) => eprintln!("history: could not prune requests: {e:#}"),
+            }
+        }
+
+        if elapsed(self.last_mine) > std::time::Duration::from_secs(3600) {
+            self.last_mine = Some(now);
+            // A snapshot rather than the live runtime: mining reads a month of history and the
+            // whole project, and holding the runtime lock for that would stall the house.
+            let rt = rt.lock().unwrap();
+            let store = store.lock().unwrap();
+            match crate::house::insight::mine_and_save(
+                &rt,
+                &store,
+                crate::house::automation::unix_now(),
+            ) {
+                Ok(pending) if !pending.is_empty() => {
+                    println!("insight: {} suggestion(s) waiting", pending.len());
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("insight: {e:#}"),
+            }
+        }
+    }
+}
+
+fn handle(
+    mut stream: TcpStream,
+    rt: Arc<Mutex<Runtime>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(0);
+        }
+    }
+    // A claimed length is not a promise. Uploads made this reachable with a file on the other
+    // end, and allocating whatever a client says it is about to send is how a typo in a header
+    // becomes an out-of-memory kill.
+    if content_length > MAX_BODY {
+        let msg = format!(
+            "{{\"error\":\"body of {content_length} bytes exceeds the {MAX_BODY} byte limit\"}}"
+        );
+        write!(
+            stream,
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+            msg.len()
+        )?;
+        return stream.flush();
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let param = |key: &str| {
+        query.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k == key).then(|| percent_decode(v))
+        })
+    };
+
+    // The configurator is a built React app. It is served from disk rather than embedded so
+    // it can be rebuilt without recompiling the controller; JUNO_UI points at the build.
+    if method == "GET"
+        && let Some(served) = serve_ui(path)
+    {
+        let (body, mime) = served;
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )?;
+        stream.write_all(&body)?;
+        return stream.flush();
+    }
+
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        let page = crate::api::dashboard::HTML;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        )?;
+        return stream.flush();
+    }
+
+    // MCP frames its own responses — a notification gets no body at all, and a batch gets an
+    // array — so it cannot go through `route`, which always answers with one JSON object. It
+    // settles for itself too, which is why `store` goes with it.
+    if path == "/mcp" {
+        return crate::api::mcp::serve(
+            &mut stream,
+            &method,
+            &rt,
+            &io,
+            store.as_ref(),
+            &param,
+            &body,
+        );
+    }
+
+    // Artwork answers with an image, not JSON, so it cannot go through `route` either.
+    if method == "GET" && path == "/artwork" {
+        return serve_artwork(&mut stream, &rt, &param);
+    }
+
+    // A project archive is a zip, so it cannot go through `route`, which answers with JSON.
+    // The filename is set here rather than left to the browser: a download called `export`
+    // with no extension is one nobody can open six months later.
+    if method == "GET" && path == "/export" {
+        let archive = { rt.lock().unwrap().export_archive() };
+        return match archive {
+            Ok(bytes) => {
+                let name = format!(
+                    "juno-{}.junoproj",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                     Content-Disposition: attachment; filename=\"{name}\"\r\n\
+                     Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    bytes.len()
+                )?;
+                stream.write_all(&bytes)?;
+                stream.flush()
+            }
+            Err(e) => {
+                let msg = json!({ "error": e.to_string() }).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                    msg.len()
+                )?;
+                stream.flush()
+            }
+        };
+    }
+
+    let response = route(&rt, &survey, store.as_ref(), &method, path, &param, &body);
+
+    // Only a non-GET can have changed anything, so a dashboard polling `/snapshot` four times
+    // a second costs nothing.
+    settle(&rt, &io, store.as_ref(), method != "GET");
+
+    let payload = response.to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+         Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )?;
+    stream.flush()
+}
+
+fn route(
+    rt: &Arc<Mutex<Runtime>>,
+    survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    store: Option<&Arc<Mutex<crate::house::store::Store>>>,
+    method: &str,
+    path: &str,
+    param: &dyn Fn(&str) -> Option<String>,
+    body: &[u8],
+) -> Value {
+    match (method, path) {
+        ("GET", "/health") => json!({ "ok": true }),
+
+        ("GET", "/tools") => ai::tools(),
+
+        ("GET", "/rooms") => {
+            let mut rt = rt.lock().unwrap();
+            ai::execute(
+                &mut rt,
+                &ai::ToolCall {
+                    name: "list_rooms".into(),
+                    arguments: json!({}),
+                },
+                &ai::Ctx::room_only(None),
+            )
+        }
+
+        ("GET", "/room") => {
+            let Some(name) = param("name") else {
+                return json!({ "error": "name is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            ai::execute(
+                &mut rt,
+                &ai::ToolCall {
+                    name: "get_room".into(),
+                    arguments: json!({ "room": name }),
+                },
+                &ai::Ctx::room_only(None),
+            )
+        }
+
+        ("GET", "/prompt") => {
+            let rt = rt.lock().unwrap();
+            let room = param("room").and_then(|r| ai::resolve_room(&rt.project, &r).ok());
+            // `daypart` comes from the caller because the caller is the one with a real
+            // local clock — core's own wall time is a fixed offset that is wrong twice a
+            // year (see `automation::tz_offset`). It is matched against a fixed set rather
+            // than interpolated, so a query string can never write the prompt.
+            let daypart = param("daypart").as_deref().and_then(ai::Daypart::named);
+            // Which tier is asking. `room` is the default and is what the assistant downstairs
+            // reads: one room, byte-stable between turns so its KV cache survives. `house` is the
+            // frontier tier's prompt — every room, the weather, the clock, and far fewer
+            // instructions, because a request only reaches it when the small one could not.
+            let whole_house = param("scope").as_deref() == Some("house");
+            let prompt = if whole_house {
+                ai::house_prompt(&rt, room, daypart)
+            } else {
+                ai::system_prompt(&rt, room, daypart)
+            };
+            json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
+        }
+
+        ("POST", "/call") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(name) = req.get("name").and_then(Value::as_str) else {
+                return json!({ "error": "name is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let room = req
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|r| ai::resolve_room(&rt.project, r).ok());
+            let call = ai::ToolCall {
+                name: name.to_string(),
+                arguments: req.get("arguments").cloned().unwrap_or(json!({})),
+            };
+            // The store is held for the whole call rather than fetched inside the handler: a
+            // tool either has history available or does not, and finding out halfway through
+            // would leave half an answer.
+            let held = store.map(|s| s.lock().unwrap());
+            let result = ai::execute(
+                &mut rt,
+                &call,
+                &ai::Ctx {
+                    room,
+                    store: held.as_deref(),
+                },
+            );
+            record_intent(held.as_deref(), &call, &result, room, &req);
+            result
+        }
+
+        // A model that decides to dim three lights emits three tool calls in *one* message.
+        // Sending them one at a time is three round trips and three separate grabs of the
+        // runtime lock, with the house half-changed in between if one fails. Take them
+        // together: same order, same lock, one answer.
+        ("POST", "/calls") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            // Accept a bare array too — it is what anyone writes first.
+            let calls = req
+                .get("calls")
+                .or(Some(&req))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if calls.is_empty() {
+                return json!({ "error": "calls must be a non-empty array" });
+            }
+
+            let mut rt = rt.lock().unwrap();
+            let room = req
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|r| ai::resolve_room(&rt.project, r).ok());
+
+            let held = store.map(|s| s.lock().unwrap());
+            let results: Vec<Value> = calls
+                .iter()
+                .map(|c| {
+                    let Some(name) = c.get("name").and_then(Value::as_str) else {
+                        return json!({ "error": "each call needs a name" });
+                    };
+                    let call = ai::ToolCall {
+                        name: name.to_string(),
+                        arguments: c.get("arguments").cloned().unwrap_or(json!({})),
+                    };
+                    let result = ai::execute(
+                        &mut rt,
+                        &call,
+                        &ai::Ctx {
+                            room,
+                            store: held.as_deref(),
+                        },
+                    );
+                    record_intent(held.as_deref(), &call, &result, room, &req);
+                    // Carry the name back. The caller has to pair each result with the
+                    // `tool_call_id` the model gave it, and position alone is a bug waiting
+                    // for the first time someone filters this list.
+                    json!({ "name": name, "result": result })
+                })
+                .collect();
+            json!({ "results": results })
+        }
+
+        ("GET", "/snapshot") => {
+            let rt = rt.lock().unwrap();
+            snapshot(&rt)
+        }
+
+        ("GET", "/automations") => {
+            let rt = rt.lock().unwrap();
+            // Which rules keep being reversed by hand comes along with the list rather than
+            // living on its own page: the place you decide to keep a rule is the place you are
+            // already looking at it.
+            let regrets = store
+                .and_then(|s| crate::house::insight::regrets(&rt, &s.lock().unwrap()).ok())
+                .unwrap_or_default();
+            json!({ "automations": automations_json(&rt), "regrets": regrets })
+        }
+
+        // The editor posts the rule document itself — the same shape stored on disk and the
+        // same shape the assistant will emit. An `id` means replace that rule rather than add
+        // one, so reopening a rule and saving it does not leave a copy behind.
+        ("POST", "/automation") => {
+            let Ok(doc) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let replace = doc
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(|i| i as u32)
+                .filter(|i| *i != 0);
+            let rule: crate::house::automation::Automation = match serde_json::from_value(doc) {
+                Ok(a) => a,
+                Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
+            };
+            let mut rt = rt.lock().unwrap();
+            let outcome = match replace {
+                Some(id) => rt.replace_automation(id, rule).map(|_| id),
+                None => rt.add_automation(rule),
+            };
+            match outcome {
+                Ok(id) => json!({ "ok": true, "automation": id }),
+                Err(problems) => json!({ "error": problems.join("; ") }),
+            }
+        }
+
+        ("POST", "/automation/enable") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("automation").and_then(Value::as_u64) else {
+                return json!({ "error": "automation is required" });
+            };
+            let enabled = req.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let mut rt = rt.lock().unwrap();
+            if rt.set_automation_enabled(id as u32, enabled) {
+                json!({ "ok": true, "enabled": enabled })
+            } else {
+                json!({ "error": format!("no automation {id}") })
+            }
+        }
+
+        // -- suggestions -------------------------------------------------------------------
+        //
+        // Rules the household already follows by hand, read out of history. Mined on a schedule
+        // by the background thread; these only look at what it found and act on an answer.
+        ("GET", "/suggestions") => {
+            let Some(store) = store else {
+                return json!({ "error": "this controller is running without a store, so there is no history to learn from" });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let now = crate::house::automation::unix_now();
+            let pending = match crate::house::insight::pending(&rt, &store, now) {
+                Ok(p) => p,
+                Err(e) => return json!({ "error": e.to_string() }),
+            };
+            let (events, oldest) = store.history_span().unwrap_or((0, None));
+            json!({
+                "suggestions": pending.iter().map(|s| suggestion_with_replay(&rt, &store, s)).collect::<Vec<_>>(),
+                // So the UI can say "still learning — three days of history" instead of showing
+                // an empty list that reads as broken.
+                "events": events,
+                "observed_days": oldest.map(|o| (now - o) / 86_400).unwrap_or(0),
+                "window_days": crate::house::insight::WINDOW_DAYS,
+            })
+        }
+
+        // -- review ------------------------------------------------------------------------
+        //
+        // Nothing mined is ever put to the household unreviewed. The reviewer is not here: it
+        // lives in the `ai` layer, reads these two endpoints, and posts a verdict back. Core
+        // still does not know an LLM exists — it knows only that something looked at a routine
+        // and said yes, no, or yes-with-changes.
+        ("GET", "/suggestions/unreviewed") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            match crate::house::insight::awaiting_review(&rt, &store) {
+                Ok(list) => json!({
+                    "routines": list.iter().map(|s| for_review(&rt, &store, s)).collect::<Vec<_>>(),
+                    // The house itself, as context. A reviewer judging whether a routine makes
+                    // sense needs to know what is in the rooms it touches — that is the whole
+                    // difference between this pass and the arithmetic that produced the routine.
+                    "house": house_digest(&rt),
+                    // What people keep asking for and not getting. The clearest statement of what
+                    // a household wants the house to do, and invisible in an effects-only history:
+                    // a request that fails changes nothing, so it leaves no other trace.
+                    "unmet": store
+                        .unmet_requests(
+                            crate::house::automation::unix_now()
+                                - crate::house::insight::WINDOW_DAYS * 86_400,
+                            12,
+                        )
+                        .unwrap_or_default(),
+                    // Rules that are already wrong, with the shape of the disagreement — so a
+                    // review pass can propose the fix instead of only judging new routines.
+                    "regrets": crate::house::insight::regrets_with_pattern(
+                        &rt, &store, crate::house::automation::unix_now(),
+                    ).unwrap_or_default(),
+                }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // A routine something *proposed*, rather than one a detector found.
+        //
+        // The other half of the miner. Core measures the claim the proposal makes about the past
+        // and refuses it if the claim does not hold — so a model gets the creativity and none of
+        // the arithmetic, and cannot assert a habit that did not happen.
+        ("POST", "/suggestions/propose") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(proposal) = serde_json::from_slice::<crate::house::insight::Proposal>(body)
+            else {
+                return json!({ "error": "a proposal needs a routine and a checkable claim" });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let now = crate::house::automation::unix_now();
+            match crate::house::insight::propose(&rt, &store, &proposal, now) {
+                Ok(s) => json!({
+                    "ok": true,
+                    "routine": s.id,
+                    "rule": ai::describe(&rt, &s.draft),
+                    // Core's numbers, not the proposer's. This is the whole point.
+                    "evidence": s.evidence,
+                    "support": s.support,
+                    "days": s.days,
+                    "confidence": (s.precision * 100.0).round() as i64,
+                    "note": "stored, and waiting for review before anybody is asked",
+                }),
+                // Refusals carry their reason because a proposer that keeps being turned away for
+                // the same thing is a prompt that needs fixing, and that is invisible otherwise.
+                Err(refused) => json!({ "error": refused.because, "detail": refused.detail }),
+            }
+        }
+
+        // ------------------------------------------------------------------------------------
+        // What the house has been told about itself
+        // ------------------------------------------------------------------------------------
+        //
+        // Prose about a room, proposed by the assistant and gated the same way a routine is. See
+        // `house::memory` for why prose is the one channel that needs a gate of its own: a note
+        // saying what the house *should do* would be a routine that nothing measured and nobody
+        // agreed to, arriving through a door with no lock on it.
+        ("POST", "/notes/propose") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(proposal) = serde_json::from_slice::<crate::house::memory::Proposal>(body)
+            else {
+                return json!({ "error": "a note needs a room and something to remember" });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let now = crate::house::automation::unix_now();
+            match crate::house::memory::propose(&rt, &store, &proposal, now) {
+                Ok(note) => json!({
+                    "ok": true,
+                    "note": note.id,
+                    "remembered": note.note,
+                    "about": note.room,
+                    "next": "waiting for review — nothing reads it until then",
+                }),
+                Err(refused) => json!({ "error": refused.because, "detail": refused.detail }),
+            }
+        }
+
+        ("GET", "/notes") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let review = param("review");
+            match store.notes(review.as_deref()) {
+                Ok(list) => json!({
+                    "notes": list.iter().map(|n| {
+                        let room = rt.project.rooms.iter().find(|r| r.key == n.room);
+                        json!({
+                            "id": n.id,
+                            "room": room.map(|r| r.title.clone()).unwrap_or_else(|| n.room.clone()),
+                            "note": n.note,
+                            "because": n.because,
+                            "review": n.review,
+                            "review_notes": n.review_notes,
+                            "at": n.at,
+                            // Whether the house is actually reading it, which is not the same as
+                            // whether it was approved: a room can be edited by hand afterwards.
+                            "in_use": room.is_some_and(|r| r.context.learned.contains(&n.note)),
+                        })
+                    }).collect::<Vec<_>>()
+                }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        ("GET", "/notes/unreviewed") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            match crate::house::memory::awaiting_review(&rt, &store) {
+                Ok(list) => json!({ "notes": list }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        ("POST", "/notes/review") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("note").and_then(Value::as_i64) else {
+                return json!({ "error": "which note?" });
+            };
+            let verdict = req.get("verdict").and_then(Value::as_str).unwrap_or("");
+            let notes = req.get("notes").and_then(Value::as_str).unwrap_or("");
+            let mut rt = rt.lock().unwrap();
+            let store = store.lock().unwrap();
+            let now = crate::house::automation::unix_now();
+            // Two verdicts, not four. A note is either worth believing or it is not — there is no
+            // useful "amend" (a reviewer that wants different words should reject this and propose
+            // its own) and no "hold", because a note does not get more true with more evidence.
+            let result = match verdict {
+                "approve" => crate::house::memory::approve(&mut rt, &store, id, notes, now),
+                "reject" => crate::house::memory::reject(&mut rt, &store, id, notes, now),
+                _ => return json!({ "error": "verdict must be approve or reject" }),
+            };
+            match result {
+                Ok(true) => {
+                    if let Err(e) = store.save_project(&rt.project) {
+                        return json!({ "error": format!("could not save: {e}") });
+                    }
+                    json!({ "ok": true, "note": id, "review": verdict })
+                }
+                Ok(false) => json!({ "error": format!("no note {id}") }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        ("POST", "/notes/forget") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("note").and_then(Value::as_i64) else {
+                return json!({ "error": "which note?" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let store = store.lock().unwrap();
+            match crate::house::memory::forget(&mut rt, &store, id) {
+                Ok(true) => {
+                    let _ = store.save_project(&rt.project);
+                    json!({ "ok": true, "forgotten": id })
+                }
+                Ok(false) => json!({ "error": format!("no note {id}") }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // Rules the household keeps undoing, with the *shape* of the disagreement — by weekday and
+        // by hour. Enough for a reviewer to propose the amendment rather than leaving somebody to
+        // interpret a counter.
+        ("GET", "/automations/regrets") => {
+            let Some(store) = store else {
+                return json!({ "regrets": [] });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let now = crate::house::automation::unix_now();
+            match crate::house::insight::regrets_with_pattern(&rt, &store, now) {
+                Ok(regrets) => json!({ "regrets": regrets }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        ("POST", "/suggestions/review") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("routine").and_then(Value::as_i64) else {
+                return json!({ "error": "routine is required" });
+            };
+            let verdict: crate::house::insight::Verdict = match serde_json::from_value(req.clone())
+            {
+                Ok(v) => v,
+                Err(e) => return json!({ "error": format!("could not read that verdict: {e}") }),
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            match crate::house::insight::record_review(&rt, &store, id, &verdict) {
+                Ok(review) => json!({ "ok": true, "review": review.tag() }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // -- speaking up ---------------------------------------------------------------------
+
+        // Whether now is a good time to say something unprompted, and in which room.
+        //
+        // Polled by the `ai` layer. Core decides *when* because it is the only thing that knows
+        // who is about, what is playing, and when anybody last asked it for anything.
+        ("GET", "/moment") => {
+            let (rt, last) = (rt.lock().unwrap(), last_offer(store));
+            let moment = rt.moment(last);
+            let offerable = store
+                .and_then(|s| {
+                    let store = s.lock().unwrap();
+                    crate::house::insight::pending(
+                        &rt,
+                        &store,
+                        crate::house::automation::unix_now(),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            json!({
+                "moment": moment,
+                // What there would be to say, if now is a good time. One at a time: a household
+                // asked two questions in a row has been ambushed rather than consulted.
+                "offer": offerable.first().map(|s| json!({
+                    "id": s.id,
+                    "say": s.to_say(),
+                    "rule": ai::describe(&rt, &s.draft),
+                    "because": s.evidence,
+                })),
+                "waiting": offerable.len(),
+            })
+        }
+
+        // Note that a routine was put to somebody. Keeps the once-a-day promise across a
+        // restart, which a timestamp held only in the speaking layer would not.
+        ("POST", "/suggestions/offered") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let store = store.lock().unwrap();
+            let now = crate::house::automation::unix_now();
+            match store.set_meta("last_offer_at", &now.to_string()) {
+                Ok(()) => json!({ "ok": true, "at": now }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // Mine now rather than waiting for the hour. For the configurator's "look again" button
+        // and for anyone watching a detector's output on a real house.
+        ("POST", "/suggestions/refresh") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let now = crate::house::automation::unix_now();
+            match crate::house::insight::mine_and_save(&rt, &store, now) {
+                Ok(pending) => {
+                    let (events, oldest) = store.history_span().unwrap_or((0, None));
+                    json!({
+                        "ok": true,
+                        "suggestions": pending.iter().map(|s| suggestion_json(&rt, s)).collect::<Vec<_>>(),
+                        "events": events,
+                        "observed_days": oldest.map(|o| (now - o) / 86_400).unwrap_or(0),
+                    })
+                }
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        ("POST", "/suggestions/accept") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("suggestion").and_then(Value::as_i64) else {
+                return json!({ "error": "suggestion is required" });
+            };
+            let (mut rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            accept_suggestion(&mut rt, &store, id)
+        }
+
+        ("POST", "/suggestions/dismiss") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("suggestion").and_then(Value::as_i64) else {
+                return json!({ "error": "suggestion is required" });
+            };
+            // Snoozing carries a deadline; dismissing does not, and never asks again.
+            let days = req.get("snooze_days").and_then(Value::as_i64);
+            let store = store.lock().unwrap();
+            let (status, until) = match days {
+                Some(d) if d > 0 => ("snoozed", crate::house::automation::unix_now() + d * 86_400),
+                _ => ("dismissed", 0),
+            };
+            match store.set_suggestion_status(id, status, until) {
+                Ok(true) => json!({ "ok": true, "status": status }),
+                Ok(false) => json!({ "error": format!("no suggestion {id}") }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // Where the house is, for the rules that are really about daylight.
+        ("POST", "/position") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(latitude), Some(longitude)) = (
+                req.get("latitude").and_then(Value::as_f64),
+                req.get("longitude").and_then(Value::as_f64),
+            ) else {
+                return json!({ "error": "latitude and longitude are both required" });
+            };
+            if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+                return json!({ "error": "that is not a place on Earth" });
+            }
+            let mut rt = rt.lock().unwrap();
+            rt.project.position = Some(crate::house::project::Position {
+                latitude,
+                longitude,
+            });
+            let today = rt.sun_times_today();
+            json!({ "ok": true, "sunrise": today.0, "sunset": today.1 })
+        }
+
+        // Make a sensor report something, so a rule can be demonstrated without waiting for
+        // someone to physically walk into a room.
+        ("POST", "/simulate") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            let sensor_id = req
+                .get("sensor_id")
+                .and_then(Value::as_str)
+                .unwrap_or("rs:200");
+            let detected = req.get("detected").and_then(Value::as_bool).unwrap_or(true);
+
+            let mut args = crate::driver::Args::new();
+            args.insert(
+                "body".into(),
+                json!({ "thermostatList": [{ "remoteSensors": [
+                    { "id": sensor_id, "capability": [
+                        { "type": "occupancy", "value": detected.to_string() } ] }]}]}),
+            );
+
+            let mut rt = rt.lock().unwrap();
+            match rt.deliver_and_fire(device as u32, "http_response", &args) {
+                Ok((_, fired)) => json!({ "ok": true, "fired": fired }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // What is on the network and what could drive it — including drivers that are not
+        // installed. Looking installs nothing: the answer says what *would* be fetched, and
+        // the decision stays with whoever is reading it.
+        // Whatever the last scan found, straight away. A listen window is seconds long, so
+        // asking the network on every request would mean the configurator could not draw its
+        // own page until it finished — and doing it under the runtime lock, as this used to,
+        // stalled every other request in the house for the same seconds.
+        ("GET", "/discover") => {
+            let cache = survey.lock().unwrap();
+            let mut out = cache.snapshot();
+            // A controller that has never scanned should start one by being asked, so the
+            // configurator loading is enough to fill the pane.
+            if cache.finished_at.is_none() && !cache.scanning {
+                drop(cache);
+                start_scan(rt, survey, param("channel").as_deref() == Some("beta"));
+                out = json!({ "found": [], "scanning": true, "age_secs": null });
+            }
+            out
+        }
+
+        // Every driver that exists, installed or not, in one list.
+        //
+        // The configurator's driver search reads this: someone looking for "Roku" wants to
+        // find it whether or not this controller has it yet, and wants to be told which.
+        // Merged here rather than in the browser so "installed" means what the controller
+        // says it means.
+        ("GET", "/catalog") => {
+            let channel = if param("channel").as_deref() == Some("beta") {
+                crate::driver::catalog::Channel::Beta
+            } else {
+                crate::driver::catalog::Channel::Stable
+            };
+            let index = crate::driver::catalog::Index::fetch(&channel.url()).ok();
+            let rt = rt.lock().unwrap();
+            let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+
+            let mut out: Vec<Value> = rt
+                .available_drivers()
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "driver_id": d.driver_id, "name": d.name,
+                        "manufacturer": d.manufacturer, "proxies": d.proxies,
+                        "version": d.version, "parent": d.parent, "devices": d.devices,
+                        "where": "local", "origin": d.origin,
+                    })
+                })
+                .collect();
+
+            if let Some(index) = index {
+                for e in &index.drivers {
+                    if rt.driver_loaded(&e.id) {
+                        continue;
+                    }
+                    // Only what this controller could actually run. Offering a build it would
+                    // refuse to install is worse than not listing it.
+                    let Some(release) = core_version.as_ref().and_then(|v| e.best_for(v)) else {
+                        continue;
+                    };
+                    out.push(json!({
+                        "driver_id": e.id, "name": e.name, "manufacturer": e.manufacturer,
+                        "proxies": e.proxies, "version": release.version, "parent": null,
+                        "devices": 0, "where": "remote", "repo": e.repo,
+                        "size": release.size,
+                    }));
+                }
+            }
+            out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            json!({ "drivers": out })
+        }
+
+        // Ask again now.
+        ("POST", "/discover/scan") => {
+            let beta = serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("channel").and_then(Value::as_str).map(str::to_string))
+                .as_deref()
+                == Some("beta");
+            let started = start_scan(rt, survey, beta);
+            json!({ "ok": true, "scanning": true, "started": started })
+        }
+
+        // Fetch and install one driver the survey offered. Separate from the survey on
+        // purpose: a broadcast on a network must not be able to cause code to be downloaded
+        // and loaded without someone saying yes.
+        ("POST", "/discover/install") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver_id) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let channel = if req.get("channel").and_then(Value::as_str) == Some("beta") {
+                crate::driver::catalog::Channel::Beta
+            } else {
+                crate::driver::catalog::Channel::Stable
+            };
+            let mut rt = rt.lock().unwrap();
+            match rt.install_from_registry(driver_id, channel) {
+                Ok(installed) => json!({ "ok": true, "installed": installed }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        ("GET", "/drivers") => {
+            let rt = rt.lock().unwrap();
+            let drivers: Vec<Value> = rt
+                .available_drivers()
+                .into_iter()
+                .map(|d| {
+                    let findings = rt.driver_findings(&d.driver_id);
+                    let mut out = serde_json::to_value(&d).unwrap_or(Value::Null);
+                    if let Some(obj) = out.as_object_mut()
+                        && !findings.is_empty()
+                    {
+                        // Beside the driver, so the pane can badge it. The alternative is an
+                        // installer discovering the problem from a rule that will not save.
+                        obj.insert(
+                            "likely_misconfigured".into(),
+                            json!(crate::driver::lint::has_likely_problem(&findings)),
+                        );
+                        obj.insert("findings".into(), json!(findings));
+                    }
+                    out
+                })
+                .collect();
+            json!({ "drivers": drivers })
+        }
+
+        // Install a package already on the controller — what the configurator calls after an
+        // upload lands, and what a registry download uses.
+        // A `.junodrv` sent as bytes, rather than a path on the controller.
+        //
+        // /drivers/install takes a path, which is only useful to someone with a shell on the
+        // box. Dragging a file onto the configurator is the same act performed by someone who
+        // has a browser, so the file has to arrive over the wire.
+        //
+        // Validated before it is written: `Package::read` checks the manifest against the
+        // proxy contracts, so a file that would not install never lands on disk. Marked
+        // sideloaded — nobody certified this — and never auto-updated.
+        // Run a driver-declared action. Separate from /command on purpose — see
+        // `crate::driver::manifest::ActionDecl` for why these are not proxy commands.
+        ("POST", "/device/action") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(device), Some(action)) = (
+                req.get("device").and_then(Value::as_u64),
+                req.get("action").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "device and action are required" });
+            };
+            let args: crate::driver::Args = req
+                .get("args")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+
+            let mut rt = rt.lock().unwrap();
+            let mut events = Vec::new();
+            match rt.action(device as u32, action, &args, &mut events) {
+                Ok(()) => json!({ "ok": true, "events": events.len() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // What a device can be asked to do beyond its proxy contracts. The configurator renders
+        // a form from this; a driver panel reads it to know what it may invoke.
+        ("GET", "/device/actions") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            let rt = rt.lock().unwrap();
+            match rt.manifest_of(device) {
+                Some(m) => json!({ "actions": m.action }),
+                None => json!({ "error": format!("no driver for device {device}") }),
+            }
+        }
+
+        ("POST", "/drivers/upload") => {
+            let proxies = { rt.lock().unwrap().proxies.clone() };
+            let pkg = match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
+                Ok(p) => p,
+                Err(e) => return json!({ "error": format!("{e:#}") }),
+            };
+
+            let name = format!(
+                "{}-{}.junodrv",
+                pkg.manifest.driver.id, pkg.manifest.driver.version
+            );
+            let mut rt = rt.lock().unwrap();
+            let dir = rt.driver_dir();
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return json!({ "error": format!("creating {}: {e}", dir.display()) });
+            }
+            let path = dir.join(&name);
+            if let Err(e) = std::fs::write(&path, body) {
+                return json!({ "error": format!("writing {}: {e}", path.display()) });
+            }
+            match rt.install_package(&path, "sideloaded") {
+                Ok(id) => json!({
+                    "ok": true, "driver_id": id, "file": name,
+                    // Every driver the package carried — a Hue bulb arrives with its bridge.
+                    "installed": std::iter::once(pkg.manifest.driver.id.clone())
+                        .chain(pkg.extra.iter().map(|m| m.driver.id.clone()))
+                        .collect::<Vec<_>>(),
+                }),
+                Err(e) => {
+                    // It validated but would not load — a platform mismatch, most likely.
+                    // Leaving it on disk would mean it failing again at every restart.
+                    let _ = std::fs::remove_file(&path);
+                    json!({ "error": format!("{e:#}") })
+                }
+            }
+        }
+
+        // What a `.junodrv` contains, without installing it. What the drop prompt reads.
+        ("POST", "/drivers/inspect") => {
+            let proxies = { rt.lock().unwrap().proxies.clone() };
+            match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
+                Ok(pkg) => {
+                    let rt = rt.lock().unwrap();
+                    json!({
+                        "ok": true,
+                        "name": pkg.manifest.driver.name,
+                        "version": pkg.manifest.driver.version,
+                        "manufacturer": pkg.manifest.driver.manufacturer,
+                        "drivers": std::iter::once(&pkg.manifest).chain(pkg.extra.iter())
+                            .map(|m| json!({
+                                "driver_id": m.driver.id,
+                                "name": m.driver.name,
+                                "proxies": m.proxy.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                                "replaces": rt.driver_loaded(&m.driver.id),
+                            }))
+                            .collect::<Vec<_>>(),
+                        "size": body.len(),
+                    })
+                }
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            }
+        }
+
+        ("POST", "/drivers/install") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(path) = req.get("path").and_then(Value::as_str) else {
+                return json!({ "error": "path is required" });
+            };
+            let origin = req
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or("sideloaded");
+            let mut rt = rt.lock().unwrap();
+            match rt.install_package(std::path::Path::new(path), origin) {
+                Ok(id) => json!({ "ok": true, "driver_id": id }),
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            }
+        }
+
+        ("POST", "/drivers/remove") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            match rt.remove_driver(id) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // The configurator's view: everything it needs to draw the tree in one request.
+        ("GET", "/project") => {
+            let rt = rt.lock().unwrap();
+            project_json(&rt)
+        }
+
+        // Put a dummy device where it would be if the hardware existed: trip a motion sensor,
+        // open a door contact, set a temperature.
+        //
+        // Only dummies, and only in dev mode. It goes in the same door a driver's own socket
+        // traffic does, so a hand-tripped sensor validates, journals and fires rules exactly as
+        // the real thing would — which is the only reason mocking a house is worth anything.
+        ("POST", "/dev/set") => {
+            if !crate::driver::dummy::dev_mode() {
+                return json!({ "error": "this controller is not in dev mode" });
+            }
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(binding), Some(key)) = (
+                req.get("binding").and_then(Value::as_u64),
+                req.get("key").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "binding and key are both required" });
+            };
+            let value = req.get("value").cloned().unwrap_or(Value::Null);
+
+            let mut rt = rt.lock().unwrap();
+            let Some(b) = rt.project.binding(binding as u32) else {
+                return json!({ "error": format!("no binding {binding}") });
+            };
+            let (device, local) = (b.device, b.local);
+            // A real driver would be handed a note it has never heard of. Refusing is cheaper
+            // than finding out what each one does with it.
+            if !rt
+                .project
+                .device(device)
+                .is_some_and(|d| d.driver_id.starts_with("dummy."))
+            {
+                return json!({ "error": "only a dummy device can be set by hand" });
+            }
+
+            let mut args = crate::driver::Args::new();
+            args.insert("proxy".into(), json!(local));
+            args.insert("key".into(), json!(key));
+            args.insert("value".into(), value);
+            match rt.deliver_and_fire(device, crate::driver::dummy::SET, &args) {
+                Ok((_, fired)) => json!({ "ok": true, "fired": fired.len() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // The whole house as one file — see [`crate::house::bundle`]. This carries live credentials,
+        // so it is exactly as sensitive as the controller, and the same LAN-only assumption
+        // that lets everything else here go unauthenticated applies to it.
+
+        // Replace this controller's project with an exported one.
+        // Takes an archive or a bare project.json — every export before archives existed was
+        // one, and refusing to read your own backups is not an upgrade.
+        // What the house looks like. Small, and it changes only when somebody draws, so it is
+        // its own request rather than a passenger on `/snapshot` — which is polled once a
+        // second and would otherwise carry the whole plan around forever.
+        ("GET", "/floorplan") => {
+            let rt = rt.lock().unwrap();
+            serde_json::to_value(&rt.project.floorplan)
+                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+        }
+
+        // Replace the plan. Whole-document, not a patch: a floorplan is edited by one person
+        // at a drawing board, and "move this wall 20cm" is a diff nobody needs to express
+        // over HTTP when the entire thing is a few kilobytes.
+        ("PUT", "/floorplan") => {
+            let plan = match serde_json::from_slice::<crate::floorplan::Floorplan>(body) {
+                Ok(p) => p,
+                Err(e) => return json!({ "error": format!("that is not a floorplan: {e}") }),
+            };
+            let problems = plan.check();
+            if !problems.is_empty() {
+                // Refused whole. Storing the drawable half of a plan would leave the house
+                // with a drawing nobody drew.
+                return json!({ "error": "the plan is not drawable", "problems": problems });
+            }
+            let mut rt = rt.lock().unwrap();
+            let known: Vec<u32> = rt.project.rooms.iter().map(|r| r.id).collect();
+            let mut plan = plan;
+            // A shape claiming to be a room that does not exist would be drawn live and
+            // never filled in. Unlink it and say so rather than refusing the drawing.
+            let mut orphans = Vec::new();
+            for shape in &mut plan.rooms {
+                if let Some(id) = shape.room_id
+                    && !known.contains(&id)
+                {
+                    orphans.push(id);
+                    shape.room_id = None;
+                }
+            }
+            plan.placement.rooms.retain(|id, _| known.contains(id));
+            rt.project.floorplan = plan;
+            json!({ "ok": true, "unlinked": orphans })
+        }
+
+        ("POST", "/import") => {
+            let mut rt = rt.lock().unwrap();
+            let into = rt.driver_dir();
+            match rt.import_archive(body, &into) {
+                Ok((problems, installed)) => json!({
+                    "ok": true,
+                    "rooms": rt.project.rooms.len(),
+                    "devices": rt.project.devices.len(),
+                    // Drivers the project needs and this controller has not got. Those devices
+                    // are still imported — their credentials are the point of the file — so
+                    // this is something to act on, not a failure.
+                    "problems": problems,
+                    // Drivers the archive carried and this controller now has.
+                    "installed": installed,
+                }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // Attach a device to a bridge, or move it to a different one.
+        ("POST", "/device/parent") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(device), Some(parent)) = (
+                req.get("device").and_then(Value::as_u64),
+                req.get("parent").and_then(Value::as_u64),
+            ) else {
+                return json!({ "error": "device and parent are both required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            match rt.set_parent(device as u32, parent as u32) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // Move a device's bindings into a room.
+        ("POST", "/device/room") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(device), Some(room_q)) = (
+                req.get("device").and_then(Value::as_u64),
+                req.get("room").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "device and room are both required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
+                return json!({ "error": format!("no room matching `{room_q}`") });
+            };
+            if rt.is_infrastructure(device as u32) {
+                return json!({
+                    "error": "a bridge serves the whole house, so it does not live in a room \
+                              — the devices behind it do",
+                });
+            }
+            let bindings: Vec<u32> = rt
+                .project
+                .bindings_of(device as u32)
+                .map(|b| b.id)
+                .collect();
+            for r in rt.project.rooms.iter_mut() {
+                r.bindings.retain(|b| !bindings.contains(b));
+            }
+            for b in bindings {
+                rt.project.assign(room, b);
+            }
+            json!({ "ok": true })
+        }
+
+        // Change one setting on a device. Editing a bridge changes everything behind it,
+        // which is the entire reason a bridge is a device rather than a copied field.
+        ("POST", "/device/property") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(device), Some(name)) = (
+                req.get("device").and_then(Value::as_u64),
+                req.get("name").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "device and name are both required" });
+            };
+            let value = req.get("value").cloned().unwrap_or(Value::Null);
+
+            let mut rt = rt.lock().unwrap();
+            let device = device as u32;
+            if rt.project.device(device).is_none() {
+                return json!({ "error": format!("no device {device}") });
+            }
+            rt.set_property(device, name, value);
+
+            // Re-read the device with its new settings rather than making anyone guess
+            // whether the change took.
+            let affected: Vec<u32> = std::iter::once(device)
+                .chain(rt.project.children_of(device).map(|c| c.id))
+                .collect();
+            for d in affected {
+                let _ = rt.bind_device(d);
+            }
+            json!({ "ok": true })
+        }
+
+        // Room context: what the assistant is told about a room beyond its device list.
+        ("POST", "/room/update") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("room").and_then(Value::as_u64) else {
+                return json!({ "error": "room is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id as u32) else {
+                return json!({ "error": format!("no room {id}") });
+            };
+            if let Some(v) = req.get("title").and_then(Value::as_str) {
+                room.title = v.to_string();
+            }
+            if let Some(v) = req.get("floor").and_then(Value::as_str) {
+                room.floor = v.to_string();
+            }
+            if let Some(v) = req.get("description").and_then(Value::as_str) {
+                room.context.description = v.to_string();
+            }
+            if let Some(v) = req.get("aliases").and_then(Value::as_array) {
+                room.aliases = v
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Some(v) = req.get("notes").and_then(Value::as_array) {
+                room.context.notes = v
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            json!({ "ok": true })
+        }
+
+        ("POST", "/room/remove") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("room").and_then(Value::as_u64) else {
+                return json!({ "error": "room is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let id = id as u32;
+            // Devices outlive the room; they just stop being anywhere.
+            rt.project.rooms.retain(|r| r.id != id);
+            // So does the drawing. The shape that was this room stays on the plan and goes back
+            // to being an unlinked one — deleting walls because a room record was deleted would
+            // be a strange thing for a floorplan to do.
+            rt.project.floorplan.forget_room(id);
+            json!({ "ok": true })
+        }
+
+        ("POST", "/device/rename") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(device), Some(name)) = (
+                req.get("device").and_then(Value::as_u64),
+                req.get("name").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "device and name are both required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let device = device as u32;
+            let old = rt.project.device(device).map(|d| d.name.clone());
+            if let Some(d) = rt.project.devices.iter_mut().find(|d| d.id == device) {
+                d.name = name.to_string();
+            }
+            // Bindings named after the device follow it, so a rename does not leave
+            // "Old Name Occupancy" behind.
+            if let Some(old) = old {
+                for b in rt
+                    .project
+                    .bindings
+                    .iter_mut()
+                    .filter(|b| b.device == device)
+                {
+                    if b.name == old {
+                        b.name = name.to_string();
+                    } else if let Some(rest) = b.name.strip_prefix(&old) {
+                        b.name = format!("{name}{rest}");
+                    }
+                }
+            }
+            json!({ "ok": true })
+        }
+
+        ("POST", "/device/remove") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let device = device as u32;
+            // Removing a bridge would strand everything behind it.
+            let children = rt.project.children_of(device).count();
+            if children > 0 {
+                return json!({
+                    "error": format!("{children} device(s) live behind this one — remove them first"),
+                });
+            }
+            rt.forget_device(device);
+            json!({ "ok": true })
+        }
+
+        ("POST", "/room") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(title) = req.get("title").and_then(Value::as_str) else {
+                return json!({ "error": "title is required" });
+            };
+            let key = req
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| title.to_lowercase().replace(' ', "_"));
+            let mut rt = rt.lock().unwrap();
+            let id = rt.project.add_room(&key, title);
+            json!({ "ok": true, "room": id })
+        }
+
+        // Setup is a conversation with a driver: core renders whatever it returns and
+        // performs the I/O, without knowing anything about the vendor.
+        ("POST", "/setup/start") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let mut rt = rt.lock().unwrap();
+
+            // Browsing an existing bridge rather than pairing a new one: a second bulb should
+            // not mean pressing the link button again.
+            if let Some(bridge) = req.get("device").and_then(Value::as_u64) {
+                return match rt.setup_browse(bridge as u32) {
+                    Ok(session) => json!({ "ok": true, "session": session }),
+                    Err(e) => json!({ "error": e }),
+                };
+            }
+
+            let Some(driver) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id or device is required" });
+            };
+            match rt.setup_start(driver) {
+                Ok(session) => json!({ "ok": true, "session": session }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        ("POST", "/setup/advance") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Ok(session) =
+                serde_json::from_value(req.get("session").cloned().unwrap_or(Value::Null))
+            else {
+                return json!({ "error": "session is required" });
+            };
+            let input: crate::driver::Args = req
+                .get("input")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+
+            let mut rt = rt.lock().unwrap();
+            match rt.setup_advance(session, &input) {
+                Ok(session) => json!({ "ok": true, "session": session }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // Adopt what a finished flow confirmed.
+        ("POST", "/setup/adopt") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(room_q) = req.get("room").and_then(Value::as_str) else {
+                return json!({ "error": "room is required" });
+            };
+            let driver = req.get("driver_id").and_then(Value::as_str).unwrap_or("");
+            let devices: Vec<crate::driver::host::Candidate> = req
+                .get("devices")
+                .and_then(|d| serde_json::from_value(d.clone()).ok())
+                .unwrap_or_default();
+
+            let mut rt = rt.lock().unwrap();
+            let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
+                return json!({ "error": format!("no room matching `{room_q}`") });
+            };
+
+            // Which bridge these go behind. The flow says so when it just paired one; the
+            // configurator says so when adding to an existing one.
+            let parent = req.get("parent").and_then(Value::as_u64).map(|p| p as u32);
+
+            let mut added = Vec::new();
+            let mut problems = Vec::new();
+            let mut fresh_bridge: Option<u32> = None;
+
+            for candidate in &devices {
+                // A bridge in the same batch is the parent of everything after it.
+                let under = parent.or(fresh_bridge);
+                match rt.adopt_under(candidate, driver, room, None, under) {
+                    Ok(a) => {
+                        if rt
+                            .manifest_of(a.device)
+                            .is_some_and(|m| m.needs_parent().is_none())
+                            && rt
+                                .project
+                                .bindings_of(a.device)
+                                .any(|b| b.proxy_type == "bridge")
+                        {
+                            fresh_bridge = Some(a.device);
+                        }
+                        added.push(json!({
+                            "name": a.name, "verified": a.verified, "device": a.device,
+                        }));
+                    }
+                    Err(e) => problems.push(format!("{}: {e}", candidate.label)),
+                }
+            }
+            json!({
+                "ok": problems.is_empty(),
+                "added": added,
+                "problems": problems,
+                // What this driver declared that looks wrong for the kind of thing it is. Shown
+                // here because this is the one moment the person who can fix it is looking at the
+                // device — later it surfaces as a missing slider, or a rule that cannot be
+                // written, with nothing pointing back at the cause.
+                //
+                // Advisory: a device really might be a light that does not dim.
+                "check": rt.driver_findings(driver),
+            })
+        }
+
+        // Nodes an adapter has reported that nothing in the project claims.
+        //
+        // The mesh equivalent of the discovery list, and offered for the same reason: a
+        // coordinator listing a device is not consent to put it in somebody's house.
+        ("GET", "/adapter/nodes") => {
+            let rt = rt.lock().unwrap();
+            let offers: Vec<Value> = rt
+                .pending_nodes()
+                .iter()
+                .flat_map(|(driver, nodes)| {
+                    nodes.iter().map(move |(coord, n)| {
+                        json!({
+                            "driver": driver,
+                            "coordinator": coord,
+                            "node": n.node,
+                            "name": n.name,
+                            "kind": n.kind,
+                            "manufacturer": n.manufacturer,
+                            "model": n.model,
+                            "online": n.online,
+                            // Where the far side says it lives. A suggestion — see
+                            // `adapter::Node::room`.
+                            "room": n.room,
+                        })
+                    })
+                })
+                .collect();
+            json!({ "nodes": offers })
+        }
+
+        // Adopt offered nodes. `nodes` is a list of node ids for one coordinator; omitting it
+        // takes everything that coordinator is offering, which is what importing a system
+        // somebody already commissioned actually means.
+        ("POST", "/adapter/adopt") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(coord) = req.get("coordinator").and_then(Value::as_u64).map(|c| c as u32)
+            else {
+                return json!({ "error": "coordinator is required" });
+            };
+            let mut rt = rt.lock().unwrap();
+            let Some(driver) = rt.project.device(coord).map(|d| d.driver_id.clone()) else {
+                return json!({ "error": format!("no device {coord}") });
+            };
+
+            // The room a node names wins; this is where the rest go. Falling back to the
+            // coordinator's own room would put a mesh in a cupboard, so it is asked for.
+            let fallback = match req.get("room").and_then(Value::as_str) {
+                Some(q) => match ai::resolve_room(&rt.project, q) {
+                    Ok(r) => r,
+                    Err(_) => return json!({ "error": format!("no room matching `{q}`") }),
+                },
+                None => match rt.project.rooms.first().map(|r| r.id) {
+                    Some(r) => r,
+                    None => return json!({ "error": "this project has no rooms yet" }),
+                },
+            };
+
+            let wanted: Option<Vec<String>> = req.get("nodes").and_then(|n| {
+                n.as_array().map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+            });
+            let offers: Vec<crate::driver::Node> = rt
+                .pending_nodes()
+                .get(&driver)
+                .map(|list| {
+                    list.iter()
+                        .filter(|(c, _)| *c == coord)
+                        .map(|(_, n)| n.clone())
+                        .filter(|n| wanted.as_ref().is_none_or(|w| w.contains(&n.node)))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let (mut added, mut problems) = (Vec::new(), Vec::new());
+            for node in &offers {
+                match rt.adopt_node(&driver, coord, node, fallback) {
+                    Ok(device) => added.push(json!({ "device": device, "name": node.name })),
+                    Err(e) => problems.push(format!("{}: {e}", node.name)),
+                }
+            }
+            json!({ "ok": problems.is_empty(), "added": added, "problems": problems })
+        }
+
+        // What every installed driver declared, and what looks off about it.
+        ("GET", "/drivers/check") => {
+            let rt = rt.lock().unwrap();
+            let checks: Vec<Value> = rt
+                .available_drivers()
+                .into_iter()
+                .filter_map(|d| {
+                    let findings = rt.driver_findings(&d.driver_id);
+                    if findings.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
+                        "driver_id": d.driver_id,
+                        "name": d.name,
+                        "devices": d.devices,
+                        "likely": crate::driver::lint::has_likely_problem(&findings),
+                        "findings": findings,
+                    }))
+                })
+                .collect();
+            json!({ "drivers": checks })
+        }
+
+        _ => json!({ "error": format!("no route for {method} {path}") }),
+    }
+}
+
+/// Carry out what a request queued, then write down anything it changed.
+///
+/// Both halves are easy to forget from a handler that frames its own response, and both fail
+/// quietly. Without the pump, a caller that turns a light on and reads it straight back sees
+/// the old value. Without the save, a device paired through that handler stays paired only
+/// until the next restart — and on HomeKit, which allows one controller, the way back from a
+/// lost long-term key is a factory reset of the accessory.
+///
+/// The order matters: adopting a device runs its `on_bind`, and what that reads back is part
+/// of what should survive.
+pub(crate) fn settle(
+    rt: &Arc<Mutex<Runtime>>,
+    io: &Arc<Mutex<crate::transport::Io>>,
+    store: Option<&Arc<Mutex<crate::house::store::Store>>>,
+    persist: bool,
+) {
+    {
+        let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
+        if rt.outbox_len() > 0 {
+            for problem in io.pump(&mut rt) {
+                eprintln!("io: {problem}");
+            }
+        }
+    }
+
+    if persist && let Some(store) = store {
+        let (mut rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+        if let Err(e) = rt.save(&store) {
+            // Losing a pairing key silently is the failure this whole path exists to avoid,
+            // so it is said out loud even though the request itself succeeded.
+            eprintln!("could not save the project — changes will not survive a restart: {e:#}");
+        }
+        // What this request just changed, written now rather than up to 200 ms later. The
+        // background thread would get to it, but a person watching the history pane after
+        // pressing a button should see the press, not a gap.
+        let entries = rt.take_journal();
+        if !entries.is_empty()
+            && let Err(e) = store.record(&entries)
+        {
+            eprintln!("history: {e:#}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What was asked for
+// ---------------------------------------------------------------------------------------
+
+/// Write one tool call into the intent log.
+///
+/// Called on both call paths, after the call ran, with whatever the call answered. It is the only
+/// writer: recording intent inside the handlers would mean sixteen places to forget, and recording
+/// it *before* the call would lose the outcome, which is the half worth having.
+///
+/// `said` and `surface` ride on the request body because core does not have them — by the time a
+/// call arrives, an utterance is already arguments. A caller that sends neither still gets the
+/// target and the outcome, which is enough to mine; the sentence only makes the finding readable.
+///
+/// Failures here are swallowed. A house that stops answering because it could not write a log line
+/// about answering is worse than a gap in the log.
+fn record_intent(
+    store: Option<&crate::house::store::Store>,
+    call: &ai::ToolCall,
+    result: &Value,
+    room: Option<u32>,
+    req: &Value,
+) {
+    let Some(store) = store else { return };
+    let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
+    // Defaults to `ui`, because that is what a caller that did not say is: something clicked a
+    // control. A voice turn knows it is voice and says so.
+    let surface = req
+        .get("surface")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "voice" | "ui" | "panel"))
+        .unwrap_or("ui");
+    let intent = ai::intent_of(call, result, room, said, surface);
+    if let Err(e) = store.record_intent(&intent) {
+        eprintln!("history: intent: {e:#}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Response framing
+// ---------------------------------------------------------------------------------------
+//
+// `route` answers every request the same way: 200, one JSON object. These are for the
+// handlers that cannot — today that is [`crate::api::mcp`], which has to answer a notification
+// with no body at all and a batch with an array.
+
+pub(crate) fn write_json(
+    stream: &mut TcpStream,
+    status: u16,
+    payload: &str,
+) -> std::io::Result<()> {
+    write_status(stream, status, "OK", payload.as_bytes(), "application/json")
+}
+
+pub(crate) fn write_status(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    mime: &str,
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\n\
+         Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+/// Which picture `GET /artwork?binding=..&i=..` means, or `None` if that is not a picture.
+///
+/// The index is into the binding's own `app_icons` — a `media_player` contract state, not
+/// anything Roku-shaped. A driver that knows where its artwork lives reports the URLs; this
+/// is the only place they are dereferenced, and a client can only ask for one *by position*
+/// in a list the device itself supplied. That is deliberate: an endpoint that fetched a URL
+/// the caller handed it would be an open proxy into the LAN, pointed at anything.
+pub fn artwork_url(rt: &Runtime, binding: u32, index: usize) -> Option<String> {
+    let url = rt
+        .state_of(binding)?
+        .get("app_icons")?
+        .as_array()?
+        .get(index)?
+        .as_str()?
+        .trim()
+        .to_string();
+    // Drivers report artwork on the device; nothing here should be reaching the internet, and
+    // an empty entry means "this one has no picture" — an HDMI input, a bare tuner.
+    (!url.is_empty() && url.starts_with("http://")).then_some(url)
+}
+
+/// Serve one piece of artwork, fetched by the controller.
+///
+/// The point of it being here at all: the browser is not necessarily on the same network as
+/// the device, and it should not need to be. Core can already reach everything it controls,
+/// so it fetches the picture and hands it on. Nothing about this is Roku-specific — any
+/// `media_player` that reports `app_icons` is served the same way.
+fn serve_artwork(
+    stream: &mut TcpStream,
+    rt: &Arc<Mutex<Runtime>>,
+    param: &dyn Fn(&str) -> Option<String>,
+) -> std::io::Result<()> {
+    let binding = param("binding").and_then(|b| b.parse::<u32>().ok());
+    let index = param("i")
+        .and_then(|i| i.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    // Resolve under the lock, fetch outside it. Holding the runtime across a network call
+    // would stop the whole house every time a slow device is asked for a picture.
+    let url = binding.and_then(|b| artwork_url(&rt.lock().unwrap(), b, index));
+    let Some(url) = url else {
+        return write_status(stream, 404, "Not Found", b"no artwork there", "text/plain");
+    };
+
+    match crate::transport::Http::fetch_binary(&url) {
+        Ok((200, mime, bytes)) => {
+            // A channel logo changes about as often as the channel is renamed. Let the browser
+            // keep it, so opening a remote is one request rather than twenty.
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                 Cache-Control: public, max-age=86400\r\n\
+                 Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                bytes.len()
+            )?;
+            stream.write_all(&bytes)?;
+            stream.flush()
+        }
+        Ok((status, _, _)) => {
+            let msg = format!("device answered {status}");
+            write_status(stream, 502, "Bad Gateway", msg.as_bytes(), "text/plain")
+        }
+        Err(e) => write_status(stream, 502, "Bad Gateway", e.as_bytes(), "text/plain"),
+    }
+}
+
+/// Serve the built configurator, when there is one. `/ui` is its root; `/ui/...` its assets.
+/// Start a scan on its own thread, unless one is already running.
+///
+/// Everything slow happens with no lock held: the runtime is locked briefly to work out what
+/// to listen for, released for the listening, and locked again to match what came back.
+/// Returns whether this call is what started it.
+fn start_scan(
+    rt: &Arc<Mutex<Runtime>>,
+    survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    beta: bool,
+) -> bool {
+    {
+        let mut cache = survey.lock().unwrap();
+        if cache.scanning {
+            return false;
+        }
+        cache.scanning = true;
+    }
+
+    let rt = Arc::clone(rt);
+    let survey = Arc::clone(survey);
+    std::thread::spawn(move || {
+        let channel = if beta {
+            crate::driver::catalog::Channel::Beta
+        } else {
+            crate::driver::catalog::Channel::Stable
+        };
+        // No catalog is not an error. A controller with no internet still surveys, and still
+        // matches whatever it already has installed.
+        let index = crate::driver::catalog::Index::fetch(&channel.url()).unwrap_or_else(|e| {
+            eprintln!("registry unreachable, surveying with installed drivers only: {e}");
+            crate::driver::catalog::Index {
+                schema: crate::driver::catalog::SUPPORTED_SCHEMA,
+                generated: String::new(),
+                drivers: Vec::new(),
+            }
+        });
+
+        let (mdns, ssdp) = { rt.lock().unwrap().survey_targets(&index) };
+        let raw = crate::discovery::survey::scan(&mdns, &ssdp);
+        let found = { rt.lock().unwrap().describe_scan(&index, raw) };
+
+        let mut cache = survey.lock().unwrap();
+        cache.found = found;
+        cache.finished_at = Some(std::time::Instant::now());
+        cache.scanning = false;
+    });
+    true
+}
+
+fn serve_ui(path: &str) -> Option<(Vec<u8>, &'static str)> {
+    let rest = path.strip_prefix("/ui")?;
+    let root = std::env::var("JUNO_UI")
+        .unwrap_or_else(|_| format!("{}/ui/dist", env!("CARGO_MANIFEST_DIR")));
+    let root = std::path::Path::new(&root);
+    if !root.is_dir() {
+        return None;
+    }
+
+    let rel = rest.trim_start_matches('/');
+    // A single-page app: anything that is not a real file is the app itself.
+    let candidate = root.join(if rel.is_empty() { "index.html" } else { rel });
+    let file = if candidate.is_file() {
+        candidate
+    } else {
+        root.join("index.html")
+    };
+
+    // Refuse to serve outside the build directory, whatever the request says.
+    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
+        return None;
+    };
+    if !file.starts_with(&root) {
+        return None;
+    }
+
+    let mime = match file.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    };
+    std::fs::read(file).ok().map(|b| (b, mime))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.replace('+', " ").into_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&String::from_utf8_lossy(&bytes[i + 1..i + 3]), 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A suggestion as the UI and the assistant see it.
+///
+/// The phrasing, the evidence, *and* the compiled rule. The rule goes out too because the whole
+/// point of one automation format is that a person can open what the miner wrote in the same
+/// editor as anything else and change it before agreeing to it.
+fn suggestion_json(rt: &Runtime, s: &crate::house::insight::Suggestion) -> Value {
+    json!({
+        "id": s.id,
+        "kind": s.kind,
+        "summary": ai::describe(rt, &s.draft),
+        "evidence": s.evidence,
+        "support": s.support,
+        "days": s.days,
+        // Rounded: "83%" is a claim about the data, "82.7%" is a claim about the arithmetic.
+        "confidence": (s.precision * 100.0).round() as i64,
+        "doc": s.draft,
+        // What the reviewer made of it. Shown in the configurator because an installer
+        // debugging a detector wants to know which half of the pipeline made this decision —
+        // and because "amended" means what is on offer is not quite what the arithmetic said.
+        "review": s.review.tag(),
+        "review_notes": s.review_notes,
+        "spoken": s.spoken,
+    })
+}
+
+/// A suggestion plus what it would have done. For the panes where somebody is deciding.
+fn suggestion_with_replay(
+    rt: &Runtime,
+    store: &crate::house::store::Store,
+    s: &crate::house::insight::Suggestion,
+) -> Value {
+    let mut out = suggestion_json(rt, s);
+    let now = crate::house::automation::unix_now();
+    if let Some(obj) = out.as_object_mut()
+        && let Ok(replay) = crate::house::insight::replay(rt, store, &s.draft, now)
+    {
+        // "It would have run 31 times last month, 6 of them while something was playing" turns a
+        // decision that rested on trust into one that rests on evidence.
+        obj.insert(
+            "replay".into(),
+            serde_json::to_value(replay).unwrap_or(Value::Null),
+        );
+    }
+    out
+}
+
+/// When anything was last put to the household. Zero if never, or if there is no store.
+fn last_offer(store: Option<&Arc<Mutex<crate::house::store::Store>>>) -> i64 {
+    store
+        .and_then(|s| s.lock().unwrap().meta("last_offer_at").ok().flatten())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A routine as the reviewer sees it: the rule, the evidence, and the devices it touches.
+///
+/// More than the household gets, and deliberately so. A reviewer's whole job is to notice what
+/// the arithmetic could not — that the sensor is in a through-corridor, that the light is the only
+/// one in a windowless room, that an existing rule already covers this — and none of that is
+/// visible from a summary sentence.
+fn for_review(
+    rt: &Runtime,
+    store: &crate::house::store::Store,
+    s: &crate::house::insight::Suggestion,
+) -> Value {
+    let touches: Vec<Value> = mentioned_bindings(&s.draft)
+        .into_iter()
+        .filter_map(|b| {
+            let binding = rt.project.binding(b)?;
+            Some(json!({
+                "name": binding.name,
+                "kind": binding.proxy_type,
+                "room": rt.project.room_of(b).and_then(|r| rt.project.room(r)).map(|r| r.title.clone()),
+                // A sensor's kind is the single most useful field here: `motion` in a hallway
+                // and `occupancy` in a sitting room deserve different answers.
+                "sensor_kind": rt.contract_of(b).and_then(|c| c.cap("kind").as_str().map(str::to_string)),
+                "state": rt.state_of(b),
+            }))
+        })
+        .collect();
+
+    let now = crate::house::automation::unix_now();
+    json!({
+        "id": s.id,
+        "kind": s.kind,
+        "rule": ai::describe(rt, &s.draft),
+        "evidence": s.evidence,
+        "support": s.support,
+        "days": s.days,
+        "confidence": (s.precision * 100.0).round() as i64,
+        // The precision this particular routine had to clear, so a reviewer can see that a lock
+        // was held to a different standard than a lamp rather than having to know it.
+        "required_confidence":
+            (crate::house::insight::risk_floor(rt, &s.draft) * 100.0).round() as i64,
+        // What having it would actually have been like. The difference between "the pattern held"
+        // and "you would have noticed this 31 times, 6 of them mid-film" — and the second is what
+        // a reviewer can form an opinion about.
+        "replay": crate::house::insight::replay(rt, store, &s.draft, now).ok(),
+        "touches": touches,
+        // What is already in place. Half of reviewing is noticing that a routine duplicates or
+        // fights something the household already has.
+        "existing_rules": rt
+            .automations()
+            .iter()
+            .map(|a| json!({ "name": a.name, "enabled": a.enabled, "rule": ai::describe(rt, a) }))
+            .collect::<Vec<_>>(),
+        "doc": s.draft,
+    })
+}
+
+/// Every binding a rule names, in the order a person would read them.
+fn mentioned_bindings(a: &crate::house::automation::Automation) -> Vec<u32> {
+    use crate::house::automation::{Action, Condition, Trigger};
+
+    fn from_condition(c: &Condition, out: &mut Vec<u32>) {
+        match c {
+            Condition::State { binding, .. } => out.push(*binding),
+            Condition::All { of } | Condition::Any { of } => {
+                for c in of {
+                    from_condition(c, out);
+                }
+            }
+            Condition::Not { of } => from_condition(of, out),
+            Condition::TimeRange { .. } | Condition::SunRange { .. } => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for t in &a.triggers {
+        match t {
+            Trigger::State { binding, .. }
+            | Trigger::StateFor { binding, .. }
+            | Trigger::Event { binding, .. } => out.push(*binding),
+            Trigger::Time { .. } | Trigger::Sun { .. } => {}
+        }
+    }
+    for c in &a.conditions {
+        from_condition(c, &mut out);
+    }
+    for act in &a.actions {
+        if let Action::Device { binding, .. } = act {
+            out.push(*binding);
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// The house, compactly, as background for a reviewer.
+///
+/// Rooms and what is in them, plus where the house is — enough to tell a hall from a sitting room
+/// and to know whether "after dark" means anything here. Not the device state: a review is about
+/// whether a routine is sensible, not about what the lamps are doing this second.
+fn house_digest(rt: &Runtime) -> Value {
+    json!({
+        "position": rt.project.position,
+        "timezone": crate::house::clock::describe(),
+        // Outside. A reviewer judging "warm the house when they get home" needs to know whether
+        // the house can even tell it is cold — and a routine conditioned on weather the house
+        // cannot see is a routine that will never fire.
+        "outside": rt
+            .project
+            .bindings
+            .iter()
+            .find(|b| b.proxy_type == "weather")
+            .map(|b| json!({ "name": b.name, "state": rt.state_of(b.id) })),
+        "sun_today": {
+            "sunrise": rt.sun_times_today().0,
+            "sunset": rt.sun_times_today().1,
+        },
+        "rooms": rt.project.rooms.iter().map(|r| json!({
+            "title": r.title,
+            "floor": r.floor,
+            "aliases": r.aliases,
+            // The installer's own notes about the room. Exactly the kind of thing that tells a
+            // reviewer the "hall" is a through-route and the sensor there will see people at
+            // three in the morning on their way to the kitchen.
+            "description": r.context.description,
+            "notes": r.context.notes,
+            // What the house worked out and something approved, kept separate from what somebody
+            // typed — a reviewer weighing a routine should know which of these it can argue with.
+            "learned": r.context.learned,
+            "devices": r.bindings.iter().filter_map(|b| {
+                let binding = rt.project.binding(*b)?;
+                Some(json!({
+                    "name": binding.name,
+                    "kind": binding.proxy_type,
+                    "sensor_kind": rt.contract_of(*b)
+                        .and_then(|c| c.cap("kind").as_str().map(str::to_string)),
+                }))
+            }).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Turn a suggestion into a real rule.
+///
+/// Re-validates on the way through, because a suggestion mined three weeks ago may name a device
+/// that has since been removed — and checks for a rule that already contradicts it, since
+/// `MAX_CHAIN` protects the engine from a loop but not the household from a flickering hall.
+fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i64) -> Value {
+    let now = crate::house::automation::unix_now();
+    let found = match crate::house::insight::pending(rt, store, now) {
+        Ok(list) => list.into_iter().find(|s| s.id == id),
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+    let Some(suggestion) = found else {
+        return json!({ "error": format!("no suggestion {id} is waiting") });
+    };
+
+    if let Some(clash) = contradicts(rt, &suggestion.draft) {
+        return json!({
+            "error": format!(
+                "that would fight an existing rule, `{clash}` — disable or edit that one first"
+            )
+        });
+    }
+
+    match rt.add_automation(suggestion.draft.clone()) {
+        Ok(automation) => {
+            // Marked accepted rather than deleted: the fingerprint has to stay, or the next
+            // mining run finds the same pattern and offers it again.
+            if let Err(e) = store.set_suggestion_status(id, "accepted", 0) {
+                eprintln!("insight: accepted a suggestion but could not record it: {e:#}");
+            }
+            json!({
+                "ok": true,
+                "automation": automation,
+                "summary": ai::describe(rt, rt.automation(automation).expect("just added")),
+            })
+        }
+        Err(problems) => json!({ "error": problems.join("; ") }),
+    }
+}
+
+/// The name of an existing rule that would fight this draft, if there is one.
+///
+/// Deliberately narrow: same trigger binding and key, and an action on the same binding pulling
+/// the other way. That is the collision that actually happens — two rules about one light and one
+/// sensor — and a broader check would refuse sensible pairs like on-at-dusk and off-at-midnight.
+fn contradicts(rt: &Runtime, draft: &crate::house::automation::Automation) -> Option<String> {
+    use crate::house::automation::{Action, Trigger};
+
+    let trigger_of = |a: &crate::house::automation::Automation| -> Option<(u32, String)> {
+        a.triggers.iter().find_map(|t| match t {
+            Trigger::State { binding, key, .. } | Trigger::StateFor { binding, key, .. } => {
+                Some((*binding, key.clone()))
+            }
+            _ => None,
+        })
+    };
+    let opposite = |a: &str, b: &str| matches!((a, b), ("on", "off") | ("off", "on"));
+
+    let mine = trigger_of(draft)?;
+    rt.automations()
+        .iter()
+        .filter(|existing| existing.enabled)
+        .find(|existing| {
+            trigger_of(existing).as_ref() == Some(&mine)
+                && draft.actions.iter().any(|new| match new {
+                    Action::Device {
+                        binding, command, ..
+                    } => existing.actions.iter().any(|old| match old {
+                        Action::Device {
+                            binding: b,
+                            command: c,
+                            ..
+                        } => b == binding && opposite(command, c),
+                        _ => false,
+                    }),
+                    Action::Room { .. } => false,
+                })
+        })
+        .map(|a| a.name.clone())
+}
+
+fn automations_json(rt: &Runtime) -> Vec<Value> {
+    rt.automations()
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "name": a.name,
+                "enabled": a.enabled,
+                "summary": ai::describe(rt, a),
+                "runs": a.runs,
+                "last_run": a.last_run,
+                "created_by": a.created_by,
+                // The rule itself, so the editor can reopen what was saved rather than a
+                // rendering of it. One document, however it was authored.
+                "doc": a,
+            })
+        })
+        .collect()
+}
+
+/// Everything the dashboard draws, in one request.
+fn snapshot(rt: &Runtime) -> Value {
+    let rooms: Vec<Value> = rt
+        .project
+        .rooms
+        .iter()
+        .map(|r| {
+            let devices: Vec<Value> = r
+                .bindings
+                .iter()
+                .filter_map(|b| {
+                    let binding = rt.project.binding(*b)?;
+                    let state = rt.state_of(*b);
+                    // "Active" is what makes the dot light up: on, or detecting something.
+                    let active = state.is_some_and(|s| {
+                        s.get("on").and_then(Value::as_bool).unwrap_or(false)
+                            || s.get("detected").and_then(Value::as_bool).unwrap_or(false)
+                            || s.get("level").and_then(Value::as_u64).unwrap_or(0) > 0
+                    });
+                    Some(json!({
+                        "id": binding.id,
+                        // The device behind it. A Roku TV is one box with two bindings — a
+                        // remote that drives both has no other way to know they are one thing.
+                        "device": binding.device,
+                        "name": binding.name,
+                        "kind": binding.proxy_type,
+                        "state": ai::state_summary(rt, *b),
+                        "active": active,
+                        // The state as the device reported it. `state` above is a sentence for
+                        // a person; a UI drawing a dimmer or a channel grid needs the numbers
+                        // and the lists behind it.
+                        "raw": state,
+                        // What this binding will actually accept — a control surface should
+                        // offer a volume slider only where there is one.
+                        "commands": rt.contract_of(*b).map(|c| c.commands.clone())
+                            .unwrap_or_default(),
+                    }))
+                })
+                .collect();
+            json!({ "id": r.id, "title": r.title, "devices": devices })
+        })
+        .collect();
+
+    // Occupancy sensors get a button on the dashboard, so a rule can be shown firing.
+    let sensors: Vec<Value> = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|b| b.proxy_type == "sensor")
+        .filter(|b| {
+            rt.contract_of(b.id)
+                .is_some_and(|c| c.cap("kind") == "occupancy")
+        })
+        .filter_map(|b| {
+            let sensor_id = rt
+                .instance(b.device)?
+                .properties
+                .get("Sensor id")
+                .and_then(Value::as_str)
+                .unwrap_or("rs:100");
+            Some(json!({
+                "device": b.device,
+                "sensor_id": sensor_id,
+                "name": b.name,
+            }))
+        })
+        .collect();
+
+    json!({
+        "rooms": rooms,
+        "device_count": rt.project.devices.len(),
+        "automations": automations_json(rt),
+        "sensors": sensors,
+    })
+}
+
+/// Everything the configurator draws, in one request. It polls; one round trip beats five.
+fn project_json(rt: &Runtime) -> Value {
+    let devices: Vec<Value> = rt
+        .project
+        .devices
+        .iter()
+        .map(|d| {
+            let bindings: Vec<Value> = rt
+                .project
+                .bindings_of(d.id)
+                .map(|b| {
+                    let contract = rt.contract_of(b.id);
+                    let proxy = contract.and_then(|c| rt.proxies.get(&c.proxy_type));
+                    json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "kind": b.proxy_type,
+                        "state": ai::state_summary(rt, b.id),
+                        // The summary is prose for a person to read; the controls need the
+                        // numbers behind it, so a slider opens where the load actually sits
+                        // rather than snapping there on first drag.
+                        "values": rt.state_of(b.id).cloned().unwrap_or_default(),
+                        // What this device can be triggered on: the state keys its contract
+                        // declares, and the notifications it actually emits. Each carries the
+                        // name a person uses for it — nobody should have to read
+                        // `level_changed` to build a rule.
+                        "states": proxy.map(|p| p.state.iter().map(|(k, f)| json!({
+                            "key": k, "type": f.ty, "title": f.label(k),
+                        })).collect::<Vec<_>>()).unwrap_or_default(),
+                        "events": contract.map(|c| c.notifications.iter().map(|n| json!({
+                            "name": n,
+                            "title": proxy.and_then(|p| p.notifications.get(n))
+                                .map(|sig| sig.label(n))
+                                .unwrap_or_else(|| crate::proxy::schema::humanize(n)),
+                        })).collect::<Vec<_>>()).unwrap_or_default(),
+                        // Name, a rendered signature, and the same parameters structured.
+                        // The configurator builds its controls from `params` — a slider needs
+                        // the range, and a channel list needs the values — so that a proxy
+                        // gets a usable control surface the day it is written, without anyone
+                        // hand-writing a panel per device class.
+                        "commands": contract.map(|c| c.commands.iter().map(|cmd| json!({
+                            "name": cmd,
+                            "signature": ai::signature(rt, b.id, cmd),
+                            "params": ai::params(rt, b.id, cmd),
+                            "title": proxy.and_then(|p| p.commands.get(cmd))
+                                .map(|sig| sig.label(cmd))
+                                .unwrap_or_else(|| crate::proxy::schema::humanize(cmd)),
+                        })).collect::<Vec<_>>()).unwrap_or_default(),
+                        "room": rt.project.rooms.iter()
+                            .find(|r| r.bindings.contains(&b.id))
+                            .map(|r| r.title.clone()),
+                    })
+                })
+                .collect();
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "driver_id": d.driver_id,
+                // A child shows its own properties; the inherited ones belong to the bridge
+                // and are shown there, so nobody edits a copy that is not the real one.
+                "properties": d.properties,
+                "inherited": rt.project.resolved_properties(d.id),
+                "parent": d.parent,
+                "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),
+                "bindings": bindings,
+            })
+        })
+        .collect();
+
+    let rooms: Vec<Value> = rt
+        .project
+        .rooms
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "key": r.key,
+                "title": r.title,
+                "floor": r.floor,
+                "aliases": r.aliases,
+                "description": r.context.description,
+                "notes": r.context.notes,
+                "learned": r.context.learned,
+                "bindings": r.bindings,
+            })
+        })
+        .collect();
+
+    json!({
+        "rooms": rooms,
+        "devices": devices,
+        // Whether the dummy drivers exist and can be set by hand. The configurator has no
+        // other way to know, and a Simulate panel on a real controller would be a lie.
+        "dev": crate::driver::dummy::dev_mode(),
+        "drivers": rt.available_drivers(),
+        "automations": automations_json(rt),
+        "discoverable": rt.discoverable().iter().map(|(id, name)| json!({
+            "driver_id": id, "name": name,
+        })).collect::<Vec<_>>(),
+        "proxies": rt.proxies.iter().map(|p| json!({
+            "name": p.name, "title": p.title, "category": p.category,
+            "commands": p.commands.keys().collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}

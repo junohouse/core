@@ -5,9 +5,11 @@
 //! silently clamps looks broken to the person using it; a channel list that ignores what the
 //! box reported sends the model after something that is not installed.
 
-use junod::ai;
+use junod::api::ai;
+use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::{Manifest, ProxyRegistry, Runtime};
+use junod::proxy::ProxyRegistry;
+use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -106,8 +108,16 @@ fn a_parameter_is_narrowed_to_what_this_device_accepts() {
         .expect("a tunable bulb takes a colour temperature");
 
     // The contract says 1000-10000. This bulb says otherwise, and the bulb wins.
-    assert_eq!(kelvin.min, Some(2200.0), "took the contract's floor, not the bulb's");
-    assert_eq!(kelvin.max, Some(4000.0), "took the contract's ceiling, not the bulb's");
+    assert_eq!(
+        kelvin.min,
+        Some(2200.0),
+        "took the contract's floor, not the bulb's"
+    );
+    assert_eq!(
+        kelvin.max,
+        Some(4000.0),
+        "took the contract's ceiling, not the bulb's"
+    );
     assert!(!kelvin.optional);
 }
 
@@ -143,7 +153,10 @@ fn values_the_device_reported_beat_the_ones_in_the_contract() {
         .into_iter()
         .find(|p| p.name == "app")
         .expect("launch_app takes an app");
-    assert!(before.values.is_empty(), "invented channels before asking the device");
+    assert!(
+        before.values.is_empty(),
+        "invented channels before asking the device"
+    );
 
     rt.deliver(
         dev,
@@ -158,7 +171,10 @@ fn values_the_device_reported_beat_the_ones_in_the_contract() {
         .into_iter()
         .find(|p| p.name == "app")
         .unwrap();
-    assert_eq!(after.values, vec!["Netflix".to_string(), "iPlayer".to_string()]);
+    assert_eq!(
+        after.values,
+        vec!["Netflix".to_string(), "iPlayer".to_string()]
+    );
     assert!(ai::signature(&rt, media, "launch_app").contains("app=Netflix|iPlayer"));
 }
 
@@ -175,7 +191,10 @@ fn a_thermostat_is_written_in_the_unit_it_is_read_in() {
     let celsius = ai::params(&rt, stat, "set_heat_setpoint")
         .into_iter()
         .find(|p| p.name == "celsius");
-    assert!(celsius.is_some(), "a thermostat that has not said otherwise speaks Celsius");
+    assert!(
+        celsius.is_some(),
+        "a thermostat that has not said otherwise speaks Celsius"
+    );
 
     // The thermostat reports what is on its face.
     rt.deliver(
@@ -190,14 +209,25 @@ fn a_thermostat_is_written_in_the_unit_it_is_read_in() {
         .find(|p| p.name == "fahrenheit")
         .expect("a thermostat showing °F must take °F");
     // 4–35°C, the contract's range, in the unit the wall shows.
-    assert_eq!((f.min.unwrap().round(), f.max.unwrap().round()), (39.0, 95.0));
+    assert_eq!(
+        (f.min.unwrap().round(), f.max.unwrap().round()),
+        (39.0, 95.0)
+    );
     assert!(ai::signature(&rt, stat, "set_heat_setpoint").contains("fahrenheit="));
 
     // …and it converts on the way down, because the wire is Celsius everywhere.
-    let args: junod::driver::Args = [("fahrenheit".to_string(), json!(72))].into_iter().collect();
+    let args: junod::driver::Args = [("fahrenheit".to_string(), json!(72))]
+        .into_iter()
+        .collect();
     let wire = ai::to_wire_units(&args);
-    assert!(wire.get("fahrenheit").is_none(), "the driver would reject an unknown param");
-    assert!((wire["celsius"].as_f64().unwrap() - 22.22).abs() < 0.01, "{wire:?}");
+    assert!(
+        wire.get("fahrenheit").is_none(),
+        "the driver would reject an unknown param"
+    );
+    assert!(
+        (wire["celsius"].as_f64().unwrap() - 22.22).abs() < 0.01,
+        "{wire:?}"
+    );
 
     // A device already speaking Celsius is left exactly as it is.
     let plain: junod::driver::Args = [("celsius".to_string(), json!(21.5))].into_iter().collect();

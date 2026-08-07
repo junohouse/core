@@ -128,6 +128,35 @@ pub struct StateField {
     /// on a sibling `which` field — is set explicitly by the driver with
     /// [`crate::driver::HostCall::SetState`] instead.
     pub from: Option<String>,
+    /// A boolean core maintains from another key on the same binding: true when that key is
+    /// non-zero, non-empty, not false.
+    ///
+    /// A light is *on* when its level is above zero, and every consumer wants that as a
+    /// boolean — the tile that draws a toggle, the rule that triggers on it, the miner looking
+    /// for a habit. Declared here so the contract stays data and no driver has to remember to
+    /// report a second key that is a function of the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truthy_of: Option<String>,
+    /// A boolean core maintains from another key being one of a set of values.
+    ///
+    /// The sibling of `truthy_of`, for the case where truthiness is the wrong question. Weather is
+    /// *wet* when the condition is rain, sleet, hail or a storm — and `"clear"` is a perfectly
+    /// truthy string, so `truthy_of` would say it was raining on a sunny day.
+    ///
+    /// Declared rather than computed for the same reason: a rule, a tile and the miner must not
+    /// each arrive at their own idea of what counts as rain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_of: Option<OneOf>,
+}
+
+/// "This boolean is true when that key is one of these."
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OneOf {
+    /// The key to read.
+    pub key: String,
+    /// The values that make this true. Anything else, including a missing value, makes it false.
+    pub values: Vec<String>,
 }
 
 /// `level_changed` → `Level changed`. What a name nobody has titled should read as, so a

@@ -19,7 +19,7 @@
 //! module's interface is already the one it will use.
 
 use super::host::{Args, DriverModule, HostCall, Instance, Request, Response, SetupStep};
-use crate::manifest::LocalId;
+use crate::driver::manifest::LocalId;
 use anyhow::{Context, Result, bail};
 use libloading::{Library, Symbol};
 use serde_json::Value;
@@ -73,8 +73,8 @@ impl Plugin {
     /// This runs arbitrary code from `path` with the privileges of the controller. Only load
     /// packages you trust — see the module docs.
     pub fn load(path: &Path) -> Result<Plugin> {
-        let library = unsafe { Library::new(path) }
-            .with_context(|| format!("loading {}", path.display()))?;
+        let library =
+            unsafe { Library::new(path) }.with_context(|| format!("loading {}", path.display()))?;
 
         unsafe {
             let abi: Symbol<AbiFn> = library

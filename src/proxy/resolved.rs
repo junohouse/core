@@ -41,7 +41,10 @@ pub enum CallError {
     /// The proxy has no such command at all — a bug in the caller.
     NoSuchCommand(String),
     /// The command exists but this device did not declare the capability it needs.
-    Unsupported { command: String, requires: String },
+    Unsupported {
+        command: String,
+        requires: String,
+    },
     MissingParam(String),
     UnknownParam(String),
     BadType {
@@ -105,7 +108,10 @@ impl Proxy {
 
         for (k, v) in declared {
             match self.capabilities.get(k) {
-                None => errs.push(format!("unknown capability `{k}` for proxy `{}`", self.name)),
+                None => errs.push(format!(
+                    "unknown capability `{k}` for proxy `{}`",
+                    self.name
+                )),
                 Some(spec) if !spec.ty.accepts(v) => {
                     errs.push(format!("capability `{k}`: {v} is not a {:?}", spec.ty))
                 }

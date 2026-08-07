@@ -1,11 +1,16 @@
-import { Fragment, useRef, useState, type ReactNode } from "react";
-import { Braces, CalendarClock, Clock, PanelsTopLeft, Parentheses, Slash } from "lucide-react";
-import { api, type Automation, type Binding, type Device, type Project, type Room } from "./api";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  Braces, CalendarClock, Clock, PanelsTopLeft, Parentheses, Slash, Sunset,
+} from "lucide-react";
+import {
+  api, type Automation, type Binding, type Device, type Project, type Regret, type Room,
+  type Suggestion, type Unreviewed,
+} from "./api";
 import { CodeEditor } from "./code";
 import { classIcon } from "./composer";
 import {
   emptyDoc, fromServer, fromYaml, isGroup, parseSignature, toYaml,
-  type Action, type Cmp, type Condition, type Doc, type Trigger,
+  type Action, type Cmp, type Condition, type Doc, type SunEvent, type Trigger,
 } from "./doc";
 
 type Refresh = () => void;
@@ -98,6 +103,26 @@ export function AutomationsPane({ project, refresh }: { project: Project; refres
   /** A new rule starts by finding the thing that sets it off; everything else follows. */
   const [picking, setPicking] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [noticed, setNoticed] = useState<Noticed | null>(null);
+  const [waiting, setWaiting] = useState<Unreviewed[]>([]);
+  const [regrets, setRegrets] = useState<Regret[]>([]);
+
+  // What the house has noticed, and which existing rules keep being undone. Fetched here
+  // rather than folded into `/project`, because mining reads a month of history and the
+  // configurator's project poll runs constantly.
+  useEffect(() => {
+    let live = true;
+    api.suggestions()
+      .then((r) => live && setNoticed(r.error ? null : r))
+      .catch(() => {});
+    api.automations()
+      .then((r) => live && setRegrets(r.regrets ?? []))
+      .catch(() => {});
+    api.unreviewed()
+      .then((r) => live && setWaiting(r.routines ?? []))
+      .catch(() => {});
+    return () => { live = false; };
+  }, [project.automations.length]);
 
   async function remove(a: Automation) {
     const r = await api.call("delete_automation", { automation: String(a.id) });
@@ -141,6 +166,18 @@ export function AutomationsPane({ project, refresh }: { project: Project; refres
                 onSaved={() => { close(); refresh(); }} onError={setErr} />
       )}
 
+      {!doc && waiting.length > 0 && <AwaitingReview routines={waiting} />}
+
+      {!doc && (
+        <Noticing noticed={noticed}
+                  onEdit={(d) => { setErr(null); setDoc(fromServer(d)); }}
+                  onChanged={() => {
+                    api.suggestions().then((r) => setNoticed(r.error ? null : r)).catch(() => {});
+                    refresh();
+                  }}
+                  onError={setErr} />
+      )}
+
       <div style={{ marginTop: 18 }}>
         {project.automations.length === 0 && !doc ? (
           <div className="card">
@@ -168,10 +205,163 @@ export function AutomationsPane({ project, refresh }: { project: Project; refres
             <p style={{ marginTop: 6, fontSize: 12 }}>
               ran {a.runs}×{a.last_run ? ` · last ${a.last_run}` : ""}
             </p>
+            {/* A rule whose every firing is reversed by hand is a rule nobody wanted. Shown
+                here rather than on a page of its own, because the place you decide to keep a
+                rule is the place you are already looking at it. */}
+            {regrets.filter((r) => r.automation === a.id).map((r) => (
+              <p className="err" key={r.automation} style={{ marginTop: 8, fontSize: 12 }}>
+                {r.note}
+              </p>
+            ))}
           </div>
         ))}
       </div>
     </>
+  );
+}
+
+type Noticed = {
+  suggestions: Suggestion[];
+  events: number;
+  observed_days: number;
+  window_days: number;
+};
+
+/** Routines the miner found that nothing has reviewed yet.
+ *
+ *  Shown so a silent house is legible. Without this panel, a controller whose reviewer is not
+ *  configured looks exactly like a controller that has noticed nothing — and the difference is a
+ *  missing API key rather than a household with no habits. */
+function AwaitingReview({ routines }: { routines: Unreviewed[] }) {
+  return (
+    <div className="card" style={{ marginTop: 18 }}>
+      <h3>
+        Waiting to be reviewed
+        <span className="tag">{routines.length}</span>
+      </h3>
+      <p>
+        The house has noticed these and is holding them back until they have been checked against
+        the rooms they touch. Nobody has been asked about them.
+      </p>
+      <div style={{ marginTop: 10 }}>
+        {routines.map((r) => (
+          <p key={r.id} style={{ fontSize: 12, marginTop: 6 }}>
+            {r.rule}
+            <span className="tag">{r.confidence}%</span>
+            <br />
+            <span style={{ color: "var(--dim)" }}>because {r.evidence}</span>
+          </p>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** What the house has worked out on its own.
+ *
+ *  Three things it must do, in order of how badly their absence hurts. **Say the evidence** —
+ *  a suggestion without it is the controller telling somebody what they do. **Offer Edit as
+ *  plainly as Accept** — the whole payoff of one automation format is that the miner's rule
+ *  opens in the same editor as a hand-built one. And **explain an empty list**, because for
+ *  the first fortnight of a new controller there is genuinely nothing to say, and a bare
+ *  heading over blank space reads as broken rather than as patient.
+ */
+function Noticing({ noticed, onEdit, onChanged, onError }: {
+  noticed: Noticed | null;
+  onEdit: (doc: Doc) => void;
+  onChanged: () => void;
+  onError: (e: string) => void;
+}) {
+  const [busy, setBusy] = useState<number | null>(null);
+
+  // No store, or the endpoint is not there. Nothing to say, and nothing worth an error.
+  if (!noticed) return null;
+
+  async function act(id: number, what: "accept" | "dismiss" | "snooze") {
+    setBusy(id);
+    try {
+      const r = what === "accept"
+        ? await api.acceptSuggestion(id)
+        : await api.dismissSuggestion(id, what === "snooze" ? 30 : undefined);
+      if (r.error) onError(String(r.error));
+      else onChanged();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (noticed.suggestions.length === 0) {
+    // Watched long enough to have an opinion, and has none. Say so rather than showing nothing.
+    if (noticed.observed_days < 7 || noticed.events < 100) {
+      return (
+        <div className="card" style={{ marginTop: 18 }}>
+          <h3>Still learning this house</h3>
+          <p>
+            Juno watches what people do and offers rules they already follow by hand.
+            {noticed.observed_days > 0
+              ? ` It has ${noticed.observed_days} day${noticed.observed_days === 1 ? "" : "s"} of history so far`
+              : " It has no history yet"}
+              {" "}— about a fortnight is enough for the first suggestions.
+          </p>
+        </div>
+      );
+    }
+    return null;
+  }
+
+  return (
+    <div style={{ marginTop: 18 }}>
+      <div className="row between">
+        <h2>Noticed in this house</h2>
+        <button className="act" onClick={() => {
+          api.refreshSuggestions().then(onChanged).catch(() => {});
+        }}>Look again</button>
+      </div>
+      {noticed.suggestions.map((s) => (
+        <div className="card" key={s.id}>
+          <h3>
+            {s.summary}
+            <span className="tag">{s.confidence}% of the time</span>
+            <span className="spread row">
+              <button className="act primary" disabled={busy === s.id}
+                      onClick={() => act(s.id, "accept")}>
+                Add this rule
+              </button>
+              {/* As prominent as Accept on purpose. A mined rule is a starting point, and the
+                  delay or the room is exactly the kind of thing somebody will want to nudge
+                  before living with it. */}
+              <button className="act" disabled={busy === s.id}
+                      onClick={() => onEdit({ ...s.doc, id: undefined })}>
+                Edit first
+              </button>
+              <button className="act" disabled={busy === s.id}
+                      onClick={() => act(s.id, "snooze")}>Not now</button>
+              <button className="act danger" disabled={busy === s.id}
+                      onClick={() => act(s.id, "dismiss")}>No</button>
+            </span>
+          </h3>
+          {/* The reason it is being offered. Without this the panel is a machine issuing
+              instructions; with it, it is showing its working. */}
+          <p>Because {s.evidence}.</p>
+          {/* What the reviewer made of it, and — when it amended something — the fact that what
+              is on offer is not quite what the arithmetic produced. Worth showing: an installer
+              debugging a detector wants to know which half made this decision. */}
+          {s.review_notes && (
+            <p style={{ marginTop: 6, fontSize: 12, color: "var(--dim)" }}>
+              Reviewed{s.review === "amended" ? " and adjusted" : ""}: {s.review_notes}
+            </p>
+          )}
+          {s.spoken && (
+            <p style={{ marginTop: 6, fontSize: 12, color: "var(--dim)" }}>
+              Out loud: <em>&ldquo;{s.spoken}&rdquo;</em>
+            </p>
+          )}
+          <p style={{ marginTop: 6, fontSize: 12 }}>
+            seen {s.support}× across {s.days} day{s.days === 1 ? "" : "s"} · {s.kind.replace(/_/g, " ")}
+          </p>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -186,6 +376,7 @@ function TriggerPicker({ project, onPick, onCancel }: {
   function pick(payload: string) {
     const [what, rawId, name] = payload.split(":");
     if (what === "schedule") return onPick({ kind: "time", at: "07:00" });
+    if (what === "sun") return onPick({ kind: "sun", event: "sunset", offset: 0 });
     const b = bindingOf(Number(rawId));
     if (!b) return;
     if (what === "event") return onPick({ kind: "event", binding: b.id, name });
@@ -210,6 +401,14 @@ function TriggerPicker({ project, onPick, onCancel }: {
             <span className="tw-ic"><CalendarClock size={13} strokeWidth={1.8} /></span>
             <span className="tw-label">A time of day</span>
             <span className="tw-meta">schedule</span>
+          </div>
+          {/* Offered beside the clock, not buried behind it. Nearly every rule somebody means
+              to write about the evening is really about dusk, and dusk is not a time. */}
+          <div className="tw-row" onClick={() => pick("sun")} style={{ padding: "7px 0" }}>
+            <span className="tw-tw" />
+            <span className="tw-ic"><Sunset size={13} strokeWidth={1.8} /></span>
+            <span className="tw-label">Sunset or sunrise</span>
+            <span className="tw-meta">moves through the year</span>
           </div>
         </div>
 
@@ -256,10 +455,16 @@ function Editor({ project, doc, setDoc, onAddTrigger, onSaved, onError }: {
           : rawId === "any" ? { kind: "any", of: [] }
             : rawId === "not" ? { kind: "not", of: { kind: "all", of: [] } }
               : rawId === "time" ? { kind: "time_range", after: "22:00", before: "06:00" }
-                : null;
-      if (rawId === "schedule") {
+                // Sunset to sunrise says "while it is dark" and goes on meaning it in October,
+                // which a pair of typed times does not.
+                : rawId === "dark" ? { kind: "sun_range", after: "sunset", before: "sunrise" }
+                  : null;
+      if (rawId === "schedule" || rawId === "sun") {
         if (zone !== "when") return onError("A schedule starts a rule — drop it in When.");
-        return setDoc({ ...doc, trigger: insert(doc.trigger, index, { kind: "time", at: "07:00" }) });
+        const trigger: Trigger = rawId === "sun"
+          ? { kind: "sun", event: "sunset", offset: 0 }
+          : { kind: "time", at: "07:00" };
+        return setDoc({ ...doc, trigger: insert(doc.trigger, index, trigger) });
       }
       if (!block) return;
       if (zone !== "if") return onError("Logic blocks group conditions — drop them in If.");
@@ -485,7 +690,7 @@ function Editor({ project, doc, setDoc, onAddTrigger, onSaved, onError }: {
           <>
             {zone("when", "When", "any of these", doc.trigger.map((t, i) => (
               <TriggerNode key={i} trigger={t} drag={`node:when:${i}`}
-                           binding={t.kind === "time" ? undefined : bindingOf(t.binding)}
+                           binding={"binding" in t ? bindingOf(t.binding) : undefined}
                            onChange={(next) => setDoc({ ...doc, trigger: doc.trigger.map((x, j) => j === i ? next : x) })}
                            onRemove={() => setDoc({ ...doc, trigger: drop(doc.trigger, i) })} />
             )), "Nothing starts this rule yet.",
@@ -521,8 +726,12 @@ function Editor({ project, doc, setDoc, onAddTrigger, onSaved, onError }: {
                label="Not" meta="the opposite" title="Drag into If: invert a condition" />
           <Row depth={0} drag="block:time" icon={<Clock size={13} strokeWidth={1.8} />}
                label="Time window" meta="between two times" title="Drag into If" />
+          <Row depth={0} drag="block:dark" icon={<Sunset size={13} strokeWidth={1.8} />}
+               label="While dark" meta="sunset to sunrise" title="Drag into If: right all year" />
           <Row depth={0} drag="block:schedule" icon={<CalendarClock size={13} strokeWidth={1.8} />}
                label="Schedule" meta="at a time of day" title="Drag into When" />
+          <Row depth={0} drag="block:sun" icon={<Sunset size={13} strokeWidth={1.8} />}
+               label="Sunset" meta="or sunrise" title="Drag into When: moves through the year" />
         </div>
 
         <div className="group" style={{ padding: "0 0 4px" }}>Rooms and devices</div>
@@ -717,22 +926,31 @@ function TriggerNode({ trigger, binding, onChange, onRemove, drag }: {
         <b>At</b>
         <input type="time" style={{ width: 110 }} value={trigger.at}
                onChange={(e) => onChange({ ...trigger, at: e.target.value })} />
-        <span style={{ color: "var(--dim)" }}>{days.length === 0 ? "every day" : "on"}</span>
-        <span className="row" style={{ gap: 4 }}>
-          {DAYS.map((label, d) => (
-            <button key={d} className={"act" + (days.includes(d) ? " primary" : "")}
-                    style={{ padding: "2px 7px", opacity: days.length === 0 || days.includes(d) ? 1 : .45 }}
-                    title={label}
-                    onClick={() => {
-                      const next = days.includes(d)
-                        ? days.filter((x) => x !== d)
-                        : [...days, d].sort();
-                      onChange({ ...trigger, days: next.length > 0 ? next : undefined });
-                    }}>
-              {label[0]}
-            </button>
-          ))}
+        <DayPicker days={days} onChange={(next) => onChange({ ...trigger, days: next })} />
+      </Node>
+    );
+  }
+
+  // Sunrise or sunset, give or take. The minute it means moves through the year, which is
+  // exactly why a rule about dusk should say "sunset" rather than the time it is tonight.
+  if (trigger.kind === "sun") {
+    const days = trigger.days ?? [];
+    const offset = trigger.offset ?? 0;
+    return (
+      <Node onRemove={onRemove} drag={drag}>
+        <b>At</b>
+        <input type="number" step={5} style={{ width: 70 }} value={offset}
+               onChange={(e) => onChange({ ...trigger, offset: Number(e.target.value) || 0 })} />
+        <span style={{ color: "var(--dim)" }}>
+          minutes {offset < 0 ? "before" : "after"}
         </span>
+        <select value={trigger.event}
+                onChange={(e) => onChange({ ...trigger, event: e.target.value as SunEvent })}>
+          <option value="sunset">sunset</option>
+          <option value="sunrise">sunrise</option>
+        </select>
+        <DayPicker days={days}
+                   onChange={(next) => onChange({ ...trigger, days: next })} />
       </Node>
     );
   }
@@ -746,11 +964,61 @@ function TriggerNode({ trigger, binding, onChange, onRemove, drag }: {
           <span style={{ color: "var(--dim)" }}>{stateName(binding, trigger.key)} becomes</span>
           <ValueInput type={typeOf(binding, trigger.key)} value={trigger.to}
                       onChange={(v) => onChange({ ...trigger, to: v })} />
+          {/* A number can be crossed rather than hit. "Above 24" was previously unsayable as
+              a trigger, so a thermostat rule had to fire on every reading and let a condition
+              do the real work. Boolean keys keep the two that mean anything. */}
+          {typeOf(binding, trigger.key) !== "bool" && (
+            <select value={trigger.op ?? "eq"}
+                    onChange={(e) => onChange({ ...trigger, op: e.target.value as Cmp })}>
+              {OPS.map(([op, label]) => <option key={op} value={op}>{label}</option>)}
+            </select>
+          )}
+        </>
+      ) : trigger.kind === "state_for" ? (
+        <>
+          <span style={{ color: "var(--dim)" }}>{stateName(binding, trigger.key)} has been</span>
+          <ValueInput type={typeOf(binding, trigger.key)} value={trigger.to}
+                      onChange={(v) => onChange({ ...trigger, to: v ?? false })} />
+          <span style={{ color: "var(--dim)" }}>for</span>
+          <input type="number" min={1} step={1} style={{ width: 70 }}
+                 value={Math.round(trigger.for_seconds / 60)}
+                 onChange={(e) => onChange({
+                   ...trigger,
+                   for_seconds: Math.max(1, Number(e.target.value) || 1) * 60,
+                 })} />
+          <span style={{ color: "var(--dim)" }}>minutes</span>
         </>
       ) : (
         <span style={{ color: "var(--dim)" }}>{eventName(binding, trigger.name)}</span>
       )}
     </Node>
+  );
+}
+
+/** The days a scheduled rule runs on. None selected means every day — what most rules want, and
+ *  what the engine treats an empty list as. */
+function DayPicker({ days, onChange }: {
+  days: number[]; onChange: (next: number[] | undefined) => void;
+}) {
+  return (
+    <>
+      <span style={{ color: "var(--dim)" }}>{days.length === 0 ? "every day" : "on"}</span>
+      <span className="row" style={{ gap: 4 }}>
+        {DAYS.map((label, d) => (
+          <button key={d} className={"act" + (days.includes(d) ? " primary" : "")}
+                  style={{ padding: "2px 7px", opacity: days.length === 0 || days.includes(d) ? 1 : .45 }}
+                  title={label}
+                  onClick={() => {
+                    const next = days.includes(d)
+                      ? days.filter((x) => x !== d)
+                      : [...days, d].sort();
+                    onChange(next.length > 0 ? next : undefined);
+                  }}>
+            {label[0]}
+          </button>
+        ))}
+      </span>
+    </>
   );
 }
 
@@ -774,6 +1042,26 @@ function ConditionNode({ condition, binding, onChange, onRemove, drag }: {
         <span style={{ color: "var(--dim)" }}>and</span>
         <input type="time" style={{ width: 110 }} value={condition.before}
                onChange={(e) => onChange({ ...condition, before: e.target.value })} />
+      </Node>
+    );
+  }
+  // "While it is dark" is the window nearly every lighting rule wants, and the one a pair of
+  // typed times gets wrong for half the year.
+  if (condition.kind === "sun_range") {
+    const pick = (which: "after" | "before") => (
+      <select value={condition[which]}
+              onChange={(e) => onChange({ ...condition, [which]: e.target.value as SunEvent })}>
+        <option value="sunset">sunset</option>
+        <option value="sunrise">sunrise</option>
+      </select>
+    );
+    return (
+      <Node onRemove={onRemove} drag={drag}>
+        <b>Daylight</b>
+        <span style={{ color: "var(--dim)" }}>between</span>
+        {pick("after")}
+        <span style={{ color: "var(--dim)" }}>and</span>
+        {pick("before")}
       </Node>
     );
   }

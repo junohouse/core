@@ -60,6 +60,67 @@ const nested: Doc = {
 };
 assert.deepEqual(fromYaml(toYaml(nested)).doc, nested);
 
+// A rule that waits, and one that follows the sun. These are the two the suggestion miner
+// writes most, so a person opening one has to see the document they would have written by hand
+// rather than a shape only the controller understands.
+const waiting: Doc = {
+  name: "Hall light off when empty",
+  enabled: true,
+  trigger: [{ kind: "state_for", binding: 18, key: "detected", to: false, for_seconds: 600 }],
+  condition: [{ kind: "state", binding: 22, key: "on", value: true }],
+  action: [{ kind: "device", binding: 22, command: "off" }],
+  created_by: "suggested",
+};
+assert.equal(
+  toYaml(waiting),
+  `name: Hall light off when empty
+enabled: true
+trigger:
+  - kind: state_for
+    binding: 18
+    key: detected
+    to: false
+    for_seconds: 600
+condition:
+  - kind: state
+    binding: 22
+    key: on
+    value: true
+action:
+  - kind: device
+    binding: 22
+    command: off
+created_by: suggested
+`,
+);
+assert.deepEqual(fromYaml(toYaml(waiting)).doc, waiting);
+
+const dusk: Doc = {
+  name: "Porch at dusk",
+  enabled: true,
+  trigger: [{ kind: "sun", event: "sunset", offset: -30 }],
+  condition: [{ kind: "sun_range", after: "sunset", before: "sunrise" }],
+  action: [{ kind: "device", binding: 9, command: "on" }],
+  created_by: "suggested",
+};
+assert.deepEqual(fromYaml(toYaml(dusk)).doc, dusk);
+// `sunset` and `off` are the two words YAML is most likely to reinterpret — 1.1 read `off` as
+// false, and a rule whose command turned into a boolean would save and then never work.
+assert.match(toYaml(dusk), /event: sunset/);
+assert.equal(fromYaml(toYaml(dusk)).doc?.action[0]?.command, "on");
+
+// A threshold trigger: "when it goes above 24", which needs the comparison on the trigger
+// itself rather than a condition doing the real work.
+const threshold: Doc = {
+  name: "Too warm",
+  enabled: true,
+  trigger: [{ kind: "state", binding: 20, key: "temperature_c", to: 24, op: "gt" }],
+  action: [{ kind: "room", room: 1, command: "all_lights_off" }],
+  condition: [],
+  created_by: "ui",
+};
+assert.deepEqual(fromYaml(toYaml(threshold)).doc, threshold);
+
 // A half-typed document is the normal state of a text editor: report it, do not throw.
 assert.match(fromYaml("name: [oops").error ?? "", /./);
 assert.equal(fromYaml("trigger: not-a-list\nname: x").error, "trigger must be a list");

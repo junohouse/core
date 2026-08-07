@@ -13,6 +13,8 @@
 //! editor, AI tool surface — ever sees a command the device cannot honour, so an unsupported
 //! feature is an *absence* rather than a runtime error.
 
+pub mod docgen;
+
 pub mod registry;
 pub mod resolved;
 pub mod schema;

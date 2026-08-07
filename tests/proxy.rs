@@ -37,7 +37,10 @@ fn light() -> Proxy {
 }
 
 fn args(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 #[test]
@@ -47,10 +50,17 @@ fn capability_gating_hides_commands_and_notifications() {
     let plain = p.resolve(&BTreeMap::new()).unwrap();
     assert_eq!(plain.commands, ["on", "set_mode"]);
     assert!(plain.notifications.is_empty());
-    assert_eq!(plain.cap("cct_min"), &json!(2700), "defaults survive resolution");
+    assert_eq!(
+        plain.cap("cct_min"),
+        &json!(2700),
+        "defaults survive resolution"
+    );
 
     let fancy = p
-        .resolve(&args(&[("dimmer", json!(true)), ("supports_color", json!(true))]))
+        .resolve(&args(&[
+            ("dimmer", json!(true)),
+            ("supports_color", json!(true)),
+        ]))
         .unwrap();
     assert_eq!(fancy.commands, ["on", "set_level", "set_mode"]);
     assert_eq!(fancy.notifications, ["color_changed"]);
@@ -59,8 +69,14 @@ fn capability_gating_hides_commands_and_notifications() {
 #[test]
 fn bad_capability_declarations_are_rejected() {
     let p = light();
-    assert!(p.resolve(&args(&[("dimner", json!(true))])).is_err(), "typo");
-    assert!(p.resolve(&args(&[("dimmer", json!("yes"))])).is_err(), "wrong type");
+    assert!(
+        p.resolve(&args(&[("dimner", json!(true))])).is_err(),
+        "typo"
+    );
+    assert!(
+        p.resolve(&args(&[("dimmer", json!("yes"))])).is_err(),
+        "wrong type"
+    );
 }
 
 #[test]
@@ -131,7 +147,9 @@ fn params_are_checked_against_the_contract() {
 fn notifications_are_gated_the_same_way_as_commands() {
     let p = light();
     let plain = p.resolve(&BTreeMap::new()).unwrap();
-    let colour = p.resolve(&args(&[("supports_color", json!(true))])).unwrap();
+    let colour = p
+        .resolve(&args(&[("supports_color", json!(true))]))
+        .unwrap();
 
     // A driver that did not declare colour must not emit colour.
     assert!(matches!(
@@ -191,4 +209,112 @@ fn every_shipped_proxy_resolves_with_no_declared_capabilities() {
             .unwrap_or_else(|e| panic!("{} failed to resolve bare: {e:?}", p.name));
         assert_eq!(r.proxy_type, p.name);
     }
+}
+
+/// Capability values as a driver declares them.
+fn caps(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// A sensor that can be adjusted, without any other sensor noticing
+// ---------------------------------------------------------------------------------------
+//
+// `sensor` gained two commands so that a presence sensor's hold is reachable — the setting that
+// decides whether a lighting rule works or switches off on somebody sitting still. The whole point
+// of putting them in the contract rather than in a vendor action is that they gate: the guarantee
+// worth testing is that a device which did not ask for them cannot be sent them, and that a
+// temperature probe is as read-only as it was before any of this.
+
+#[test]
+fn a_temperature_probe_is_still_read_only() {
+    let registry = ProxyRegistry::bundled().unwrap();
+    let sensor = registry.get("sensor").expect("a sensor contract");
+    let probe = sensor
+        .resolve(&caps(&[("kind", json!("temperature")), ("unit", json!("°C"))]))
+        .expect("a plain probe resolves");
+
+    assert!(probe.commands.is_empty(), "a probe grew a command: {:?}", probe.commands);
+    assert!(!probe.supports("set_hold_seconds"));
+    assert!(!probe.supports("set_sensitivity"));
+    // And it cannot be sent one. `requires` means the command does not exist on this device, so
+    // nothing downstream ever has to handle a refusal — the whole point of the mechanism.
+    assert!(!probe.emits("hold_changed"));
+}
+
+#[test]
+fn a_presence_sensor_that_asked_for_a_hold_gets_one() {
+    let registry = ProxyRegistry::bundled().unwrap();
+    let sensor = registry.get("sensor").unwrap();
+    let presence = sensor
+        .resolve(&caps(&[
+            ("kind", json!("occupancy")),
+            ("is_boolean", json!(true)),
+            ("has_adjustable_hold", json!(true)),
+            ("hold_min", json!(15)),
+            ("hold_max", json!(3600)),
+        ]))
+        .expect("a presence sensor resolves");
+
+    assert!(presence.supports("set_hold_seconds"));
+    assert!(presence.emits("hold_changed"));
+    // Sensitivity was not asked for, so it is not there. Two gates, not one.
+    assert!(!presence.supports("set_sensitivity"));
+}
+
+#[test]
+fn the_hold_range_is_the_devices_own_not_the_contracts() {
+    // An SNZB-06P accepts 15..65535 and a PIR accepts 5..60. Advertising one range for both would
+    // mean a UI offering a value the hardware silently clamps, which is the class of lie
+    // `min_cap`/`max_cap` exists to prevent — the same mechanism a bulb's kelvin range uses.
+    let registry = ProxyRegistry::bundled().unwrap();
+    let sensor = registry.get("sensor").unwrap();
+    let param = sensor
+        .commands
+        .get("set_hold_seconds")
+        .expect("set_hold_seconds")
+        .params
+        .get("seconds")
+        .expect("a seconds param");
+
+    assert_eq!(param.min_cap.as_deref(), Some("hold_min"));
+    assert_eq!(param.max_cap.as_deref(), Some("hold_max"));
+
+    let mmwave = caps(&[("hold_min", json!(15)), ("hold_max", json!(65535))]);
+    assert_eq!(param.range(&mmwave), (Some(15.0), Some(65535.0)));
+
+    let pir = caps(&[("hold_min", json!(5)), ("hold_max", json!(60))]);
+    assert_eq!(param.range(&pir), (Some(5.0), Some(60.0)));
+}
+
+#[test]
+fn a_hold_the_device_manages_is_not_core_clearing_it() {
+    // Two different mechanisms that would be easy to conflate, and conflating them fights the
+    // device: `auto_clear_seconds` is core clearing a detection the device will never clear, and a
+    // hold is the device's own timer. A sensor holding for 90s and reporting its own clear wants
+    // both facts stated, and they do not mean the same thing.
+    let registry = ProxyRegistry::bundled().unwrap();
+    let sensor = registry.get("sensor").unwrap();
+    let resolved = sensor
+        .resolve(&caps(&[
+            ("is_boolean", json!(true)),
+            ("has_adjustable_hold", json!(true)),
+            ("auto_clear_seconds", json!(0)),
+        ]))
+        .unwrap();
+
+    assert_eq!(resolved.cap("auto_clear_seconds"), &json!(0), "the device reports its own clear");
+    assert_eq!(resolved.cap("has_adjustable_hold"), &json!(true));
+    assert!(sensor.capabilities.contains_key("hold_min"));
+    assert!(sensor.capabilities.contains_key("hold_max"));
+}
+
+#[test]
+fn sensitivity_is_three_steps_because_the_scale_is_arbitrary() {
+    // Vendor sensitivity scales are not comparable between devices, so offering a number would
+    // imply a precision that does not exist.
+    let registry = ProxyRegistry::bundled().unwrap();
+    let sensor = registry.get("sensor").unwrap();
+    let level = sensor.commands["set_sensitivity"].params.get("level").unwrap();
+    assert_eq!(level.values, vec!["low", "medium", "high"]);
 }

@@ -13,7 +13,7 @@ export default defineConfig({
     port: 5173,
     proxy: Object.fromEntries(
       ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/automation",
-       "/simulate", "/health"]
+       "/simulate", "/dev", "/health"]
         // JUNO_CORE points the dev UI at a controller somewhere else — another port while
         // one is already running, or a real box on the LAN.
         .map((p) => [p, {

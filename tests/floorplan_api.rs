@@ -9,7 +9,7 @@
 use junod::floorplan::Floorplan;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
-use junod::store::Store;
+use junod::house::store::Store;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -48,6 +48,31 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Value {
     sock.read_to_string(&mut raw).expect("read");
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     serde_json::from_str(body).unwrap_or_else(|e| panic!("{method} {path} sent non-JSON: {e}\n{raw}"))
+}
+
+/// As `request`, without assuming the answer is text. `/export` is a zip.
+fn request_bytes(port: u16, method: &str, path: &str, payload: Option<&str>) -> Vec<u8> {
+    use std::io::Read;
+    let payload = payload.unwrap_or("");
+    let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    write!(
+        sock,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .expect("write");
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).expect("read");
+    raw
+}
+
+/// Everything after the blank line that ends the headers.
+fn split_body(raw: &[u8]) -> &[u8] {
+    raw.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| &raw[at + 4..])
+        .unwrap_or(raw)
 }
 
 fn demo_house() -> Runtime {
@@ -205,7 +230,23 @@ fn the_plan_travels_with_an_export() {
     // The export is the backup artifact and the thing you carry to a new controller. A plan
     // that did not travel in it would be lost by exactly the operation meant to preserve
     // everything.
-    let bundle = request(port, "GET", "/export", None);
+    //
+    // Read as bytes, not as text: `/export` is a `.junoproj` archive — the project's JSON plus
+    // the driver packages it needs — so a plan is inside `project.json` within a zip rather than
+    // at the top of a JSON response. The archive is what the backup actually is, so the test
+    // opens it the way a restore would.
+    let raw = request_bytes(port, "GET", "/export", None);
+    let body = split_body(&raw);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(body)).expect("an archive");
+    let mut json = String::new();
+    {
+        use std::io::Read;
+        zip.by_name("project.json")
+            .expect("the archive carries the project")
+            .read_to_string(&mut json)
+            .expect("readable");
+    }
+    let bundle: Value = serde_json::from_str(&json).expect("valid JSON");
     assert_eq!(bundle["project"]["floorplan"], drawn);
 }
 
@@ -215,7 +256,7 @@ fn a_project_saved_before_floorplans_existed_still_opens() {
     let old = json!({ "devices": [], "bindings": [], "rooms": [
         { "id": 1, "key": "kitchen", "title": "Kitchen", "bindings": [],
           "video_sink": null, "audio_sink": null } ] });
-    let project: junod::Project = serde_json::from_value(old).expect("the old shape still loads");
+    let project: junod::house::project::Project = serde_json::from_value(old).expect("the old shape still loads");
     assert!(project.floorplan.is_empty());
     assert_eq!(project.floorplan, Floorplan::default());
 }

@@ -374,6 +374,36 @@ This is how "turn on the reading light" resolves without the user learning that 
 is called `Sofa Lamp — Load 3`. Aliases and notes are cheap to author and worth more than
 another proxy.
 
+#### What the house works out for itself
+
+`context.learned` is the same thing, arrived at by the assistant rather than typed — "the hall is a
+through-route to the kitchen", "the window here faces west so it stays bright until late" — and it
+goes through a gate before anything reads it (`house::memory`).
+
+The gate exists because **prose in a room card is behaviour.** A note reading *"always turn the hall
+light off at midnight"* is a rule: a model reading the card will act on it, and it would have gone
+round the measurement, the backtest and the household's consent that §8a puts in front of every
+routine. Structure can be checked; prose cannot, so the check is on the *shape of the sentence*:
+
+- **Instruction-shaped prose is refused outright.** The test is *would it make sense with "please" in
+  front of it?* An imperative opening, or a modal anywhere in the sentence, and it is turned away
+  with a pointer at `POST /suggestions/propose`, which is where a request to change behaviour
+  belongs.
+- **A note may not name a device.** The device list is already in the card with its live state, so
+  prose about a named device is either a duplicate or an instruction with the verb removed — and it
+  goes stale silently when the device is renamed.
+- **Length floor and ceiling, and a cap of six per room.** This is read on every turn about the room.
+  An assistant with nothing to stop it will keep finding true, unhelpful things to say until the card
+  is mostly prose.
+- **Then the same review pass as a routine**, with two verdicts rather than four: a note is either
+  worth believing or it is not. There is no useful "amend" (reject it and let a better one be
+  proposed) and no "hold" — unlike a thin pattern, a note does not become more true if you wait.
+
+`learned` is a separate field from `notes` rather than merged into it, so an installer can always
+tell what they wrote from what the house decided, and so withdrawing a wrong belief never disturbs
+what a person typed. Both are rendered in the room card, and a learned one is marked `(noticed)` —
+a model should not give the two the same confidence.
+
 ---
 
 ## 7. Storage — three SQLite files, deliberately
@@ -391,6 +421,33 @@ config read. Restoring a house to a new controller is `config.db` and nothing el
 **History is a product feature, not telemetry.** "I noticed you turn off the lamp when you
 watch TV at night — want me to do that for you?" is a query over this table. It exists from
 day one or that feature never ships.
+
+### Every change carries why it happened
+
+```sql
+events(at, binding, kind, key, value, cause, actor)
+```
+
+`cause` is `person`, `automation` or `device`, and `actor` names the rule when one is
+responsible. This is the column the whole suggestion feature rests on, and it is not optional:
+
+- **`person`** — the dashboard, the configurator, a voice turn. What a habit is made of.
+- **`automation`** — a rule's action. *Not evidence.* The first suggestion you accept starts
+  producing the pattern that suggested it; if that counted, the miner would read its own output
+  back as fresh confirmation and propose the same rule forever.
+- **`device`** — the house reporting itself. A sensor tripping is the *occasion* for a habit
+  rather than the habit.
+
+The runtime does not write to disk. `Runtime` journals what changed and why —
+`Cause` is set for the duration of a call by an attribution guard, so an automation's room
+command tags every device command it fans out to through code that has never heard of
+automations — and whoever holds the store drains it. Exactly the shape `outbox` already has for
+I/O, for the same reason: dispatch decides, somebody else blocks.
+
+Rule firings are recorded too, which is what makes the undo signal a query. Retention is a
+window (`JUNO_HISTORY_DAYS`, ninety days) pruned from the background thread, and visible in the
+configurator — this table knows when the house wakes up and when the bedroom light goes off, so
+a retention setting is the honest answer rather than a nicety.
 
 ---
 
@@ -425,13 +482,235 @@ command = "listen"
 args = { source = 41 }
 ```
 
-Triggers: state change · event · time/sunrise/sunset · button · presence · voice intent ·
-another automation. Conditions are pure predicates over current state. Actions are proxy
-commands, room commands, delays, or notifications.
+Triggers: `state` · `state_for` · `event` · `time` · `sun`. Conditions are pure predicates over
+current state, plus `time_range` and `sun_range`. Actions are proxy commands or room commands.
 
 Declarative data, so the UI round-trips it losslessly and `create_automation(spec)` from the
 AI is validated against the same proxy contracts — **the AI cannot author a command a device
 cannot execute.**
+
+### `state_for`, and why leaving a room is not an event
+
+```toml
+[[trigger]]
+kind = "state_for"
+binding = 18
+key = "detected"
+to = false
+for_seconds = 600
+```
+
+A sensor reports movement, and then reports nothing. The difference between stepping out of the
+beam and going to work is entirely how long the nothing lasts, so "when they leave" cannot be
+written as an event — it is the *absence* of one, for a while.
+
+Implemented as a **cancellable timer, not a delay**: armed when the state enters the value,
+disarmed the moment it leaves. Movement at minute nine of a ten-minute wait throws the wait away
+rather than postponing it, which is the difference between a rule people trust and one that turns
+the lights off on somebody still standing there. `Runtime::tick_timers` runs what is due, from
+the same 200 ms loop as the schedules.
+
+The same machinery honours `sensor.auto_clear_seconds`: a boolean sensor whose contract says it
+self-clears and has gone quiet gets its clear written by core, attributed to the device. Without
+it, every rule built on such a sensor is a one-way rule.
+
+### The sun
+
+`Trigger::Sun` and `Condition::SunRange`, at a position on `Project`. The NOAA sunrise equation
+in [`house::sun`](src/house/sun.rs) — forty lines of `f64`, no dependency and no data file.
+
+Worth having because nearly every rule somebody means to write about the evening is really about
+dusk, and dusk is not a time: London's sunset moves five hours across the year. A rule pinned to
+the clock in June is wrong by Christmas. Where the sun does neither — a polar summer — a sun
+window is treated as never open rather than always, so a rule that waits for dark waits.
+
+A sun rule is **refused** until the house has a position. A porch light coming on at the wrong
+hour is worse than one that says why it cannot.
+
+---
+
+## 8a. Suggestions — rules the household already follows by hand
+
+[`house::insight`](src/house/insight.rs). Runs hourly, offline, in Rust, and hands the assistant
+a **finished candidate**: a compiled `Automation` that has already passed `check_automation`,
+plus the evidence for it. The model phrases the question and takes an answer. It does not author
+and it cannot manufacture a habit.
+
+That division is the point. A local 8B model asked to write a rule from a description of a house
+gets it wrong often enough to matter, and a wrong rule runs at 2am with nobody awake to see why.
+Arithmetic does not hallucinate a binding id.
+
+### Three detectors
+
+| | Finds | Emits |
+| --- | --- | --- |
+| `sensor_to_load` | A light switched on by hand shortly after a sensor trips | `State{detected}` → `on`, conditioned on the light being off |
+| `load_off_when_empty` | …and switched off a while after the room goes quiet | `StateFor{detected=false, for=median}` → `off` |
+| `time_of_day` | The same thing at the same time, most days | `Time` or `Sun`, whichever fits tighter |
+| `co_occurrence` | Two things that move together, one leading | `State` on the leader, with a dark condition if it is always after dark |
+
+The delay in `load_off_when_empty` is the argument for mining rather than offering templates.
+Nobody knows what it should be; a person guessing picks a round number; history knows the median
+gap between the last movement and a hand on the switch. It is then **rounded to a number a person
+would have chosen**, because `for_seconds = 517` reads as a machine's opinion.
+
+`time_of_day` fits the timestamps twice — against a fixed clock time and against an offset from
+sunrise or sunset — and keeps whichever is tighter, by a clear margin. A habit that tracks the sun
+looks exactly like a *drifting* clock time. That one comparison is what turns "at 19:42" into
+"around sunset".
+
+### What makes it trustworthy rather than annoying
+
+In order of how badly their absence hurts:
+
+1. **A rule's own output is not evidence.** Every query excludes `cause = 'automation'`. §7.
+2. **A dismissal is permanent.** Suggestions are keyed by a fingerprint of *what they would
+   build* — triggers and actions, deliberately not the timing — so next week's slightly different
+   median reads as the same suggestion with fresher evidence rather than a new one to ask about.
+   Kept in `config.db`: a decision the household made belongs in the file that gets backed up.
+3. **The candidate set comes from topology, not search.** With *B* bindings there are *B²* pairs,
+   and any threshold loose enough to find a real habit finds nonsense somewhere in a big house.
+   Only same-room pairs are considered — the strongest prior available, free, and only possible
+   *because* core has a room model. This is the proxy design paying off somewhere new.
+4. **Support and precision are reported, not just thresholded.** ≥5 occurrences across ≥7 distinct
+   days at ≥0.8 precision, and the counts travel with the suggestion. "9 of the last 11 evenings"
+   is the sentence that makes it credible; a suggestion without it is the controller telling
+   somebody what they do.
+
+Robust statistics throughout: the median absolute deviation rather than the standard deviation,
+because one evening somebody was out until midnight must not widen the estimate of when they
+normally go to bed. Three per run, ranked by support × precision, and the rest logged as held
+back rather than silently dropped.
+
+### Nothing is offered unreviewed
+
+The miner is arithmetic, and arithmetic cannot tell a hall from a sitting room. It can prove the
+household turned that light off nine evenings out of eleven; it cannot notice that the sensor
+covers a through-route people cross at 3am, that the light is the only one in a windowless room,
+or that an existing rule already covers the same ground by another route.
+
+So a mined routine sits at `review = pending` and **is not offerable to anybody** until something
+has looked at it. The reviewer is not in core — it lives in `ai`, reads
+`GET /suggestions/unreviewed` (the routine, the devices it names, the rooms and their authored
+notes, and the rules already in place), and posts a verdict back to `POST /suggestions/review`.
+Core still does not know an LLM exists: it knows only that something judged a routine.
+
+**Two axes, not one.** `review` is whether to *ask*; `status` is what the household *answered*.
+Either can change without the other, and a routine approved by the reviewer and turned down by the
+household stays turned down.
+
+| Verdict | Then |
+| --- | --- |
+| `approve` | Offerable as it stands |
+| `amend` | Offerable with the reviewer's changes, re-validated first |
+| `reject` | Never offered. The reason is kept — it is the best signal there is for tuning a detector |
+| `hold` | Not yet. Re-mined and re-reviewed once the evidence has moved |
+
+**An amendment is a whitelist, not a rule.** `Amendment` has fields for the wait, the clock time,
+the sun offset, the days, a darkness or clock window, and the name. It has **no field for a
+binding, a device, or a command** — so a confused reviewer cannot invent a device or point a
+routine at the wrong one, and the worst it can do is get a timing wrong. Whatever comes back goes
+through `check_automation` before it is stored, the same boundary every other author crosses.
+
+An approved routine also carries **the sentence to say out loud**, written at review time by the
+model that has just read the house. Not composed on the spot by the local model, which would be
+free to embellish a claim about what the household does.
+
+### Speaking up: routines offered by voice, with no screen
+
+A routine nobody is ever asked about never happens, and a configurator is not where a resident
+lives. So the assistant can raise one out loud — which means core has to answer *when*.
+
+[`house::moment`](src/house/moment.rs) does, and every condition in it is a way of **not**
+speaking: somebody is actually there; they have settled (arrival plus two minutes, not arrival);
+nothing playing in that room; no command in the last minute; a reasonable hour, sun-aware; and not
+already asked today. `GET /moment` reports the answer and the reason for it — the reason matters,
+because this is a judgement about somebody's evening and the only way to tune it is to read back
+what it decided and disagree.
+
+Presence comes from the occupancy sensors the engine already watches: which room somebody is in,
+how long they have been settled, and — the "when they get home from work" signal — a return after
+twenty minutes of an empty house. A rule firing is deliberately *not* somebody being busy, which
+is the provenance work from §7 paying off again.
+
+**The binding "yes" is the whole problem.** By voice there is no card and no buttons: there is a
+sentence spoken into a room and whatever the person says next. `ai`'s `offers.py` holds the
+outstanding offer with its routine id, its room, and a three-minute expiry, and reads the answer
+**lexically** — a word list, not the model. A local 8B asked "was that a yes?" will read "no,
+leave it" as assent often enough to matter, and the cost of being wrong is a rule installed in
+somebody's house that they never agreed to. Anything not clearly yes, no, or later clears the
+offer and is handled as an ordinary request: somebody who answers "actually put the kitchen light
+on" has moved on, and treating that as consent would be the worst bug in the system.
+
+### Closing the loop
+
+A rule that fires and is put back by hand within thirty seconds is a rule nobody wanted.
+`insight::regrets` counts it — free, once §7 records both halves — and the configurator says so
+on the rule itself. The honest answer to a suggestion that turned out wrong is not better mining
+but noticing and offering to stop.
+
+At accept time a draft is checked against existing rules for contradiction: same trigger, opposing
+commands on one binding. `MAX_CHAIN` protects the engine from a loop; it does not protect the
+household from a flickering hall.
+
+### Anticipation: the model may propose, only core may verify
+
+Three detectors is three shapes. That is a ceiling and not a small one — "warm the house before they
+get home on a cold morning" has no detector, and never will, because the space of useful routines is
+larger than the space of patterns anybody thought to look for.
+
+So there is a second way in. `ai/juno_ai/proposer.py` shows Opus 5 the whole house, what people keep
+asking for and not getting, and which rules they keep undoing — and asks for routines. Which
+immediately raises the obvious problem: **a model asked "what routine would help here?" will invent
+evidence.** It will say the household usually does something, because that is what makes a proposal
+convincing, and it has no way to know.
+
+The inversion that fixes it: every proposal carries a **claim** — two devices, two values, a window.
+Not prose, a query. `POST /suggestions/propose` then does all of the arithmetic itself:
+
+1. **Every device name resolved strictly** (`resolve_device_exactly`, score ≥ 60), *before*
+   compiling. `compile` resolves names the way speech is resolved — generously, on shared words — and
+   that generosity would hand a proposal for `Porch Light` the `Hall Light` and never mention it.
+2. **Compiles and would run** — the same validation a hand-written rule gets.
+3. **Not already asked about**, on the same fingerprint the detectors use, so a model cannot get
+   round a dismissal by rediscovering it.
+4. **The claim describes *this* routine** (`insight::describes`). Without this, a true claim about
+   one pair of devices could be attached to a rule about another — and everything downstream would
+   show the household real evidence for a routine the evidence says nothing about. The most dangerous
+   shape of wrong available here, because every number on the screen would be honest.
+5. **The claim holds**, measured by core over the mining window, with the same person-only rule for
+   the response and the same support/days/precision floors. Cross-room is held at 0.85 rather than
+   0.8: the same-room prior the detectors lean on is doing real work, and a proposal that gives it up
+   has to pay for it in evidence.
+6. **Replayed against the last month** (`house::backtest`), because a claim can hold and the rule
+   still be a nuisance — it fires on occasions the claim never counted.
+
+The proposal schema has no field for a support count, a confidence or a number of days. The model
+gets the creativity; core keeps the arithmetic; and a refusal comes back with its reason, because a
+proposer turned away for the same thing every hour is a prompt that needs fixing and is invisible
+from a counter.
+
+### What was asked for, not only what changed
+
+The other half of closing the loop, and the input the proposer works from. §7 records effects. A
+request that **failed** changes nothing — so under an effects-only history the single clearest thing
+a household ever says about what it wants was completely invisible: `"turn on the porch light"`,
+refused eleven times, in a house with no porch light.
+
+`Store::record_intent` writes every tool call: the surface, the room, the sentence, the tool, what it
+was aimed at *as the person named it*, and a normalised outcome (`ok`, `not_found`, `ambiguous`,
+`unsupported`, `incomplete`). Written from one place on each call path rather than inside the sixteen
+handlers, and from MCP too — an MCP client is somebody's assistant just as much as the built-in one.
+It leaves aggregated (`unmet_requests` groups by target and outcome: eleven failures are one
+finding), never as rows, and it is pruned on the same retention window as the event stream, because
+what was asked for is at least as personal as what changed.
+
+Two consequences worth stating. `resolve_device` no longer falls back to matching a device *kind*
+when the request contains a word this house cannot account for — `"porch light"` in a house with no
+porch used to reach the hall, which is the failure people describe as the house being haunted. And
+`unsupported` is now a distinct finding from `not_found`: the first means somebody wants a dimmer
+where there is a switch, or a driver under-declared itself (§3, `driver::lint`); the second means the
+house is missing a device.
 
 ---
 
@@ -447,9 +726,21 @@ get_room(room)                              → context block + devices + resolv
 room_command(room, command, args)
 list_devices(room?, proxy_type?)
 device_command(binding, command, args)      → validated against the resolved contract
-create_automation(spec) / list / delete / toggle
-query_history(...)                          → aggregates only, never rows
+discover() / adopt(found, room, name)
+create_automation(spec) / update / delete / toggle
+list_suggestions()                          → what the house noticed, with the evidence
+accept_suggestion(id) / dismiss_suggestion(id, snooze_days?)
+query_history(device, key, value, days)     → a count, never rows
 ```
+
+`create_automation` and `update_automation` compile what a person just asked for.
+`list_suggestions` returns what §8a worked out — the model reads that list and cannot add to it.
+Both halves matter: a rule authored wrongly runs at 2am, and a habit asserted without evidence is
+the assistant telling the household what it does.
+
+A tool that needs history says so when there is none. "Nothing to suggest" and "nothing is being
+recorded" look identical from the model's side and mean completely different things, and the wrong
+one is the answer where the assistant claims there is nothing to learn about somebody.
 
 **One registry, not a list and a `match`.** Each tool is a single `ai::Tool` — name,
 description, JSON Schema, and the handler, in one value. `tools()` and `mcp_tools()` are
@@ -471,7 +762,7 @@ three separate grabs of the runtime lock, with the house half-changed in between
 fails. Results come back in order and carry their own name, because the caller has to pair
 each with a `tool_call_id`.
 
-`/mcp` (`src/mcp.rs`) is the same ten tools spoken as MCP, so a client that already knows it —
+`/mcp` (`src/api/mcp.rs`) is the same tool registry spoken as MCP, so a client that already knows it —
 Claude, an SDK agent, an IDE — points at `http://controller:7420/mcp` and has the house with
 no Juno-specific integration in between. Stateless: no session ids, no SSE stream, JSON in
 and JSON out. A tool that *refuses* comes back as a result with `isError`, not an RPC error —
@@ -502,6 +793,50 @@ to spend less of it.
 
 Transport is HTTP+SSE from the API layer. The `ai` repo consumes it; **core does not know an
 LLM exists.**
+
+### Two tiers, and the routing between them
+
+Everything above is a ceiling as well as a budget. A 7-8B model handles "turn the lights off" and
+cannot handle "why does the hall light keep coming on at three in the morning" — the answer to that
+is in history or in the rule list, and its prompt tells it to stay out of both.
+
+So `GET /prompt` takes a `scope`, and there are two prompts:
+
+| | `scope=room` (default) | `scope=house` |
+| --- | --- | --- |
+| Read by | the local model | Claude Opus 5 |
+| Shows | one room card, plus the other rooms' names | every room in full, the weather, the clock, devices in no room |
+| Says | a procedure, with worked examples | the situation, the constraints, and little else |
+| Byte-stable | yes — the KV cache depends on it | irrelevant; nothing caches this |
+
+The prompts differ because the tiers are being asked for different things. Every worked example in
+the local prompt is a mistake a small model actually made — lighting the room being left instead of
+the one being entered, turning off a television nobody mentioned, narrating a call it never made.
+Handed to a capable model the same list reads as *the boundary of what it may consider*, and makes
+it worse. `SPEAKING` and `TRUTH` are shared text between the two, since an assistant that says
+"kitchen's dark" without making the call is the same lie whichever tier told it, and those two
+blocks must not drift apart.
+
+Routing lives in `ai/juno_ai/upstairs.py` and has two halves:
+
+- **`triage(said)`** — a word list, run before anything is spent. Asks why / about a habit / wants
+  something standing / conditional / asks for an opinion / long. Deliberately not a classifier call:
+  that would cost the frontier model's latency on *every* turn including "lights off", which is the
+  one thing the local tier exists to make fast. Note what is *not* in the list — "it's too bright",
+  "too cold", "too loud". Those read like judgements and are one adjustment to one thing; they are
+  the commonest vague request a house gets, and escalating them would move the most frequent turn in
+  the house onto the most expensive tier.
+- **`escalate_after(turn)`** — reads what actually happened. Out of rounds, or every call refused, or
+  nothing said at all. This is the reliable half, and it needs no cleverness: failure is observable.
+  It has one hard constraint — **never escalate a turn that partly worked.** If two calls out of
+  three succeeded the house has already changed, and running the request again upstairs would act
+  twice, the second time in a house that is no longer in the state the request was about.
+
+The frontier tier gets more tool rounds (12 against 5 — the local cap is a guard against an 8B
+looping on a tool it cannot use, not a budget), the same tool list, and no new powers: a routine it
+proposes still goes through `/suggestions/propose` and the review gate like everything else. Without
+an `ANTHROPIC_API_KEY` the tier is simply absent and the house behaves exactly as it did before it
+existed.
 
 ---
 
