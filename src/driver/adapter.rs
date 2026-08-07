@@ -799,17 +799,27 @@ impl Adapters {
         }
         let restarts = self.backoff.get(driver_id).map(|(_, n)| *n).unwrap_or(0);
 
-        // A package that ships its own binary names it relative to the package, and a bare
-        // relative path is resolved against the *parent's* working directory rather than the
-        // child's — so `exec = "bin/control4"` would look for it beside the controller. Joined
-        // here when it exists in the package, which leaves `node` and `python3` to be found on
-        // PATH exactly as before.
-        let shipped = cwd.join(&decl.exec);
-        let exec = if shipped.is_file() {
-            shipped
-        } else {
-            std::path::PathBuf::from(&decl.exec)
-        };
+        // Where the thing to run actually is, in order:
+        //
+        // 1. `exec-<os>-<arch>` in the package. A compiled adapter is platform-specific and one
+        //    package carries every platform it was built for, exactly as a native driver's
+        //    payload does — an x86-64 and an aarch64 binary are both `juno-control4`, and
+        //    handing over the wrong one fails with `Exec format error`.
+        // 2. `exec` in the package, for an interpreted adapter shipping one entry point.
+        // 3. `exec` as given, so `node` and `python3` are still found on PATH.
+        //
+        // A bare relative path has to be joined rather than passed through: it would otherwise
+        // resolve against the *parent's* working directory, not the child's.
+        let platform = format!(
+            "{}-{}-{}",
+            decl.exec,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let exec = [cwd.join(&platform), cwd.join(&decl.exec)]
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(&decl.exec));
 
         match Adapter::spawn(driver_id, &exec, &decl.args, cwd, on_up) {
             Ok(mut adapter) => {
