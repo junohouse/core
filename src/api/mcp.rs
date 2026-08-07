@@ -20,12 +20,11 @@
 //! may never come back.
 
 use crate::api::ai;
-use crate::api::{write_json, write_status};
+use crate::api::{byte_response, header, json_response};
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
-use std::io::Write;
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use tiny_http::Request;
 
 /// The revision of MCP this speaks, stated at `initialize`.
 pub const VERSION: &str = "2025-06-18";
@@ -40,7 +39,7 @@ pub const VERSION: &str = "2025-06-18";
 /// a notification gets no body at all, and a batch gets an array, neither of which is "one
 /// JSON object".
 pub fn serve(
-    stream: &mut TcpStream,
+    request: Request,
     method: &str,
     rt: &Arc<Mutex<Runtime>>,
     io: &Arc<Mutex<crate::transport::Io>>,
@@ -50,26 +49,26 @@ pub fn serve(
 ) -> std::io::Result<()> {
     // Browser-hosted clients preflight before they will POST anything.
     if method == "OPTIONS" {
-        write!(
-            stream,
-            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n\
-             Access-Control-Allow-Methods: POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: content-type, mcp-protocol-version\r\n\
-             Content-Length: 0\r\nConnection: close\r\n\r\n"
-        )?;
-        return stream.flush();
+        return request.respond(
+            byte_response(204, Vec::new(), "text/plain")
+                .with_header(header("access-control-allow-methods", "POST, OPTIONS"))
+                .with_header(header(
+                    "access-control-allow-headers",
+                    "content-type, mcp-protocol-version",
+                )),
+        );
     }
 
     // A GET here means the client wants a server-opened SSE stream. We have nothing to push
     // that it did not ask for, and saying so plainly is what the spec asks of a server that
     // does not offer one — better than a client blocking on a stream that never opens.
     if method != "POST" {
-        return write_status(stream, 405, "Method Not Allowed", b"", "text/plain");
+        return request.respond(byte_response(405, Vec::new(), "text/plain"));
     }
 
     let Ok(incoming) = serde_json::from_slice::<Value>(body) else {
         let e = rpc_error(Value::Null, -32700, "parse error");
-        return write_json(stream, 200, &e.to_string());
+        return request.respond(json_response(200, &e.to_string()));
     };
 
     // The room the client speaks for, configured once in its URL: /mcp?room=kitchen.
@@ -108,7 +107,7 @@ pub fn serve(
     // Every message was a notification — there is genuinely nothing to say back, and an
     // empty object is not "nothing" to a strict client.
     if replies.is_empty() {
-        return write_status(stream, 202, "Accepted", b"", "text/plain");
+        return request.respond(byte_response(202, Vec::new(), "text/plain"));
     }
 
     let payload = if batch.is_some() {
@@ -116,7 +115,7 @@ pub fn serve(
     } else {
         replies.remove(0).to_string()
     };
-    write_json(stream, 200, &payload)
+    request.respond(json_response(200, &payload))
 }
 
 // ---------------------------------------------------------------------------------------

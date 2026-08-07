@@ -275,19 +275,10 @@ fn random(len: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-pub fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
-    let s = s.trim();
-    if s.len() % 2 != 0 {
-        return Err("hex string has an odd length".into());
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
-        .collect()
+/// Stored keys are hex in the project file, so decoding tolerates the surrounding whitespace
+/// a hand-edited one picks up.
+fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+    hex::decode(s.trim()).map_err(|e| e.to_string())
 }
 
 /// Ed25519 from a 32-byte seed. The seed is what we store; the keypair is derived each time.
@@ -405,7 +396,8 @@ pub fn pair_setup(host: &str, port: u16, code: &str) -> Result<Pairing, String> 
     let controller_seed = random(32)?;
     let controller_pair = keypair(&controller_seed)?;
     let controller_ltpk = controller_pair.public_key().as_ref().to_vec();
-    let controller_id = uuid_v4()?;
+    // Uppercase because that is the shape HAP wants for a controller's pairing identifier.
+    let controller_id = uuid::Uuid::new_v4().to_string().to_uppercase();
 
     let controller_x = hkdf(
         b"Pair-Setup-Controller-Sign-Salt",
@@ -456,26 +448,10 @@ pub fn pair_setup(host: &str, port: u16, code: &str) -> Result<Pairing, String> 
 
     Ok(Pairing {
         accessory_id,
-        accessory_ltpk: to_hex(&accessory_ltpk),
+        accessory_ltpk: hex::encode(&accessory_ltpk),
         controller_id,
-        controller_sk: to_hex(&controller_seed),
+        controller_sk: hex::encode(&controller_seed),
     })
-}
-
-/// A random v4 UUID, uppercase — the shape HAP wants for a controller's pairing identifier.
-fn uuid_v4() -> Result<String, String> {
-    let mut b = random(16)?;
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h = to_hex(&b).to_uppercase();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    ))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -982,7 +958,7 @@ mod tests {
 
         let pairing = Pairing {
             accessory_id: acc_id,
-            accessory_ltpk: to_hex(keypair(&acc_seed).unwrap().public_key().as_ref()),
+            accessory_ltpk: hex::encode(keypair(&acc_seed).unwrap().public_key().as_ref()),
             controller_id: "6E1B0F4A-0000-4000-8000-000000000001".into(),
             controller_sk: CONTROLLER_SEED_HEX.into(),
         };
@@ -1010,7 +986,7 @@ mod tests {
 
         let pairing = Pairing {
             accessory_id: "11:22:33:44:55:66".into(), // not who answers
-            accessory_ltpk: to_hex(keypair(&acc_seed).unwrap().public_key().as_ref()),
+            accessory_ltpk: hex::encode(keypair(&acc_seed).unwrap().public_key().as_ref()),
             controller_id: "6E1B0F4A-0000-4000-8000-000000000001".into(),
             controller_sk: CONTROLLER_SEED_HEX.into(),
         };

@@ -223,17 +223,13 @@ mod tests {
     use super::*;
 
     /// Unix seconds for a UTC date and hour, so the tests read as dates.
-    fn utc(year: i64, month: i64, day: i64, hour: i64) -> i64 {
-        let (y, m) = if month <= 2 {
-            (year - 1, month + 9)
-        } else {
-            (year, month - 3)
-        };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let doy = (153 * m + 2) / 5 + day - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        (era * 146_097 + doe - 719_468) * 86_400 + hour * 3600
+    fn utc(year: i16, month: i8, day: i8, hour: i8) -> i64 {
+        civil::date(year, month, day)
+            .at(hour, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_second()
     }
 
     #[test]

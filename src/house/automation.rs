@@ -953,12 +953,10 @@ fn mentions_condition(c: &Condition, bindings: &[BindingId]) -> bool {
     }
 }
 
+/// UTC, RFC 3339 — `2026-08-07T14:30:00Z`. Only ever read by a person, but it is a rule's
+/// "when did this last fire", so it has to be a date somebody can act on.
 pub fn now_iso() -> String {
-    let secs = unix_now() as u64;
-    // Enough for display and ordering without pulling in a date library.
-    let days = secs / 86_400;
-    let (h, m, s) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
-    format!("day{days} {h:02}:{m:02}:{s:02}Z")
+    jiff::Timestamp::now().to_string()
 }
 
 /// A friendlier shape for the assistant to emit, compiled into the real format.

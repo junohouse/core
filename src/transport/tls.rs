@@ -80,7 +80,10 @@ impl rustls::client::danger::ServerCertVerifier for AcceptLocalDevice {
 }
 
 /// A bare IPv4/IPv6 literal is a device on this network, not a public host.
-fn is_local_device(host: &str) -> bool {
+///
+/// The same question [`super::http`] asks to pick which agent a URL goes out on, so it lives
+/// here with the rest of the certificate policy rather than being decided twice.
+pub(crate) fn is_local_device(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok()
 }
 
@@ -180,21 +183,6 @@ impl Tls {
     pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
         let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
         stream.write_all(data)
-    }
-
-    pub fn read_to_end(&mut self) -> Result<Vec<u8>, String> {
-        let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
-        let mut out = Vec::new();
-        match stream.read_to_end(&mut out) {
-            Ok(_) => Ok(out),
-            // A peer that closes without close_notify is untidy, not broken — and Hue
-            // bridges do exactly that. Keep what we read.
-            Err(e) if !out.is_empty() => {
-                let _ = e;
-                Ok(out)
-            }
-            Err(e) => Err(format!("TLS read failed: {e}")),
-        }
     }
 
     /// Read whatever is waiting, up to a short deadline — a persistent LEAP connection stays

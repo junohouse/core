@@ -105,7 +105,7 @@ enum Cmd {
         description: String,
     },
     /// Run the controller: install the driver packages, restore the saved house, serve the
-    /// API and the configurator.
+    /// API. Pages are `juno-ui`'s job, in this repo but not this process.
     Run {
         #[arg(long, default_value = "127.0.0.1:7420")]
         addr: String,
@@ -495,8 +495,9 @@ fn main() -> Result<()> {
                 rt.project.rooms.len(),
                 data.display()
             );
-            println!("  Configurator  http://{addr}/ui");
-            println!("  Dashboard     http://{addr}/");
+            // No pages here at all. Said in the terminal somebody is looking at when they
+            // wonder where the configurator went.
+            println!("  API only — the configurator is `cargo run --bin juno-ui`");
 
             let rt = Arc::new(Mutex::new(rt));
             let store = Arc::new(Mutex::new(store));

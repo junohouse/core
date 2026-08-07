@@ -1,15 +1,15 @@
 # The controller, on its own.
 #
 #   docker compose up -d --build
-#   open http://localhost:7420/ui
+#   open http://localhost:7421/ui
 #
 # `up -d` alone recreates the container from the existing image without rebuilding it, which
 # quietly runs stale code — hence `--build` whenever core has changed.
 #
 # Drivers come from the registry:
 #
-#   docker compose exec core junod --proxies /app/proxies catalog
-#   docker compose exec core junod --proxies /app/proxies install roku.tv
+#   docker compose exec core junod catalog
+#   docker compose exec core junod install roku.tv
 #
 # ...or from ./drivers, which is loaded at start and marked `sideloaded`.
 name: juno-core
@@ -18,7 +18,9 @@ services:
   core:
     build:
       context: .
-    ports: ["7420:7420"]
+    # Two, because the container runs two processes: the controller's API on 7420 and the
+    # configurator on 7421. See docker-entrypoint.sh.
+    ports: ["7420:7420", "7421:7421"]
     # Discovery does not work in here, and cannot be made to on macOS or Windows.
     #
     # mDNS, SSDP and SDDP are all multicast. A bridged container is on its own network and
@@ -34,7 +36,7 @@ services:
     # still sits behind NAT and may never see the multicast groups.
     #
     # To exercise discovery on a Mac, run the controller on the Mac:
-    #   cargo run --release -- --proxies proxies run --data data --drivers drivers
+    #   cargo run --release --bin junod -- run --data data --drivers drivers
     environment:
       # Where the catalog lives; point somewhere else to test against a staging index. The
       # address is a setting, not a build.
@@ -55,7 +57,9 @@ services:
       # lands, which is why it is writable.
       - ./drivers:/var/lib/juno/drivers
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7420/health"]
+      # Through the configurator's own proxy as well as directly, so a half that has stopped
+      # working is a failed check rather than a page that loads and does nothing.
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7420/health && curl -fsS http://127.0.0.1:7421/health"]
       interval: 10s
       timeout: 3s
       retries: 5

@@ -27,8 +27,8 @@
 //!   protocols that are not HTTP: LEAP, HomeKit.
 //! - [`house`] — the model of the home. Devices, wiring, rooms, AV routes, rules, and the
 //!   persistence under all of it. Pure data; nothing here opens a socket.
-//! - [`api`] — what is served: the HTTP API, the assistant's tool surface, MCP, and the
-//!   resident-facing dashboard.
+//! - [`api`] — what is served: the HTTP API, the assistant's tool surface, and MCP. Data
+//!   only — the web UIs are their own processes and reach this over HTTP like any client.
 //!
 //! [`runtime`] sits in the middle of all five and belongs to none of them: it is what turns a
 //! command on a binding into whatever actually has to happen.

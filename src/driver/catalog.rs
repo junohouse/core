@@ -124,7 +124,7 @@ pub fn download_release(release: &Release, dir: &std::path::Path) -> Result<std:
             release.url
         ));
     }
-    let got = sha256_hex(&bytes);
+    let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     if !got.eq_ignore_ascii_case(release.sha256.trim()) {
         return Err(format!(
             "{} does not match the digest the registry published \
@@ -145,17 +145,6 @@ pub fn download_release(release: &Release, dir: &std::path::Path) -> Result<std:
     let path = dir.join(name);
     std::fs::write(&path, &bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
     Ok(path)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// What core tracks about each installed driver, whatever its origin.

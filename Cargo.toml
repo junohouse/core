@@ -55,3 +55,25 @@ libc = "0.2"
 # and the house kept a plausible-looking wrong time. Bundling costs a few hundred KB and makes
 # the documented configuration path work on every machine somebody develops or ships on.
 jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+hex = "0.4"
+# HAP wants a v4 UUID for the controller's pairing identifier. The bit-twiddling to make one
+# by hand is four lines and a typo in it is a spec violation nothing would ever report.
+uuid = { version = "1", features = ["v4"] }
+# Query strings on the API. Also handles `+` as a space, which a browser form does send.
+form_urlencoded = "1"
+# HTTP. Blocking and rustls-backed, so it fits the shape this already had — no async runtime,
+# and the same TLS stack as `transport::tls`. Default features are `rustls` + `ring` +
+# `webpki-roots`, which is exactly what was being wired up by hand before.
+ureq = "3"
+# The HTTP server. Blocking, one request at a time per thread — the same shape again, and no
+# framework: this serves data, never pages.
+tiny_http = "0.12"
+# Sunrise and sunset. Returns `None` where the sun neither rises nor sets, which is the property
+# `house::sun` needs — an "at sunset" rule above the Arctic circle in June must wait, not guess.
+sunrise = "3"
+# Not a second date library by choice: `sunrise` takes a `chrono::NaiveDate`, so naming one
+# means depending on it. Everything else here still uses jiff.
+chrono = { version = "0.4.45", default-features = false }
+# Jaro-Winkler, for matching a device name somebody typed. See `SAME_WORD` in `api::ai` for why
+# the threshold is where it is.
+strsim = "0.11"

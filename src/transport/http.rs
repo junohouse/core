@@ -1,18 +1,26 @@
 //! HTTP and HTTPS, both directions of the boundary.
 //!
-//! Two fetchers, deliberately, because they answer different questions:
+//! [`ureq`] speaks the protocol — blocking, rustls, no async runtime, which is the same shape
+//! the rest of this module already had. What is left here is the two decisions a general HTTP
+//! client cannot make for us:
 //!
-//! - [`Http::request`] is what a driver's `HostCall::Http` becomes. It also recognises the
-//!   `hap://` pseudo-URLs that mean "this is HomeKit, not HTTP" and hands those to
-//!   [`super::hap`].
-//! - [`Http::fetch_url`] is what the controller itself uses to reach the driver registry:
-//!   TLS verified against the public roots, redirects followed, chunked bodies reassembled.
-//!   [`Http::fetch_binary`] is the third case — plain HTTP, for LAN devices serving artwork.
+//! - **Which certificates to trust.** A LAN device presents one it issued to itself, so a bare
+//!   IP is talked to by an agent that does not verify; anything with a hostname is verified
+//!   against the public roots. See [`super::tls`] for why that is the only workable reading.
+//! - **What is not actually HTTP.** A `hap://` pseudo-URL means HomeKit, and is handed to
+//!   [`super::hap`] rather than put on the wire.
+//!
+//! Three entry points, because the callers want different things back:
+//!
+//! - [`Http::request`] is what a driver's `HostCall::Http` becomes.
+//! - [`Http::fetch_url`] is what the controller uses to reach the driver registry: verified,
+//!   redirects followed, and patient enough for a package over home broadband.
+//! - [`Http::fetch_binary`] is the third case — plain HTTP, kept as bytes, for LAN devices
+//!   serving artwork.
 
-use super::{CONNECT_TIMEOUT, READ_TIMEOUT, Tls, connect_tcp};
+use super::{CONNECT_TIMEOUT, READ_TIMEOUT};
 use crate::driver::host::HttpRequest;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub struct HttpResponse {
@@ -21,6 +29,74 @@ pub struct HttpResponse {
 }
 
 pub struct Http;
+
+/// The largest body we will hold in memory.
+///
+/// Sized for what actually arrives: a driver package is around a megabyte, and a project
+/// exported with its drivers bundled in is a few tens. ureq defaults to 10 MB and *truncates*
+/// at it rather than failing, which the second of those would meet silently.
+const MAX_BODY: u64 = 128 * 1024 * 1024;
+
+/// A registry download is on the internet, behind a CDN, over someone's home broadband. The
+/// six seconds a LAN device gets is not enough, and a total cap rather than a per-read one
+/// means a stalled transfer ends rather than hanging the installer.
+const DOWNLOAD_HEADERS: Duration = Duration::from_secs(60);
+const DOWNLOAD_BODY: Duration = Duration::from_secs(300);
+
+/// One agent per certificate policy, built once and shared — an agent owns the connection
+/// pool, so building one per request would throw the pooling away.
+fn build(accept_any_cert: bool, headers: Duration, body: Duration, redirects: u32) -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(headers))
+            .timeout_recv_body(Some(body))
+            .max_redirects(redirects)
+            // A redirect we will not follow is an answer to report, and so is a 404: every
+            // caller here reads the status itself and a driver is expected to handle its own.
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .user_agent("juno-controller")
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(accept_any_cert)
+                    .build(),
+            )
+            .build(),
+    )
+}
+
+/// The agent for talking to a device: short deadlines, no redirects, and the certificate
+/// policy that host's address implies.
+fn device(host: &str) -> &'static ureq::Agent {
+    static VERIFIED: OnceLock<ureq::Agent> = OnceLock::new();
+    static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
+    if super::tls::is_local_device(host) {
+        LOCAL.get_or_init(|| build(true, READ_TIMEOUT, READ_TIMEOUT, 0))
+    } else {
+        VERIFIED.get_or_init(|| build(false, READ_TIMEOUT, READ_TIMEOUT, 0))
+    }
+}
+
+/// The agent for reaching the registry. Always verified — the registry is on the internet —
+/// and it follows redirects, because a release asset URL always lands on a CDN and a fetcher
+/// that stopped at the redirect would hand the installer the redirect page as if it were a
+/// driver. Few enough hops that a loop ends rather than spinning.
+fn registry() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| build(false, DOWNLOAD_HEADERS, DOWNLOAD_BODY, 5))
+}
+
+/// The host in a URL we are willing to talk to, or why we are not.
+fn host_of(url: &str) -> Result<String, String> {
+    let uri: ureq::http::Uri = url
+        .parse()
+        .map_err(|_| format!("`{url}` is not a usable URL"))?;
+    match uri.scheme_str() {
+        Some("http" | "https") => Ok(uri.host().unwrap_or_default().to_string()),
+        _ => Err(format!("`{url}` is not an http(s):// URL")),
+    }
+}
 
 impl Http {
     /// Perform one request. Returns the status and body, or why it could not.
@@ -34,266 +110,100 @@ impl Http {
         if let Some(rest) = url.strip_prefix("hap://") {
             return crate::transport::hap::request(rest, req);
         }
-        let (secure, rest) = match url.strip_prefix("https://") {
-            Some(r) => (true, r),
-            None => (
-                false,
-                url.strip_prefix("http://")
-                    .ok_or_else(|| format!("`{url}` is not an http(s):// URL"))?,
-            ),
-        };
 
-        let (host_port, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
-        };
-        let default_port = if secure { 443 } else { 80 };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                (h, p.parse::<u16>().unwrap_or(default_port))
-            }
-            _ => (host_port, default_port),
-        };
-
-        let addr = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("cannot resolve {host}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("cannot resolve {host}"))?;
-
-        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-            .map_err(|e| format!("cannot reach {host_port}: {e}"))?;
-        stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
-        stream.set_write_timeout(Some(READ_TIMEOUT)).ok();
-
-        let body = req.body.clone().unwrap_or_default();
-        let mut head = format!(
-            "{} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\
-             Content-Length: {}\r\n",
-            req.method.to_uppercase(),
-            body.len()
-        );
+        let host = host_of(url)?;
+        let mut build = ureq::http::Request::builder()
+            .method(req.method.to_uppercase().as_str())
+            .uri(url);
         for (k, v) in &req.headers {
-            head.push_str(&format!("{k}: {v}\r\n"));
+            build = build.header(k, v);
         }
-        head.push_str("\r\n");
+        // One connection per request, which is what this has always asked for. ureq honours a
+        // client-sent `connection: close` and would otherwise pool — worth having one day, but
+        // not as a silent change to how every driver talks to firmware nobody can test.
+        let request = build
+            .header("connection", "close")
+            .body(req.body.clone().unwrap_or_default())
+            .map_err(|e| format!("`{url}` is not a usable request: {e}"))?;
 
-        let raw = if secure {
-            let mut tls = Tls::connect(stream, host)?;
-            tls.write_all(head.as_bytes())
-                .and_then(|()| tls.write_all(body.as_bytes()))
-                .map_err(|e| format!("writing to {host_port}: {e}"))?;
-            tls.read_to_end()?
-        } else {
-            stream
-                .write_all(head.as_bytes())
-                .and_then(|()| stream.write_all(body.as_bytes()))
-                .map_err(|e| format!("writing to {host_port}: {e}"))?;
-            let mut raw = Vec::new();
-            stream
-                .read_to_end(&mut raw)
-                .map_err(|e| format!("reading from {host_port}: {e}"))?;
-            raw
-        };
-        let text = String::from_utf8_lossy(&raw);
-
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let body = text
-            .find("\r\n\r\n")
-            .map(|i| text[i + 4..].to_string())
-            .unwrap_or_default();
-
-        // Chunked bodies arrive with size prefixes. Devices this small rarely chunk, but Hue
-        // does on some firmwares, and a half-parsed JSON body is worse than none.
-        let body = if text.to_lowercase().contains("transfer-encoding: chunked") {
-            dechunk(&body)
-        } else {
-            body
-        };
+        let mut response = device(&host)
+            .run(request)
+            .map_err(|e| format!("{url}: {e}"))?;
+        let status = response.status().as_u16();
+        // Lossy because a driver's contract is a `String` and half a body is more use to it
+        // than an error — the same thing `from_utf8_lossy` did here before.
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .lossy_utf8(true)
+            .read_to_string()
+            .map_err(|e| format!("reading from {url}: {e}"))?;
 
         Ok(HttpResponse { status, body })
     }
 
     /// Fetch a URL over TLS, following redirects, and return the body.
-    ///
-    /// [`Self::fetch_binary`] deliberately speaks only plain HTTP because its callers are LAN
-    /// devices serving artwork. The registry is the opposite case: it is on the internet, so
-    /// its certificate is verified against the public roots, and a release asset URL always
-    /// redirects to a CDN — a fetcher that did not follow redirects would download the
-    /// redirect page and hand it to the installer as if it were a driver.
     pub fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
-        // Enough to reach a CDN through the usual two hops, few enough that a redirect loop
-        // ends in an error rather than spinning.
-        let mut url = url.trim().to_string();
-        for _ in 0..5 {
-            let (status, headers, body) = Self::fetch_once(&url)?;
-            match status {
-                200 => return Ok(body),
-                301 | 302 | 303 | 307 | 308 => {
-                    let next = headers
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
-                        })
-                        .ok_or_else(|| format!("{url} redirected without a Location"))?;
-                    // A relative Location is legal and GitHub does use one on occasion.
-                    url = if next.starts_with("http") {
-                        next.to_string()
-                    } else {
-                        let base = url.split('/').take(3).collect::<Vec<_>>().join("/");
-                        format!("{base}{next}")
-                    };
-                }
-                other => return Err(format!("{url} returned HTTP {other}")),
-            }
+        let url = url.trim();
+        // Parsed for the error message rather than the host: this always goes out verified.
+        host_of(url)?;
+        let mut response = registry()
+            .get(url)
+            .call()
+            .map_err(|e| format!("{url}: {e}"))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(format!("{url} returned HTTP {status}"));
         }
-        Err(format!("{url} redirected too many times"))
-    }
-
-    /// One request, no redirect handling. Returns status, raw headers, and the decoded body.
-    fn fetch_once(url: &str) -> Result<(u16, String, Vec<u8>), String> {
-        let (tls, rest) = match url {
-            u if u.starts_with("https://") => (true, &u[8..]),
-            u if u.starts_with("http://") => (false, &u[7..]),
-            _ => return Err(format!("`{url}` is not an http(s) URL")),
-        };
-        let (host_port, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
-        };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                (h, p.parse::<u16>().unwrap_or(if tls { 443 } else { 80 }))
-            }
-            _ => (host_port, if tls { 443 } else { 80 }),
-        };
-
-        // `Connection: close` so the body ends at EOF; a driver package is a one-shot fetch,
-        // and keeping the socket alive would only mean parsing framing we do not need.
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: juno-controller\r\n\
-             Accept: */*\r\nConnection: close\r\n\r\n"
-        );
-
-        let socket = connect_tcp(host, port)?;
-        socket.set_read_timeout(Some(Duration::from_secs(60))).ok();
-        socket.set_write_timeout(Some(READ_TIMEOUT)).ok();
-
-        let raw = if tls {
-            let mut conn = Tls::connect(socket, host)?;
-            conn.write_all(request.as_bytes())
-                .map_err(|e| format!("writing to {host_port}: {e}"))?;
-            conn.read_to_end()?
-        } else {
-            let mut socket = socket;
-            socket
-                .write_all(request.as_bytes())
-                .map_err(|e| format!("writing to {host_port}: {e}"))?;
-            let mut out = Vec::new();
-            socket
-                .read_to_end(&mut out)
-                .map_err(|e| format!("reading from {host_port}: {e}"))?;
-            out
-        };
-
-        // Split on the bytes, not on a decoded string — everything after the break is binary.
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| format!("{host_port} sent no headers"))?;
-        let headers = String::from_utf8_lossy(&raw[..split]).to_string();
-        let body = raw[split + 4..].to_vec();
-
-        let status = headers
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        let chunked = headers.lines().any(|l| {
-            let Some((k, v)) = l.split_once(':') else {
-                return false;
-            };
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        });
-
-        Ok((
-            status,
-            headers,
-            if chunked { dechunk_bytes(&body)? } else { body },
-        ))
+        response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .read_to_vec()
+            .map_err(|e| format!("reading from {url}: {e}"))
     }
 
     /// Fetch something that is not text: artwork, a thumbnail, an icon.
     ///
     /// [`Http::request`] exists for drivers, which parse what they get as a string — running a
-    /// PNG through `from_utf8_lossy` replaces every byte it dislikes and hands back rubble. So
-    /// this is the same conversation on the same socket, kept as bytes, and it deliberately
-    /// speaks only plain HTTP: the things that serve artwork are devices on the LAN, and the
-    /// callers that need TLS, LEAP, or HomeKit are drivers, which use `request`.
+    /// PNG through a lossy UTF-8 decode replaces every byte it dislikes and hands back rubble.
+    /// So this is the same conversation kept as bytes, and it deliberately speaks only plain
+    /// HTTP: the things that serve artwork are devices on the LAN, and the callers that need
+    /// TLS, LEAP, or HomeKit are drivers, which use `request`.
     pub fn fetch_binary(url: &str) -> Result<(u16, String, Vec<u8>), String> {
-        let rest = url
-            .trim()
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("`{url}` is not an http:// URL"))?;
-        let (host_port, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
-        };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
-                (h, p.parse::<u16>().unwrap_or(80))
-            }
-            _ => (host_port, 80),
+        let url = url.trim();
+        let host = match url.strip_prefix("http://") {
+            Some(_) => host_of(url)?,
+            None => return Err(format!("`{url}` is not an http:// URL")),
         };
 
-        let mut stream = connect_tcp(host, port)?;
-        stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
-        stream.set_write_timeout(Some(READ_TIMEOUT)).ok();
-        stream
-            .write_all(
-                format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
-            )
-            .map_err(|e| format!("writing to {host_port}: {e}"))?;
+        let mut response = device(&host)
+            .get(url)
+            .call()
+            .map_err(|e| format!("{url}: {e}"))?;
+        let status = response.status().as_u16();
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .read_to_vec()
+            .map_err(|e| format!("reading from {url}: {e}"))?;
 
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("reading from {host_port}: {e}"))?;
-
-        // Split on the byte sequence, not on a decoded string — everything after it is binary.
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| format!("{host_port} sent no headers"))?;
-        let head = String::from_utf8_lossy(&raw[..split]).to_string();
-        let body = raw[split + 4..].to_vec();
-
-        let status = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let mime = head
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-type")
-                    .then(|| v.trim().to_string())
-            })
-            .unwrap_or_else(|| "application/octet-stream".into());
-
-        Ok((status, mime, body))
+        Ok((status, mime, bytes))
     }
 }
 
+/// Reassemble a `Transfer-Encoding: chunked` body.
+///
+/// Still hand-rolled because the one caller left is inside a HomeKit session: those bytes come
+/// out of ChaCha20, not off a socket, so no HTTP client is in a position to unchunk them.
 pub(crate) fn dechunk(body: &str) -> String {
     match dechunk_bytes(body.as_bytes()) {
         Ok(out) if !out.is_empty() => String::from_utf8_lossy(&out).into_owned(),
@@ -301,15 +211,6 @@ pub(crate) fn dechunk(body: &str) -> String {
     }
 }
 
-/// A connection held open — Caséta's integration port, a Denon's telnet port, and a Caséta
-/// LEAP bridge's mutual-TLS port all push unsolicited status, so the socket has to stay up to
-/// hear a wall switch. Plain and TLS variants share the same send/read_available contract so
-
-/// Reassemble a `Transfer-Encoding: chunked` body.
-///
-/// Worth doing rather than trusting Content-Length to always be there: the digest check would
-/// catch a chunked body as a corrupt download, but it would report it as "this driver's
-/// signature is wrong", which is the kind of error someone spends an afternoon on.
 fn dechunk_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut rest = body;
@@ -340,16 +241,15 @@ fn dechunk_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    /// A driver package is the one body where getting this wrong is expensive: the bytes go
-    /// straight to a digest check, so a mis-assembled body is reported as a signature
-    /// mismatch, which reads like a compromised registry rather than a parser bug.
+    /// The HomeKit path this is now the only user of: an accessory's reply arrives decrypted
+    /// and chunked, and a half-parsed JSON body reads as a device that answered nonsense.
     #[test]
     fn chunked_bodies_reassemble_including_binary() {
         let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(dechunk_bytes(body).unwrap(), b"hello world");
 
-        // The bytes a zip is full of: NUL and 0x0D/0x0A inside the payload must survive, and
-        // a length-driven parser is exactly what makes that work where a text scan would not.
+        // NUL and 0x0D/0x0A inside the payload must survive, and a length-driven parser is
+        // exactly what makes that work where a text scan would not.
         let payload: Vec<u8> = vec![0x50, 0x4b, 0x03, 0x04, 0x00, 0x0d, 0x0a, 0xff];
         let mut chunked = format!("{:x}\r\n", payload.len()).into_bytes();
         chunked.extend_from_slice(&payload);
@@ -363,5 +263,91 @@ mod tests {
         // so the text wrapper can fall back to returning it untouched.
         assert!(dechunk_bytes(b"{\"schema\":1}").is_err());
         assert_eq!(dechunk("{\"schema\":1}"), "{\"schema\":1}");
+    }
+
+    /// The one decision this module still makes for itself, and the one that would be quiet
+    /// and dangerous if it went the wrong way: a hostname must never reach the agent that
+    /// accepts any certificate.
+    #[test]
+    fn only_a_bare_ip_gets_the_unverified_agent() {
+        assert!(std::ptr::eq(device("192.168.1.4"), device("10.0.0.9")));
+        assert!(std::ptr::eq(device("api.ecobee.com"), device("github.com")));
+        assert!(!std::ptr::eq(
+            device("192.168.1.4"),
+            device("api.ecobee.com")
+        ));
+    }
+
+    #[test]
+    fn a_url_that_is_not_http_is_refused_before_any_socket_is_opened() {
+        assert!(host_of("ftp://example.com/x").is_err());
+        assert!(host_of("not a url").is_err());
+        assert_eq!(
+            host_of("https://example.com:8443/x").unwrap(),
+            "example.com"
+        );
+    }
+
+    /// The driver-facing path, end to end against a socket.
+    ///
+    /// Everything a driver sets has to survive to the wire — a Hue `PUT` sent as a `GET`, or a
+    /// body dropped, fails as "the bridge ignored me", which is a long afternoon. So the
+    /// stand-in device echoes back the request it was given and the assertions are on that.
+    #[test]
+    fn a_drivers_request_reaches_the_device_intact_and_its_answer_comes_back() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            // Read until the body is in: `Connection: close` is ours, not the device's, so
+            // reading to EOF here would wait for a peer that is waiting for us.
+            while !seen.windows(4).any(|w| w == b"true") {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            let echo = String::from_utf8_lossy(&seen).replace('\r', "");
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{echo}",
+                    echo.len()
+                )
+                .as_bytes(),
+            );
+        });
+
+        let response = Http::request(&HttpRequest {
+            url: format!("http://127.0.0.1:{port}/api/key/lights/3/state"),
+            method: "put".into(),
+            headers: vec![("x-juno-test".into(), "kitchen".into())],
+            body: Some("{\"on\":true}".into()),
+        })
+        .expect("the device answers");
+
+        // The status is reported, not turned into an error — a driver reads its own.
+        assert_eq!(response.status, 207);
+        assert!(
+            response
+                .body
+                .starts_with("PUT /api/key/lights/3/state HTTP/1.1"),
+            "method and path must reach the device: {:?}",
+            response.body
+        );
+        assert!(
+            response.body.contains("x-juno-test: kitchen"),
+            "a driver's headers must reach the device: {:?}",
+            response.body
+        );
+        assert!(
+            response.body.ends_with("{\"on\":true}"),
+            "the body must reach the device: {:?}",
+            response.body
+        );
     }
 }

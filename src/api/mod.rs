@@ -1,8 +1,13 @@
 //! A small HTTP API over the AI tool surface.
 //!
-//! Deliberately dependency-free: `std::net` only. The controller is a fanless box whose whole
-//! job is to be up, and the AI service talks to it over the LAN — an async runtime and a web
-//! framework can come later, when there is something that actually needs them.
+//! `tiny_http` for the socket and the framing — blocking, no async runtime, which is the right
+//! size for a fanless box whose whole job is to be up.
+//!
+//! **This serves data, not pages.** The configurator is served by the `juno-ui` binary and
+//! the resident-facing screen is `webui`, which is why every answer here carries
+//! `Access-Control-Allow-Origin`. A controller that has to be restarted to ship a CSS change
+//! is a controller that does not get CSS changes, and a bundler has no business in the address
+//! space holding the pairing keys.
 //!
 //! ```text
 //!   GET  /health
@@ -23,33 +28,28 @@
 //!   GET  /notes                 prose about rooms; /unreviewed, /propose, /review, /forget
 //!   GET  /automations/regrets   rules the household keeps undoing, with the shape of it
 //!   GET  /drivers/check         whether a driver declared itself sensibly
-//!   GET  /                      the live dashboard
-//!   GET  /ui                    the React configurator
 //!   GET  /project               everything the configurator draws
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
 //!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
-//!   GET  /snapshot              rooms, devices, automations — what the dashboard polls
+//!   GET  /snapshot              rooms, devices, automations — what webui polls
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
 //!
-//! ponytail: one thread per connection, no TLS, no auth. It is a LAN service on a trusted
-//! network, and the request rate is "a person talking". Revisit when it fronts the internet.
-//! - [`ai`] the assistant's tool surface, [`mcp`] the same surface as MCP, and
-//!   [`dashboard`] the resident-facing page this server also hosts.
+//! ponytail: no TLS, no auth. It is a LAN service on a trusted network, and the request rate
+//! is "a person talking". Revisit when it fronts the internet.
+//! - [`ai`] the assistant's tool surface, and [`mcp`] the same surface as MCP.
 
 pub mod ai;
-pub mod dashboard;
 pub mod mcp;
 
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use tiny_http::{Header, Request, Response, Server};
 
 /// Serve without writing anything down. The demo house is rebuilt from code each start, so
 /// there is nothing worth keeping; a real controller uses [`serve_with`].
@@ -76,7 +76,8 @@ pub fn serve_with(
     addr: &str,
     store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
+    let server = Server::http(addr)
+        .map_err(|e| std::io::Error::other(format!("cannot listen on {addr}: {e}")))?;
     let io: Arc<Mutex<crate::transport::Io>> = Arc::new(Mutex::new(crate::transport::Io::new()));
     // The last network scan. Shared rather than per-request so the configurator gets an answer
     // the moment it asks, and one scan serves everyone looking at the same page.
@@ -118,15 +119,14 @@ pub fn serve_with(
         });
     }
 
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+    for request in server.incoming_requests() {
         let rt = Arc::clone(&rt);
         let io = Arc::clone(&io);
         let survey = Arc::clone(&survey);
         let store = store.clone();
         // A panic while handling one request must not take the house down with it.
         std::thread::spawn(move || {
-            if let Err(e) = handle(stream, rt, io, survey, store) {
+            if let Err(e) = handle(request, rt, io, survey, store) {
                 eprintln!("api: {e}");
             }
         });
@@ -227,95 +227,41 @@ impl Housekeeping {
 }
 
 fn handle(
-    mut stream: TcpStream,
+    mut request: Request,
     rt: Arc<Mutex<Runtime>>,
     io: Arc<Mutex<crate::transport::Io>>,
     survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let method = request.method().as_str().to_string();
+    let target = request.url().to_string();
 
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
-        }
-    }
     // A claimed length is not a promise. Uploads made this reachable with a file on the other
     // end, and allocating whatever a client says it is about to send is how a typo in a header
     // becomes an out-of-memory kill.
-    if content_length > MAX_BODY {
-        let msg = format!(
-            "{{\"error\":\"body of {content_length} bytes exceeds the {MAX_BODY} byte limit\"}}"
-        );
-        write!(
-            stream,
-            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-            msg.len()
-        )?;
-        return stream.flush();
+    let claimed = request.body_length().unwrap_or(0);
+    if claimed > MAX_BODY {
+        let msg = json!({
+            "error": format!("body of {claimed} bytes exceeds the {MAX_BODY} byte limit")
+        });
+        return request.respond(json_response(413, &msg.to_string()));
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
+    let mut body = Vec::with_capacity(claimed);
+    request.as_reader().read_to_end(&mut body)?;
 
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let param = |key: &str| {
-        query.split('&').find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            (k == key).then(|| percent_decode(v))
-        })
+        form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
     };
-
-    // The configurator is a built React app. It is served from disk rather than embedded so
-    // it can be rebuilt without recompiling the controller; JUNO_UI points at the build.
-    if method == "GET"
-        && let Some(served) = serve_ui(path)
-    {
-        let (body, mime) = served;
-        stream.write_all(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n",
-                body.len()
-            )
-            .as_bytes(),
-        )?;
-        stream.write_all(&body)?;
-        return stream.flush();
-    }
-
-    if method == "GET" && (path == "/" || path == "/index.html") {
-        let page = crate::api::dashboard::HTML;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
-            page.len()
-        )?;
-        return stream.flush();
-    }
 
     // MCP frames its own responses — a notification gets no body at all, and a batch gets an
     // array — so it cannot go through `route`, which always answers with one JSON object. It
     // settles for itself too, which is why `store` goes with it.
     if path == "/mcp" {
         return crate::api::mcp::serve(
-            &mut stream,
+            request,
             &method,
             &rt,
             &io,
@@ -327,7 +273,7 @@ fn handle(
 
     // Artwork answers with an image, not JSON, so it cannot go through `route` either.
     if method == "GET" && path == "/artwork" {
-        return serve_artwork(&mut stream, &rt, &param);
+        return serve_artwork(request, &rt, &param);
     }
 
     // A project archive is a zip, so it cannot go through `route`, which answers with JSON.
@@ -344,44 +290,27 @@ fn handle(
                         .map(|d| d.as_secs())
                         .unwrap_or(0)
                 );
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
-                     Content-Disposition: attachment; filename=\"{name}\"\r\n\
-                     Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n",
-                    bytes.len()
-                )?;
-                stream.write_all(&bytes)?;
-                stream.flush()
+                request.respond(
+                    byte_response(200, bytes, "application/zip").with_header(header(
+                        "content-disposition",
+                        &format!("attachment; filename=\"{name}\""),
+                    )),
+                )
             }
-            Err(e) => {
-                let msg = json!({ "error": e.to_string() }).to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-                    msg.len()
-                )?;
-                stream.flush()
-            }
+            Err(e) => request.respond(json_response(
+                500,
+                &json!({ "error": e.to_string() }).to_string(),
+            )),
         };
     }
 
     let response = route(&rt, &survey, store.as_ref(), &method, path, &param, &body);
 
-    // Only a non-GET can have changed anything, so a dashboard polling `/snapshot` four times
+    // Only a non-GET can have changed anything, so webui polling `/snapshot` four times
     // a second costs nothing.
     settle(&rt, &io, store.as_ref(), method != "GET");
 
-    let payload = response.to_string();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-         Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    )?;
-    stream.flush()
+    request.respond(json_response(200, &response.to_string()))
 }
 
 fn route(
@@ -1982,30 +1911,28 @@ fn record_intent(
 // handlers that cannot — today that is [`crate::api::mcp`], which has to answer a notification
 // with no body at all and a batch with an array.
 
-pub(crate) fn write_json(
-    stream: &mut TcpStream,
-    status: u16,
-    payload: &str,
-) -> std::io::Result<()> {
-    write_status(stream, status, "OK", payload.as_bytes(), "application/json")
+/// A header, or nothing. `Header::from_bytes` only fails on a name or value that is not ASCII,
+/// and every one built here is a literal — so a `None` is this module's own bug, not a
+/// client's, and dropping the header is a better answer than refusing the response.
+pub(crate) fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).expect("a header this module wrote is valid ASCII")
 }
 
-pub(crate) fn write_status(
-    stream: &mut TcpStream,
+pub(crate) fn json_response(status: u16, payload: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    byte_response(status, payload.as_bytes().to_vec(), "application/json")
+}
+
+/// Every answer this server gives carries the CORS header, which is what lets the UI run as
+/// its own process on its own port — see the note at the top of this module.
+pub(crate) fn byte_response(
     status: u16,
-    reason: &str,
-    body: &[u8],
+    body: Vec<u8>,
     mime: &str,
-) -> std::io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\n\
-         Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_data(body)
+        .with_status_code(status)
+        .with_header(header("content-type", mime))
+        .with_header(header("access-control-allow-origin", "*"))
 }
 
 /// Which picture `GET /artwork?binding=..&i=..` means, or `None` if that is not a picture.
@@ -2036,7 +1963,7 @@ pub fn artwork_url(rt: &Runtime, binding: u32, index: usize) -> Option<String> {
 /// so it fetches the picture and hands it on. Nothing about this is Roku-specific — any
 /// `media_player` that reports `app_icons` is served the same way.
 fn serve_artwork(
-    stream: &mut TcpStream,
+    request: Request,
     rt: &Arc<Mutex<Runtime>>,
     param: &dyn Fn(&str) -> Option<String>,
 ) -> std::io::Result<()> {
@@ -2049,33 +1976,24 @@ fn serve_artwork(
     // would stop the whole house every time a slow device is asked for a picture.
     let url = binding.and_then(|b| artwork_url(&rt.lock().unwrap(), b, index));
     let Some(url) = url else {
-        return write_status(stream, 404, "Not Found", b"no artwork there", "text/plain");
+        return request.respond(byte_response(404, b"no artwork there".to_vec(), "text/plain"));
     };
 
-    match crate::transport::Http::fetch_binary(&url) {
-        Ok((200, mime, bytes)) => {
+    let response = match crate::transport::Http::fetch_binary(&url) {
+        Ok((200, mime, bytes)) => byte_response(200, bytes, &mime)
             // A channel logo changes about as often as the channel is renamed. Let the browser
             // keep it, so opening a remote is one request rather than twenty.
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
-                 Cache-Control: public, max-age=86400\r\n\
-                 Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n",
-                bytes.len()
-            )?;
-            stream.write_all(&bytes)?;
-            stream.flush()
-        }
-        Ok((status, _, _)) => {
-            let msg = format!("device answered {status}");
-            write_status(stream, 502, "Bad Gateway", msg.as_bytes(), "text/plain")
-        }
-        Err(e) => write_status(stream, 502, "Bad Gateway", e.as_bytes(), "text/plain"),
-    }
+            .with_header(header("cache-control", "public, max-age=86400")),
+        Ok((status, _, _)) => byte_response(
+            502,
+            format!("device answered {status}").into_bytes(),
+            "text/plain",
+        ),
+        Err(e) => byte_response(502, e.into_bytes(), "text/plain"),
+    };
+    request.respond(response)
 }
 
-/// Serve the built configurator, when there is one. `/ui` is its root; `/ui/...` its assets.
 /// Start a scan on its own thread, unless one is already running.
 ///
 /// Everything slow happens with no lock held: the runtime is locked briefly to work out what
@@ -2123,62 +2041,6 @@ fn start_scan(
         cache.scanning = false;
     });
     true
-}
-
-fn serve_ui(path: &str) -> Option<(Vec<u8>, &'static str)> {
-    let rest = path.strip_prefix("/ui")?;
-    let root = std::env::var("JUNO_UI")
-        .unwrap_or_else(|_| format!("{}/ui/dist", env!("CARGO_MANIFEST_DIR")));
-    let root = std::path::Path::new(&root);
-    if !root.is_dir() {
-        return None;
-    }
-
-    let rel = rest.trim_start_matches('/');
-    // A single-page app: anything that is not a real file is the app itself.
-    let candidate = root.join(if rel.is_empty() { "index.html" } else { rel });
-    let file = if candidate.is_file() {
-        candidate
-    } else {
-        root.join("index.html")
-    };
-
-    // Refuse to serve outside the build directory, whatever the request says.
-    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
-        return None;
-    };
-    if !file.starts_with(&root) {
-        return None;
-    }
-
-    let mime = match file.extension().and_then(|e| e.to_str()) {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("json") => "application/json",
-        _ => "application/octet-stream",
-    };
-    std::fs::read(file).ok().map(|b| (b, mime))
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.replace('+', " ").into_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&String::from_utf8_lossy(&bytes[i + 1..i + 3]), 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A suggestion as the UI and the assistant see it.
@@ -2477,7 +2339,7 @@ fn automations_json(rt: &Runtime) -> Vec<Value> {
         .collect()
 }
 
-/// Everything the dashboard draws, in one request.
+/// Everything webui draws, in one request.
 fn snapshot(rt: &Runtime) -> Value {
     let rooms: Vec<Value> = rt
         .project
@@ -2520,7 +2382,8 @@ fn snapshot(rt: &Runtime) -> Value {
         })
         .collect();
 
-    // Occupancy sensors get a button on the dashboard, so a rule can be shown firing.
+    // Occupancy sensors are listed apart so a client can offer a button for `/simulate`,
+    // which is how a rule gets shown firing without waiting for somebody to walk past one.
     let sensors: Vec<Value> = rt
         .project
         .bindings

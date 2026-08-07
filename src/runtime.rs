@@ -499,8 +499,7 @@ impl Runtime {
 
     /// Local minutes since midnight, for the hour-of-day checks.
     pub(crate) fn local_minute_of(&self, unix: i64) -> u32 {
-        let tz = crate::house::sun::tz_minutes();
-        (((unix + tz * 60).rem_euclid(86_400)) / 60) as u32
+        crate::house::clock::minute_of_day(unix)
     }
 
     /// What time it is, as far as everything reacting to this tick is concerned.

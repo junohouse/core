@@ -1,8 +1,8 @@
 //! The wire. Where `Event::Http` and `Event::Tx` stop being intentions and become packets.
 //!
-//! `std::net` for sockets, `rustls` for TLS. This module is the pump — [`Io`] drains what
-//! [`Runtime`] decided should happen and does the blocking part — and one protocol per file
-//! underneath it:
+//! `ureq` for HTTP, `rustls` for TLS, `std::net` for everything held open. All blocking, no
+//! async runtime. This module is the pump — [`Io`] drains what [`Runtime`] decided should
+//! happen and does the blocking part — and one protocol per file underneath it:
 //!
 //! | | |
 //! | --- | --- |

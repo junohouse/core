@@ -1,13 +1,15 @@
 # The controller, in a container.
 #
 #   docker build -t juno-core .
-#   docker run --rm -p 7420:7420 -v juno-data:/var/lib/juno juno-core
+#   docker run --rm -p 7420:7420 -p 7421:7421 -v juno-data:/var/lib/juno juno-core
 #
-# Then http://localhost:7420/health, or the configurator at http://localhost:7420/ui.
+# Then http://localhost:7420/health for the controller, and the configurator at
+# http://localhost:7421/ui. Two ports because two processes: `junod` serves the API and no
+# pages at all, and `juno-ui` serves the configurator and forwards everything else to it.
 #
 # Drivers are not baked in. Normally the controller fetches its own from the registry:
 #
-#   docker exec <container> junod --proxies /app/proxies install roku.tv
+#   docker exec <container> junod install roku.tv
 #
 # Anything dropped in the mounted drivers directory is also loaded at start — a packaged
 # `.junodrv`, or a driver's own source directory while you are writing it. Either way it is
@@ -50,7 +52,8 @@ RUN mkdir -p src \
 COPY src ./src
 # Cargo skips a rebuild when only mtimes moved, and the stub above left one behind. Touching
 # the real sources is what stops the stub binary being what ships.
-RUN touch src/main.rs src/lib.rs && cargo build --release --bin junod
+RUN touch src/main.rs src/lib.rs \
+ && cargo build --release --bin junod --bin juno-ui
 
 # --------------------------------------------------------------------------------------
 # Run
@@ -65,14 +68,15 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/target/release/junod /usr/local/bin/junod
-# The proxy contracts are read at runtime, not compiled in — `ProxyRegistry::bundled()`
-# resolves a path from the machine that *built* the binary, which is never this one.
-COPY proxies /app/proxies
-ENV JUNO_PROXIES=/app/proxies
+COPY --from=build /src/target/release/juno-ui /usr/local/bin/juno-ui
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# The proxy contracts are compiled in, from driver-sdk — there is nothing to copy here any
+# more. JUNO_PROXIES still overrides them with a directory, which is for editing a contract
+# against a running container; set in the image it would only be a path that has to exist.
 
-# The configurator is served from disk, not compiled in — `serve_ui` looks for a directory,
-# and without one `/ui` is simply not a route, which reads as a broken build rather than a
-# missing asset.
+# The configurator is served from disk, not compiled in, and by `juno-ui` rather than by the
+# controller. Without a directory here `/ui` answers 404 with the path it looked in, which is
+# a legible complaint rather than a blank page.
 COPY --from=ui /ui/dist /app/ui
 ENV JUNO_UI=/app/ui
 
@@ -102,11 +106,13 @@ USER juno
 VOLUME ["/var/lib/juno"]
 WORKDIR /var/lib/juno
 
-EXPOSE 7420
+EXPOSE 7420 7421
+# Both, because either one down makes the container useless: the check reaches the API through
+# the configurator's own proxy, so it fails if the controller is down, if the page server is
+# down, or if the forwarding between them has stopped working.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
-  CMD curl -fsS http://127.0.0.1:7420/health || exit 1
+  CMD curl -fsS http://127.0.0.1:7420/health && curl -fsS http://127.0.0.1:7421/health || exit 1
 
-# 0.0.0.0, not the 127.0.0.1 default: a loopback bind inside a container is reachable by
-# nothing, which looks exactly like a crash from the outside.
-ENTRYPOINT ["junod", "--proxies", "/app/proxies", "run"]
+# Starts both. Arguments below are the controller's — see docker-entrypoint.sh.
+ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["--addr", "0.0.0.0:7420", "--data", "/var/lib/juno", "--drivers", "/var/lib/juno/drivers"]

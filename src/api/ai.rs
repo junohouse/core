@@ -77,6 +77,22 @@ fn norm(s: &str) -> String {
 
 /// Score a candidate name against a query. Exact beats prefix beats substring beats
 /// word-overlap; 0 means no match at all.
+/// How alike two single words have to be to count as the same one.
+///
+/// Tuned against the pairs that matter rather than picked round: it has to take `light` for
+/// `lights` (0.97), `lmap` for `lamp` (0.93) and `thermostt` for `thermostat` (0.98), while
+/// refusing `kitten` for `kitchen` (0.89) and `censor` for `sensor` (0.89). Those last two are
+/// why it sits this high — a near-miss here does not fail, it turns on the wrong thing in
+/// someone's house. The cost is that a phonetic misspelling like `lites` (0.86) is missed,
+/// which is the right side to be wrong on.
+const SAME_WORD: f64 = 0.92;
+
+/// Score a candidate name against a query. Exact beats prefix beats substring beats
+/// word-overlap; 0 means no match at all.
+///
+/// The bands are load-bearing, not decorative. [`resolve_device`] passes a floor of 60 to mean
+/// "a real name, not a passing word", and [`resolve_by`] caps a match-by-type at 40 — so the
+/// fuzzy tier has to stay below 60, and the three above it have to stay exact comparisons.
 fn score(candidate: &str, query: &str) -> u32 {
     let (c, q) = (norm(candidate), norm(query));
     if c == q {
@@ -88,10 +104,13 @@ fn score(candidate: &str, query: &str) -> u32 {
     if c.contains(&q) || q.contains(&c) {
         return 60;
     }
+    // Words in common — but tolerant of a plural or a slip of a finger, which an equality test
+    // is not. Jaro-Winkler is the standard measure for short human-typed strings: it weighs a
+    // shared opening heavily, which is how a mistyped device name usually goes wrong.
     let cw: Vec<&str> = c.split(' ').collect();
     let shared = q
         .split(' ')
-        .filter(|w| cw.contains(w) && w.len() > 2)
+        .filter(|w| w.len() > 2 && cw.iter().any(|c| strsim::jaro_winkler(c, w) >= SAME_WORD))
         .count();
     if shared > 0 { 20 + shared as u32 } else { 0 }
 }
@@ -2327,5 +2346,39 @@ fn describe_condition(rt: &Runtime, c: &crate::house::automation::Condition) -> 
             .collect::<Vec<_>>()
             .join(" or "),
         Condition::Not { of } => format!("not ({})", describe_condition(rt, of)),
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    /// The bands, because `resolve_device` reads them as meaning rather than as numbers: it
+    /// re-asks with a floor of 60 to mean "a real name", and `resolve_by` caps a match-by-type
+    /// at 40. Move one of these and that escalation quietly stops working.
+    #[test]
+    fn the_score_bands_stay_where_the_resolver_expects_them() {
+        assert_eq!(score("Main Lights", "main lights"), 100);
+        assert_eq!(score("Main Lights", "main"), 80);
+        assert_eq!(score("The Main Lights", "main"), 60);
+        // A word in common is not a name, and must stay under the floor that says so.
+        assert!((1..60).contains(&score("Main Lights", "ceiling lights")));
+        assert_eq!(score("Main Lights", "thermostat"), 0);
+    }
+
+    /// What `strsim` buys over the equality test this used to do.
+    #[test]
+    fn a_mistyped_word_still_finds_its_device() {
+        assert!(score("Bedroom Lamp", "bedroom lmap") > 0);
+        assert!(score("Hall Thermostat", "hall thermostt") > 0);
+        assert!(score("Ceiling Light", "ceiling lights") > 0);
+    }
+
+    /// The half that matters more. A near-miss here does not fail, it turns on the wrong thing
+    /// — so two real words that merely look alike must not collapse into one.
+    #[test]
+    fn two_words_that_only_look_alike_stay_different_words() {
+        assert_eq!(score("Kitchen Sensor", "kitten censor"), 0);
+        assert_eq!(score("Porch Lamp", "porch lock"), 20 + 1);
     }
 }
