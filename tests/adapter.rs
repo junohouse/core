@@ -282,3 +282,31 @@ fn a_node_without_capabilities_is_still_a_node() {
     assert!(nodes[0].capabilities.is_empty());
     assert!(nodes[0].online, "present unless it says otherwise");
 }
+
+/// The loop that makes a mesh restorable.
+///
+/// A Zigbee coordinator forming a network mints its own key. If that never reaches the project,
+/// a restore onto a replacement radio rejoins nothing — every securely-joined device needs
+/// pairing again, on foot, with the label in hand. `Open` hands an adapter what it was left
+/// with; `Config` is how anything new gets back.
+#[test]
+fn an_adapter_can_hand_core_configuration_core_does_not_understand() {
+    let frame = r#"{"f":"config","coord":7,"config":{
+        "network_key":"0102030405060708090a0b0c0d0e0f10","pan_id":6754,
+        "ext_pan_id":[221,221,221,221,221,221,221,221]}}"#;
+
+    let Up::Config { coord, config } = serde_json::from_str::<Up>(frame).expect("parses") else {
+        panic!("expected config");
+    };
+    assert_eq!(coord, 7);
+
+    // Opaque on purpose. Core stores it under (driver, coordinator) and hands it straight back,
+    // because the alternative is core learning a schema that changes whenever the adapter does.
+    assert!(config.get("network_key").is_some());
+    assert_eq!(config.get("pan_id").and_then(|v| v.as_u64()), Some(6754));
+
+    // And it round-trips unchanged, which is the only property that matters here.
+    let text = serde_json::to_string(&config).unwrap();
+    let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, config);
+}

@@ -133,6 +133,22 @@ pub enum Up {
         #[serde(default)]
         detail: String,
     },
+    /// Configuration the adapter owns and core must keep.
+    ///
+    /// The half that closes the loop. `Down::Open` hands an adapter what it was left with; this
+    /// is how anything new gets back. A Zigbee coordinator forming a network for the first time
+    /// mints its own network key, and a key that never reaches the project is a mesh that
+    /// cannot be restored onto a replacement radio — every securely-joined device would need
+    /// pairing again, on foot, with the label in hand.
+    ///
+    /// Core does not read it. It is the adapter's own shape, stored under (driver, coordinator)
+    /// and handed straight back on the next `Open`. Storing something one cannot interpret is
+    /// the point: the alternative is core learning a schema that changes whenever the adapter
+    /// does.
+    Config {
+        coord: u32,
+        config: Value,
+    },
     /// A coordinator came up, or went away. Reported rather than inferred: a radio that has
     /// stopped answering is a different thing from one that was never configured, and an
     /// integrator needs to be told which.
