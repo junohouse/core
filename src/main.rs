@@ -329,7 +329,7 @@ fn main() -> Result<()> {
 
         Cmd::Catalog { channel } => {
             let channel: junod::driver::catalog::Channel = channel.into();
-            let index = Index::fetch(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let index = junod::driver::catalog::fetch_index(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
 
             println!("{} drivers ({})", index.drivers.len(), channel.url());
@@ -356,7 +356,7 @@ fn main() -> Result<()> {
             out,
         } => {
             let channel: junod::driver::catalog::Channel = channel.into();
-            let index = Index::fetch(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let index = junod::driver::catalog::fetch_index(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
             let entry = index
                 .get(&driver_id)
                 .ok_or_else(|| anyhow::anyhow!("no driver `{driver_id}` in the catalog"))?;
@@ -374,7 +374,7 @@ fn main() -> Result<()> {
                 }
             })?;
 
-            let path = release.download_to(&out).map_err(|e| anyhow::anyhow!(e))?;
+            let path = junod::driver::catalog::download_release(&release, &out).map_err(|e| anyhow::anyhow!(e))?;
             // Opening it validates against the proxy contracts, so a package that would not
             // install is reported here rather than at the next controller start.
             let reg = registry(proxies.as_deref())?;

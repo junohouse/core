@@ -11,7 +11,7 @@
 //! Nothing is installed as a side effect of looking. A broadcast on a network is not consent
 //! to fetch and load code, so a [`Candidate`] says what *would* be installed and stops there.
 
-use crate::driver::catalog::{Discovered, Index};
+use crate::driver::catalog::{self, Discovered, Index};
 use crate::runtime::Runtime;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -301,7 +301,7 @@ impl Runtime {
         driver_id: &str,
         channel: crate::driver::catalog::Channel,
     ) -> Result<Vec<String>, String> {
-        let index = Index::fetch(&channel.url())?;
+        let index = catalog::fetch_index(&channel.url())?;
         let entry = index
             .get(driver_id)
             .ok_or_else(|| format!("no driver `{driver_id}` in the catalog"))?;
@@ -318,7 +318,7 @@ impl Runtime {
             }
         })?;
 
-        let path = release.download_to(&self.driver_dir())?;
+        let path = catalog::download_release(&release, &self.driver_dir())?;
         self.install_package(&path, "package")
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))?;

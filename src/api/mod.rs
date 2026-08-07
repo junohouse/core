@@ -1043,7 +1043,7 @@ fn route(
             } else {
                 crate::driver::catalog::Channel::Stable
             };
-            let index = crate::driver::catalog::Index::fetch(&channel.url()).ok();
+            let index = crate::driver::catalog::fetch_index(&channel.url()).ok();
             let rt = rt.lock().unwrap();
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
 
@@ -2104,7 +2104,7 @@ fn start_scan(
         };
         // No catalog is not an error. A controller with no internet still surveys, and still
         // matches whatever it already has installed.
-        let index = crate::driver::catalog::Index::fetch(&channel.url()).unwrap_or_else(|e| {
+        let index = crate::driver::catalog::fetch_index(&channel.url()).unwrap_or_else(|e| {
             eprintln!("registry unreachable, surveying with installed drivers only: {e}");
             crate::driver::catalog::Index {
                 schema: crate::driver::catalog::SUPPORTED_SCHEMA,

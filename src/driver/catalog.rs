@@ -1,97 +1,24 @@
 //! The driver registry — the catalog core's configurator installs from.
 //!
-//! Not to be confused with [`crate::proxy::ProxyRegistry`], which is the set of device-class
-//! contracts compiled into this build. This module is about *distribution*: which drivers
-//! exist, where their builds are, and which of them we vouch for.
+//! The *format* lives in `driver-sdk` and is re-exported here: a driver's CI has to emit an
+//! index row for the package it just built, and it should not need read access to this
+//! repository to describe its own artifact.
 //!
-//! First-party drivers live one-per-repo under `Juno-Certified-Drivers`; a shared Action
-//! builds each on tag and the `registry` repo aggregates the releases into one index. Core
-//! fetches only that index — but an integrator can always sideload a `.junodrv` for a job we
-//! have never heard of, and the two are kept visibly distinct forever after.
+//! What stays is everything about *reaching* a catalog — fetching one, verifying a download,
+//! and deciding which channel this controller follows. That is a controller's business.
+//!
+//! Not to be confused with [`crate::proxy::ProxyRegistry`], which is the set of device-class
+//! contracts. This module is about *distribution*: which drivers exist, where their builds
+//! are, and which of them we vouch for.
+
+pub use driver_sdk::catalog::{
+    Discovered, DiscoveryHints, Entry, Index, Release, SUPPORTED_SCHEMA,
+};
+pub use driver_sdk::sddp::SddpMatch;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Bumped when the index format changes incompatibly. Core refuses an index it cannot read
-/// rather than silently showing a partial catalog.
-pub const SUPPORTED_SCHEMA: u32 = 1;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Index {
-    pub schema: u32,
-    #[serde(default)]
-    pub generated: String,
-    #[serde(default)]
-    pub drivers: Vec<Entry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Entry {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub manufacturer: String,
-    /// Driver id of the bridge these devices live behind, straight from the manifest's
-    /// [`crate::driver::manifest::DriverMeta::parent`].
-    ///
-    /// The runtime has always known this — a child reads its parent's properties rather than
-    /// carrying its own copy of the bridge address. It is in the index so the catalog can show
-    /// a product the way it is actually installed, without a reader guessing the hierarchy
-    /// back out of id prefixes and getting it wrong.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
-    /// `Juno-Certified-Drivers/sony-bravia-ip`. The provenance claim.
-    #[serde(default)]
-    pub repo: String,
-    #[serde(default)]
-    pub proxies: Vec<String>,
-    #[serde(default)]
-    pub runtime: String,
-    #[serde(default)]
-    pub description: String,
-    /// Carried in the *index* so core can match a device found on the network against
-    /// drivers that are not installed yet.
-    #[serde(default)]
-    pub discovery: DiscoveryHints,
-    #[serde(default)]
-    pub versions: Vec<Release>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DiscoveryHints {
-    #[serde(default)]
-    pub mdns: Vec<String>,
-    #[serde(default)]
-    pub ssdp: Vec<String>,
-    /// What an SDDP announcement has to look like. See [`SddpMatch`].
-    #[serde(default)]
-    pub sddp: Vec<SddpMatch>,
-    /// First three octets of the MAC, any separator style.
-    #[serde(default)]
-    pub mac_oui: Vec<String>,
-}
-
-/// What a driver claims from an SDDP announcement, and what one looks like on the wire.
-///
-/// Both live in the SDK: a manifest's `[discovery]` block is written against them, so a
-/// driver author needs them to write one. Receiving the multicast stays here — that is a
-/// controller's job, not a contract.
-pub use driver_sdk::sddp::SddpMatch;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Release {
-    pub version: String,
-    /// Which core versions can run this build, as a semver requirement (`">=0.4"`).
-    #[serde(rename = "core", default)]
-    pub core_req: String,
-    pub url: String,
-    #[serde(default)]
-    pub sha256: String,
-    #[serde(default)]
-    pub size: u64,
-}
-
-/// Where an installed driver came from. Never discarded: a resident asking why their lights
 /// misbehave must be able to see which drivers we stand behind without having to ask.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -125,26 +52,6 @@ impl Origin {
     pub fn auto_updates(&self) -> bool {
         self.is_certified()
     }
-}
-
-/// What a discovery probe saw on the network.
-#[derive(Debug, Clone, Default)]
-pub struct Discovered {
-    pub mdns: Vec<String>,
-    pub ssdp: Vec<String>,
-    /// Whole announcements, not just their type — matching happens across several of their
-    /// fields at once, so the fields have to survive this far.
-    pub sddp: Vec<crate::discovery::sddp::Found>,
-    pub mac: Option<String>,
-}
-
-/// Normalise a MAC or OUI to bare uppercase hex so `FC:F1:52`, `fc-f1-52` and `FCF152` all
-/// compare equal. Vendors are not consistent and neither are driver authors.
-fn norm_mac(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
 }
 
 /// Where a controller looks for the catalog, unless it is told otherwise.
@@ -189,60 +96,55 @@ impl Channel {
     }
 }
 
-impl Index {
-    pub fn parse(src: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(src)
-    }
-
-    /// Fetch and parse a catalog.
-    pub fn fetch(url: &str) -> Result<Index, String> {
+/// Fetch and parse a catalog.
+///
+/// A free function rather than a method, because the type is the SDK's and reaching out to
+/// the network is ours. Which side owns which is exactly the split this module is about.
+pub fn fetch_index(url: &str) -> Result<Index, String> {
         let body = crate::transport::Http::fetch_url(url)?;
         let src = String::from_utf8(body).map_err(|_| format!("{url} is not UTF-8"))?;
         let index = Index::parse(&src).map_err(|e| format!("{url} is not a valid index: {e}"))?;
         index.check_schema()?;
         Ok(index)
-    }
 }
 
-impl Release {
-    /// Download this build into `dir` and return where it landed.
-    ///
-    /// The digest is checked before the file is written, not after: a package that failed
-    /// verification must never exist on disk, because the next thing to walk that directory
-    /// would install it without asking where it came from.
-    pub fn download_to(&self, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        let bytes = crate::transport::Http::fetch_url(&self.url)?;
+/// Download a build into `dir` and return where it landed.
+///
+/// The digest is checked before the file is written, not after: a package that failed
+/// verification must never exist on disk, because the next thing to walk that directory
+/// would install it without asking where it came from.
+pub fn download_release(release: &Release, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let bytes = crate::transport::Http::fetch_url(&release.url)?;
 
-        if self.sha256.trim().is_empty() {
-            // An index row without a digest is the registry's bug. Refusing is the only safe
-            // reading: the alternative is running unverified code off the internet.
-            return Err(format!(
-                "the registry lists {} with no sha256, so it cannot be verified",
-                self.url
-            ));
-        }
-        let got = sha256_hex(&bytes);
-        if !got.eq_ignore_ascii_case(self.sha256.trim()) {
-            return Err(format!(
-                "{} does not match the digest the registry published \
-                 (expected {}, got {got}) — refusing to install it",
-                self.url,
-                self.sha256.trim()
-            ));
-        }
-
-        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        let name = self
-            .url
-            .rsplit('/')
-            .next()
-            .filter(|n| n.ends_with(".junodrv"))
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("driver-{}.junodrv", self.version));
-        let path = dir.join(name);
-        std::fs::write(&path, &bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
-        Ok(path)
+    if release.sha256.trim().is_empty() {
+        // An index row without a digest is the registry's bug. Refusing is the only safe
+        // reading: the alternative is running unverified code off the internet.
+        return Err(format!(
+            "the registry lists {} with no sha256, so it cannot be verified",
+            release.url
+        ));
     }
+    let got = sha256_hex(&bytes);
+    if !got.eq_ignore_ascii_case(release.sha256.trim()) {
+        return Err(format!(
+            "{} does not match the digest the registry published \
+             (expected {}, got {got}) — refusing to install it",
+            release.url,
+            release.sha256.trim()
+        ));
+    }
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let name = release
+        .url
+        .rsplit('/')
+        .next()
+        .filter(|n| n.ends_with(".junodrv"))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("driver-{}.junodrv", release.version));
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -254,102 +156,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-impl Index {
-    /// Refuse an index from a newer format rather than showing a partial catalog.
-    pub fn check_schema(&self) -> Result<(), String> {
-        if self.schema > SUPPORTED_SCHEMA {
-            return Err(format!(
-                "registry index is schema {} but this core understands {SUPPORTED_SCHEMA} — \
-                 update core",
-                self.schema
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn get(&self, id: &str) -> Option<&Entry> {
-        self.drivers.iter().find(|d| d.id == id)
-    }
-
-    /// Drivers that could plausibly be for a device we just found on the network. This is
-    /// what turns the Discovery list from a dead end into one click.
-    pub fn match_discovery(&self, found: &Discovered) -> Vec<&Entry> {
-        let mac = found.mac.as_deref().map(norm_mac);
-        self.drivers
-            .iter()
-            .filter(|d| {
-                let h = &d.discovery;
-                let service_hit = |theirs: &[String], ours: &[String]| {
-                    theirs.iter().any(|t| ours.iter().any(|o| o == t))
-                };
-                service_hit(&h.mdns, &found.mdns)
-                    || service_hit(&h.ssdp, &found.ssdp)
-                    || h.sddp
-                        .iter()
-                        .any(|rule| found.sddp.iter().any(|a| rule.matches(a)))
-                    || mac.as_ref().is_some_and(|m| {
-                        h.mac_oui
-                            .iter()
-                            .any(|o| m.starts_with(&norm_mac(o)) && !norm_mac(o).is_empty())
-                    })
-            })
-            .collect()
-    }
-
-    /// Every driver providing a given proxy — "what can I use for a thermostat?"
-    pub fn providing(&self, proxy: &str) -> Vec<&Entry> {
-        self.drivers
-            .iter()
-            .filter(|d| d.proxies.iter().any(|p| p == proxy))
-            .collect()
-    }
-}
-
-impl Entry {
-    /// The newest release this core can actually run.
-    ///
-    /// Resolution lives here, not in the registry, on purpose: a registry that assumed every
-    /// controller was current would strand exactly the installations least able to update.
-    pub fn best_for(&self, core_version: &semver::Version) -> Option<&Release> {
-        self.versions
-            .iter()
-            .filter(|r| r.runs_on(core_version))
-            .filter_map(|r| r.semver().map(|v| (v, r)))
-            .max_by(|(a, _), (b, _)| a.cmp(b))
-            .map(|(_, r)| r)
-    }
-
-    /// Releases this core cannot run, newest first — so the UI can say *why* an update is not
-    /// being offered instead of just hiding it.
-    pub fn blocked_for(&self, core_version: &semver::Version) -> Vec<&Release> {
-        let mut out: Vec<_> = self
-            .versions
-            .iter()
-            .filter(|r| !r.runs_on(core_version))
-            .collect();
-        out.sort_by(|a, b| b.semver().cmp(&a.semver()));
-        out
-    }
-}
-
-impl Release {
-    pub fn semver(&self) -> Option<semver::Version> {
-        semver::Version::parse(&self.version).ok()
-    }
-
-    pub fn runs_on(&self, core_version: &semver::Version) -> bool {
-        if self.core_req.trim().is_empty() {
-            return true;
-        }
-        match semver::VersionReq::parse(&self.core_req) {
-            Ok(req) => req.matches(core_version),
-            // An unparseable requirement is the registry's bug, not the user's. Refusing to
-            // install is safer than guessing it is compatible.
-            Err(_) => false,
-        }
-    }
 }
 
 /// What core tracks about each installed driver, whatever its origin.
