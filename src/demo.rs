@@ -227,37 +227,11 @@ impl Virtual {
         }
     }
 
-    fn thermostat(
-        &self,
-        inst: &mut Instance,
-        proxy: LocalId,
-        cmd: &str,
-        args: &Args,
-    ) -> Vec<HostCall> {
+    /// A blind. Position is what it *is*: `open` and `close` are the ends of one axis rather
+    /// than separate states, because a flag makes a half-open blind unrepresentable and then a
+    /// rule that closes the blinds at dusk cannot leave the kitchen one at 40%.
+    fn blind(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
         match cmd {
-            "set_mode" => {
-                let mode = args.get("mode").cloned().unwrap_or(json!("off"));
-                Self::put(inst, proxy, "mode", mode.clone());
-                vec![HostCall::notify(proxy, "mode_changed", pair("mode", mode))]
-            }
-            "set_heat_setpoint" | "set_cool_setpoint" => {
-                let which = if cmd == "set_heat_setpoint" { "heat" } else { "cool" };
-                let c = args.get("celsius").cloned().unwrap_or(json!(20.0));
-                Self::put(inst, proxy, which, c.clone());
-                vec![HostCall::Notify {
-                    proxy,
-                    name: "setpoint_changed".into(),
-                    args: [("which".to_string(), json!(which)), ("celsius".to_string(), c)]
-                        .into_iter()
-                        .collect(),
-                }]
-            }
-            // The contract has no notification for the fan, so there is nothing truthful to
-            // report. Remembered, and silent.
-            "set_fan_mode" => {
-                Self::put(inst, proxy, "fan", args.get("mode").cloned().unwrap_or(json!("auto")));
-                Vec::new()
-            }
             // -- blinds --------------------------------------------------------------------
             //
             // Position is what a blind is: `open` and `close` are the ends of the same axis, not
@@ -289,7 +263,12 @@ impl Virtual {
                 Self::put(inst, proxy, "tilt", json!(tilt));
                 vec![HostCall::notify(proxy, "tilt_changed", pair("tilt", json!(tilt)))]
             }
+            _ => Vec::new(),
+        }
+    }
 
+    fn lock(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        match cmd {
             // -- locks ---------------------------------------------------------------------
             "lock" | "unlock" => {
                 let locked = cmd == "lock";
@@ -300,7 +279,15 @@ impl Virtual {
                 Self::put(inst, proxy, "auto_lock", args.get("enabled").cloned().unwrap_or(json!(false)));
                 Vec::new()
             }
+            _ => Vec::new(),
+        }
+    }
 
+    /// A matrix, routed per output. One that sends a single source everywhere is not a matrix,
+    /// and pathfinding tested against one would pass on hardware that cannot do what the test
+    /// assumed.
+    fn matrix(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        match cmd {
             // -- matrix switching ----------------------------------------------------------
             //
             // Per output, not per device. A matrix routing one source everywhere is a matrix
@@ -325,7 +312,41 @@ impl Virtual {
             }
             // A momentary pulse leaves no state behind, which is the whole point of it.
             "pulse_input" => Vec::new(),
+            _ => Vec::new(),
+        }
+    }
 
+    fn thermostat(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        match cmd {
+            "set_mode" => {
+                let mode = args.get("mode").cloned().unwrap_or(json!("off"));
+                Self::put(inst, proxy, "mode", mode.clone());
+                vec![HostCall::notify(proxy, "mode_changed", pair("mode", mode))]
+            }
+            "set_heat_setpoint" | "set_cool_setpoint" => {
+                let which = if cmd == "set_heat_setpoint" { "heat" } else { "cool" };
+                let c = args.get("celsius").cloned().unwrap_or(json!(20.0));
+                Self::put(inst, proxy, which, c.clone());
+                vec![HostCall::Notify {
+                    proxy,
+                    name: "setpoint_changed".into(),
+                    args: [("which".to_string(), json!(which)), ("celsius".to_string(), c)]
+                        .into_iter()
+                        .collect(),
+                }]
+            }
+            // The contract has no notification for the fan, so there is nothing truthful to
+            // report. Remembered, and silent.
+            "set_fan_mode" => {
+                Self::put(inst, proxy, "fan", args.get("mode").cloned().unwrap_or(json!("auto")));
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -422,6 +443,7 @@ impl Virtual {
 }
 
 impl DriverModule for Virtual {
+
     fn on_command(
         &self,
         inst: &mut Instance,
@@ -435,6 +457,11 @@ impl DriverModule for Virtual {
             "tv" => self.tv(inst, proxy, cmd, args),
             "media_player" => self.player(inst, proxy, cmd, args),
             "thermostat" => self.thermostat(inst, proxy, cmd, args),
+            "blind" => self.blind(inst, proxy, cmd, args),
+            "lock" => self.lock(inst, proxy, cmd, args),
+            "av_switch" => self.matrix(inst, proxy, cmd, args),
+            // A relay is a switch with a different name on the contract, and behaves the same.
+            "relay" => self.switch(inst, proxy, cmd),
             // A sensor is read-only. `POST /simulate` is how a demo makes one report.
             _ => Vec::new(),
         }
@@ -468,7 +495,11 @@ pub struct Kind {
 }
 
 impl Kind {
-    fn module(&self) -> Virtual {
+    /// Public so a test can drive one without standing a controller up. A manifest declaring
+    /// a contract and a driver implementing it are different things, and the gap between them
+    /// is invisible from outside: the device installs, the command validates, the button
+    /// appears, and nothing happens.
+    pub fn module(&self) -> Virtual {
         Virtual {
             proxies: self.proxies,
             sensor: self.sensor,
