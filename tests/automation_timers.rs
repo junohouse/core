@@ -159,7 +159,7 @@ fn a_removed_rule_stops_waiting() {
 
 #[test]
 fn a_wait_of_no_time_at_all_is_refused() {
-    let mut hall = Hall::build(0);
+    let hall = Hall::build(0);
     let rule: Automation = serde_json::from_value(json!({
         "name": "Instant",
         "trigger": [{

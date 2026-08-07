@@ -19,8 +19,8 @@ pub mod adapter;
 pub mod declarative;
 pub mod dummy;
 pub mod lint;
-pub mod manifest;
-pub mod package;
+pub use driver_sdk::manifest;
+pub use driver_sdk::package;
 pub mod plugin;
 
 pub use driver_sdk::host;

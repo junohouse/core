@@ -7,7 +7,6 @@
 
 mod common;
 
-use common::*;
 use junod::driver::{Args, DriverModule, HostCall};
 use serde_json::json;
 

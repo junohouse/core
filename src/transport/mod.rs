@@ -251,8 +251,8 @@ fn parse_body(body: &str) -> Value {
 mod tests {
     use super::tls::crypto_provider;
     use super::*;
-    use crate::driver::host::HttpRequest;
-    use std::io::{BufRead, BufReader, Read, Write};
+    
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
 

@@ -5,12 +5,23 @@ use junod::driver::manifest::Manifest;
 use junod::proxy::{ProxyRegistry, docgen};
 use std::path::{Path, PathBuf};
 
+/// The contracts to work against: whatever `--proxies` names, or the ones compiled in.
+fn registry(dir: Option<&std::path::Path>) -> anyhow::Result<ProxyRegistry> {
+    match dir {
+        Some(dir) => ProxyRegistry::load_dir(dir),
+        None => ProxyRegistry::bundled(),
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "junod", about = "Juno automation core")]
 struct Cli {
-    /// Directory holding the proxy contracts.
-    #[arg(long, global = true, default_value = "proxies")]
-    proxies: PathBuf,
+    /// Directory holding the proxy contracts. Defaults to the ones compiled in.
+    ///
+    /// The contracts ship inside `driver-sdk`, so there is nothing to point at in the normal
+    /// case. This exists for editing one and re-running without a rebuild.
+    #[arg(long, global = true)]
+    proxies: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -139,14 +150,15 @@ impl From<ChannelArg> for junod::driver::catalog::Channel {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let proxies = cli.proxies.clone();
 
     match cli.cmd {
         Cmd::Validate => {
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             println!("{} proxies OK", reg.len());
         }
         Cmd::List => {
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             for p in reg.iter() {
                 println!(
                     "{:<14} v{}  {:<12} {:>2} commands  {:>2} notifications",
@@ -159,7 +171,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Docs { out, check } => {
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             let files = docgen::all(&reg);
             if check {
                 check_docs(&out, &files)?;
@@ -174,7 +186,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::ValidateDriver { manifest } => {
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             let src = std::fs::read_to_string(&manifest)
                 .with_context(|| format!("reading {}", manifest.display()))?;
             let m =
@@ -202,7 +214,7 @@ fn main() -> Result<()> {
             );
         }
         Cmd::ValidateIndex { index } => {
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             let src = std::fs::read_to_string(&index)
                 .with_context(|| format!("reading {}", index.display()))?;
             let idx = Index::parse(&src)?;
@@ -276,7 +288,7 @@ fn main() -> Result<()> {
                 std::fs::copy(&found, dir.join(junod::driver::package::platform_payload()))?;
             }
 
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             let path = junod::driver::Package::build(&dir, &out)?;
             // Building is not enough: read it back the way core will, so a broken package
             // fails here rather than on someone's controller.
@@ -292,7 +304,7 @@ fn main() -> Result<()> {
         }
 
         Cmd::Inspect { package } => {
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             let pkg = junod::driver::Package::open(&package, &reg)?;
             let m = &pkg.manifest;
             println!("{} v{}", m.driver.id, m.driver.version);
@@ -365,7 +377,7 @@ fn main() -> Result<()> {
             let path = release.download_to(&out).map_err(|e| anyhow::anyhow!(e))?;
             // Opening it validates against the proxy contracts, so a package that would not
             // install is reported here rather than at the next controller start.
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             let pkg = junod::driver::Package::open(&path, &reg)?;
             println!(
                 "{} v{} -> {}  ({} driver(s))",
@@ -384,7 +396,7 @@ fn main() -> Result<()> {
             version,
             description,
         } => {
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             // Opening rather than reading the source tree validates as a side effect: an
             // entry can only be emitted for a package that would actually install.
             let pkg = junod::driver::Package::open(&package, &reg)?;
@@ -434,7 +446,7 @@ fn main() -> Result<()> {
             use junod::runtime::Runtime;
             use std::sync::{Arc, Mutex};
 
-            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let reg = registry(proxies.as_deref())?;
             let store = Store::open(&data)
                 .with_context(|| format!("opening the house at {}", data.display()))?;
 

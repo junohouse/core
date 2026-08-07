@@ -32,8 +32,6 @@
 //! Nothing here reads, ships, derives from, or executes a Control4 driver. `Driver` is treated
 //! as an opaque label to match against, exactly like a model number.
 
-use serde::Serialize;
-use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -41,37 +39,8 @@ use std::time::{Duration, Instant};
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const PORT: u16 = 1902;
 
-/// One device's announcement.
-///
-/// Every header is kept, not just the ones matching knows about: the protocol is a vendor's
-/// and the set of fields is theirs to change, so throwing away what we did not recognise
-/// would mean a driver author cannot match on something real hardware is plainly sending.
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
-pub struct Found {
-    /// Where it announced from — what a driver will actually talk to.
-    pub address: String,
-    /// `Host`, the device's own name for itself.
-    #[serde(default)]
-    pub host: String,
-    /// `Type`, e.g. `sony:display`.
-    #[serde(default)]
-    pub ty: String,
-    /// `Primary-Proxy` — the device class it wants driving as. Close enough to a Juno proxy
-    /// name to be worth surfacing, though the vocabularies are not the same.
-    #[serde(default)]
-    pub primary_proxy: String,
-    #[serde(default)]
-    pub manufacturer: String,
-    #[serde(default)]
-    pub model: String,
-    /// `Driver` — the filename of the driver the device expects a controller to hold. An
-    /// opaque label here, and the most specific thing a device tells you about itself.
-    #[serde(default)]
-    pub driver: String,
-    /// Everything else it sent, lowercased keys.
-    #[serde(default)]
-    pub extra: BTreeMap<String, String>,
-}
+/// One device's announcement. Defined in the SDK, because a driver matches against it.
+pub use driver_sdk::sddp::Found;
 
 /// Listen for announcements, and solicit the devices that answer solicitations.
 ///

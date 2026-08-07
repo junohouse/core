@@ -879,7 +879,7 @@ mod tests {
     use super::*;
 
     fn demo() -> Runtime {
-        let proxies = ProxyRegistry::load_dir(std::path::Path::new("proxies")).unwrap();
+        let proxies = ProxyRegistry::bundled().unwrap();
         house(proxies).unwrap()
     }
 
@@ -888,7 +888,7 @@ mod tests {
         // The point of the whole exercise: a dummy device is dummy behind the proxy
         // boundary, not in front of it. If these stopped validating, the demo would be
         // showing controls no real device of that class would have.
-        let proxies = ProxyRegistry::load_dir(std::path::Path::new("proxies")).unwrap();
+        let proxies = ProxyRegistry::bundled().unwrap();
         let mut rt = Runtime::new(proxies);
         load(&mut rt).unwrap();
         for kind in KINDS {

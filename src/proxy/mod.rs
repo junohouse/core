@@ -1,24 +1,14 @@
 //! Proxy contracts — the definition of a device *class*.
 //!
-//! A proxy is the fixed vocabulary for a kind of device: a `light` is a `light` whether it is
-//! DALI, Zigbee, or a relay behind a contactor. Drivers bend to fit; nothing else in the
-//! system speaks a vendor protocol.
+//! The contracts themselves live in `driver-sdk`, which is public, and this is a re-export of
+//! them. That is the point: a driver author has to be able to read the contract they are
+//! bending to fit, and check their manifest against it, without access to this repository.
+//! While these types lived here, "anyone can write a driver" was true only up to the moment
+//! somebody wanted to validate one.
 //!
-//! - [`schema`] — the shape of a `proxies/*.toml` file.
-//! - [`registry`] — loading and validating a directory of them.
-//! - [`resolved`] — narrowing a contract to what one driver actually implements.
-//!
-//! Resolution is the load-bearing step. A driver declares its capabilities; [`Proxy::resolve`]
-//! returns the subset of the contract that is callable. Nothing downstream — UI, automation
-//! editor, AI tool surface — ever sees a command the device cannot honour, so an unsupported
-//! feature is an *absence* rather than a runtime error.
+//! What stays is [`docgen`] — rendering contracts into the docs site is this controller's
+//! publishing job, not part of the contract.
 
 pub mod docgen;
 
-pub mod registry;
-pub mod resolved;
-pub mod schema;
-
-pub use registry::ProxyRegistry;
-pub use resolved::{CallError, Resolved};
-pub use schema::{Capability, Param, Proxy, Signature, StateField, ValueType};
+pub use driver_sdk::proxy::*;
