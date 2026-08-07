@@ -27,8 +27,8 @@
 //! would be somebody else's flat.
 
 use crate::driver::{Args, DriverModule, HostCall, Instance};
-use crate::manifest::LocalId;
-use crate::project::RoomId;
+use crate::driver::manifest::LocalId;
+use crate::house::project::RoomId;
 use crate::proxy::ProxyRegistry;
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
@@ -532,7 +532,7 @@ capabilities = { kind = "temperature", unit = "°C" }
 /// wired, drawn and demonstrated around it.
 pub fn load(rt: &mut Runtime) -> Result<(), String> {
     for kind in KINDS {
-        let manifest = crate::Manifest::parse(kind.manifest)
+        let manifest = crate::driver::manifest::Manifest::parse(kind.manifest)
             .map_err(|e| format!("{}: {e}", kind.id))?;
         rt.load_driver_from(manifest, std::sync::Arc::new(kind.module()), "virtual", None)
             .map_err(|errs| format!("{}: {}", kind.id, errs.join(", ")))?;

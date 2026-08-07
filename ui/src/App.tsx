@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type Project } from "./api";
 import { AutomationsPane } from "./automations";
-import { DriversPane } from "./panes";
+import { Toaster } from "sonner";
+import { DropZone } from "./dropzone";
+import { Dialogs } from "./dialog";
 import { SystemDesign } from "./composer";
 
-type View = "design" | "automations" | "drivers";
+// Drivers and Discovery both live in the System Design panel now: choosing a driver
+// and finding the hardware it drives are the same job, and were two tabs away from
+// each other and from the room you were putting it in.
+type View = "design" | "automations";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "automations", label: "Automations" },
-  { id: "drivers", label: "Drivers" },
 ];
 
 export default function App() {
@@ -45,6 +49,7 @@ export default function App() {
   if (!project) return <div className="pane"><p className="empty">Loading…</p></div>;
 
   return (
+    <Dialogs>
     <div className="app">
       <div className="tabs">
         {VIEWS.map((v) => (
@@ -60,10 +65,9 @@ export default function App() {
       </div>
 
       <div className="work">
-        {view === "design" ? <SystemDesign project={project} refresh={refresh} />
-         : view === "automations"
-           ? <div className="pane"><AutomationsPane project={project} refresh={refresh} /></div>
-           : <div className="pane"><DriversPane project={project} refresh={refresh} /></div>}
+        {view === "design"
+          ? <SystemDesign project={project} refresh={refresh} />
+          : <div className="pane"><AutomationsPane project={project} refresh={refresh} /></div>}
       </div>
 
       <footer className="status">
@@ -73,6 +77,10 @@ export default function App() {
         <span>{project.automations.length} automations</span>
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
+      <DropZone refresh={refresh} />
+      {/* Dark to match the configurator; rich colours so a failure reads as one at a glance. */}
+      <Toaster theme="dark" richColors position="bottom-right" closeButton />
     </div>
+    </Dialogs>
   );
 }

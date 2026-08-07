@@ -89,6 +89,58 @@ export type Automation = {
   doc: Doc;
 };
 
+/** A rule the household already follows by hand, noticed in the history of the house.
+ *
+ *  `doc` is the compiled rule, and it is here for a reason: the point of one automation format
+ *  is that you can open what the miner wrote in the same editor as anything else and change it
+ *  before agreeing to it. A suggestion you can only accept or refuse is a black box. */
+export type Suggestion = {
+  id: number;
+  /** Which detector found it, so a surprising suggestion can be understood. */
+  kind: string;
+  /** The rule in words — what gets read out loud. */
+  summary: string;
+  /** Why it is being offered: "9 times out of 11". The sentence that makes it credible. */
+  evidence: string;
+  support: number;
+  days: number;
+  /** Precision as a percentage, already rounded. */
+  confidence: number;
+  doc: Doc;
+  /** `approved` or `amended` — nothing else reaches this list. */
+  review?: string;
+  /** Why the reviewer said so, and what about this house decided it. */
+  review_notes?: string;
+  /** The sentence the house will say when it raises this out loud. */
+  spoken?: string;
+};
+
+/** A routine the miner found that nothing has reviewed yet.
+ *
+ *  Not offered to anybody in this state. Shown in the configurator so an installer can see the
+ *  queue rather than wondering why a house that has been watched for a month is silent — and so a
+ *  controller with no reviewer configured is visibly stuck rather than invisibly idle. */
+export type Unreviewed = {
+  id: number;
+  kind: string;
+  rule: string;
+  evidence: string;
+  support: number;
+  days: number;
+  confidence: number;
+  doc: Doc;
+};
+
+/** A rule that keeps being reversed by hand. The honest answer to a suggestion that turned out
+ *  to be wrong: not better mining, but noticing and offering to stop. */
+export type Regret = {
+  automation: number;
+  name: string;
+  fired: number;
+  undone: number;
+  note: string;
+};
+
 /** One screen of a driver's setup flow. The configurator renders these without knowing
  *  anything about the vendor — that is the whole point. */
 export type PickRow = { value: string; cells: string[]; note: string };
@@ -133,6 +185,69 @@ export type Project = {
   automations: Automation[];
   discoverable: { driver_id: string; name: string }[];
   proxies: Proxy[];
+  /** Dev mode: the dummy drivers exist and their state can be set by hand. On in the
+   *  container, off on a real controller. */
+  dev: boolean;
+};
+
+/** A driver the catalog says would claim a device found on the network.
+ *  Not [`Candidate`], which is a *device* a driver's setup flow offers. */
+export type DriverCandidate = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  /** The build *this* controller can run, which is not always the newest published. */
+  version: string;
+  /** `owner/name` — the provenance behind the Certified badge, shown before anything is
+   *  fetched rather than after. */
+  repo: string;
+  size: number;
+};
+
+/** Something on the network, and what could drive it. */
+export type Sighting = {
+  name: string;
+  address: string;
+  via: "mdns" | "ssdp" | "sddp";
+  service: string;
+  /** A driver already installed that claims this — nothing to fetch. */
+  installed: string | null;
+  candidates: DriverCandidate[];
+  /** What the device announced about itself. Only SDDP says much; it is here so an unclaimed
+   *  row is still useful, because these are the fields a match rule is written against. */
+  announced?: Record<string, string>;
+};
+
+/** A driver in the search list — one this controller has, or one it could fetch. */
+export type CatalogDriver = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  proxies: string[];
+  version: string;
+  parent: string | null;
+  devices: number;
+  /** `local` is installed and draggable; `remote` has to be fetched first. */
+  where: "local" | "remote";
+  origin?: string;
+  repo?: string;
+  size?: number;
+};
+
+/** What is inside a package someone dropped, so they can be told before it is installed. */
+export type InspectedPackage = {
+  ok?: boolean;
+  name: string;
+  version: string;
+  manufacturer: string;
+  size: number;
+  drivers: {
+    driver_id: string;
+    name: string;
+    proxies: string[];
+    /** Already installed — this would replace it. Worth saying out loud. */
+    replaces: boolean;
+  }[];
 };
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -175,7 +290,7 @@ export const api = {
     }),
 
   addRoom: (title: string) =>
-    json<Record<string, unknown>>("/room", {
+    json<{ error?: string; id?: number }>("/room", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ title }),
@@ -236,6 +351,14 @@ export const api = {
       body: JSON.stringify({ device, name, value }),
     }),
 
+  /** Put a dummy device where the hardware would be: trip a sensor, open a contact, set a
+   *  temperature. Dev mode only, and only dummies — core refuses anything else. */
+  setDummyState: (binding: number, key: string, value: unknown) =>
+    json<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ binding, key, value }),
+    }),
+
   renameDevice: (device: number, name: string) =>
     json<{ ok?: boolean; error?: string }>("/device/rename", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -254,15 +377,110 @@ export const api = {
       body: JSON.stringify({ room }),
     }),
 
-  /** The whole house as one file. Fetched as text rather than parsed: it is being saved,
-   *  not read, and re-serialising it would only risk changing it on the way through. */
-  exportProject: () => fetch("/export").then((r) => r.text()),
+  /** The whole house as one file: the project, plus the driver packages it needs.
+   *
+   *  Bytes, not text — it is a zip now. A project restored without its drivers is a list of
+   *  devices nothing can talk to, and the registry's newest build is not always the build
+   *  that was running. */
+  exportProject: () => fetch("/export").then((r) => r.blob()),
 
-  importProject: (doc: string) =>
+  /** Accepts an archive or a bare project.json — every export before archives existed was
+   *  one, and refusing to read your own backups is not an upgrade. */
+  importProject: (file: File | Blob) =>
     json<{ ok?: boolean; error?: string; rooms?: number; devices?: number;
-           problems?: string[] }>("/import", {
-      method: "POST", headers: { "content-type": "application/json" }, body: doc,
+           problems?: string[]; installed?: string[] }>("/import", {
+      method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
     }),
+
+  /** What a `.junodrv` contains, without installing it. What the drop prompt reads. */
+  inspectPackage: (file: File) =>
+    json<InspectedPackage & { error?: string }>("/drivers/inspect", {
+      method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
+    }),
+
+  /** Send a `.junodrv` over the wire. `installDriver` takes a path on the controller, which
+   *  is only useful to someone with a shell on it. */
+  uploadPackage: (file: File) =>
+    json<{ ok?: boolean; installed?: string[]; file?: string; error?: string }>(
+      "/drivers/upload", {
+        method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
+      }),
+
+  /** Every driver that exists, installed or not, with `where` saying which. The merge is the
+   *  controller's, so "installed" means what it means to the thing doing the installing. */
+  catalog: (channel?: "stable" | "beta") =>
+    json<{ drivers: CatalogDriver[] }>(
+      `/catalog${channel === "beta" ? "?channel=beta" : ""}`),
+
+  /** Whatever the last scan found, immediately. Never blocks on the network: a listen window
+   *  is seconds long, so the controller scans in the background and this reads the result.
+   *  `scanning` says one is in flight; `age_secs` how stale the answer is. */
+  discover: (channel?: "stable" | "beta") =>
+    json<{ found: Sighting[]; scanning: boolean; age_secs: number | null }>(
+      `/discover${channel === "beta" ? "?channel=beta" : ""}`),
+
+  /** Ask again now. Returns as soon as the scan is started, not when it finishes. */
+  rescan: (channel?: "stable" | "beta") =>
+    json<{ ok: boolean; scanning: boolean; started: boolean }>("/discover/scan", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ channel }),
+    }),
+
+  /** Fetch and load one driver the survey offered. Separate from looking, deliberately.
+   *  Distinct from `installDriver`, which sideloads a file already on the controller. */
+  installFromRegistry: (driver_id: string, channel?: "stable" | "beta") =>
+    json<{ ok?: boolean; installed?: string[]; error?: string }>("/discover/install", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ driver_id, channel }),
+    }),
+
+  /** What the house has noticed, and how long it has been watching.
+   *
+   *  `events` and `observed_days` matter as much as the list: a new controller has nothing to
+   *  suggest because nobody has lived in front of it yet, and a UI that cannot tell that from
+   *  "no habits here" looks broken for the first fortnight. */
+  suggestions: () =>
+    json<{ suggestions: Suggestion[]; events: number; observed_days: number;
+           window_days: number; error?: string }>("/suggestions"),
+
+  /** Routines waiting for a review. Nothing here has been shown to the household. */
+  unreviewed: () =>
+    json<{ routines: Unreviewed[]; error?: string }>("/suggestions/unreviewed"),
+
+  /** Look again now rather than waiting for the hour. */
+  refreshSuggestions: () =>
+    json<{ ok?: boolean; suggestions?: Suggestion[]; error?: string }>("/suggestions/refresh", {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    }),
+
+  /** Turn a suggestion into a real rule. Re-validated on the way through, so one mined three
+   *  weeks ago that names a device since removed fails here rather than installing broken. */
+  acceptSuggestion: (suggestion: number) =>
+    json<{ ok?: boolean; automation?: number; summary?: string; error?: string }>(
+      "/suggestions/accept", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ suggestion }),
+      }),
+
+  /** Turn one down. Without `snooze_days` it is never offered again — which is the property
+   *  that decides whether this feature is welcome or a nuisance. */
+  dismissSuggestion: (suggestion: number, snooze_days?: number) =>
+    json<{ ok?: boolean; status?: string; error?: string }>("/suggestions/dismiss", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ suggestion, snooze_days }),
+    }),
+
+  /** Where the house is, for the rules that are really about daylight. Answers with today's
+   *  sunrise and sunset, because reading them back is how a mistyped longitude gets caught. */
+  setPosition: (latitude: number, longitude: number) =>
+    json<{ ok?: boolean; sunrise?: string; sunset?: string; error?: string }>("/position", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ latitude, longitude }),
+    }),
+
+  automations: () => json<{ automations: Automation[]; regrets: Regret[] }>("/automations"),
 
   simulate: (device: number, sensor_id: string, detected: boolean) =>
     json<Record<string, unknown>>("/simulate", {

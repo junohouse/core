@@ -5,10 +5,12 @@
 //!   Apple TV ──HDMI──┘        └──SPEAKER──▶ (room audio)
 //! ```
 
+use junod::driver::manifest::LocalId;
+use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::manifest::LocalId;
-use junod::path::{self, Signal};
-use junod::{Manifest, ProxyRegistry, Runtime};
+use junod::house::path::{self, Signal};
+use junod::proxy::ProxyRegistry;
+use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -36,7 +38,10 @@ impl DriverModule for Obedient {
                     a.insert("connection".into(), v.clone());
                     return vec![HostCall::notify(proxy, "input_changed", a)];
                 }
-                a.insert("input".into(), args.get("input").cloned().unwrap_or(json!(0)));
+                a.insert(
+                    "input".into(),
+                    args.get("input").cloned().unwrap_or(json!(0)),
+                );
                 vec![HostCall::notify(proxy, "input_changed", a)]
             }
             _ => Vec::new(),
@@ -154,14 +159,23 @@ fn rack() -> Rack {
     let tv = rt.add_device("test.tv", "Living Room TV").unwrap();
 
     // The cables an installer actually ran.
-    rt.project.link_signal(junod::project::SignalLink {
-        from_device: roku, from_connection: 1, to_device: receiver, to_connection: 1,
+    rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: roku,
+        from_connection: 1,
+        to_device: receiver,
+        to_connection: 1,
     });
-    rt.project.link_signal(junod::project::SignalLink {
-        from_device: appletv, from_connection: 1, to_device: receiver, to_connection: 2,
+    rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: appletv,
+        from_connection: 1,
+        to_device: receiver,
+        to_connection: 2,
     });
-    rt.project.link_signal(junod::project::SignalLink {
-        from_device: receiver, from_connection: 10, to_device: tv, to_connection: 1,
+    rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: receiver,
+        from_connection: 10,
+        to_device: tv,
+        to_connection: 1,
     });
 
     let room = rt.project.add_room("living_room", "Living Room");
@@ -175,7 +189,14 @@ fn rack() -> Rack {
         r.audio_sink = Some(receiver_binding);
     }
 
-    Rack { rt, roku, appletv, receiver, tv, room }
+    Rack {
+        rt,
+        roku,
+        appletv,
+        receiver,
+        tv,
+        room,
+    }
 }
 
 #[test]
@@ -231,7 +252,11 @@ fn warmup_becomes_a_delay_rather_than_a_race() {
         .steps
         .iter()
         .find(|s| s.command == "on" && s.delay_ms == 4000);
-    assert!(tv_power.is_some(), "the TV declares 4s warmup: {:#?}", plan.steps);
+    assert!(
+        tv_power.is_some(),
+        "the TV declares 4s warmup: {:#?}",
+        plan.steps
+    );
 }
 
 #[test]
@@ -242,7 +267,10 @@ fn a_device_already_on_is_not_powered_again() {
 
     let plan = path::route(&r.rt, r.roku, r.room, Signal::Video).unwrap();
     assert!(
-        !plan.steps.iter().any(|s| s.binding == tv_binding && s.command == "on"),
+        !plan
+            .steps
+            .iter()
+            .any(|s| s.binding == tv_binding && s.command == "on"),
         "the TV is already on: {:#?}",
         plan.steps
     );
@@ -309,8 +337,11 @@ fn adding_a_receiver_re_solves_every_existing_route() {
 
     // Rip the receiver out: plug the Roku straight into the TV.
     r.rt.project.signal_links.clear();
-    r.rt.project.link_signal(junod::project::SignalLink {
-        from_device: r.roku, from_connection: 1, to_device: r.tv, to_connection: 2,
+    r.rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: r.roku,
+        from_connection: 1,
+        to_device: r.tv,
+        to_connection: 2,
     });
 
     let after = path::route(&r.rt, r.roku, r.room, Signal::Video).unwrap();

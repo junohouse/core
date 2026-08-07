@@ -1,0 +1,63 @@
+# The controller, on its own.
+#
+#   docker compose up -d --build
+#   open http://localhost:7420/ui
+#
+# `up -d` alone recreates the container from the existing image without rebuilding it, which
+# quietly runs stale code — hence `--build` whenever core has changed.
+#
+# Drivers come from the registry:
+#
+#   docker compose exec core junod --proxies /app/proxies catalog
+#   docker compose exec core junod --proxies /app/proxies install roku.tv
+#
+# ...or from ./drivers, which is loaded at start and marked `sideloaded`.
+name: juno-core
+
+services:
+  core:
+    build:
+      context: .
+    ports: ["7420:7420"]
+    # Discovery does not work in here, and cannot be made to on macOS or Windows.
+    #
+    # mDNS, SSDP and SDDP are all multicast. A bridged container is on its own network and
+    # hears none of it, so the survey comes back empty however many drivers are installed —
+    # which looks like broken discovery rather than a container that cannot see your LAN.
+    #
+    # On Linux, `network_mode: host` is the whole fix — swap the `ports` line above for it.
+    #
+    # On macOS it is not, and this was measured rather than assumed: with host networking the
+    # container found zero devices *from inside itself*, so the Docker VM is not receiving LAN
+    # multicast at all. Docker Desktop 4.34+ has an "Enable host networking" toggle under
+    # Settings > Resources > Network which is worth turning on before trying again, but the VM
+    # still sits behind NAT and may never see the multicast groups.
+    #
+    # To exercise discovery on a Mac, run the controller on the Mac:
+    #   cargo run --release -- --proxies proxies run --data data --drivers drivers
+    environment:
+      # Where the catalog lives; point somewhere else to test against a staging index. The
+      # address is a setting, not a build.
+      JUNO_REGISTRY: https://driver.juno.house
+      # Fake hardware: a dummy driver per proxy contract, plus the sensors a house is full of,
+      # so rooms can be filled in and rules watched firing with nothing plugged in. Sensors are
+      # tripped by hand from the device's Simulate panel. Set to 0 for a real controller.
+      JUNO_DEV: "1"
+    # The host user, so the bind-mounted project below stays yours to read and edit. The
+    # image's own `juno` user is right for a real controller and wrong here.
+    user: "${JUNO_UID:-501}:${JUNO_GID:-20}"
+    volumes:
+      # The house: three SQLite files and the unpacked plugins. A directory on your disk
+      # rather than a volume inside Docker, so it can be backed up and looked at.
+      - ./data:/var/lib/juno
+      # Anything dropped here is loaded at start — a `.junodrv`, or a driver's own source
+      # directory while you are writing it. Also where a driver fetched from the registry
+      # lands, which is why it is writable.
+      - ./drivers:/var/lib/juno/drivers
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7420/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped

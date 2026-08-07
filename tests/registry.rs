@@ -1,7 +1,7 @@
 //! The driver catalog: version resolution, discovery matching, and the certified/sideloaded
 //! distinction that must survive installation.
 
-use junod::registry::{Discovered, Index, Installed, InstalledSet, Origin};
+use junod::driver::catalog::{Discovered, Index, Installed, InstalledSet, Origin};
 use semver::Version;
 
 const INDEX: &str = r#"{
@@ -49,9 +49,18 @@ fn core_picks_the_newest_release_it_can_actually_run() {
 
     // An older controller is offered the newest build that still supports it, not the newest
     // build that exists — stranding old installations is the failure mode here.
-    assert_eq!(bravia.best_for(&Version::new(0, 4, 0)).unwrap().version, "1.2.0");
-    assert_eq!(bravia.best_for(&Version::new(0, 2, 0)).unwrap().version, "1.0.0");
-    assert_eq!(bravia.best_for(&Version::new(1, 0, 0)).unwrap().version, "2.0.0");
+    assert_eq!(
+        bravia.best_for(&Version::new(0, 4, 0)).unwrap().version,
+        "1.2.0"
+    );
+    assert_eq!(
+        bravia.best_for(&Version::new(0, 2, 0)).unwrap().version,
+        "1.0.0"
+    );
+    assert_eq!(
+        bravia.best_for(&Version::new(1, 0, 0)).unwrap().version,
+        "2.0.0"
+    );
     assert!(bravia.best_for(&Version::new(0, 0, 1)).is_none());
 
     // And it can say why the newest is not on offer.
@@ -68,7 +77,12 @@ fn an_unparseable_core_requirement_blocks_rather_than_guesses() {
              {"version":"1.0.0","core":"whenever","url":"u"}]}]}"#,
     )
     .unwrap();
-    assert!(idx.get("x").unwrap().best_for(&Version::new(9, 9, 9)).is_none());
+    assert!(
+        idx.get("x")
+            .unwrap()
+            .best_for(&Version::new(9, 9, 9))
+            .is_none()
+    );
 }
 
 #[test]
@@ -163,7 +177,10 @@ fn sideloaded_drivers_stay_labelled_and_are_never_auto_updated() {
         installed.drivers["acme.relay8"].origin.badge(),
         "Third-party"
     );
-    assert_eq!(installed.drivers["sony.bravia.ip"].origin.badge(), "Certified");
+    assert_eq!(
+        installed.drivers["sony.bravia.ip"].origin.badge(),
+        "Certified"
+    );
 }
 
 #[test]

@@ -4,8 +4,8 @@
 //! parsed once and shared by every device using the driver; there is no per-device state
 //! beyond what the [`Instance`] carries.
 
+use crate::driver::manifest::LocalId;
 use crate::driver::{Args, DriverModule, HostCall, Instance};
-use crate::manifest::LocalId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -251,7 +251,9 @@ impl DriverModule for Declarative {
         args: &Args,
     ) -> Vec<HostCall> {
         let Some(spec) = self.spec.command.get(cmd) else {
-            return vec![HostCall::warn(format!("no declarative mapping for `{cmd}`"))];
+            return vec![HostCall::warn(format!(
+                "no declarative mapping for `{cmd}`"
+            ))];
         };
 
         match (spec.control, &spec.invoke, &spec.tx) {

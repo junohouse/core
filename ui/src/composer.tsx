@@ -1,9 +1,13 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, useCallback, useEffect } from "react";
 import {
   Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
   Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
 } from "lucide-react";
-import { api, type Device, type Driver, type Project, type Room } from "./api";
+import { toast } from "sonner";
+import { RoomIcon } from "./roomicons";
+import { useDialog } from "./dialog";
+import { DiscoveryPanel } from "./discovery";
+import { api, type Device, type Driver, type Project, type Room, type CatalogDriver } from "./api";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
 import { SetupWizard } from "./setup";
@@ -48,7 +52,16 @@ type Sel =
 export function SystemDesign({ project, refresh }: {
   project: Project; refresh: () => void;
 }) {
+  const dialog = useDialog();
   const [sel, setSel] = useState<Sel>({ kind: "project" });
+
+  // Whatever is selected can be deleted out from under this — from the context menu, from a
+  // bulk remove, or by another tab. Reading it back with a `!` was a lie that blanked the
+  // whole page on every delete. Resolve it, and fall back when it is gone.
+  const selectedDevice =
+    sel.kind === "device" ? project.devices.find((d) => d.id === sel.id) ?? null : null;
+  // Deliberately not calling setSel here. Everything below reads the resolved values, so a
+  // stale id harms nothing, and writing state during render is its own class of bug.
   const [open, setOpen] = useState<Set<number>>(new Set(project.rooms.map((r) => r.id)));
   const [dropRoom, setDropRoom] = useState<number | null>(null);
   const [openBridges, setOpenBridges] = useState(true);
@@ -94,8 +107,29 @@ export function SystemDesign({ project, refresh }: {
 
   async function addTo(driverId: string, room: Room | null) {
     setErr(null);
-    const driver = project.drivers.find((d) => d.driver_id === driverId);
-    if (!driver) return;
+    let driver = project.drivers.find((d) => d.driver_id === driverId);
+
+    // Dragged from the registry rather than from what is installed. Dropping it is the
+    // decision, so the download happens here rather than behind a button that has to be
+    // found and pressed first.
+    if (!driver) {
+      if (!room) { setErr("Pick a room first."); return; }
+      const t = toast.loading(`Fetching ${driverId}…`);
+      try {
+        const r = await api.installFromRegistry(driverId, "beta");
+        if (r.error) { toast.error(r.error, { id: t }); return; }
+        toast.success(`Installed ${(r.installed ?? [driverId]).join(", ")}`, { id: t });
+        // The wizard needs the driver as the controller now describes it, not as the
+        // catalog did.
+        const fresh = await api.project();
+        driver = fresh.drivers.find((d) => d.driver_id === driverId);
+        refresh();
+      } catch (e) {
+        toast.error(String(e), { id: t });
+        return;
+      }
+      if (!driver) return;
+    }
     if (driver.parent) {
       const bridge = project.drivers.find((d) => d.driver_id === driver.parent);
       setErr(`${driver.name} lives behind a ${bridge?.name ?? driver.parent}. Add that; its ` +
@@ -161,7 +195,11 @@ export function SystemDesign({ project, refresh }: {
     if (ids.length === 0) return;
     const named = ids
       .map((id) => project.devices.find((d) => d.id === id)?.name ?? String(id));
-    if (!confirm(`Remove ${ids.length} devices?\n\n${named.join("\n")}`)) return;
+    if (!await dialog.confirm({
+      title: `Remove ${ids.length} devices?`,
+      description: named.join(", "),
+      confirmLabel: "Remove", danger: true,
+    })) return;
 
     // Children first: core refuses to remove a bridge while anything is still behind it, so
     // removing a bridge and its bulbs together only works in that order.
@@ -175,7 +213,8 @@ export function SystemDesign({ project, refresh }: {
     setMarked(new Set());
     setAnchor(null);
     setSel({ kind: "project" });
-    setErr(failed.length ? failed.join("; ") : null);
+    if (failed.length) failed.forEach((f) => toast.error(f));
+    else toast.success(`Removed ${ids.length} device${ids.length === 1 ? "" : "s"}`);
     refresh();
   }
 
@@ -187,7 +226,9 @@ export function SystemDesign({ project, refresh }: {
       const room = target.room;
       return [
         { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
-            const title = prompt("Room name", room.title);
+            const title = await dialog.ask({
+              title: "Rename room", initial: room.title, confirmLabel: "Rename",
+            });
             if (title && title !== room.title) {
               await api.updateRoom(room.id, { title }); refresh();
             }
@@ -199,8 +240,15 @@ export function SystemDesign({ project, refresh }: {
           } },
         { divider: true, label: "" },
         { label: "Remove room", icon: <Trash2 size={14} />, danger: true, onSelect: async () => {
-            if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
-            await api.removeRoom(room.id); refresh();
+            if (!await dialog.confirm({
+              title: `Remove ${room.title}?`,
+              description: "Its devices stay, but end up in no room.",
+              confirmLabel: "Remove", danger: true,
+            })) return;
+            const r = await api.removeRoom(room.id);
+            if (r.error) toast.error(`${room.title}: ${r.error}`);
+            else toast.success(`Removed ${room.title}`);
+            refresh();
           } },
       ];
     }
@@ -220,7 +268,9 @@ export function SystemDesign({ project, refresh }: {
       const isBridge = device.bindings.some((b) => b.kind === "bridge");
       return [
         { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
-            const name = prompt("Device name", device.name);
+            const name = await dialog.ask({
+              title: "Rename device", initial: device.name, confirmLabel: "Rename",
+            });
             if (name && name !== device.name) {
               await api.renameDevice(device.id, name); refresh();
             }
@@ -238,8 +288,11 @@ export function SystemDesign({ project, refresh }: {
         // Moving a device between rooms without dragging, for anyone who would rather not.
         ...(project.rooms.length > 1
           ? [{ label: "Move to…", icon: <PanelsTopLeft size={14} />, onSelect: async () => {
-                const names = project.rooms.map((r) => r.title).join(", ");
-                const to = prompt(`Move ${device.name} to which room?\n${names}`);
+                const to = await dialog.ask({
+                  title: `Move ${device.name}`,
+                  description: `Rooms: ${project.rooms.map((r) => r.title).join(", ")}`,
+                  placeholder: "Room name", confirmLabel: "Move",
+                });
                 if (!to) return;
                 const r = await api.setDeviceRoom(device.id, to);
                 if (r.error) setErr(r.error); else refresh();
@@ -250,7 +303,9 @@ export function SystemDesign({ project, refresh }: {
           disabled: device.children.length > 0,
           onSelect: async () => {
             const r = await api.removeDevice(device.id);
-            if (r.error) setErr(r.error); else refresh();
+            if (r.error) toast.error(`${device.name}: ${r.error}`);
+            else toast.success(`Removed ${device.name}`);
+            refresh();
           } },
       ];
     }
@@ -266,8 +321,8 @@ export function SystemDesign({ project, refresh }: {
 
   const selectedRoom =
     sel.kind === "room" ? project.rooms.find((r) => r.id === sel.id) ?? null
-    : sel.kind === "device"
-      ? roomOf(project.devices.find((d) => d.id === sel.id)!) ?? null
+    : selectedDevice
+      ? roomOf(selectedDevice) ?? null
       : null;
 
   return (
@@ -277,10 +332,18 @@ export function SystemDesign({ project, refresh }: {
         <div className="panel-head">
           <span className="panel-title">System</span>
           <span style={{ marginLeft: "auto" }} />
-          <button onClick={async () => {
-            const title = prompt("Room name");
-            if (title) { await api.addRoom(title); refresh(); }
-          }}>Add room</button>
+          <button className="icon-btn" title="Add room" aria-label="Add room"
+                  onClick={async () => {
+                    const title = await dialog.ask({
+                      title: "New room", placeholder: "Kitchen", confirmLabel: "Add",
+                    });
+                    if (!title) return;
+                    const r = await api.addRoom(title);
+                    if (r.error) toast.error(r.error);
+                    else refresh();
+                  }}>
+            <Plus size={15} strokeWidth={2} />
+          </button>
         </div>
         <div className="panel-body">
           <div className="tw" role="tree" aria-label="System" tabIndex={-1}
@@ -352,7 +415,7 @@ export function SystemDesign({ project, refresh }: {
                       {devices.length ? (isOpen ? "▾" : "▸") : ""}
                     </span>
                     <span className="tw-ic">
-                      <PanelsTopLeft size={14} strokeWidth={1.8} />
+                      <RoomIcon title={room.title} />
                     </span>
                     <span className="tw-label">{room.title}</span>
                     <span className="tw-meta">{devices.length}</span>
@@ -393,8 +456,8 @@ export function SystemDesign({ project, refresh }: {
         {err && <p className="err" style={{ padding: "10px 14px 0" }}>{err}</p>}
         {sel.kind === "room" && selectedRoom
           ? <RoomProperties room={selectedRoom} project={project} refresh={refresh} />
-          : sel.kind === "device"
-            ? <DeviceProperties device={project.devices.find((d) => d.id === sel.id)!}
+          : selectedDevice
+            ? <DeviceProperties device={selectedDevice}
                                 project={project} refresh={refresh}
                                 room={selectedRoom}
                                 onBrowse={(d, driver) =>
@@ -407,7 +470,7 @@ export function SystemDesign({ project, refresh }: {
       {/* ---- items ----------------------------------------------------------------- */}
       <div className="panel items">
         <div className="panel-head"><span className="panel-title">Items</span></div>
-        <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
+        <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked} refresh={refresh}
                       onMenu={menu.show} />
         <div className="toolbar">
           <button className="act primary" style={{ width: "100%" }}
@@ -515,44 +578,99 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   );
 }
 
-function ItemsBrowser({ project, picked, setPicked, onMenu }: {
+function ItemsBrowser({ project, picked, setPicked, onMenu, refresh }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
+  refresh: () => void;
 }) {
+  const [tab, setTab] = useState<"items" | "discovery">("items");
   const [q, setQ] = useState("");
+  const [catalog, setCatalog] = useState<CatalogDriver[] | null>(null);
+
+  // The catalog is installed drivers plus everything the registry offers. Someone searching
+  // for "Roku" wants to find it whether or not this controller has it yet.
+  const load = useCallback(async () => {
+    try {
+      setCatalog((await api.catalog("beta")).drivers);
+    } catch {
+      // No registry is not an error: fall back to what is installed, which still works.
+      setCatalog(project.drivers.map((d) => ({
+        driver_id: d.driver_id, name: d.name, manufacturer: d.manufacturer,
+        proxies: d.proxies, version: d.version, parent: d.parent,
+        devices: d.devices, where: "local" as const, origin: d.origin,
+      })));
+    }
+  }, [project.drivers]);
+
+  useEffect(() => { load(); }, [load]);
+
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return project.drivers.filter((d) =>
+    return (catalog ?? []).filter((d) =>
       !needle || `${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`.toLowerCase().includes(needle));
-  }, [project.drivers, q]);
+  }, [catalog, q]);
+
 
   return (
     <>
-      <div className="items-search">
-        <input placeholder="Search drivers" value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className="panel-tabs">
+        <button className={tab === "items" ? "on" : ""} onClick={() => setTab("items")}>Items</button>
+        <button className={tab === "discovery" ? "on" : ""} onClick={() => setTab("discovery")}>
+          Discovery
+        </button>
       </div>
-      <div className="panel-body">
-        {shown.map((d) => (
-          <div key={d.driver_id}
-               className={"item" + (picked === d.driver_id ? " sel" : "") + (d.parent ? " child" : "")}
-               draggable={!d.parent}
-               onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
-               role="option" tabIndex={d.parent ? -1 : 0}
-               aria-selected={picked === d.driver_id}
-               aria-disabled={!!d.parent}
-               onKeyDown={(e) => !d.parent && activate(e, () => setPicked(d.driver_id))}
-               onContextMenu={(e) => onMenu(e, { kind: "driver", driver: d })}
-               onClick={() => !d.parent && setPicked(d.driver_id)}
-               title={d.parent ? `Comes with ${d.parent}` : "Drag onto a room, or select and Add"}>
-            <div className="item-name">{d.name}</div>
-            <div className="item-meta">
-              {d.parent ? `comes with ${d.parent.split(".").slice(-1)}` : d.proxies.join(", ")}
-              {d.devices > 0 && ` · ${d.devices} in use`}
-            </div>
+
+      {tab === "discovery" ? (
+        <DiscoveryPanel refresh={() => { refresh(); load(); }} />
+      ) : (
+        <>
+          <div className="items-search">
+            <input placeholder="Search drivers" value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
-        ))}
-        {shown.length === 0 && <p className="hint" style={{ paddingTop: 12 }}>Nothing matches.</p>}
-      </div>
+          <div className="panel-body">
+            {shown.map((d) => {
+              const remote = d.where === "remote";
+              return (
+                <div key={d.driver_id}
+                     className={"item" + (picked === d.driver_id ? " sel" : "")
+                                + (d.parent ? " child" : "")}
+                     // Registry drivers drag too. Dropping one onto a room fetches it and
+                     // then adds it — the drop is the decision, so there is nothing to press
+                     // first.
+                     draggable={!d.parent}
+                     onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
+                     role="option" tabIndex={d.parent ? -1 : 0}
+                     aria-selected={picked === d.driver_id}
+                     aria-disabled={!!d.parent}
+                     onKeyDown={(e) => !d.parent && activate(e, () => setPicked(d.driver_id))}
+                     onContextMenu={(e) => {
+                       const installed = project.drivers.find((x) => x.driver_id === d.driver_id);
+                       if (installed) onMenu(e, { kind: "driver", driver: installed });
+                     }}
+                     onClick={() => !d.parent && setPicked(d.driver_id)}
+                     title={d.parent ? `Comes with ${d.parent}`
+                            : remote ? "Drag onto a room — it will be fetched and added"
+                            : "Drag onto a room, or select and Add"}>
+                  <div className="item-name">
+                    {d.name}
+                    {/* One dot, not a word. Whether this is already here is worth knowing at
+                        a glance and not worth a label on every row. */}
+                    {!d.parent && <i className={"dot " + (remote ? "far" : "near")}
+                                     title={remote ? "in the registry" : "installed"} />}
+                  </div>
+                  <div className="item-meta">
+                    {d.parent ? `comes with ${d.parent.split(".").slice(-1)}` : d.proxies.join(", ")}
+                    {d.devices > 0 && ` · ${d.devices} in use`}
+                  </div>
+                </div>
+              );
+            })}
+            {catalog === null && <p className="hint" style={{ paddingTop: 12 }}>Loading…</p>}
+            {catalog !== null && shown.length === 0 &&
+              <p className="hint" style={{ paddingTop: 12 }}>Nothing matches.</p>}
+          </div>
+        </>
+      )}
     </>
   );
 }
@@ -588,6 +706,7 @@ function ProjectProperties({ project, refresh }: { project: Project; refresh: ()
  *  This is the backup an installer takes before touching a working system, and the thing that
  *  moves a project onto replacement hardware. */
 function ProjectFile({ project, refresh }: { project: Project; refresh: () => void }) {
+  const dialog = useDialog();
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -599,32 +718,40 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
       const doc = await api.exportProject();
       const stamp = new Date().toISOString().slice(0, 10);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([doc], { type: "application/json" }));
+      a.href = URL.createObjectURL(doc);
       a.download = `juno-${stamp}.junoproj`;
       a.click();
       URL.revokeObjectURL(a.href);
-      setMsg(`Saved ${project.devices.length} devices and ${project.rooms.length} rooms.`);
+      const mb = (doc.size / 1024 / 1024).toFixed(1);
+      toast.success(
+        `Saved ${project.devices.length} devices, ${project.rooms.length} rooms ` +
+        `and their drivers (${mb} MB).`);
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
   async function load(file: File) {
     // Importing replaces everything. There is no undo short of the file they hopefully took
     // first, so the count of what is about to be lost goes in the question.
-    if (!confirm(
-      `Replace this project with ${file.name}?\n\n` +
-      `${project.rooms.length} rooms, ${project.devices.length} devices and ` +
-      `${project.automations.length} automations here now will be discarded.`
-    )) return;
+    if (!await dialog.confirm({
+      title: `Replace this project with ${file.name}?`,
+      description:
+        `${project.rooms.length} rooms, ${project.devices.length} devices and ` +
+        `${project.automations.length} automations here now will be discarded.`,
+      confirmLabel: "Replace", danger: true,
+    })) return;
 
     setBusy(true); setErr(null); setMsg(null);
     try {
-      const r = await api.importProject(await file.text());
-      if (r.error) { setErr(r.error); return; }
-      setMsg(`Imported ${r.devices ?? 0} devices into ${r.rooms ?? 0} rooms.`);
+      const r = await api.importProject(file);
+      if (r.error) { toast.error(r.error); return; }
+      toast.success(
+        `Imported ${r.devices ?? 0} devices into ${r.rooms ?? 0} rooms` +
+        (r.installed?.length ? `, with ${r.installed.length} driver package(s).` : "."));
       // Drivers this controller has not got. The devices are still here — installing the
       // driver is what fixes them — so this is a to-do, not a failure.
+      // Drivers the archive did not carry and this controller has not got.
       if (r.problems?.length) {
-        setErr(`Install these drivers to finish: ${r.problems.join("; ")}`);
+        toast.error(`Install these drivers to finish: ${r.problems.join("; ")}`);
       }
       refresh();
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
@@ -643,7 +770,7 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
         <button className="act" disabled={busy} onClick={() => file.current?.click()}>
           Import…
         </button>
-        <input ref={file} type="file" accept=".junoproj,.json" hidden
+        <input ref={file} type="file" accept=".junoproj,.json,application/zip" hidden
                onChange={(e) => {
                  const f = e.target.files?.[0];
                  // Cleared so choosing the same file twice fires again.
@@ -660,6 +787,7 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
 function RoomProperties({ room, project, refresh }: {
   room: Room; project: Project; refresh: () => void;
 }) {
+  const dialog = useDialog();
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -697,8 +825,15 @@ function RoomProperties({ room, project, refresh }: {
 
         <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
           <button className="act danger" onClick={async () => {
-            if (!confirm(`Remove ${room.title}? Its devices stay, but end up in no room.`)) return;
-            await api.removeRoom(room.id); refresh();
+            if (!await dialog.confirm({
+              title: `Remove ${room.title}?`,
+              description: "Its devices stay, but end up in no room.",
+              confirmLabel: "Remove", danger: true,
+            })) return;
+            const r = await api.removeRoom(room.id);
+            if (r.error) toast.error(`${room.title}: ${r.error}`);
+            else toast.success(`Removed ${room.title}`);
+            refresh();
           }}>Remove room</button>
         </div>
       </div>
@@ -751,6 +886,10 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
                 ))}
               </tbody>
             </table>
+
+            {project.dev && driver?.origin === "dummy" && (
+              <Simulate device={device} refresh={refresh} />
+            )}
 
             {inherited.length > 0 && (
               <>
@@ -869,6 +1008,86 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
     </>
   );
 }
+
+/** Set a dummy device's state by hand.
+ *
+ *  A sensor declares no commands — that is what a sensor *is* — so the Controls tab has nothing
+ *  to offer one and there would otherwise be no way to make a mocked house do anything. The
+ *  value goes through the driver rather than into the state table, so a hand-tripped motion
+ *  sensor is validated, journalled and fires rules exactly as the real one would at 3am.
+ *
+ *  Built from the contract's own state keys, like every other control surface here, so a
+ *  proxy written tomorrow is simulable the day it lands. */
+function Simulate({ device, refresh }: { device: Device; refresh: () => void }) {
+  const [err, setErr] = useState<string | null>(null);
+
+  async function set(binding: number, key: string, value: unknown) {
+    const r = await api.setDummyState(binding, key, value);
+    if (r.error) setErr(String(r.error));
+    else { setErr(null); refresh(); }
+  }
+
+  return (
+    <>
+      <div className="section">Simulate</div>
+      <p className="hint">
+        There is no hardware behind this one. Set what it would be reporting and the house
+        reacts as it would to the real thing.
+      </p>
+      {err && <p className="err" style={{ padding: "0 14px 8px" }}>{err}</p>}
+
+      {device.bindings.map((b) => {
+        // A list of strings is not something anyone types into a box, and nothing triggers on
+        // one — the installed-app list of a mocked television is not worth a widget.
+        const keys = b.states.filter((s) => s.type !== "string_list" && s.type !== "bytes");
+        if (keys.length === 0) return null;
+        return (
+          <table className="pg" key={b.id}>
+            {device.bindings.length > 1 &&
+              <thead><tr><th>{b.name}</th><th>{b.kind}</th></tr></thead>}
+            <tbody>
+              {keys.map((s) => (
+                <tr key={s.key}>
+                  <td className="k">{s.title}</td>
+                  <td className="v">
+                    {s.type === "bool" ? (
+                      <div className="ctl-row">
+                        {[true, false].map((v) => (
+                          <button key={String(v)}
+                                  className={"act" + (b.values[s.key] === v ? " primary" : "")}
+                                  onClick={() => set(b.id, s.key, v)}>
+                            {DETECTION[s.key]?.[v ? 0 : 1] ?? (v ? "Yes" : "No")}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <input defaultValue={String(b.values[s.key] ?? "")}
+                             key={String(b.values[s.key])}
+                             onBlur={(e) => e.target.value !== String(b.values[s.key] ?? "")
+                               && set(b.id, s.key, coerce(e.target.value))}
+                             onKeyDown={(e) =>
+                               e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        );
+      })}
+    </>
+  );
+}
+
+/** Yes/No is the wrong pair for most of what a sensor says. `[true, false]`. */
+const DETECTION: Record<string, [string, string]> = {
+  detected: ["Detected", "Clear"],
+  closed: ["Closed", "Open"],
+  locked: ["Locked", "Unlocked"],
+  on: ["On", "Off"],
+  online: ["Reachable", "Away"],
+  mute: ["Muted", "Unmuted"],
+};
 
 /** Numbers should stay numbers: the contracts range-check them, and a string is refused. */
 function coerce(v: string): unknown {

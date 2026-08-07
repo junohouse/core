@@ -16,13 +16,88 @@ cargo run -- validate-driver path/to/manifest.toml   # used by the driver releas
 cargo run -- validate-index  ../registry/index.json  # used by the registry CI
 ```
 
+## What the house notices
+
+Core watches what people do and works out the rules they already follow by hand:
+
+```bash
+curl localhost:7420/suggestions            # what it noticed, with the evidence for each
+curl localhost:7420/suggestions/accept -d '{"suggestion":1}'
+```
+
+Mining is a scheduled SQL-and-arithmetic job in [`src/house/insight.rs`](src/house/insight.rs) —
+never a model task. See [ARCHITECTURE.md §8a](ARCHITECTURE.md) for the detectors and for the four
+properties that keep this from being an annoyance.
+
+**Nothing is put to the household unreviewed.** A mined routine waits at `review = pending` while
+something checks it against the rooms it actually touches — the reviewer lives in the `ai` repo and
+runs Claude Opus 5, because judging whether a routine suits a house is a different job from finding
+the pattern:
+
+```bash
+curl localhost:7420/suggestions/unreviewed     # what is waiting, with the house as context
+curl localhost:7420/suggestions/review -d '{"routine":1,"verdict":"amend","notes":"the hall is a
+      through-route","spoken":"Shall I turn the hall light off a few minutes after it empties?",
+      "amend":{"for_seconds":180,"only_when_dark":true}}'
+```
+
+An amendment may change timing, days, windows and the name — there is no field for a device or a
+command, so a confused reviewer cannot point a routine somewhere new, and core re-validates
+whatever comes back.
+
+Routines can also be raised **out loud, with no screen at all** — when somebody gets home, or at
+another opportune time. Core answers *when*:
+
+```bash
+curl localhost:7420/moment
+# {"moment":{"good":true,"kind":"arrival","room_title":"Hall",
+#            "why":"they got in a few minutes ago and nothing else is going on"},
+#  "offer":{"id":1,"say":"You turn the hall light off about ten minutes after ..."}}
+```
+
+It needs `history.db` to have something in it, so a new controller has nothing to say for the
+first fortnight and says *that* rather than showing an empty list. `JUNO_HISTORY_DAYS` sets how
+long history is kept (ninety days).
+
+Rules about daylight need to know where the house is:
+
+```bash
+curl localhost:7420/position -d '{"latitude":51.5074,"longitude":-0.1278}'
+# {"ok":true,"sunrise":"04:22","sunset":"19:51"}
+```
+
+The times come back so a mistyped longitude is caught now rather than by a porch light behaving
+oddly for a week.
+
+## A house with no hardware in it
+
+There is nothing to drive in a container, so `JUNO_DEV=1` synthesises a driver for every proxy
+contract — plus the sensors a house is actually full of: motion, occupancy, door, window, water,
+smoke, CO, and the environmental ones. On by default in the image and in `docker-compose.yml`,
+off everywhere else, because a Dummy Lock that reports itself locked is worse than no lock.
+
+They are ordinary drivers: same manifest validation, same contracts, same commands. A Dummy
+Light dims and takes a colour; a Dummy Lock locks. Sensors declare no commands — that is what a
+sensor *is* — so they are set by hand, from **Simulate** on the device's Properties tab, or:
+
+```bash
+curl localhost:7420/dev/set -d '{"binding":3,"key":"detected","value":true}'
+# {"ok":true,"fired":1}
+```
+
+The value goes in through the driver, not into the state table, so a hand-tripped motion sensor
+is validated, journalled and fires rules exactly as the real one would at 3am — which is the
+only reason mocking a house is worth anything. See [`src/driver/dummy.rs`](src/driver/dummy.rs);
+what each dummy does is read off the contract rather than written down per device class, so a
+proxy written tomorrow has a working dummy the day it lands.
+
 ## The AI surface
 
-Ten tools over the proxy contracts, defined once in [`src/ai.rs`](src/ai.rs) as `ai::TOOLS` —
-name, description, schema, and handler in one value. Everything else is a rendering of that
-list, so a tool cannot be advertised with nothing behind it.
+Sixteen tools over the proxy contracts, defined once in [`src/api/ai.rs`](src/api/ai.rs) as
+`ai::TOOLS` — name, description, schema, and handler in one value. Everything else is a rendering
+of that list, so a tool cannot be advertised with nothing behind it.
 
-Two ways to reach it — [`src/api.rs`](src/api.rs) owns the listener, [`src/mcp.rs`](src/mcp.rs)
+Two ways to reach it — [`src/api/mod.rs`](src/api/mod.rs) owns the listener, [`src/api/mcp.rs`](src/api/mcp.rs)
 the Model Context Protocol:
 
 ```bash

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useDialog } from "./dialog";
 import { api, type Device, type Driver, type Project, type Room } from "./api";
 import { SetupWizard } from "./setup";
 
@@ -11,6 +12,7 @@ import { SetupWizard } from "./setup";
 export function ProjectPane({ project, refresh }: {
   project: Project; refresh: () => void;
 }) {
+  const dialog = useDialog();
   const [over, setOver] = useState<number | null>(null);
   const [wizard, setWizard] = useState<{ driver: Driver; room: string } | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
@@ -74,7 +76,9 @@ export function ProjectPane({ project, refresh }: {
             </p>
           </div>
           <button className="act" onClick={async () => {
-            const title = prompt("Room name");
+            const title = await dialog.ask({
+              title: "New room", placeholder: "Kitchen", confirmLabel: "Add",
+            });
             if (title) { await api.addRoom(title); refresh(); }
           }}>Add room</button>
         </div>

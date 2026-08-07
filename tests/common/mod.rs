@@ -1,12 +1,15 @@
 //! Shared fixtures for the integration tests.
 
+use junod::driver::manifest::LocalId;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::manifest::LocalId;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub fn args(pairs: &[(&str, Value)]) -> Args {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 /// A stand-in for real relay hardware. Keeps each relay's position in the *instance*, so two
@@ -101,8 +104,357 @@ notify  = "switch_changed"
 args    = { on = "$closed" }
 "#;
 
+// ---------------------------------------------------------------------------------------
+// A room with a light and an occupancy sensor
+// ---------------------------------------------------------------------------------------
+//
+// The house every learned-automation test needs, and the smallest one that can express the
+// example everybody asks for: lights on when somebody walks in, off once the room empties.
+
+/// A dimmable lamp. Reports its level back, so core derives `on` from it the way a real light's
+/// contract says to.
+pub struct Lamp;
+
+impl Lamp {
+    pub const MANIFEST: &'static str = r#"
+[driver]
+id = "test.lamp"
+name = "Lamp"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "light"
+capabilities = { dimmer = true }
+"#;
+}
+
+impl DriverModule for Lamp {
+    fn on_command(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        call: &Args,
+    ) -> Vec<HostCall> {
+        let was = inst
+            .scratch
+            .get("level")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let level = match cmd {
+            "on" => 100,
+            "off" => 0,
+            "toggle" => {
+                if was > 0 {
+                    0
+                } else {
+                    100
+                }
+            }
+            "set_level" => call.get("level").and_then(Value::as_u64).unwrap_or(0),
+            other => return vec![HostCall::warn(format!("lamp: unknown `{other}`"))],
+        };
+        inst.scratch.insert("level".into(), json!(level));
+        if level == was {
+            return Vec::new(); // real hardware does not re-report an unchanged level
+        }
+        vec![HostCall::Notify {
+            proxy,
+            name: "level_changed".into(),
+            args: args(&[("level", json!(level))]),
+        }]
+    }
+}
+
+/// An occupancy sensor. `deliver`ing `motion` to its device makes it report — the same path a
+/// real one's network push takes, so anything it produces is attributed to the device rather
+/// than to whoever ran the test.
+pub struct MotionSensor;
+
+impl MotionSensor {
+    /// `auto_clear` seconds of 0 means it reports its own clear, as most network sensors do.
+    pub fn manifest(auto_clear: u32) -> String {
+        format!(
+            r#"
+[driver]
+id = "test.sensor{auto_clear}"
+name = "Occupancy Sensor"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "sensor"
+capabilities = {{ kind = "occupancy", is_boolean = true, auto_clear_seconds = {auto_clear} }}
+"#
+        )
+    }
+}
+
+impl DriverModule for MotionSensor {
+    /// A sensor takes no commands — `sensor` declares none, so nothing can reach this.
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: LocalId,
+        cmd: &str,
+        _call: &Args,
+    ) -> Vec<HostCall> {
+        vec![HostCall::warn(format!("a sensor has no `{cmd}`"))]
+    }
+
+    fn on_event(
+        &self,
+        _inst: &mut Instance,
+        _control: LocalId,
+        note: &str,
+        call: &Args,
+    ) -> Vec<HostCall> {
+        if note != "motion" {
+            return Vec::new();
+        }
+        let detected = call
+            .get("detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        vec![HostCall::Notify {
+            proxy: 1,
+            name: "detected_changed".into(),
+            args: args(&[("detected", json!(detected))]),
+        }]
+    }
+}
+
+/// A room called Hall holding one lamp and one occupancy sensor.
+///
+/// Returns the runtime, the lamp's binding, the sensor's binding, and the sensor's device — the
+/// last because reporting movement goes to the *device*, which is how the outside world reaches
+/// a driver.
+pub struct Hall {
+    pub rt: junod::runtime::Runtime,
+    pub lamp: u32,
+    pub sensor: u32,
+    pub sensor_device: u32,
+    pub room: u32,
+}
+
+impl Hall {
+    pub fn build(auto_clear: u32) -> Hall {
+        use junod::driver::manifest::Manifest;
+        use junod::proxy::ProxyRegistry;
+        use junod::runtime::Runtime;
+        use std::sync::Arc;
+
+        let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+
+        rt.load_driver(Manifest::parse(Lamp::MANIFEST).unwrap(), Arc::new(Lamp))
+            .expect("lamp loads");
+        let lamp_device = rt.add_device("test.lamp", "Hall Light").unwrap();
+
+        let sensor_manifest = MotionSensor::manifest(auto_clear);
+        let manifest = Manifest::parse(&sensor_manifest).unwrap();
+        let driver_id = manifest.driver.id.clone();
+        rt.load_driver(manifest, Arc::new(MotionSensor))
+            .expect("sensor loads");
+        let sensor_device = rt.add_device(&driver_id, "Hall Sensor").unwrap();
+
+        let lamp = rt.project.binding_of(lamp_device, 1).unwrap();
+        let sensor = rt.project.binding_of(sensor_device, 1).unwrap();
+
+        let room = rt.project.add_room("hall", "Hall");
+        rt.project.assign(room, lamp);
+        rt.project.assign(room, sensor);
+
+        Hall {
+            rt,
+            lamp,
+            sensor,
+            sensor_device,
+            room,
+        }
+    }
+
+    /// Report movement, or the lack of it, and run whatever rules that sets off.
+    pub fn report(&mut self, detected: bool) {
+        self.rt
+            .deliver_and_fire(
+                self.sensor_device,
+                "motion",
+                &args(&[("detected", json!(detected))]),
+            )
+            .expect("the sensor reports");
+    }
+
+    /// The same, at a given moment — for anything that cares how long ago something happened.
+    pub fn report_at(&mut self, detected: bool, at: i64) {
+        self.rt.at_time_for_test(at, |rt| {
+            rt.deliver_and_fire(
+                self.sensor_device,
+                "motion",
+                &args(&[("detected", json!(detected))]),
+            )
+            .expect("the sensor reports");
+        });
+    }
+
+    /// A television in the same room, for the "not over the top of a film" checks.
+    pub fn add_tv(&mut self) -> u32 {
+        use junod::driver::manifest::Manifest;
+        use std::sync::Arc;
+
+        self.rt
+            .load_driver(Manifest::parse(Telly::MANIFEST).unwrap(), Arc::new(Telly))
+            .expect("tv loads");
+        let device = self.rt.add_device("test.tv", "Hall TV").unwrap();
+        let binding = self.rt.project.binding_of(device, 1).unwrap();
+        self.rt.project.assign(self.room, binding);
+        binding
+    }
+
+    /// Another lamp in the same room, so a test can tell two lights apart.
+    pub fn add_second_lamp(&mut self, name: &str) -> u32 {
+        let device = self.rt.add_device("test.lamp", name).unwrap();
+        let binding = self.rt.project.binding_of(device, 1).unwrap();
+        self.rt.project.assign(self.room, binding);
+        binding
+    }
+
+    /// A lock in the same room. For the risk tiers: being wrong about one of these is a way into
+    /// the house, and it should not be held to a lamp's standard.
+    pub fn add_lock(&mut self) -> u32 {
+        use junod::driver::manifest::Manifest;
+        use std::sync::Arc;
+
+        self.rt
+            .load_driver(Manifest::parse(BOLT).unwrap(), Arc::new(Bolt))
+            .expect("lock loads");
+        let device = self.rt.add_device("test.lock", "Front Door Lock").unwrap();
+        let binding = self.rt.project.binding_of(device, 1).unwrap();
+        self.rt.project.assign(self.room, binding);
+        binding
+    }
+
+    /// A door contact in the same room. Reports detection, and means nothing about whether
+    /// anybody is standing there — which is the point.
+    pub fn add_contact_sensor(&mut self) -> u32 {
+        use junod::driver::manifest::Manifest;
+        use std::sync::Arc;
+
+        let manifest = Manifest::parse(DOOR_SENSOR).unwrap();
+        let driver_id = manifest.driver.id.clone();
+        self.rt
+            .load_driver(manifest, Arc::new(MotionSensor))
+            .expect("door sensor loads");
+        let device = self.rt.add_device(&driver_id, "Front Door").unwrap();
+        let binding = self.rt.project.binding_of(device, 1).unwrap();
+        self.rt.project.assign(self.room, binding);
+        device
+    }
+}
+
+/// A lock, for the risk tiers.
+pub const BOLT: &str = r#"
+[driver]
+id = "test.lock"
+name = "Bolt"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "lock"
+"#;
+
+pub struct Bolt;
+
+impl DriverModule for Bolt {
+    fn on_command(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        _call: &Args,
+    ) -> Vec<HostCall> {
+        let locked = match cmd {
+            "lock" => true,
+            "unlock" => false,
+            other => return vec![HostCall::warn(format!("lock: unknown `{other}`"))],
+        };
+        inst.scratch.insert("locked".into(), json!(locked));
+        vec![HostCall::Notify {
+            proxy,
+            name: "lock_changed".into(),
+            args: args(&[("locked", json!(locked))]),
+        }]
+    }
+}
+
+/// A sensor that reports a door, not a person.
+pub const DOOR_SENSOR: &str = r#"
+[driver]
+id = "test.door"
+name = "Door Sensor"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "sensor"
+capabilities = { kind = "door", is_boolean = true }
+"#;
+
+/// A television. On or off, and nothing else — enough to be something playing in a room.
+pub struct Telly;
+
+impl Telly {
+    pub const MANIFEST: &'static str = r#"
+[driver]
+id = "test.tv"
+name = "Television"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "tv"
+"#;
+}
+
+impl DriverModule for Telly {
+    fn on_command(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        _call: &Args,
+    ) -> Vec<HostCall> {
+        let was = inst
+            .scratch
+            .get("on")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let on = match cmd {
+            "on" => true,
+            "off" => false,
+            "toggle" => !was,
+            other => return vec![HostCall::warn(format!("tv: unknown `{other}`"))],
+        };
+        inst.scratch.insert("on".into(), json!(on));
+        if on == was {
+            return Vec::new();
+        }
+        vec![HostCall::Notify {
+            proxy,
+            name: "power_changed".into(),
+            args: args(&[("on", json!(on))]),
+        }]
+    }
+}
+
 /// Pull the state value for one key, for terser assertions.
-pub fn state(rt: &junod::Runtime, binding: u32, key: &str) -> Value {
+pub fn state(rt: &junod::runtime::Runtime, binding: u32, key: &str) -> Value {
     rt.state_of(binding)
         .and_then(|s| s.get(key))
         .cloned()

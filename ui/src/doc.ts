@@ -8,11 +8,20 @@ import { parse, stringify } from "yaml";
  *  the same document — no second representation to drift.
  */
 
+/** Sunrise or sunset. The minute each means moves through the year, which is the whole reason
+ *  to prefer one over a clock time for anything about dusk. */
+export type SunEvent = "sunrise" | "sunset";
+
 export type Trigger =
-  | { kind: "state"; binding: number; key: string; to?: unknown }
+  | { kind: "state"; binding: number; key: string; to?: unknown; op?: Cmp }
+  /** "No motion for ten minutes" — the only way to say "when they leave", because leaving is
+   *  not an event any sensor sends. Reset by the value changing back, not merely postponed. */
+  | { kind: "state_for"; binding: number; key: string; to: unknown; for_seconds: number }
   | { kind: "event"; binding: number; name: string }
   /** The scheduler: `at` is HH:MM, `days` is 0 Sunday to 6 Saturday, empty for every day. */
-  | { kind: "time"; at: string; days?: number[] };
+  | { kind: "time"; at: string; days?: number[] }
+  /** `offset` is minutes; negative is before. */
+  | { kind: "sun"; event: SunEvent; offset?: number; days?: number[] };
 
 /** How a state condition compares. `eq` is the default and is left out of the document. */
 export type Cmp = "eq" | "ne" | "gt" | "gte" | "lt" | "lte";
@@ -20,6 +29,9 @@ export type Cmp = "eq" | "ne" | "gt" | "gte" | "lt" | "lte";
 export type Condition =
   | { kind: "state"; binding: number; key: string; op?: Cmp; value: unknown }
   | { kind: "time_range"; after: string; before: string }
+  /** Sunset to sunrise is "while it is dark", and stays right all year without editing. */
+  | { kind: "sun_range"; after: SunEvent; before: SunEvent;
+      after_offset?: number; before_offset?: number }
   /** Groups nest, so a rule can say "A, and either B or C" without a second rule. */
   | { kind: "all"; of: Condition[] }
   | { kind: "any"; of: Condition[] }
@@ -64,7 +76,8 @@ export function fromServer(d: Doc): Doc {
  *  canvas or off the wire. */
 const KEY_ORDER = [
   "kind", "id", "name", "enabled", "binding", "room", "key", "op", "to", "value",
-  "at", "days", "after", "before", "command", "args", "of",
+  "for_seconds", "event", "offset",
+  "at", "days", "after", "after_offset", "before", "before_offset", "command", "args", "of",
   "trigger", "condition", "action", "created_by",
 ];
 

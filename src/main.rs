@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use junod::{Index, Manifest, ProxyRegistry, docgen};
+use junod::driver::catalog::Index;
+use junod::driver::manifest::Manifest;
+use junod::proxy::{ProxyRegistry, docgen};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -48,6 +50,57 @@ enum Cmd {
     },
     /// Inspect a .junodrv without installing it.
     Inspect { package: PathBuf },
+    /// List what the registry offers.
+    Catalog {
+        #[arg(long, value_enum, default_value = "stable")]
+        channel: ChannelArg,
+    },
+    /// Download a driver from the registry into the local driver directory.
+    ///
+    /// The controller picks the newest build *it* can run, so this can legitimately install
+    /// something older than the newest published — see `Entry::best_for`. Sideloading a
+    /// `.junodrv` by hand stays available and is the path for testing an unreleased driver.
+    Install {
+        /// Driver id, as it appears in the catalog.
+        driver_id: String,
+        #[arg(long, value_enum, default_value = "stable")]
+        channel: ChannelArg,
+        /// Where downloaded packages are kept.
+        ///
+        /// Defaults to the directory the controller loads from, so installing and then
+        /// restarting is the whole story. It used to default to `dist`, which downloaded
+        /// successfully into a directory nothing reads.
+        #[arg(long, default_value = "drivers")]
+        out: PathBuf,
+    },
+    /// Emit the registry index entries for a built .junodrv, as JSON.
+    ///
+    /// The release workflow calls this and dispatches the result to the registry, which
+    /// merges it verbatim. That is why the registry does not parse manifests itself: there is
+    /// one TOML parser in this system, and a driver's own metadata comes from the artifact
+    /// that actually shipped rather than from a re-reading of the repo.
+    ///
+    /// A package carrying several drivers produces several entries — a Hue bulb has to be
+    /// installable by name — all pointing at the one artifact that contains them.
+    Entry {
+        /// The built package.
+        package: PathBuf,
+        /// `owner/name` of the repo it was built from. The provenance claim.
+        #[arg(long)]
+        repo: String,
+        /// Where the artifact can be downloaded.
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "")]
+        sha256: String,
+        /// Overrides the manifest version — how a beta build gets a prerelease version
+        /// without the committed manifest having to carry one.
+        #[arg(long)]
+        version: Option<String>,
+        /// Repo description, for the catalog.
+        #[arg(long, default_value = "")]
+        description: String,
+    },
     /// Run the controller: install the driver packages, restore the saved house, serve the
     /// API and the configurator.
     Run {
@@ -67,6 +120,21 @@ enum Cmd {
         #[arg(long)]
         demo: bool,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ChannelArg {
+    Stable,
+    Beta,
+}
+
+impl From<ChannelArg> for junod::driver::catalog::Channel {
+    fn from(c: ChannelArg) -> Self {
+        match c {
+            ChannelArg::Stable => junod::driver::catalog::Channel::Stable,
+            ChannelArg::Beta => junod::driver::catalog::Channel::Beta,
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -109,8 +177,8 @@ fn main() -> Result<()> {
             let reg = ProxyRegistry::load_dir(&cli.proxies)?;
             let src = std::fs::read_to_string(&manifest)
                 .with_context(|| format!("reading {}", manifest.display()))?;
-            let m = Manifest::parse(&src)
-                .with_context(|| format!("parsing {}", manifest.display()))?;
+            let m =
+                Manifest::parse(&src).with_context(|| format!("parsing {}", manifest.display()))?;
 
             let errs = m.validate(&reg);
             if !errs.is_empty() {
@@ -125,7 +193,11 @@ fn main() -> Result<()> {
                 m.driver.id,
                 m.driver.version,
                 m.proxy.len(),
-                if m.proxy.len() == 1 { "proxy" } else { "proxies" },
+                if m.proxy.len() == 1 {
+                    "proxy"
+                } else {
+                    "proxies"
+                },
                 m.control.len()
             );
         }
@@ -180,8 +252,7 @@ fn main() -> Result<()> {
                             .extension()
                             .is_some_and(|x| x == "dylib" || x == "so" || x == "dll");
                         // Several drivers share one workspace target, so match on name.
-                        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                        if is_lib && matches_package(&stem, &dir) {
+                        if is_lib && junod::driver::package::belongs_to(&path, &dir) {
                             let when = entry
                                 .metadata()
                                 .and_then(|m| m.modified())
@@ -200,8 +271,9 @@ fn main() -> Result<()> {
                         searched.join(", ")
                     )
                 })?;
-                let ext = found.extension().unwrap().to_string_lossy().to_string();
-                std::fs::copy(&found, dir.join(format!("driver.{ext}")))?;
+                // Named for the machine that built it, which is this one. CI stages each
+                // platform's build under its own name so one package can carry them all.
+                std::fs::copy(&found, dir.join(junod::driver::package::platform_payload()))?;
             }
 
             let reg = ProxyRegistry::load_dir(&cli.proxies)?;
@@ -227,7 +299,11 @@ fn main() -> Result<()> {
             println!("  name        {}", m.driver.name);
             println!("  manufacturer{:>1} {}", "", m.driver.manufacturer);
             println!("  runtime     {:?}", m.driver.runtime);
-            println!("  payload     {} ({} bytes)", pkg.payload_name, pkg.payload.len());
+            println!(
+                "  payload     {} ({} bytes)",
+                pkg.payload_name,
+                pkg.payload.len()
+            );
             for p in &m.proxy {
                 println!("  proxy {}     {}", p.id, p.ty);
             }
@@ -239,13 +315,123 @@ fn main() -> Result<()> {
             }
         }
 
+        Cmd::Catalog { channel } => {
+            let channel: junod::driver::catalog::Channel = channel.into();
+            let index = Index::fetch(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+
+            println!("{} drivers ({})", index.drivers.len(), channel.url());
+            for d in &index.drivers {
+                match d.best_for(&core_version) {
+                    Some(r) => println!("  {:<28} {:<10} {}", d.id, r.version, d.name),
+                    // Saying why is the point: a driver that is present but unusable looks
+                    // like a missing driver unless the reason is on screen.
+                    None => {
+                        let newest = d.blocked_for(&core_version);
+                        let why = newest
+                            .first()
+                            .map(|r| format!("needs core {}", r.core_req))
+                            .unwrap_or_else(|| "no builds".into());
+                        println!("  {:<28} {:<10} {} — {why}", d.id, "-", d.name);
+                    }
+                }
+            }
+        }
+
+        Cmd::Install {
+            driver_id,
+            channel,
+            out,
+        } => {
+            let channel: junod::driver::catalog::Channel = channel.into();
+            let index = Index::fetch(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let entry = index
+                .get(&driver_id)
+                .ok_or_else(|| anyhow::anyhow!("no driver `{driver_id}` in the catalog"))?;
+
+            let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+            let release = entry.best_for(&core_version).ok_or_else(|| {
+                let blocked = entry.blocked_for(&core_version);
+                match blocked.first() {
+                    Some(r) => anyhow::anyhow!(
+                        "{driver_id} {} needs core {} — this is core {core_version}",
+                        r.version,
+                        r.core_req
+                    ),
+                    None => anyhow::anyhow!("{driver_id} has no builds"),
+                }
+            })?;
+
+            let path = release.download_to(&out).map_err(|e| anyhow::anyhow!(e))?;
+            // Opening it validates against the proxy contracts, so a package that would not
+            // install is reported here rather than at the next controller start.
+            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            let pkg = junod::driver::Package::open(&path, &reg)?;
+            println!(
+                "{} v{} -> {}  ({} driver(s))",
+                pkg.manifest.driver.id,
+                release.version,
+                path.display(),
+                1 + pkg.extra.len()
+            );
+        }
+
+        Cmd::Entry {
+            package,
+            repo,
+            url,
+            sha256,
+            version,
+            description,
+        } => {
+            let reg = ProxyRegistry::load_dir(&cli.proxies)?;
+            // Opening rather than reading the source tree validates as a side effect: an
+            // entry can only be emitted for a package that would actually install.
+            let pkg = junod::driver::Package::open(&package, &reg)?;
+            let size = std::fs::metadata(&package).map(|m| m.len()).unwrap_or(0);
+
+            let entries: Vec<junod::driver::catalog::Entry> = std::iter::once(&pkg.manifest)
+                .chain(pkg.extra.iter())
+                .map(|m| junod::driver::catalog::Entry {
+                    id: m.driver.id.clone(),
+                    name: m.driver.name.clone(),
+                    manufacturer: m.driver.manufacturer.clone(),
+                    parent: m.driver.parent.clone(),
+                    repo: repo.clone(),
+                    proxies: m.proxy.iter().map(|p| p.ty.clone()).collect(),
+                    runtime: format!("{:?}", m.driver.runtime).to_lowercase(),
+                    description: description.clone(),
+                    discovery: junod::driver::catalog::DiscoveryHints {
+                        mdns: m.discovery.mdns.clone(),
+                        ssdp: m.discovery.ssdp.clone(),
+                        sddp: m.discovery.sddp.clone(),
+                        mac_oui: m.discovery.mac_oui.clone(),
+                    },
+                    versions: vec![junod::driver::catalog::Release {
+                        // Every driver in a package ships at the package's version. Letting
+                        // them differ would mean one artifact claiming two versions of itself.
+                        version: version
+                            .clone()
+                            .unwrap_or_else(|| pkg.manifest.driver.version.clone()),
+                        core_req: m.driver.min_core.clone().unwrap_or_default(),
+                        url: url.clone(),
+                        sha256: sha256.clone(),
+                        size,
+                    }],
+                })
+                .collect();
+
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+
         Cmd::Run {
             addr,
             data,
             drivers,
             demo,
         } => {
-            use junod::{Runtime, store::Store};
+            use junod::house::store::Store;
+            use junod::runtime::Runtime;
             use std::sync::{Arc, Mutex};
 
             let reg = ProxyRegistry::load_dir(&cli.proxies)?;
@@ -257,6 +443,8 @@ fn main() -> Result<()> {
             // driver's code should not vanish because the machine rebooted and /tmp was
             // cleared, leaving a saved project referring to drivers that are gone.
             rt.set_plugin_dir(data.join("plugins"));
+            // Where a driver fetched from the registry lands, so it is still there next start.
+            rt.set_driver_dir(drivers.clone());
 
             // The virtual drivers go in before `restore` for the same reason the packaged
             // ones do: a saved dummy house names them, and a project whose drivers are
@@ -272,9 +460,25 @@ fn main() -> Result<()> {
                 for problem in &failed {
                     eprintln!("driver package failed to load: {problem}");
                 }
-                println!("{} driver package(s) from {}", loaded.len(), drivers.display());
+                println!(
+                    "{} driver package(s) from {}",
+                    loaded.len(),
+                    drivers.display()
+                );
             } else {
-                eprintln!("no driver packages at {} — nothing to drive", drivers.display());
+                eprintln!(
+                    "no driver packages at {} — nothing to drive",
+                    drivers.display()
+                );
+            }
+
+            // Fake hardware, before `restore`, for the same reason the real drivers are: a
+            // saved project referring to a driver that is not loaded yet is refused.
+            if junod::driver::dummy::dev_mode() {
+                println!(
+                    "dev mode: {} dummy driver(s) — one per contract, plus the usual sensors",
+                    rt.load_dummies()
+                );
             }
 
             for problem in rt.restore(&store)? {
@@ -330,18 +534,6 @@ fn workspace_release(dir: &Path) -> PathBuf {
 }
 
 /// `libjuno_driver_hue.dylib` belongs to `core/drivers/hue`.
-fn matches_package(stem: &str, dir: &Path) -> bool {
-    let Some(name) = dir
-        .canonicalize()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-    else {
-        return true;
-    };
-    let wanted = name.replace('-', "_");
-    stem.trim_start_matches("lib").ends_with(&wanted)
-        || stem.trim_start_matches("lib") == format!("juno_driver_{wanted}")
-}
 
 fn check_docs(out: &Path, files: &[(String, String)]) -> Result<()> {
     let stale: Vec<_> = files

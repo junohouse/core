@@ -88,6 +88,10 @@ params.online = { type = "bool" }
 
 [state]
 level  = { title = "Brightness", type = "u8" }
+# A light is on when its level is above zero. Maintained by core from `level` so a driver never
+# reports both and cannot report them disagreeing — and so a rule, a tile, and the suggestion
+# miner all mean the same thing by "the light is on".
+on     = { title = "On", type = "bool", truthy_of = "level" }
 hue    = { title = "Hue", type = "f32" }
 sat    = { title = "Saturation", type = "f32" }
 kelvin = { title = "Colour temperature", type = "u32" }

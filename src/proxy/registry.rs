@@ -61,7 +61,9 @@ impl ProxyRegistry {
     pub fn bundled() -> anyhow::Result<Self> {
         match std::env::var("JUNO_PROXIES") {
             Ok(dir) => ProxyRegistry::load_dir(Path::new(&dir)),
-            Err(_) => ProxyRegistry::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("proxies")),
+            Err(_) => {
+                ProxyRegistry::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("proxies"))
+            }
         }
     }
 

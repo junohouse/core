@@ -5,7 +5,7 @@
 //! handshake, the listing, and the distinction between a tool that refused and a request that
 //! was malformed.
 
-use junod::mcp::dispatch;
+use junod::api::mcp::dispatch;
 use junod::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
@@ -18,9 +18,12 @@ fn core() -> Arc<Mutex<Runtime>> {
 }
 
 fn ask(rt: &Arc<Mutex<Runtime>>, method: &str, params: Value) -> Value {
+    // No store: an MCP client talking to a controller that keeps no history still gets every
+    // tool that does not need one, and a clear refusal from the ones that do.
     dispatch(
         rt,
         &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+        None,
         None,
     )
     .expect("a request with an id gets a reply")
@@ -29,7 +32,11 @@ fn ask(rt: &Arc<Mutex<Runtime>>, method: &str, params: Value) -> Value {
 #[test]
 fn the_handshake_names_the_server_and_its_tools() {
     let rt = core();
-    let reply = ask(&rt, "initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let reply = ask(
+        &rt,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18" }),
+    );
 
     let result = &reply["result"];
     assert_eq!(reply["jsonrpc"], "2.0");
@@ -51,6 +58,7 @@ fn a_notification_gets_no_reply() {
         &rt,
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         None,
+        None,
     );
     assert!(sent.is_none());
 }
@@ -61,7 +69,7 @@ fn tools_list_matches_the_registry() {
     let reply = ask(&rt, "tools/list", json!({}));
     let tools = reply["result"]["tools"].as_array().expect("a tools array");
 
-    assert_eq!(tools.len(), junod::ai::TOOLS.len());
+    assert_eq!(tools.len(), junod::api::ai::TOOLS.len());
     for t in tools {
         assert!(t["name"].is_string());
         assert!(t["description"].is_string());
@@ -85,8 +93,7 @@ fn a_tool_call_comes_back_as_content_and_structure() {
     assert_eq!(result["content"][0]["type"], "text");
     // The text is the transport for clients that only read text; the structure is for the
     // ones that can do better. They must not disagree.
-    let text: Value =
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(text, result["structuredContent"]);
     assert!(result["structuredContent"]["rooms"].is_array());
 }
@@ -103,7 +110,10 @@ fn a_refusing_tool_is_a_result_not_an_rpc_error() {
         json!({ "name": "get_room", "arguments": { "room": "the moon" } }),
     );
 
-    assert!(reply.get("error").is_none(), "should not be an RPC error: {reply}");
+    assert!(
+        reply.get("error").is_none(),
+        "should not be an RPC error: {reply}"
+    );
     assert_eq!(reply["result"]["isError"], true);
 }
 
