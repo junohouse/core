@@ -9,7 +9,7 @@
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::driver::manifest::LocalId;
 use junod::house::project::RoomId;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};

@@ -31,9 +31,9 @@ device without anything else in the system knowing.
 
 ### Proxies
 
-A proxy is data, not code — TOML in `proxies/`, compiled into the binary, served to the UI,
-and rendered into `docs/proxies/` for driver authors. One source of truth, three consumers,
-no drift.
+A proxy is data, not code — TOML in the SDK's `proxies/`, compiled into the binary, served to
+the UI, and rendered into the docs site for driver authors. One source of truth, three
+consumers, no drift.
 
 ```toml
 # proxies/light.toml
@@ -914,13 +914,14 @@ The endpoint is the seam. Keeping `ai` OpenAI-shaped costs nothing today and mea
 
 ```
 core/
-  proxies/*.toml      source of truth for every device class
-  docs/               open driver SDK docs; proxies/ subdir is generated from proxies/*.toml
-  src/                one crate — model, proxy, bus, state, driver{wasm,py,decl}, path,
+  src/                one crate — model, bus, state, driver{wasm,py,decl}, path,
                       automation, api, discovery
   ui/                 react
   drivers/            first-party .junodrv sources
 ```
+
+The device class contracts are not in this list. They are `proxies/*.toml` in **driver-sdk**,
+which is public and which core depends on — see §12.
 
 **One crate to start.** Split into a workspace when compile times hurt, not before.
 
@@ -930,12 +931,13 @@ core/
 
 | Repo | Role |
 | --- | --- |
-| **core** | This document. Devices, rooms, routing, automations, the API, and the installer UI. Closed; `core/docs/` is open. |
+| **core** | This document. Devices, rooms, routing, automations, the API, and the installer UI. Closed. |
+| **driver-sdk** | The contract between a controller and a driver, and therefore public: the types, the proxy contracts, the manifest and package formats, `junodrv`, and the renderer that publishes the proxy reference. Depends on nothing of Juno's. |
 | **ai** | STT → LLM → TTS, local models. Consumes core's tool surface. Exposes an OpenAI-compatible endpoint. |
 | **voice-switch** | LiveKit. Voice from phones/tablets/remotes/speakers to `ai`; intercom between endpoints. |
 | **webui** | Resident dashboard: rooms, favourites, chat, voice. Links out to Open WebUI for general chat. |
 | **mobile-ios** | The dashboard on iOS, plus the deterministic room signal that makes voice context reliable. |
-| **docs** | The open driver SDK. Docusaurus over plain markdown; the proxy reference is generated from `core/proxies/`. |
+| **docs** | The open driver SDK. Docusaurus over plain markdown; the proxy reference is generated from `driver-sdk/proxies/` and committed here by that repo's CI. |
 | **registry** | Driver catalog site and the index core's configurator fetches. Builds come from per-driver repos in [Juno-Certified-Drivers](https://github.com/Juno-Certified-Drivers). |
 | **seeed-respeaker** | **Reference and demo only — frozen.** Its pipeline is the proof the design works; features get rebuilt and scaled in `ai` and `voice-switch`, not moved. |
 

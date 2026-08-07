@@ -2,7 +2,7 @@
 
 use junod::driver::manifest::ControlKind;
 use junod::driver::manifest::Manifest;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 
 fn registry() -> ProxyRegistry {
     ProxyRegistry::bundled().unwrap()

@@ -12,10 +12,13 @@
 //!   DriverModule (declarative / native / wasm) ──────┘
 //! ```
 //!
-//! # The six areas
+//! # The five areas
 //!
-//! - [`proxy`] — device *classes*. One contract per class, shared by every driver, and the
-//!   docs generated from them.
+//! Device *classes* are not among them. A proxy contract is [`driver_sdk::proxy`]'s, along
+//! with the reference generated from it — a driver author has to be able to read and check
+//! against both, and this repository is private. Core is a consumer of those contracts like
+//! anything else, so it imports them rather than re-exporting them under a name of its own.
+//!
 //! - [`driver`] — the things that speak a device protocol: the manifest that describes one,
 //!   the package that ships it, the runtimes that load it, and the catalog it comes from.
 //! - [`discovery`] — finding hardware on the network, and running each driver's own setup
@@ -27,7 +30,7 @@
 //! - [`api`] — what is served: the HTTP API, the assistant's tool surface, MCP, and the
 //!   resident-facing dashboard.
 //!
-//! [`runtime`] sits in the middle of all six and belongs to none of them: it is what turns a
+//! [`runtime`] sits in the middle of all five and belongs to none of them: it is what turns a
 //! command on a binding into whatever actually has to happen.
 //!
 //! # Two invariants hold it together
@@ -40,9 +43,9 @@
 //! # Paths are not flattened
 //!
 //! There are deliberately no re-exports at the crate root. `driver::catalog::Index` and
-//! `proxy::registry::ProxyRegistry` say which registry they are; `Index` and `ProxyRegistry`
-//! sitting side by side at the top did not, and the doc comments had to disambiguate each
-//! other for it.
+//! `driver_sdk::proxy::registry::ProxyRegistry` say which registry they are; `Index` and
+//! `ProxyRegistry` sitting side by side at the top did not, and the doc comments had to
+//! disambiguate each other for it.
 
 pub mod api;
 pub mod demo;
@@ -50,6 +53,5 @@ pub mod discovery;
 pub mod driver;
 pub mod floorplan;
 pub mod house;
-pub mod proxy;
 pub mod runtime;
 pub mod transport;

@@ -6,7 +6,7 @@
 //! that binding reaches the process — with nothing above dispatch knowing a pipe was involved.
 
 use junod::driver::Args;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::Value;
 

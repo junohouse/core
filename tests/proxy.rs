@@ -1,7 +1,7 @@
 //! Proxy contracts: static validation, capability resolution, and the two gates every
 //! command and notification crosses.
 
-use junod::proxy::{CallError, Proxy, ProxyRegistry};
+use driver_sdk::proxy::{CallError, Proxy, ProxyRegistry};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

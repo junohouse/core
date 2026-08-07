@@ -17,8 +17,8 @@
 
 use crate::driver::manifest::{DriverMeta, Manifest, ProxyDecl, Runtime as RuntimeKind};
 use crate::driver::{Args, DriverModule, HostCall, Instance};
-use crate::proxy::ProxyRegistry;
-use crate::proxy::schema::{Param, Proxy, ValueType};
+use driver_sdk::proxy::ProxyRegistry;
+use driver_sdk::proxy::schema::{Param, Proxy, ValueType};
 use driver_sdk::LocalId;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

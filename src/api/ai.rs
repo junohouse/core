@@ -382,7 +382,7 @@ fn resolve_by(
 pub struct ResolvedParam {
     pub name: String,
     #[serde(rename = "type")]
-    pub ty: crate::proxy::ValueType,
+    pub ty: driver_sdk::proxy::ValueType,
     pub optional: bool,
     pub min: Option<f64>,
     pub max: Option<f64>,
@@ -465,10 +465,10 @@ pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
             } else if !p.optional
                 && matches!(
                     p.ty,
-                    crate::proxy::ValueType::U8
-                        | crate::proxy::ValueType::U32
-                        | crate::proxy::ValueType::I32
-                        | crate::proxy::ValueType::F32
+                    driver_sdk::proxy::ValueType::U8
+                        | driver_sdk::proxy::ValueType::U32
+                        | driver_sdk::proxy::ValueType::I32
+                        | driver_sdk::proxy::ValueType::F32
                 )
             {
                 // A bare `set_input(connection)` reads as "put the thing you want here", and

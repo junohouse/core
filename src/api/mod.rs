@@ -2586,7 +2586,7 @@ fn project_json(rt: &Runtime) -> Value {
                             "name": n,
                             "title": proxy.and_then(|p| p.notifications.get(n))
                                 .map(|sig| sig.label(n))
-                                .unwrap_or_else(|| crate::proxy::schema::humanize(n)),
+                                .unwrap_or_else(|| driver_sdk::proxy::schema::humanize(n)),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         // Name, a rendered signature, and the same parameters structured.
                         // The configurator builds its controls from `params` — a slider needs
@@ -2599,7 +2599,7 @@ fn project_json(rt: &Runtime) -> Value {
                             "params": ai::params(rt, b.id, cmd),
                             "title": proxy.and_then(|p| p.commands.get(cmd))
                                 .map(|sig| sig.label(cmd))
-                                .unwrap_or_else(|| crate::proxy::schema::humanize(cmd)),
+                                .unwrap_or_else(|| driver_sdk::proxy::schema::humanize(cmd)),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         "room": rt.project.rooms.iter()
                             .find(|r| r.bindings.contains(&b.id))

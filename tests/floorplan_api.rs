@@ -7,7 +7,7 @@
 //! last one is the one an API has to earn — the drawing tool is no longer the only writer.
 
 use junod::floorplan::Floorplan;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use junod::house::store::Store;
 use serde_json::{Value, json};

@@ -10,7 +10,7 @@ use junod::driver::host::HttpRequest;
 use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::house::store::Store;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Event;
 use junod::runtime::Runtime;
 use serde_json::json;

@@ -12,7 +12,7 @@ use crate::driver::host::HttpRequest;
 use crate::driver::manifest::{LocalId, Manifest};
 use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
 use crate::house::project::{BindingId, Project};
-use crate::proxy::{CallError, ProxyRegistry, Resolved};
+use driver_sdk::proxy::{CallError, ProxyRegistry, Resolved};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;

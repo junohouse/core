@@ -8,7 +8,7 @@
 use junod::api::ai;
 use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;

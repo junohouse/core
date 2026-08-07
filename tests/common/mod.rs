@@ -243,7 +243,7 @@ pub struct Hall {
 impl Hall {
     pub fn build(auto_clear: u32) -> Hall {
         use junod::driver::manifest::Manifest;
-        use junod::proxy::ProxyRegistry;
+        use driver_sdk::proxy::ProxyRegistry;
         use junod::runtime::Runtime;
         use std::sync::Arc;
 

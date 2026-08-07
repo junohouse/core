@@ -6,7 +6,7 @@
 //! was malformed.
 
 use junod::api::mcp::dispatch;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};

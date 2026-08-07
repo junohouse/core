@@ -5,7 +5,7 @@
 //! a wrong one is undone with a factory reset, so "found something" is not good enough.
 
 use junod::driver::host::SetupStep;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
 

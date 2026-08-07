@@ -10,7 +10,7 @@ mod common;
 
 use junod::api;
 use junod::house::store::Store;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
 use std::io::{Read, Write};

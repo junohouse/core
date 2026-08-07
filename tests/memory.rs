@@ -15,7 +15,7 @@ mod common;
 
 use junod::house::memory;
 use junod::house::store::Store;
-use junod::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 
 const NOW: i64 = 1_767_571_200; // a Monday

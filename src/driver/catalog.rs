@@ -7,7 +7,7 @@
 //! What stays is everything about *reaching* a catalog — fetching one, verifying a download,
 //! and deciding which channel this controller follows. That is a controller's business.
 //!
-//! Not to be confused with [`crate::proxy::ProxyRegistry`], which is the set of device-class
+//! Not to be confused with [`driver_sdk::proxy::ProxyRegistry`], which is the set of device-class
 //! contracts. This module is about *distribution*: which drivers exist, where their builds
 //! are, and which of them we vouch for.
 

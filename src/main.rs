@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::catalog::Index;
 use junod::driver::manifest::Manifest;
-use junod::proxy::{ProxyRegistry, docgen};
 use std::path::{Path, PathBuf};
 
 /// The contracts to work against: whatever `--proxies` names, or the ones compiled in.
@@ -33,14 +33,6 @@ enum Cmd {
     Validate,
     /// List the loaded proxies.
     List,
-    /// Regenerate the proxy reference in the docs repo, which sits beside this one.
-    Docs {
-        #[arg(long, default_value = "../docs/content/proxies")]
-        out: PathBuf,
-        /// Fail instead of writing if the checked-in docs are stale. For CI.
-        #[arg(long)]
-        check: bool,
-    },
     /// Validate a driver's manifest.toml against the proxy contracts. Used by the driver
     /// release workflow, so a driver cannot be certified without passing this.
     ValidateDriver {
@@ -168,21 +160,6 @@ fn main() -> Result<()> {
                     p.commands.len(),
                     p.notifications.len()
                 );
-            }
-        }
-        Cmd::Docs { out, check } => {
-            let reg = registry(proxies.as_deref())?;
-            let files = docgen::all(&reg);
-            if check {
-                check_docs(&out, &files)?;
-                println!("docs up to date ({} files)", files.len());
-            } else {
-                std::fs::create_dir_all(&out)?;
-                for (name, body) in &files {
-                    std::fs::write(out.join(name), body)
-                        .with_context(|| format!("writing {name}"))?;
-                }
-                println!("wrote {} files to {}", files.len(), out.display());
             }
         }
         Cmd::ValidateDriver { manifest } => {
@@ -543,23 +520,4 @@ fn workspace_release(dir: &Path) -> PathBuf {
         }
     }
     dir.join("target/release")
-}
-
-/// `libjuno_driver_hue.dylib` belongs to `core/drivers/hue`.
-
-fn check_docs(out: &Path, files: &[(String, String)]) -> Result<()> {
-    let stale: Vec<_> = files
-        .iter()
-        .filter(|(name, body)| {
-            std::fs::read_to_string(out.join(name)).ok().as_deref() != Some(body.as_str())
-        })
-        .map(|(name, _)| name.as_str())
-        .collect();
-    if !stale.is_empty() {
-        bail!(
-            "docs are stale, run `junod docs`:\n  {}",
-            stale.join("\n  ")
-        );
-    }
-    Ok(())
 }

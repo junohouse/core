@@ -29,7 +29,7 @@
 use crate::driver::{Args, DriverModule, HostCall, Instance};
 use crate::driver::manifest::LocalId;
 use crate::house::project::RoomId;
-use crate::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
 

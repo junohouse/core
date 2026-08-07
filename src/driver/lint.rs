@@ -29,7 +29,7 @@
 //! advisory, carries what to do about it, and is shown rather than enforced.
 
 use crate::driver::manifest::Manifest;
-use crate::proxy::ProxyRegistry;
+use driver_sdk::proxy::ProxyRegistry;
 use serde::Serialize;
 
 /// Something about a driver's declaration that looks like a mistake.

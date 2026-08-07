@@ -3,21 +3,15 @@
 ## Layout
 
 ```
-proxies/*.toml        Device class contracts. The source of truth for the whole system.
 src/
   lib.rs              Module map and the two invariants. Read this first.
-  proxy/              What a device class IS
-    schema.rs           the shape of proxies/*.toml, and its structural checks
-    registry.rs         loading a directory of them
-    resolved.rs         narrowing a contract to one driver + the two validation gates
-    docgen.rs           renders proxies/ into the docs repo
   driver/             What a driver IS
     manifest.rs         what a driver package DECLARES
     package.rs          the .junodrv itself
     plugin.rs           loading a separately-compiled one
     declarative.rs      a driver that is a commands.toml and no code
     catalog.rs          the driver CATALOG — distribution, provenance, updates.
-                        Not proxy/registry.rs, which is device-class contracts.
+                        Not driver-sdk's proxy registry, which is device-class contracts.
   discovery/          Finding hardware, and running a driver's setup flow to adopt it
   transport/          The wire: HTTP, raw lines, TLS, LEAP, HomeKit
   house/              The model of the home. Pure data; nothing here opens a socket.
@@ -39,11 +33,15 @@ tests/                Every test. See below.
 Read `src/lib.rs` before anything else — it has the module map and the two rules everything
 else depends on.
 
+The device class contracts are not here. They are `proxies/*.toml` in the public
+[driver-sdk](../driver-sdk), which core depends on like any driver does — along with the
+manifest format, the package format, and the reference published from them.
+
 ## Where does my change go?
 
 | I want to… | Change |
 | --- | --- |
-| Add a device class, or a command/capability to one | `proxies/*.toml`, then `cargo run -- docs` |
+| Add a device class, or a command/capability to one | `driver-sdk/proxies/*.toml` — its CI publishes the reference |
 | Change what a driver package may declare | `src/driver/manifest.rs` |
 | Change how commands reach devices | `src/runtime.rs` |
 | Add a driver runtime (Python, WASM) | `src/driver/`, implementing `DriverModule` |
@@ -112,14 +110,14 @@ are load-bearing in a way the positive cases are not.
 
 ```bash
 cargo test
-cargo run -- docs --check     # fails if proxies/ changed without regenerating the docs repo
 cd ui && npx tsc -b && npm run check
 ```
 
 `tests/leap_setup_flow.rs` needs built `.junodrv` packages in `../dist` and fails in a bare
 checkout. That is the packaging, not your change.
 
-`docs --check` writes into the sibling `docs` repo, so check it out beside this one.
+`tests/docs.rs` checks the TOML examples in the sibling `docs` repo too, so check it out
+beside this one — it skips quietly when it is not there.
 
 ## Two things called "registry"
 
