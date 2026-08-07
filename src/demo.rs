@@ -384,7 +384,9 @@ fn pair(key: &str, v: Value) -> Args {
 pub struct Kind {
     pub id: &'static str,
     pub manifest: &'static str,
-    proxies: &'static [(LocalId, &'static str)],
+    /// Public so a test can check every device contract has one of these behind it — the
+    /// gap is otherwise invisible until somebody looks for a tile that is not there.
+    pub proxies: &'static [(LocalId, &'static str)],
     sensor: Option<Seed>,
 }
 
@@ -400,6 +402,154 @@ impl Kind {
 /// Every dummy device core can make. Deliberately one per tile the control surfaces know how
 /// to draw — a demo house that cannot show a thermostat is a demo of half a product.
 pub const KINDS: &[Kind] = &[
+    Kind {
+        id: "juno.virtual.blind",
+        proxies: &[(1, "blind")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.blind"
+name = "Blind (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "blind"
+primary = true
+capabilities = { supports_position = true, supports_stop = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.lock",
+        proxies: &[(1, "lock")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.lock"
+name = "Lock (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "lock"
+primary = true
+capabilities = { has_battery = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.receiver",
+        proxies: &[(1, "receiver"), (2, "media_player")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.receiver"
+name = "AV Receiver (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "receiver"
+primary = true
+capabilities = { audio_consumer_count = 4, video_consumer_count = 4, has_discrete_power = true, has_discrete_input = true, volume_max = 100 }
+
+# A receiver plays as well as switches, the same way the virtual TV carries both. Two proxies on
+# one device is what real hardware looks like, and a demo house that splits them teaches the
+# wrong shape.
+[[proxy]]
+id = 2
+type = "media_player"
+"#,
+    },
+    Kind {
+        id: "juno.virtual.av_switch",
+        proxies: &[(1, "av_switch")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.av_switch"
+name = "AV Matrix (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "av_switch"
+primary = true
+# A 4x4 matrix, which is the shape that exercises pathfinding: anything smaller has one route
+# and never tests choosing between two.
+capabilities = { is_matrix = true, audio_consumer_count = 4, audio_provider_count = 4, video_consumer_count = 4, video_provider_count = 4 }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.weather",
+        proxies: &[(1, "weather")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.weather"
+name = "Weather (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "weather"
+primary = true
+capabilities = { has_forecast = true, has_rain = true, has_wind = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.io",
+        proxies: &[(1, "relay"), (2, "relay"), (3, "contact"), (4, "ir_out"), (5, "serial_port")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.io"
+name = "I/O Interface (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+# The ports a real interface offers, so the *provider* half of the proxy layer has something
+# behind it in a demo house. Everything else here is a consumer: it is driven over IP and binds
+# to nothing. A relay is the other shape — a driver asks for one and gets bound to whatever
+# hardware provides it, which is the whole abstraction and was previously untestable without a
+# physical interface on the bench.
+[[proxy]]
+id = 1
+type = "relay"
+primary = true
+name = "Relay 1"
+
+[[proxy]]
+id = 2
+type = "relay"
+name = "Relay 2"
+
+[[proxy]]
+id = 3
+type = "contact"
+name = "Contact 1"
+
+[[proxy]]
+id = 4
+type = "ir_out"
+name = "IR 1"
+
+[[proxy]]
+id = 5
+type = "serial_port"
+name = "Serial 1"
+"#,
+    },
     Kind {
         id: "juno.virtual.light",
         proxies: &[(1, "light")],

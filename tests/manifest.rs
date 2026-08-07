@@ -484,3 +484,33 @@ fn a_package_cannot_claim_to_be_one_core_builds_itself() {
     assert!(m.validate(&reg).is_empty());
     assert_eq!(format!("{:?}", m.driver.runtime), "Builtin");
 }
+
+/// Every device-shaped proxy contract has a virtual driver behind it.
+///
+/// A demo house that cannot show a lock is a demo of most of a product, and the gap is invisible
+/// until somebody looks for the tile. This fails when a contract is added without one, which is
+/// the moment it is cheap to fix rather than the week before a demonstration.
+///
+/// `connection` contracts are ports rather than devices and are covered by the one virtual I/O
+/// interface; `system` is structural — a room is not a thing you add.
+#[test]
+fn every_device_contract_has_a_virtual_driver() {
+    let reg = registry();
+
+    let covered: std::collections::BTreeSet<&str> = junod::demo::KINDS
+        .iter()
+        .flat_map(|k| k.proxies.iter().map(|(_, ty)| *ty))
+        .collect();
+
+    let missing: Vec<&str> = reg
+        .iter()
+        .filter(|p| !matches!(p.category.as_str(), "system"))
+        .map(|p| p.name.as_str())
+        .filter(|name| !covered.contains(name))
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "these proxy contracts have no virtual driver, so `run --demo` cannot show one: {missing:?}"
+    );
+}
