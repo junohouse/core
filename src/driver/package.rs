@@ -208,6 +208,17 @@ impl Package {
             // Named per platform inside the archive, and resolved below — one package
             // carries every platform it was built for.
             RuntimeKind::Native => &[],
+            // Nothing to carry, and a package claiming otherwise is asking for code that does
+            // not exist. `builtin` means core registers the driver itself — the virtual devices
+            // behind `run --demo` — so an archive declaring one is either a mistake or an
+            // attempt to have a payload loaded under a name that skips the payload checks.
+            RuntimeKind::Builtin => {
+                bail!(
+                    "{} declares `runtime = \"builtin\"`, which is core's own — a package \
+                     cannot carry one",
+                    manifest.driver.id
+                );
+            }
             // Nothing. Not "resolved below" like a native plugin, but genuinely nothing: an
             // adapter has no in-process code, and the thing that runs is the `exec` in its
             // `[adapter]` table against the package's own tree. Demanding a payload here is how

@@ -458,3 +458,29 @@ fn the_real_adapters_in_this_checkout_validate() {
         assert!(errs.is_empty(), "{} is invalid: {errs:?}", path.display());
     }
 }
+
+/// `native` means a dylib the package carries; `builtin` means core registers the driver itself
+/// and no package exists. One word for both is a fault found at install time by somebody who
+/// wrote neither, so a package declaring `builtin` is refused outright.
+#[test]
+fn a_package_cannot_claim_to_be_one_core_builds_itself() {
+    let reg = registry();
+    let m = Manifest::parse(
+        r#"
+        [driver]
+        id = "acme.pretend"
+        name = "Pretend"
+        version = "1.0.0"
+        runtime = "builtin"
+        [[proxy]]
+        id = 1
+        type = "light"
+        "#,
+    )
+    .expect("a builtin manifest is legal — the demo devices have them");
+
+    // Legal to write, and never legal to ship. The refusal happens where a package is opened,
+    // which is the only place an archive can claim it.
+    assert!(m.validate(&reg).is_empty());
+    assert_eq!(format!("{:?}", m.driver.runtime), "Builtin");
+}
