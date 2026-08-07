@@ -31,6 +31,15 @@ pub struct Entry {
     pub name: String,
     #[serde(default)]
     pub manufacturer: String,
+    /// Driver id of the bridge these devices live behind, straight from the manifest's
+    /// [`crate::driver::manifest::DriverMeta::parent`].
+    ///
+    /// The runtime has always known this — a child reads its parent's properties rather than
+    /// carrying its own copy of the bridge address. It is in the index so the catalog can show
+    /// a product the way it is actually installed, without a reader guessing the hierarchy
+    /// back out of id prefixes and getting it wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// `Juno-Certified-Drivers/sony-bravia-ip`. The provenance claim.
     #[serde(default)]
     pub repo: String,

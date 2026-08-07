@@ -389,6 +389,7 @@ fn main() -> Result<()> {
                     id: m.driver.id.clone(),
                     name: m.driver.name.clone(),
                     manufacturer: m.driver.manufacturer.clone(),
+                    parent: m.driver.parent.clone(),
                     repo: repo.clone(),
                     proxies: m.proxy.iter().map(|p| p.ty.clone()).collect(),
                     runtime: format!("{:?}", m.driver.runtime).to_lowercase(),
