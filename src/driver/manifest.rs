@@ -27,6 +27,17 @@ pub enum Runtime {
     /// these "wasm" — as every first-party manifest used to — meant the catalog advertised a
     /// sandbox that was not there.
     Native,
+    /// A driver core registers itself, with no package behind it at all.
+    ///
+    /// The virtual devices `run --demo` builds are Rust structs handed straight to the runtime;
+    /// there is no archive, no payload and nothing to load. They still need a manifest, because
+    /// a device is bound through its declared proxies like any other — so they need a word for
+    /// "there is no file", and `native` is not it. `native` means a dylib the package carries,
+    /// which is what real drivers ship, and one runtime name meaning two things is a fault
+    /// discovered at install time by somebody who did not write either.
+    ///
+    /// A package can never carry one. See [`crate::driver::package`].
+    Builtin,
     /// A protocol stack in its own process, spoken to over a pipe. See
     /// [`crate::driver::adapter`], and [`AdapterDecl`] for the activation rule.
     ///

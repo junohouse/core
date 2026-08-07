@@ -410,7 +410,7 @@ id = "juno.virtual.light"
 name = "Light (virtual)"
 manufacturer = "Juno"
 version = "1.0.0"
-runtime = "native"
+runtime = "builtin"
 
 [[proxy]]
 id = 1
@@ -429,7 +429,7 @@ id = "juno.virtual.switch"
 name = "Switch (virtual)"
 manufacturer = "Juno"
 version = "1.0.0"
-runtime = "native"
+runtime = "builtin"
 
 [[proxy]]
 id = 1
@@ -450,7 +450,7 @@ id = "juno.virtual.tv"
 name = "Television (virtual)"
 manufacturer = "Juno"
 version = "1.0.0"
-runtime = "native"
+runtime = "builtin"
 
 [[proxy]]
 id = 1
@@ -476,7 +476,7 @@ id = "juno.virtual.thermostat"
 name = "Thermostat (virtual)"
 manufacturer = "Juno"
 version = "1.0.0"
-runtime = "native"
+runtime = "builtin"
 
 [[proxy]]
 id = 1
@@ -495,7 +495,7 @@ id = "juno.virtual.motion"
 name = "Motion sensor (virtual)"
 manufacturer = "Juno"
 version = "1.0.0"
-runtime = "native"
+runtime = "builtin"
 
 [[proxy]]
 id = 1
@@ -514,7 +514,7 @@ id = "juno.virtual.temperature"
 name = "Temperature sensor (virtual)"
 manufacturer = "Juno"
 version = "1.0.0"
-runtime = "native"
+runtime = "builtin"
 
 [[proxy]]
 id = 1
