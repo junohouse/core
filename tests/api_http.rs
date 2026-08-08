@@ -8,14 +8,15 @@
 
 mod common;
 
+use driver_sdk::proxy::ProxyRegistry;
 use junod::api;
 use junod::house::store::Store;
-use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Start core on a free port and return it.
 fn start() -> u16 {
@@ -130,131 +131,6 @@ fn the_whole_surface_answers_over_http() {
     assert!(
         empty["error"].is_string(),
         "an empty batch is a mistake, not a no-op"
-    );
-}
-
-#[test]
-fn mcp_answers_a_real_client_handshake() {
-    let port = start();
-
-    let reply = post_json(
-        port,
-        "/mcp",
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": { "protocolVersion": "2025-06-18",
-                            "clientInfo": { "name": "test", "version": "1" } } }),
-    );
-    assert_eq!(reply["result"]["serverInfo"]["name"], "juno-core");
-
-    // The notification that follows every handshake. A body here desynchronises strict
-    // clients, which read it as the answer to whatever they send next.
-    let (status, body) = request(
-        port,
-        "POST",
-        "/mcp",
-        Some(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string()),
-    );
-    assert_eq!(status, 202, "a notification is accepted, not answered");
-    assert!(body.is_empty(), "expected no body, got `{body}`");
-
-    let reply = post_json(
-        port,
-        "/mcp",
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-    );
-    assert_eq!(
-        reply["result"]["tools"].as_array().unwrap().len(),
-        junod::api::ai::TOOLS.len()
-    );
-
-    let reply = post_json(
-        port,
-        "/mcp",
-        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": { "name": "list_rooms", "arguments": {} } }),
-    );
-    assert_eq!(reply["result"]["isError"], false);
-}
-
-/// A JSON-RPC batch answers with an array, and a single message with an object. Getting this
-/// backwards is the classic way to be unreachable from a client that follows the spec.
-#[test]
-fn mcp_mirrors_the_shape_it_was_sent() {
-    let port = start();
-
-    let single = post_json(
-        port,
-        "/mcp",
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
-    );
-    assert!(single.is_object());
-
-    let batch = post_json(
-        port,
-        "/mcp",
-        json!([
-            { "jsonrpc": "2.0", "id": 1, "method": "ping" },
-            { "jsonrpc": "2.0", "id": 2, "method": "tools/list" },
-        ]),
-    );
-    let replies = batch.as_array().expect("a batch answers with an array");
-    assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0]["id"], 1);
-    assert_eq!(replies[1]["id"], 2);
-
-    // Notifications mixed into a batch are dropped from the reply, not padded with nulls.
-    let mixed = post_json(
-        port,
-        "/mcp",
-        json!([
-            { "jsonrpc": "2.0", "method": "notifications/initialized" },
-            { "jsonrpc": "2.0", "id": 7, "method": "ping" },
-        ]),
-    );
-    let replies = mixed.as_array().unwrap();
-    assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0]["id"], 7);
-}
-
-/// A tool call over MCP has to be written down like any other. It frames its own response and
-/// so returns before the normal save, which is exactly how a device paired over MCP ends up
-/// paired only until the next restart — and on HomeKit the way back from a lost long-term key
-/// is a factory reset of the accessory.
-#[test]
-fn a_tool_call_over_mcp_is_saved() {
-    let store = Arc::new(Mutex::new(Store::memory().expect("an in-memory store")));
-    let port = start_with(Some(Arc::clone(&store)));
-
-    // Reading is not changing. A client polling the tool list should not be rewriting config.
-    post_json(
-        port,
-        "/mcp",
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
-    );
-    assert!(
-        store.lock().unwrap().load_project().unwrap().is_none(),
-        "listing tools must not write the project"
-    );
-
-    post_json(
-        port,
-        "/mcp",
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": { "name": "list_rooms", "arguments": {} } }),
-    );
-    assert!(
-        store.lock().unwrap().load_project().unwrap().is_some(),
-        "a tools/call must reach the store"
-    );
-}
-
-#[test]
-fn mcp_says_it_has_no_stream_rather_than_hanging() {
-    let port = start();
-    let (status, _) = request(port, "GET", "/mcp", None);
-    assert_eq!(
-        status, 405,
-        "a client waiting on an SSE stream we never open is worse"
     );
 }
 
@@ -493,7 +369,7 @@ struct House {
 /// something in, or they would pass by finding nothing.
 fn a_month_of_evenings(store: &Arc<Mutex<Store>>, house: &House) {
     use junod::runtime::{Cause, Journalled};
-    let store = store.lock().unwrap();
+    let store = store.lock();
     // Counted back from today rather than from a fixed date, because these go through the real
     // endpoint and the miner only looks at the last month. A fixed date passes for a while and
     // then quietly stops finding anything.
@@ -539,7 +415,7 @@ fn a_month_of_evenings(store: &Arc<Mutex<Store>>, house: &House) {
 
 /// The intent rows, oldest first, as `(surface, tool, target, outcome)`.
 fn intents(store: &Arc<Mutex<Store>>) -> Vec<(String, String, String, String)> {
-    let store = store.lock().unwrap();
+    let store = store.lock();
     // Read through the public window rather than the table: `unmet_requests` is what anything
     // downstream actually sees, so a row it cannot see may as well not be there.
     let all = store.unmet_requests(0, 50).unwrap();
@@ -599,7 +475,7 @@ fn asking_the_same_missing_thing_repeatedly_aggregates_into_one_finding() {
         );
     }
 
-    let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
+    let rows = store.lock().unmet_requests(0, 10).unwrap();
     assert_eq!(rows.len(), 1, "one target, one finding: {rows:?}");
     assert_eq!(rows[0].times, 4);
     // Three distinct phrasings out of four attempts: somebody hunting for the words for something
@@ -629,7 +505,7 @@ fn a_request_that_worked_is_not_an_unmet_one() {
     );
     // It is still recorded — the summary counts it — because "412 requests, 3 refused" is a
     // different and useful statement from a list of failures with no denominator.
-    let (total, refused) = store.lock().unwrap().intent_summary(0).unwrap();
+    let (total, refused) = store.lock().intent_summary(0).unwrap();
     assert_eq!((total, refused), (1, 0));
 }
 
@@ -651,7 +527,7 @@ fn a_command_the_device_cannot_do_is_recorded_as_unsupported_not_missing() {
     );
     assert!(answer.get("error").is_some(), "{answer}");
 
-    let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
+    let rows = store.lock().unmet_requests(0, 10).unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].outcome, "unsupported", "{:?}", rows[0]);
 }
@@ -675,9 +551,9 @@ fn a_batch_records_every_call_in_it_separately() {
         }),
     );
 
-    let (total, refused) = store.lock().unwrap().intent_summary(0).unwrap();
+    let (total, refused) = store.lock().intent_summary(0).unwrap();
     assert_eq!((total, refused), (2, 1), "both calls, one of them refused");
-    let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
+    let rows = store.lock().unmet_requests(0, 10).unwrap();
     assert_eq!(rows[0].target, "Porch Light");
     // And the sentence is the one the person said, shared across both calls of the turn — a
     // batch is one utterance, however many tools it took.
@@ -685,26 +561,6 @@ fn a_batch_records_every_call_in_it_separately() {
         rows[0].example,
         "turn on the hall light and the porch light"
     );
-}
-
-#[test]
-fn the_same_history_is_written_when_the_request_arrives_over_mcp() {
-    // An MCP client is somebody's assistant too. A house that only learned from its own front door
-    // would go blind the moment a household used a different one.
-    let store = Arc::new(Mutex::new(Store::memory().expect("an in-memory store")));
-    let port = start_with(Some(Arc::clone(&store)));
-
-    post_json(
-        port,
-        "/mcp",
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "get_room", "arguments": { "room": "Conservatory" } } }),
-    );
-
-    let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].target, "Conservatory");
-    assert_eq!(rows[0].outcome, "not_found");
 }
 
 #[test]

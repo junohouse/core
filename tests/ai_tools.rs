@@ -7,8 +7,8 @@
 
 mod common;
 
-use junod::api::ai;
 use driver_sdk::proxy::ProxyRegistry;
+use junod::api::ai;
 use junod::runtime::Runtime;
 use serde_json::Value;
 
@@ -222,6 +222,7 @@ fn a_suggestion_the_model_invented_cannot_be_accepted() {
             },
             &ai::Ctx {
                 room: None,
+                surface: junod::runtime::Surface::Ui,
                 store: Some(&store),
             },
         );
@@ -359,5 +360,77 @@ fn what_is_outside_reads_as_a_sentence_not_a_state_object() {
     assert!(
         junod::api::ai::outside_digest(&rt).is_none(),
         "a house with no weather source must say nothing rather than guess"
+    );
+}
+
+/// Who did it has to survive to history, and it has to survive *per door*.
+///
+/// Every command used to land as `Person(Unknown)` — not because anyone chose that, but because
+/// it is what `Runtime` happens to default to and nothing on the way in ever said otherwise. The
+/// intent log knew the surface and the journal did not, so the two records of the same act
+/// disagreed. The miner reads both: a wall keypad weighed as if somebody had spoken is a habit
+/// promoted to a deliberate instruction.
+///
+/// Undo the `Ctx.surface` wiring and this fails on the first assertion, because the ambient
+/// default is a *person* too — just an anonymous one. Which is exactly why it went unnoticed.
+#[test]
+fn a_command_reaches_history_as_the_surface_it_arrived_on() {
+    use junod::runtime::{Cause, Journalled, Surface};
+
+    let causes = |rt: &mut Runtime| -> Vec<Cause> {
+        rt.take_journal()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Journalled::State { cause, .. } => Some(cause),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut rt = house();
+    let _ = causes(&mut rt); // whatever adding the device wrote
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "device_command".into(),
+            arguments: serde_json::json!({ "device": "Hall Light", "command": "on" }),
+        },
+        &ai::Ctx {
+            room: None,
+            surface: Surface::Panel,
+            store: None,
+        },
+    );
+    assert!(!ai::failed(&out), "the lamp should have come on: {out}");
+
+    let wrote = causes(&mut rt);
+    assert!(
+        !wrote.is_empty(),
+        "turning a light on wrote no history at all"
+    );
+    assert!(
+        wrote.iter().all(|c| *c == Cause::Person(Surface::Panel)),
+        "a press on a wall keypad reached history as {wrote:?}"
+    );
+
+    // ...and the same door with a different answer, so this cannot pass by hard-coding one.
+    let _ = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "device_command".into(),
+            arguments: serde_json::json!({ "device": "Hall Light", "command": "off" }),
+        },
+        &ai::Ctx {
+            room: None,
+            surface: Surface::Voice,
+            store: None,
+        },
+    );
+    let wrote = causes(&mut rt);
+    assert!(!wrote.is_empty(), "turning it off wrote no history");
+    assert!(
+        wrote.iter().all(|c| *c == Cause::Person(Surface::Voice)),
+        "a spoken command reached history as {wrote:?}"
     );
 }

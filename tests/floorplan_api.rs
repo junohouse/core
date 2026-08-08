@@ -6,14 +6,15 @@
 //! something undrawable. A `localStorage` floorplan had none of those properties, and the
 //! last one is the one an API has to earn — the drawing tool is no longer the only writer.
 
-use junod::floorplan::Floorplan;
 use driver_sdk::proxy::ProxyRegistry;
-use junod::runtime::Runtime;
+use junod::floorplan::Floorplan;
 use junod::house::store::Store;
+use junod::runtime::Runtime;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn start(rt: Runtime, store: Option<Arc<Mutex<Store>>>) -> u16 {
     let port = TcpListener::bind("127.0.0.1:0")
@@ -47,7 +48,8 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Value {
     let mut raw = String::new();
     sock.read_to_string(&mut raw).expect("read");
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    serde_json::from_str(body).unwrap_or_else(|e| panic!("{method} {path} sent non-JSON: {e}\n{raw}"))
+    serde_json::from_str(body)
+        .unwrap_or_else(|e| panic!("{method} {path} sent non-JSON: {e}\n{raw}"))
 }
 
 /// As `request`, without assuming the answer is text. `/export` is a zip.
@@ -125,7 +127,10 @@ fn a_plan_comes_back_exactly_as_it_was_drawn() {
     let port = start(rt, None);
 
     let drawn = a_plan(living, kitchen);
-    assert_eq!(request(port, "PUT", "/floorplan", Some(&drawn.to_string()))["ok"], json!(true));
+    assert_eq!(
+        request(port, "PUT", "/floorplan", Some(&drawn.to_string()))["ok"],
+        json!(true)
+    );
 
     // Byte-for-byte, not merely equivalent: the drawing tool derives outlines, walls and
     // dimension chains from these numbers, and a value that came back as 4 instead of 4.0 or
@@ -169,9 +174,16 @@ fn a_shape_claiming_a_room_that_does_not_exist_is_unlinked_not_refused() {
     assert_eq!(reply["unlinked"], json!([9999]));
 
     let back = request(port, "GET", "/floorplan", None);
-    assert_eq!(back["rooms"].as_array().unwrap().len(), 2, "both shapes kept");
+    assert_eq!(
+        back["rooms"].as_array().unwrap().len(),
+        2,
+        "both shapes kept"
+    );
     assert_eq!(back["rooms"][0]["roomId"], json!(living));
-    assert!(back["rooms"][1].get("roomId").is_none(), "the orphan link is gone");
+    assert!(
+        back["rooms"][1].get("roomId").is_none(),
+        "the orphan link is gone"
+    );
 }
 
 #[test]
@@ -209,9 +221,19 @@ fn deleting_a_room_unlinks_its_shape_and_leaves_the_walls() {
     let rt = demo_house();
     let (living, kitchen) = rooms_of(&rt);
     let port = start(rt, None);
-    request(port, "PUT", "/floorplan", Some(&a_plan(living, kitchen).to_string()));
+    request(
+        port,
+        "PUT",
+        "/floorplan",
+        Some(&a_plan(living, kitchen).to_string()),
+    );
 
-    request(port, "POST", "/room/remove", Some(&json!({ "room": kitchen }).to_string()));
+    request(
+        port,
+        "POST",
+        "/room/remove",
+        Some(&json!({ "room": kitchen }).to_string()),
+    );
 
     let back = request(port, "GET", "/floorplan", None);
     assert_eq!(back["rooms"].as_array().unwrap().len(), 2);
@@ -256,7 +278,8 @@ fn a_project_saved_before_floorplans_existed_still_opens() {
     let old = json!({ "devices": [], "bindings": [], "rooms": [
         { "id": 1, "key": "kitchen", "title": "Kitchen", "bindings": [],
           "video_sink": null, "audio_sink": null } ] });
-    let project: junod::house::project::Project = serde_json::from_value(old).expect("the old shape still loads");
+    let project: junod::house::project::Project =
+        serde_json::from_value(old).expect("the old shape still loads");
     assert!(project.floorplan.is_empty());
     assert_eq!(project.floorplan, Floorplan::default());
 }

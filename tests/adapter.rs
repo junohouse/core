@@ -3,8 +3,8 @@
 //! A fixture that speaks the protocol and nothing else, so a failure here is the transport's
 //! and never a protocol stack's.
 
-use junod::driver::adapter::{Adapter, Down, Up};
 use junod::driver::Args;
+use junod::driver::adapter::{Adapter, Down, Up};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -24,7 +24,8 @@ fn spawn() -> (Adapter, mpsc::Receiver<Up>) {
 }
 
 fn next(rx: &mpsc::Receiver<Up>) -> Up {
-    rx.recv_timeout(Duration::from_secs(10)).expect("a frame within 10s")
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("a frame within 10s")
 }
 
 /// The whole point: a command goes out, and the device's new state comes back as an ordinary
@@ -129,7 +130,11 @@ fn two_coordinators_share_one_process_and_stay_distinct() {
         }
     }
     seen.sort();
-    assert_eq!(seen, vec![1, 2], "both coordinators answered, distinguishably");
+    assert_eq!(
+        seen,
+        vec![1, 2],
+        "both coordinators answered, distinguishably"
+    );
 
     adapter.stop();
 }
@@ -153,7 +158,10 @@ fn an_adapter_runs_only_while_something_wants_it() {
     let mut adapters = Adapters::new();
     let cwd = std::path::Path::new(".");
 
-    assert!(adapters.get("juno.zigbee").is_none(), "nothing runs by default");
+    assert!(
+        adapters.get("juno.zigbee").is_none(),
+        "nothing runs by default"
+    );
 
     let handle = adapters.ensure("juno.zigbee", &decl(), cwd, |_| {});
     assert!(handle.is_some(), "wanted, so it starts");
@@ -184,9 +192,17 @@ fn a_failing_adapter_backs_off_rather_than_spinning() {
         args: vec![],
     };
 
-    assert!(adapters.ensure("bad.driver", &missing, std::path::Path::new("."), |_| {}).is_none());
+    assert!(
+        adapters
+            .ensure("bad.driver", &missing, std::path::Path::new("."), |_| {})
+            .is_none()
+    );
     // Immediately retried, and refused: the backoff is holding.
-    assert!(adapters.ensure("bad.driver", &missing, std::path::Path::new("."), |_| {}).is_none());
+    assert!(
+        adapters
+            .ensure("bad.driver", &missing, std::path::Path::new("."), |_| {})
+            .is_none()
+    );
     assert!(adapters.get("bad.driver").is_none());
 }
 
@@ -197,12 +213,24 @@ fn reconciling_one_coordinator_leaves_the_others_routes_alone() {
     let mut adapters = Adapters::new();
 
     let nodes_a = vec![Node {
-        node: "n1".into(), name: "A".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true, room: String::new(),
+        node: "n1".into(),
+        name: "A".into(),
+        manufacturer: String::new(),
+        model: String::new(),
+        kind: "light".into(),
+        capabilities: Default::default(),
+        online: true,
+        room: String::new(),
     }];
     let nodes_b = vec![Node {
-        node: "n1".into(), name: "B".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true, room: String::new(),
+        node: "n1".into(),
+        name: "B".into(),
+        manufacturer: String::new(),
+        model: String::new(),
+        kind: "light".into(),
+        capabilities: Default::default(),
+        online: true,
+        room: String::new(),
     }];
 
     // Coordinator 1's n1 is device 100; coordinator 2's n1 is device 200.
@@ -217,10 +245,14 @@ fn reconciling_one_coordinator_leaves_the_others_routes_alone() {
         _ => None,
     });
 
-    let map = adapters.node_of.lock().unwrap();
+    let map = adapters.node_of.lock();
     assert_eq!(map.get(&100), Some(&(1, "n1".to_string())));
     assert_eq!(map.get(&200), Some(&(2, "n1".to_string())));
-    assert_eq!(map.len(), 2, "reconciling the second must not have erased the first");
+    assert_eq!(
+        map.len(),
+        2,
+        "reconciling the second must not have erased the first"
+    );
 }
 
 /// A node nobody has adopted is offered, not added. A broadcast on a mesh is not consent to put
@@ -229,11 +261,17 @@ fn reconciling_one_coordinator_leaves_the_others_routes_alone() {
 fn an_unadopted_node_gets_no_route() {
     let mut adapters = Adapters::new();
     let nodes = vec![Node {
-        node: "stranger".into(), name: "?".into(), manufacturer: String::new(),
-        model: String::new(), kind: "light".into(), capabilities: Default::default(), online: true, room: String::new(),
+        node: "stranger".into(),
+        name: "?".into(),
+        manufacturer: String::new(),
+        model: String::new(),
+        kind: "light".into(),
+        capabilities: Default::default(),
+        online: true,
+        room: String::new(),
     }];
     adapters.reconcile(1, &nodes, &|_, _| None);
-    assert!(adapters.node_of.lock().unwrap().is_empty());
+    assert!(adapters.node_of.lock().is_empty());
 }
 
 /// The reason a Zigbee adapter is worth having at all: `zigbee-herdsman-converters` knows what
@@ -258,16 +296,28 @@ fn two_bulbs_of_different_capability_do_not_collapse_into_one_contract() {
     assert_eq!(nodes.len(), 2);
 
     let hall = &nodes[0];
-    assert_eq!(hall.capabilities.get("supports_cct"), Some(&serde_json::json!(true)));
-    assert_eq!(hall.capabilities.get("cct_min"), Some(&serde_json::json!(2200)));
+    assert_eq!(
+        hall.capabilities.get("supports_cct"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        hall.capabilities.get("cct_min"),
+        Some(&serde_json::json!(2200))
+    );
 
     // The porch bulb says what it cannot do, which is an answer rather than an omission — the
     // distinction the proxy layer already draws for hand-written manifests.
     let porch = &nodes[1];
-    assert_eq!(porch.capabilities.get("dimmer"), Some(&serde_json::json!(false)));
+    assert_eq!(
+        porch.capabilities.get("dimmer"),
+        Some(&serde_json::json!(false))
+    );
     assert_eq!(porch.capabilities.get("supports_cct"), None);
 
-    assert_ne!(hall.capabilities, porch.capabilities, "same kind, different contracts");
+    assert_ne!(
+        hall.capabilities, porch.capabilities,
+        "same kind, different contracts"
+    );
 }
 
 /// An adapter that says nothing about a node's capabilities gets the contract's own defaults,

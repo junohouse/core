@@ -23,6 +23,19 @@
 //! space. So: separate process, and nothing here can touch the house except by asking the
 //! controller over HTTP like any other client.
 //!
+//! # Nothing here is hand-written any more, and that is the point
+//!
+//! This was a static file server and a reverse proxy written by hand: a mime table, a
+//! single-page fallback, a path-traversal guard, and a loop copying bytes between two sockets.
+//! Every one of those is a solved problem with a corner in it, and the copying loop had one —
+//! it wrote without flushing, so a held stream delivered nothing at all while looking correct
+//! from the outside.
+//!
+//! `ServeDir` does the files, including the traversal guard, the mime table, conditional
+//! requests and ranges. `hyper` does the forwarding, and because it streams bodies natively
+//! there is no copying loop left to get wrong: an event stream is simply a body that has not
+//! finished.
+//!
 //! ```text
 //!   JUNO_LISTEN   where to listen             (default 127.0.0.1:7421)
 //!   JUNO_CORE     the controller              (default http://127.0.0.1:7420)
@@ -34,13 +47,21 @@
 //! ponytail: no TLS, no auth, no caching headers on the app itself. A LAN service in front of
 //! a LAN service. Put a real reverse proxy in front of it the day this faces the internet.
 
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use tiny_http::{Header, Request, Response, Server};
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::{IntoResponse, Redirect, Response};
+use std::path::PathBuf;
 
-/// Bodies we will hold in memory. Generous: `POST /import` carries a whole exported project,
-/// drivers bundled in, and the controller's own limit is the one that should refuse it.
-const MAX_BODY: usize = 128 * 1024 * 1024;
+/// Talks HTTP/1.1 to the controller and streams bodies through untouched — which is what makes
+/// `/events` work without this file knowing what an event stream is.
+type Client =
+    hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
+
+#[derive(Clone)]
+struct Host {
+    core: String,
+    client: Client,
+}
 
 fn env_or(key: &str, fallback: impl Into<String>) -> String {
     std::env::var(key)
@@ -49,7 +70,8 @@ fn env_or(key: &str, fallback: impl Into<String>) -> String {
         .unwrap_or_else(|| fallback.into())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listen = env_or("JUNO_LISTEN", "127.0.0.1:7421");
     let core = env_or("JUNO_CORE", "http://127.0.0.1:7420")
         .trim_end_matches('/')
@@ -61,8 +83,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the configurator, which is at least not a dead end.
     let control = env_or("JUNO_CONTROL", "/ui/");
 
-    // Said plainly at startup rather than discovered as a blank page: this is an ordinary
-    // path that is easy to get wrong, and a missing build is not fatal on its own.
     println!("Juno configurator on http://{listen}/ui  —  forwarding to {core}");
     println!("  \"Control →\" and / go to {control}");
     if !configurator.is_dir() {
@@ -72,213 +92,152 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let server = Server::http(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    for request in server.incoming_requests() {
-        let (core, configurator, control) = (core.clone(), configurator.clone(), control.clone());
-        // A panic serving one page must not take the rest down with it.
-        std::thread::spawn(move || {
-            if let Err(e) = handle(request, &core, &configurator, &control) {
-                eprintln!("juno-ui: {e}");
-            }
-        });
-    }
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    axum::serve(listener, router(&configurator, core, control)).await?;
     Ok(())
 }
 
-fn handle(
-    mut request: Request,
-    core: &str,
-    configurator: &Path,
-    control: &str,
-) -> std::io::Result<()> {
-    let method = request.method().as_str().to_string();
-    let target = request.url().to_string();
-    let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
+/// Everything this serves, in one place so it can be exercised without a socket.
+fn router(configurator: &std::path::Path, core: String, control: String) -> axum::Router {
+    // Anything under `/ui` that is not a file is the app itself: its router owns those paths,
+    // not the disk. `ServeDir` refuses to serve outside the root whatever the URL says, so the
+    // traversal guard is its rather than ours.
+    let index = configurator.join("index.html");
+    let app_files = tower_http::services::ServeDir::new(configurator)
+        .fallback(tower_http::services::ServeFile::new(index));
 
-    // The app is built with `base: "/ui/"`, so it stays there, and the bare address means the
-    // resident screen — see `JUNO_CONTROL`.
-    if method == "GET" && (path == "/" || path == "/index.html") {
-        return request
-            .respond(page(302, Vec::new(), "text/plain").with_header(header("location", control)));
-    }
-
-    if method == "GET" && (path == "/ui" || path.starts_with("/ui/")) {
-        return match static_file(configurator, &path) {
-            Some((body, mime)) => request.respond(page(200, body, mime)),
-            None => request.respond(page(
-                404,
-                format!("no configurator build at {}", configurator.display()).into_bytes(),
-                "text/plain; charset=utf-8",
-            )),
-        };
-    }
-
-    // Everything else is the controller's. Read the body first — `respond` consumes the
-    // request, and the body has to be in hand before then.
-    let mut body = Vec::new();
-    request
-        .as_reader()
-        .take(MAX_BODY as u64 + 1)
-        .read_to_end(&mut body)?;
-    if body.len() > MAX_BODY {
-        return request.respond(page(413, b"body too large".to_vec(), "text/plain"));
-    }
-
-    let response = match forward(core, &method, &target, &request, body) {
-        Ok((status, mime, bytes)) => page(status, bytes, &mime),
-        // The controller being down is the common case here — it restarts, this does not —
-        // so say which address failed rather than just "error".
-        Err(e) => page(
-            502,
-            format!("cannot reach the controller at {core}: {e}").into_bytes(),
-            "text/plain; charset=utf-8",
-        ),
+    let host = Host {
+        core,
+        client: hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build_http(),
     };
-    request.respond(response)
-}
 
-/// One request passed through to the controller, kept as bytes.
-///
-/// Bytes rather than text on purpose: `/artwork` answers with a JPEG, and a decode-and-reencode
-/// in the middle of a proxy turns a channel logo into rubble.
-fn forward(
-    core: &str,
-    method: &str,
-    target: &str,
-    request: &Request,
-    body: Vec<u8>,
-) -> Result<(u16, String, Vec<u8>), String> {
-    let mut out = ureq::http::Request::builder()
-        .method(method)
-        .uri(format!("{core}{target}"));
-    // Content-type carries through because the controller reads it; hop-by-hop headers and
-    // `host` do not, because they describe *this* connection, not the one being made.
-    for h in request.headers() {
-        let name = h.field.as_str().as_str().to_ascii_lowercase();
-        if matches!(
-            name.as_str(),
-            "content-type" | "accept" | "mcp-protocol-version"
-        ) {
-            out = out.header(name, h.value.as_str());
-        }
-    }
-    let out = out
-        .body(body)
-        .map_err(|e| format!("`{target}` is not a usable request: {e}"))?;
-
-    let mut response = agent().run(out).map_err(|e| e.to_string())?;
-    let status = response.status().as_u16();
-    let mime = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY as u64)
-        .read_to_vec()
-        .map_err(|e| e.to_string())?;
-    Ok((status, mime, bytes))
-}
-
-/// Built once and shared, so the connection to the controller is pooled rather than
-/// re-handshaken for every poll of `/snapshot`.
-fn agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                // A status is something to pass on, not an error to swallow: a 404 from the
-                // controller has to reach the page as a 404.
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .max_redirects_will_error(false)
-                // Long enough for a driver install or a network scan, which are the slow ones.
-                .timeout_recv_response(Some(std::time::Duration::from_secs(120)))
-                .timeout_recv_body(Some(std::time::Duration::from_secs(120)))
-                .user_agent("juno-ui")
-                .build(),
+    axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(|| async move { Redirect::temporary(&control) }),
         )
-    })
+        .nest_service("/ui", app_files)
+        // Everything else belongs to the controller.
+        .fallback(forward)
+        .with_state(host)
 }
 
-/// A file out of the configurator build, with the single-page fallback its router needs.
-fn static_file(root: &Path, path: &str) -> Option<(Vec<u8>, &'static str)> {
-    if !root.is_dir() {
-        return None;
+/// Pass a request through to the controller and stream the answer back.
+///
+/// The body goes both ways untouched, which is the whole reason this is four lines of plumbing
+/// rather than a copying loop: `/artwork` is a JPEG that must not be decoded, and `/events` is
+/// a body that never ends. Neither needs special-casing when nothing is buffering.
+async fn forward(State(host): State<Host>, mut request: Request) -> Response {
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let Ok(uri) = format!("{}{path}", host.core).parse() else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("`{path}` is not a usable path"),
+        )
+            .into_response();
+    };
+    *request.uri_mut() = uri;
+    // The controller is on another connection, so this one's `Host` is not its business.
+    request.headers_mut().remove(axum::http::header::HOST);
+
+    match host.client.request(request).await {
+        Ok(answer) => answer.into_response(),
+        // The controller being down is the common case — it restarts, this does not — so say
+        // which address failed rather than just "error".
+        Err(e) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            format!("cannot reach the controller at {}: {e}", host.core),
+        )
+            .into_response(),
     }
-    let rel = path.strip_prefix("/ui")?.trim_start_matches('/');
-    // A single-page app: anything that is not a real file is the app itself.
-    let candidate = root.join(if rel.is_empty() { "index.html" } else { rel });
-    let file = if candidate.is_file() {
-        candidate
-    } else {
-        root.join("index.html")
-    };
-
-    // Refuse to serve outside the build directory, whatever the request says. Canonicalising
-    // both sides is what makes `../` in a URL a 404 rather than a way to read the house file.
-    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
-        return None;
-    };
-    if !file.starts_with(&root) {
-        return None;
-    }
-
-    let mime = match file.extension().and_then(|e| e.to_str()) {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("woff2") => "font/woff2",
-        Some("json") => "application/json",
-        _ => "application/octet-stream",
-    };
-    std::fs::read(file).ok().map(|b| (b, mime))
-}
-
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name, value).expect("a header this module wrote is valid ASCII")
-}
-
-fn page(status: u16, body: Vec<u8>, mime: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_data(body)
-        .with_status_code(status)
-        .with_header(header("content-type", mime))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
 
-    /// The guard that stops a URL reading the rest of the disk. `/ui/../../etc/passwd` is the
-    /// whole reason `static_file` canonicalises instead of just joining.
-    #[test]
-    fn a_url_cannot_climb_out_of_the_build_directory() {
-        let root = std::env::temp_dir().join("juno-ui-test");
-        let _ = std::fs::create_dir_all(root.join("assets"));
+    /// These do not test `ServeDir` — that is somebody else's crate, and testing it here would
+    /// be the same mistake as testing solar arithmetic in `house::sun`. What they test is that
+    /// it is *wired up to mean what this service promises*: that `/ui` is a single-page app,
+    /// that a URL cannot reach the disk outside the build, and that `/` goes where a
+    /// deployment said. Those are ours however little code they take.
+    fn build() -> (axum::Router, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("juno-ui-router-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
         std::fs::write(root.join("index.html"), "<!doctype html>app").unwrap();
         std::fs::write(root.join("assets/app.js"), "console.log(1)").unwrap();
-        // Something real, outside the root, that a traversal would be trying to reach.
+        // Something real outside the build, which a traversal would be trying to reach.
         std::fs::write(root.parent().unwrap().join("juno-ui-secret"), "sk-1").unwrap();
+        (
+            router(&root, "http://127.0.0.1:1".into(), "/ui/".into()),
+            root,
+        )
+    }
 
-        let (body, mime) = static_file(&root, "/ui/assets/app.js").expect("a real asset");
-        assert_eq!(body, b"console.log(1)");
-        assert_eq!(mime, "text/javascript; charset=utf-8");
+    async fn get(router: &axum::Router, path: &str) -> (axum::http::StatusCode, String) {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
 
-        // The SPA fallback: an unknown route is the app, not a 404.
-        let (body, _) = static_file(&root, "/ui/rooms/kitchen").expect("the app itself");
-        assert_eq!(body, b"<!doctype html>app");
+    #[tokio::test]
+    async fn the_app_is_served_and_a_url_cannot_climb_out_of_it() {
+        let (router, _root) = build();
 
-        // ...but the fallback must not become a way out of the directory.
-        let climb = static_file(&root, "/ui/../juno-ui-secret");
+        let (status, body) = get(&router, "/ui/assets/app.js").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "console.log(1)");
+
+        // A route the app owns rather than a file: the single-page fallback.
+        let (status, body) = get(&router, "/ui/rooms/kitchen").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "<!doctype html>app");
+
+        // ...and that fallback must not become a way out of the directory.
+        let (_, body) = get(&router, "/ui/../juno-ui-secret").await;
         assert!(
-            climb.is_none() || climb.unwrap().0 == b"<!doctype html>app",
-            "a traversal must reach the app or nothing, never a file outside the root"
+            !body.contains("sk-1"),
+            "a URL reached a file outside the build: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_bare_address_goes_where_the_deployment_said() {
+        let (router, _root) = build();
+        let response = router
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_redirection(),
+            "{:?}",
+            response.status()
+        );
+        assert_eq!(
+            response.headers()[axum::http::header::LOCATION],
+            "/ui/",
+            "the Control link has to land where JUNO_CONTROL points"
+        );
+    }
+
+    /// The controller being unreachable is the common case — it restarts, this does not — and
+    /// it must read as a gateway problem naming the address, not as a crash.
+    #[tokio::test]
+    async fn a_controller_that_is_down_says_so() {
+        let (router, _root) = build();
+        let (status, body) = get(&router, "/project").await;
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+        assert!(body.contains("127.0.0.1:1"), "{body}");
     }
 }

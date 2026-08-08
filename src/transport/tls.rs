@@ -134,15 +134,20 @@ fn parse_client_identity(
     ),
     String,
 > {
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("bad client certificate: {e}"))?;
+    // `rustls-pki-types`' own PEM reader rather than `rustls-pemfile`, which was declared
+    // unmaintained (RUSTSEC-2025-0134) and whose job this crate absorbed. One dependency fewer
+    // and the same types out the other end.
+    use rustls_pki_types::pem::PemObject;
+
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("bad client certificate: {e}"))?;
     if certs.is_empty() {
         return Err("no certificate found in the paired client certificate".into());
     }
-    let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-        .map_err(|e| format!("bad client key: {e}"))?
-        .ok_or("no private key found in the paired client key")?;
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|_| "no private key found in the paired client key")?;
     Ok((certs, key))
 }
 

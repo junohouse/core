@@ -12,6 +12,457 @@ differently, and you cannot hand an LLM a stable vocabulary that changes per ven
 
 ---
 
+## 0. Execution model — control plane and data plane
+
+**Read this first.** Everything below it is *what* the system models; this is *how it runs*,
+and it is the part that is easy to break by accident. Three invariants hold it together, and
+each one is enforced by structure rather than by remembering, because each one has already
+been broken by somebody who knew the rule.
+
+### The two speeds
+
+| | Control plane | Data plane |
+| --- | --- | --- |
+| What | Programming changes: a device added, a cable moved, a rule edited, a driver installed | A keypad press, a motion sensor, a remote asking for a source |
+| How often | Rarely, and a person is watching | Constantly, and it is the only latency anybody feels |
+| Allowed to | Walk every device, rebuild indexes, touch a disk, take a second | Look things up, decide, put bytes on a wire |
+
+The rule that follows from it: **anything whose cost grows with the size of the house belongs
+on the control plane.** A house with five hundred rules must not make pressing a light switch
+slower than a house with five.
+
+This is what Crestron does by compiling SIMPL, and what Control4 does by resolving bindings at
+project-build time. Neither searches a graph when you press a button.
+
+### What the control plane precomputes
+
+Three things used to be worked out on every press. All three are now built when *programming*
+changes and looked up when something happens.
+
+**The compiled rule set** — `house::program`. Which rules a signal can wake is a function of
+the rule set, not of the press. It used to be a scan of every rule crossed with every trigger
+crossed with every pending event, repeated up to `MAX_CHAIN` rounds and again for the timer
+pass: the cost of pressing a keypad grew with how much of the house had been programmed. It is
+now two hash probes.
+
+The index only *narrows* — `matches` still decides, so `to`, `op` and the order rules fire in
+are untouched. Clock triggers are deliberately absent: nothing a device does can wake 07:00,
+and the scheduled pass still scans because it runs once a minute. The lookup is nested maps
+rather than a `(BindingId, String)` key, because a tuple key can only be probed by *building*
+one, and allocating a `String` per state change is the thing this was supposed to remove.
+
+**The wiring** — `house::path::Topology`. `route` rebuilt the whole AV graph per call: every
+device crossed with every connection it declares, three fresh `HashMap`s, then a linear scan of
+every endpoint to find where to start and another to find where to finish. Then again for the
+audio path, and again per room in `devices_in_use_elsewhere`. The module doc had claimed "then
+cached" since it was written; there was no cache.
+
+What deliberately did **not** move is the search. Path cost adds two for a device that is cold,
+so which path wins depends on what is currently switched on — precomputing routes wholesale
+would have frozen that and quietly started waking devices it used to avoid. Only the wiring is
+precomputed; the search still runs live. Routing behaviour is unchanged, which is why the AV
+tests pass untouched.
+
+**The rendered house** — `api::Renders`. `/project` is a pure function of the house, and twenty
+panels polling it were re-deriving the same answer twenty times a second while holding the
+runtime lock. See §0b.
+
+### What was measured
+
+Every number here came from a test that fails if it regresses, and each was reproduced by
+mutating the fix back out. They are in one place because the arguments in this document rest
+on them.
+
+| | Before | After |
+| --- | --- | --- |
+| One unplugged device on a live IP | **5.7 s** of frozen house | its own timeout, nobody else's |
+| Four devices at 400 ms each | 1.6 s, serial | ~400 ms, concurrent |
+| A driver's single follow-up request | **29 requests** on the wire | 1 |
+| `/project`, one poll | 3.8 ms | 193 µs |
+| `/project`, twenty panels at 1 Hz | 73 ms of every second | 0.12 ms |
+| Installing a driver | house stops answering entirely | answers in < 2 s, work continues |
+| Pairing a device | request blocks for the conversation | answers in < 600 ms |
+| Waking rules on an event | scan of every rule × trigger × event | two hash probes |
+| Working out an AV path | whole graph rebuilt per call | built when the wiring changes |
+| Hourly mining | ~33 ms holding the house | unchanged, and now bounded by a test |
+
+The last row is there deliberately. It was *assumed* to be a freeze on the strength of a
+comment, measured at 33 ms, and left alone — a bound in `tests/mine_timing.rs` rather than a
+fix nobody needed.
+
+### Invariant 1 — the runtime lock is never held while a socket is open
+
+`Runtime` sits behind one lock, and everything needs it: every API request, every rule, every
+press. So anything held across a network call is a freeze of *the whole house*, not of the
+device involved.
+
+This was broken. `Io::pump` performed HTTP inline while holding the lock, on the 200 ms tick
+and again in `settle`, so one unplugged device on a live IP froze every room for the length of
+its timeout — **measured at 5.7 seconds**, against a 3 s connect and 6 s read budget.
+
+`transport::pump` is now three phases, and the middle one holds nothing:
+
+```
+take     lock, drain the outbox, unlock                    microseconds
+perform  no locks at all. HTTP concurrently, one per device seconds, and nobody waits
+deliver  lock, feed the answers back, unlock               microseconds
+```
+
+HTTP can do this because it needs nothing from `Io` — it never touches the connection map. A
+held connection does, so `LineSpec` reads the address and credentials out of the project while
+the lock is cheap, and opening the socket then needs no runtime at all.
+
+Anything a reply asks for lands back on the outbox and is taken by the next round: one level
+of chaining per round, `MAX_ROUNDS` of them. That bound is load-bearing — see invariant 3.
+
+Reaching it is reported rather than absorbed. A driver answering its own answers forever used
+to look, from outside `pump`, exactly like finishing: an empty problem list, and the requests
+still queued simply dropped — a device that was never told anything, reported as success. The
+same applies to `MAX_CHAIN` in the rule engine, where the truncated thing is a rule that
+silently did not run. Both now say what they abandoned.
+
+*Guarded by* `tests/pump.rs`, which measures the wall clock rather than reading the code.
+Holding the lock across the perform phase reproduces the 5.7 seconds; making the requests
+serial turns four devices at 400 ms into 1.6 seconds instead of 400.
+
+### Invariant 2 — derived state cannot drift from what it is derived from
+
+Two things are computed from the project and cached. Both are on the press path, so both would
+be a freeze if rebuilt there, and both would be a *wrong house* if allowed to go stale.
+
+| Derived | From | Kept honest by |
+| --- | --- | --- |
+| `program.triggers` — which rules a signal can wake | the rule set | `Runtime::rules_mut()`, the only mutable door, which recompiles when it drops |
+| `topology` — the wiring, per signal | devices, their drivers, the cables | a fingerprint checked on **every read** |
+
+Two different mechanisms, because the surfaces differ. The rule set is touched in seven
+places, so making the field private and routing them through a guard is proportionate — and
+the compiler finds every site for you. The project is touched in about two hundred and fifty,
+so instead the topology validates itself on read: a fingerprint over exactly what the graph is
+built from costs about a microsecond against the tens a rebuild costs, and there is nothing to
+forget.
+
+**Why this is structural rather than documented:** three separate places in this codebase
+stated an invariant in a comment and broke it on the next line — I/O under the runtime lock, a
+"snapshot" that took the lock, and a route cache the doc described and nobody wrote. A rule
+that has been broken three times by people who knew it is not a rule, it is a wish.
+
+The exception is deliberate and marked: bumping a rule's run counter after it fires goes
+*around* the guard, because that happens on the data plane and recompiling there would be
+exactly the mistake this prevents.
+
+### Invariant 3 — a driver's intentions are executed exactly once
+
+`process` puts every `Http` and `Tx` a driver asks for onto the outbox **and** returns it in
+the event list. Both are needed — the outbox is the work queue, the returned list is what the
+caller reports — but only one of them may be executed.
+
+This was broken too, and it compounded: `flush` carried out the returned list while the same
+events sat on the outbox, so every follow-up went out twice, and each execution delivered a
+reply that queued another. A driver asking for one thing when its first reply arrived produced
+**twenty-nine requests**. That is the ordinary shape of a two-step protocol — a Roku app list,
+a receiver echoing status — so it was happening to real devices on every poll.
+
+Deliver, and stop. The next round takes it off the outbox once.
+
+*Guarded by* `tests/pump.rs`, counting what reaches a socket.
+
+### What runs where
+
+**Async shell, synchronous core.** `axum` answers the socket; every route that touches the
+house hands straight off to a blocking thread through `api::in_the_house`. Nothing behind that
+seam knows tokio exists — dispatch, the rule engine and the drivers are ordinary blocking code,
+and the driver ABI is `extern "C"` and could not be awaited even if they were not.
+
+The edge is async because the things at the edge want it: many idle connections, held event
+streams, and an MCP server that ships as a tower service. The core is synchronous because the
+work is microseconds of decision behind one lock — and because an `.await` in the middle of a
+state transition is precisely the hazard invariant 1 exists to prevent. An async mutex held
+across an await stalls a house exactly as a blocking one does.
+
+| | Holds | Does |
+| --- | --- | --- |
+| tokio executor | nothing | accepts, routes, holds idle connections and event streams |
+| Blocking pool (`in_the_house`) | `rt` briefly, per route | decides, queues to the outbox, then `settle` |
+| Housekeeping, 200 ms | `rt` briefly | `poll_due`, `tick_schedules`, `tick_timers`, `tick_adapters` — all in-memory |
+| Housekeeping, then | nothing, then `rt` | `transport::pump` and `listen`, phases as above |
+| Adapter readers, one per coordinator | never `rt` | park frames; `tick_adapters` is the only place their traffic lands |
+| Scoped, one per in-flight HTTP | nothing | one request |
+
+Two locks exist. `rt` protects the house; `io` protects the map of held connections. **`io`
+may be held while `rt` is not. `rt` must never be held while a socket is open** — and now also:
+**never across an `.await`.**
+
+Neither poisons. `std::sync::Mutex` marks itself poisoned if a thread panics while holding it,
+and every later `lock()` fails — so one bug in one request took the entire house down until
+somebody restarted it, permanently, from a fault that affected a single light. That trade makes
+sense for a program that can abort; it is the wrong one for a house. `parking_lot` does not
+poison, and the guard is still `!Send`, so the compiler still refuses to let one be held across
+an `.await`. Panicking mid-transition may leave a value stale, and the next poll of that device
+corrects it — a house that recovers by itself beats one that is certainly dead.
+
+`juno-ui` is the same shape and the same stack — axum, `tower-http`'s `ServeDir` for the
+files, `hyper` for the forwarding. It holds no shared state at all, so it needs none of the
+lock discipline above; what it needs is to not have been written by hand, which is the whole
+of its story. See its module note.
+
+### Known ceilings
+
+Marked in the source with `ponytail:` and collected here because they are the things most
+likely to matter next.
+
+- **Writes to held connections are serial**, behind the one `io` lock, each bounded by a 250 ms
+  read. The runtime is free throughout. Give `Io` a lock per device if a rack of serial gear
+  makes it show up.
+- **Mining holds `rt`**, hourly, measured at ~33 ms over a month of history across fourteen
+  bindings — imperceptible, and bounded by `tests/mine_timing.rs`. Co-occurrence pairs
+  bindings, so an estate with two hundred may behave unlike a house with fourteen; if that
+  bound trips, mine against a detached copy rather than raising the number.
+- **`POST /setup/adopt` and `POST /import` still hold `rt` while they work.** Adopt is short;
+  import unpacks an archive, which is disk rather than network and bounded by the file, but a
+  project with its drivers bundled is tens of megabytes.
+- **`POST /import` holds `rt` while unpacking an archive.** Disk, not network, and bounded by
+  the file — but a project with its drivers bundled is tens of megabytes.
+- **One thread per request**, unbounded. Fine at "a person talking" rates.
+- **Path cost depends on live state** — `cost` prefers a device that is already on — so routes
+  cannot be fully precomputed, only the wiring. Enumerate candidate paths on the control plane
+  and score them on the data plane if the search ever matters.
+
+## 0a. Three things, followed all the way through
+
+The invariants above say what may not happen. These say what does. Everything here is one path
+through the code, in order, with the reason for each hand-off — because the shape only makes
+sense once you have watched something cross it.
+
+### A keypad press turns on a light
+
+1. **The press arrives.** A driver's reader thread has been sitting on a held connection and
+   hears a button. It parks a frame; it does not touch the runtime. Reader threads never take
+   that lock — `tick_adapters` is the only place their traffic lands, which is what stops a
+   chatty device from competing with a person.
+
+2. **The 200 ms tick picks it up.** `housekeeping_loop` takes the runtime, runs `poll_due`,
+   `tick_schedules`, `tick_timers`, `tick_adapters`, and releases. All of it is in-memory
+   bookkeeping — microseconds — because everything that touches a network is below, with the
+   lock released.
+
+3. **The frame becomes an event.** `deliver_and_fire` hands it to the driver, which returns
+   `HostCall`s: what it *wants*, never what it did. A `Notification` for the button, perhaps a
+   `SetState`. Drivers never open sockets; that is the property that makes the whole rest of
+   this possible.
+
+4. **Rules are woken by lookup, not by scanning.** `fire` asks the compiled index which rules
+   named this binding and this key. Two hash probes. The index only narrows — `matches` still
+   decides, so `to` and `op` mean exactly what they say — and candidates come back in
+   declaration order, because a person who wrote "arm the alarm" after "lights off" is entitled
+   to that order.
+
+5. **The rule's action dispatches.** `command(binding, "on", …)` crosses the proxy boundary
+   into the light's driver, which returns more `HostCall`s. An `Http` or `Tx` among them goes
+   onto the **outbox** and is *also* returned. Both are needed — the outbox is the work queue,
+   the return value is what the caller reports — and executing both is the bug that once sent
+   every follow-up twenty-nine times.
+
+6. **The lock is released.** Nothing has gone on a wire yet.
+
+7. **`transport::pump` performs it.** Take the outbox under the lock; release; run every HTTP
+   request *concurrently, holding nothing*; re-acquire only to feed the answers back. A device
+   that has been unplugged costs its own timeout and nobody else's.
+
+8. **The answer comes back as an event.** `http_response` is delivered to the driver like any
+   other notification. Anything it asks for lands on the outbox for the next round — one level
+   of chaining per round, bounded.
+
+9. **The revision moves**, because state changed. Every held `/events` stream sees it within
+   50 ms and every screen re-reads a view that costs 193 µs.
+
+10. **History is written later.** The journal is drained by `Housekeeping` with no lock held.
+    A light must never wait for a disk.
+
+### Somebody installs a driver
+
+1. **The request returns immediately** with a job id. It does not wait, and that is not about
+   locks: a registry fetch can take minutes, and a held socket is a configurator showing a
+   spinner and a phone deciding the network is broken.
+
+2. **Asking again joins it.** Keyed on kind and subject. Without this, the fix for the spinner
+   *causes* a second download into the same directory.
+
+3. **The job fetches with no runtime at all.** `fetch_for_install` is a free function — the
+   compiler cannot stop somebody holding a lock across it, but there is no `self` here to have
+   come from a guard.
+
+4. **It says what it is doing** by bumping the revision, so progress arrives on the same
+   channel as everything else rather than needing one of its own.
+
+5. **Only the last step takes the house**, and it is the fast one: `install_fetched` registers
+   what is already on disk.
+
+### Somebody pairs a device
+
+A pairing is not one long operation. It is turns — "press the link button", then poll until it
+has been — with a person in the middle. So:
+
+1. **`/setup/start` answers with a job**, and the turn runs behind it.
+
+2. **The flow drives itself.** `discovery::drive` asks the driver what to do next. `Fetch` and
+   `Session` are the two steps core performs itself; everything else means a person is needed.
+
+3. **The lock is taken per driver turn and never for the network.** `drive_shared` gives the
+   state machine that policy; the `&mut Runtime` path gives it the other, holding throughout,
+   and the tests use that one. One machine, two policies — rather than two machines that drift.
+
+4. **When the flow needs a person it parks**, the job finishes carrying the session, and the
+   next request resumes from it. That parking already existed; what changed is that the polling
+   *between* parks stopped happening inside a request.
+
+## 0b. Keeping a screen current
+
+Two halves, and they only work together.
+
+**Rendering once per change.** `/project` is a pure function of the house, and twenty panels
+polling it were re-deriving the same answer twenty times a second while holding the runtime
+lock — 3.6 ms a render on a thirteen-device house, so 73 ms of every second. It is now rendered
+when the house changes and handed out as text: 193 µs a poll, which is what `/health` costs.
+The win is not that a render got faster, it is that **the cost stopped scaling with how many
+people are looking**.
+
+Keyed on `Runtime::revision`, bumped where changes already funnel — the two journal appends,
+the recompile behind a rule edit, and `settle` for project edits that change a view without
+changing any device's state. A render also expires after 200 ms, as a backstop rather than the
+mechanism: that surface is small but not zero, so a bump nobody adds costs a fraction of a
+second of staleness instead of a permanently wrong screen.
+
+**Telling the screen.** `GET /events` holds a server-sent-event stream and emits the revision
+whenever it moves. It deliberately does not send the change: the screen re-reads a view that
+now costs nothing, so there is no incremental state to apply wrongly, no ordering to get wrong,
+and a client that misses an event catches up on the next one.
+
+That combination is why the polling half had to come first — push is only cheap because a
+re-read is. Latency is under the 50 ms the stream looks at the counter on; a thread per held
+stream, asleep, which is nothing for the number of screens a house has.
+
+## 0c. Work that takes longer than an answer should
+
+`driver::adapter` states the rule and calls it load-bearing: **core never waits.** A command to
+a radio queues a frame and returns; the light's new level arrives later as an ordinary
+notification. That is what makes a wedged Node process a line in a log rather than a frozen
+living room.
+
+Two things never got the rule. Installing a driver crosses the internet twice; pairing a device
+is a conversation with a bridge. Both ran inside a request, holding the house — measured at a
+total stall, `tests/install.rs`.
+
+Releasing the lock fixes the freeze and leaves four problems standing, which is why that alone
+was not the answer:
+
+- **The request still hangs.** Five minutes of held socket is a configurator showing a spinner
+  and a phone deciding the network is broken.
+- **Nothing can say how it is going.** "Fetching the index", "downloading", "installing" are
+  all the same blank wait.
+- **Nothing can be cancelled.** A download nobody wants finishes anyway.
+- **A retry starts a second one**, into the same directory. That is how a spinner becomes a
+  corrupted install.
+
+So slow work stops being request-scoped. A request *starts* a job (`api::job`) and answers
+immediately with its id; the job runs on its own thread, taking the house only for the fast
+steps; and progress is published by bumping the revision — so a screen hears about it over
+`/events`, the same way it hears about everything else. No second channel, no polling loop, no
+mechanism to keep in step with the first one.
+
+Two details that are the difference between this working and merely existing:
+
+- **Asking twice joins the job already running**, keyed on kind and subject. This is the
+  retry case, and without it the fix for the spinner *causes* the corrupted install.
+- **A running job is never forgotten**, however old, because something is still holding a
+  thread for it. Only finished ones age out.
+
+Not a queue, not a scheduler, and not persisted: a job lost to a restart should be started
+again rather than resumed, because half an install is not a thing to pick up in the middle.
+
+**Pairing is the case that shaped this.** A conversation with a bridge is *not* one long
+operation: it is turns — "press the link button", then poll until it has been — with a person
+in the middle. So a job here runs one turn and finishes, carrying the session in its result;
+the next request resumes from it. The flow already parked when it needed a person, which is
+why this fitted: what changed is that the *polling between* parks stopped happening inside the
+request, and stopped holding the house. `discovery::drive` is the state machine and has no
+opinion about locking; `drive_shared` gives it one lock per driver turn and none for the
+network in between, so the same machine runs under a held lock in a test and a per-turn one in
+production rather than there being two of it to disagree.
+
+**Not a child process**, and the distinction is worth stating because adapters are. An adapter
+is a child because it runs *somebody else's* protocol stack — `zwave-js`, `zigbee-herdsman` —
+so the isolation is about foreign code and unbounded memory. A download is our own code doing
+I/O; a process would buy IPC to debug and nothing else. What the child was there for is the
+rule, not the mechanism.
+
+## 0d. Where a cluster would attach
+
+Not built, and worth knowing the shape before it is. The reason `Runtime` is moving toward
+being an actor — one owner, an ordered command stream — is that **an actor is a replicated
+state machine**: ordered commands in, deterministic transitions out. Swap the channel for a
+replicated log and the state logic does not change. A `Mutex<Runtime>` can never be clustered,
+because there is no command stream to replicate.
+
+Two things must be true before that is possible, and both are cheap now and expensive later:
+
+- **Commands must be data.** `house::command::Command` is that type: what a keypad, a rule,
+  the assistant or a device report does, expressed as something that crosses a wire. Data
+  rather than closures for two reasons, and the second is the one that decided it. A channel of
+  closures gives a single owner but enforces nothing — code can open a socket, and running it
+  on the owning thread blocks that thread exactly as holding the lock blocked every caller. A
+  command has no body to put a network call inside, so the thing invariant 1 forbids becomes
+  unsayable rather than discouraged. And a boxed closure does not cross a wire, so it could
+  never be replayed.
+
+  `tests` in that module hold the property the whole design rests on: the same commands, in
+  the same order, at the same instants, reach the same house — checked *through the serialised
+  form*, because that is what a replica would actually receive.
+
+  It **is** the dispatch path. Every runtime write enters through `Issued::apply`: the tool
+  surface's device and room commands, and every device report — which is the largest share of
+  the stream in a running house. `Runtime::deliver_and_fire` has exactly one caller left, which
+  is what makes that structural rather than a convention.
+
+  Two things a rule's own commands are deliberately *not* in the stream. A replica replaying a
+  report runs the same rules against the same state and issues the same commands itself;
+  recording them separately would apply every automation twice. So `fire` stays inside the
+  transition, and `Runtime::command` stays directly reachable from the rule engine.
+
+  Wiring it found a live bug rather than only preparing for a cluster. Nothing on the way in
+  had ever set a cause, so every command from every door landed in history as
+  `Person(Unknown)` — not by anyone's decision, but because that is what `Runtime` happens to
+  default to. The intent log knew which surface a request arrived on and the journal did not,
+  so the two records of the same act disagreed, and the miner reads both: a wall keypad weighed
+  as if somebody had spoken is a habit promoted to a deliberate instruction. `ai::Ctx` now
+  carries a `Surface`, which is a field rather than a default so the compiler asks every door.
+  *Guarded by* `tests/ai_tools.rs`.
+
+- **Transitions must be deterministic.** No wall clock or randomness *inside* a transition;
+  time arrives as part of the command. `Runtime::now()` reads an injectable clock, `at_time`
+  pins it, and the transition path honours it — `tick_schedules`, `tick_timers` and the solar
+  conditions all ask the instant the house is being run at rather than reaching past it to the
+  wall. `tests/determinism.rs` holds that: replaying a sunset rule at midwinter and midsummer
+  must reach opposite conclusions, and the same question at the same instant must always give
+  the same answer.
+
+  Two wall-clock reads remain, deliberately. `Runtime::waiting()` reports how many seconds a
+  rule has left, which is a live query for the editor rather than a transition — it does mean
+  a countdown can sit still for up to the render expiry, which is what that backstop is for.
+  `poll_due` schedules polling off an `Instant`, and polling is a node-local decision about
+  which controller talks to which device, so it would not be replicated anyway.
+- **Commands must be serialisable.** Effectively true.
+
+Clustering here is for **reach and resilience, not load**: radios have range, wings have their
+own switches, and a large install should not have one box whose failure is a dark house.
+Control4 runs thousands of devices through a single Director, so CPU is not the constraint.
+
+The decision to make before writing any of it: whether a keypad may act on a light in the same
+room *without* the leader. Saying yes means the log carries facts as well as requests, which is
+a different schema — retrofitting it later is a rewrite of the replication layer.
+
+---
+
 ## 1. Object model
 
 Five things exist. Nothing else does.
@@ -847,16 +1298,33 @@ house and the person who *lives* in it want opposite things. Juno keeps that spl
 
 | | Who | Where | Shape |
 | --- | --- | --- | --- |
-| **Configurator** (`core/ui`) | Installer | Served by core, LAN | Project tree, wiring, drivers, automations |
-| **Dashboard** (`webui` repo) | Resident | Served by core, LAN | Rooms, favourites, chat, voice |
+| **Configurator** (`core/ui`) | Installer | `juno-ui`, a separate process, LAN | Project tree, wiring, drivers, automations |
+| **Dashboard** (`webui` repo) | Resident | Ships on its own | Rooms, favourites, chat, voice |
 | **Mobile** (`mobile-ios` repo) | Resident | iOS | The dashboard, plus a deterministic room signal |
 
-They share core's API and its websocket; nothing is duplicated except the layout. The
-configurator is never shown to a resident and the dashboard never exposes a binding id.
+They share core's API; nothing is duplicated except the layout. The configurator is never
+shown to a resident and the dashboard never exposes a binding id.
+
+**`junod` serves no HTML at all.** It answers data and nothing else — `GET /` is an honest
+"no route". A controller that has to be restarted to ship a CSS change is a controller that
+does not get CSS changes, and a bundler has no business in the address space holding the
+pairing keys.
+
+The configurator's source lives in this repo because it is versioned with the API it draws,
+but it is *served* by a second binary, `juno-ui`, built from `src/bin/juno-ui.rs`. Same repo,
+different process. That process forwards everything that is not a page to the controller,
+which is what lets the app keep relative paths: no build flag for an API base, no CORS, no
+second address to get wrong, and the same shape the Vite dev server already had. Every API
+answer carries `Access-Control-Allow-Origin` regardless, because the callers are all other
+origins now.
+
+There was once a third front end: a small dashboard held as a Rust string constant and served
+at `/`. It is gone — `webui` is the resident screen.
 
 ### Configurator
 
-React, served by core, live over websocket. VS Code layout — activity bar → tree → central
+React, served by `juno-ui`. It draws from `/project` and is told when to re-read it by
+`/events` — see §0b. VS Code layout — activity bar → tree → central
 pane — because it is the right shape for this.
 
 ```
@@ -914,11 +1382,15 @@ The endpoint is the seam. Keeping `ai` OpenAI-shaped costs nothing today and mea
 
 ```
 core/
-  src/                one crate — model, bus, state, driver{wasm,py,decl}, path,
-                      automation, api, discovery
-  ui/                 react
-  drivers/            first-party .junodrv sources
+  src/                one crate — model, state, driver{plugin,decl,adapter}, path,
+                      program, automation, api, transport, discovery
+    bin/juno-ui.rs    the second binary: serves ui/dist, forwards the rest to junod
+  ui/                 react configurator
 ```
+
+Two binaries, one crate: `junod` is the controller, `juno-ui` serves the configurator. They
+are separate *processes* on purpose (§10) and the same repo on purpose — the UI is versioned
+with the API it draws.
 
 The device class contracts are not in this list. They are `proxies/*.toml` in **driver-sdk**,
 which is public and which core depends on — see §12.
@@ -955,6 +1427,8 @@ which is public and which core depends on — see §12.
 
 - Driver *signing*. The registry gives provenance (built by our CI from a known repo);
   cryptographic signing waits until sideloading is common enough to be worth attacking.
-- Multi-controller. Single node until someone hits its ceiling.
+- Multi-controller. Single node until someone hits its ceiling — but see §0d for the shape it
+  would take and the two things (deterministic transitions, serialisable commands) that are
+  cheap to keep true now and expensive to retrofit.
 - Accounts and permissions. One trusted LAN.
 - Cloud remote access. Offline-first; remote is a later tunnel, not an architectural constraint.

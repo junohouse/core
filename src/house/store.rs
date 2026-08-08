@@ -1275,7 +1275,7 @@ impl Runtime {
 
         // Adopting replaces; it does not merge. An import that left the previous house's rules
         // in place would leave them pointing at binding ids that now mean different devices.
-        self.automations.clear();
+        self.rules_mut().clear();
         for a in automations {
             let id = a.id;
             self.put_automation(a);

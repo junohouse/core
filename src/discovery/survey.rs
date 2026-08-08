@@ -296,39 +296,25 @@ impl Runtime {
     ///
     /// Returns every driver id the package carried: asking for a Hue bulb gets you the bridge
     /// as well, because they ship together and neither is useful alone.
-    pub fn install_from_registry(
-        &mut self,
-        driver_id: &str,
-        channel: crate::driver::catalog::Channel,
-    ) -> Result<Vec<String>, String> {
-        let index = catalog::fetch_index(&channel.url())?;
-        let entry = index
-            .get(driver_id)
-            .ok_or_else(|| format!("no driver `{driver_id}` in the catalog"))?;
-
-        let core_version =
-            semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
-        let release = entry.best_for(&core_version).ok_or_else(|| {
-            match entry.blocked_for(&core_version).first() {
-                Some(r) => format!(
-                    "{driver_id} {} needs core {} — this is core {core_version}",
-                    r.version, r.core_req
-                ),
-                None => format!("{driver_id} has no builds"),
-            }
-        })?;
-
-        let path = catalog::download_release(&release, &self.driver_dir())?;
-        self.install_package(&path, "package")
+    /// Install what [`fetch_for_install`] already pulled down.
+    ///
+    /// Split from the fetching on purpose, and not for tidiness: fetching crosses the internet
+    /// with a sixty-second header budget and a five-minute body one, and this needs `&mut
+    /// Runtime`. Doing both under one lock meant installing a driver stopped every room in the
+    /// house until somebody else's CDN answered — see ARCHITECTURE.md §0, invariant 1, and
+    /// `tests/install.rs`, which measures it.
+    pub fn install_fetched(&mut self, fetched: Fetched) -> Result<Vec<String>, String> {
+        self.install_package(&fetched.package, "package")
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))?;
 
-        Ok(std::iter::once(entry.id.clone())
+        Ok(std::iter::once(fetched.entry_id)
             .chain(
-                index
+                fetched
+                    .index
                     .drivers
                     .iter()
-                    .filter(|d| d.versions.iter().any(|v| v.url == release.url))
+                    .filter(|d| d.versions.iter().any(|v| v.url == fetched.release_url))
                     .map(|d| d.id.clone()),
             )
             .filter(|id| self.driver_loaded(id))
@@ -338,8 +324,58 @@ impl Runtime {
     }
 }
 
+/// Two candidates are the same offer if they are the same driver at the same version — the
+/// rest of the struct is how it was found, which is not what makes it a duplicate.
 impl PartialEq for Candidate {
     fn eq(&self, other: &Self) -> bool {
         self.driver_id == other.driver_id && self.version == other.version
     }
+}
+
+/// A driver package, off the network and on the disk, with what is needed to register it.
+///
+/// The point of the type is where it can be built: [`fetch_for_install`] takes no runtime, so
+/// the download happens with nothing held.
+pub struct Fetched {
+    package: std::path::PathBuf,
+    index: crate::driver::catalog::Index,
+    release_url: String,
+    entry_id: String,
+}
+
+/// Everything a registry install does on the network, with no runtime in sight.
+///
+/// Deliberately a free function rather than a method. The compiler cannot stop somebody
+/// holding a lock across this, but it can stop them holding *this* lock: there is no `self`
+/// here to have come from a guard.
+pub fn fetch_for_install(
+    driver_id: &str,
+    channel: crate::driver::catalog::Channel,
+    driver_dir: &std::path::Path,
+    core_version: &str,
+) -> Result<Fetched, String> {
+    let index = catalog::fetch_index(&channel.url())?;
+    let entry = index
+        .get(driver_id)
+        .ok_or_else(|| format!("no driver `{driver_id}` in the catalog"))?;
+
+    let core_version = semver::Version::parse(core_version).map_err(|e| e.to_string())?;
+    let release = entry.best_for(&core_version).ok_or_else(|| {
+        match entry.blocked_for(&core_version).first() {
+            Some(r) => format!(
+                "{driver_id} {} needs core {} — this is core {core_version}",
+                r.version, r.core_req
+            ),
+            None => format!("{driver_id} has no builds"),
+        }
+    })?;
+
+    let package = catalog::download_release(release, driver_dir)?;
+    let (release_url, entry_id) = (release.url.clone(), entry.id.clone());
+    Ok(Fetched {
+        package,
+        index,
+        release_url,
+        entry_id,
+    })
 }

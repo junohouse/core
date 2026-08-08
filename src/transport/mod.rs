@@ -34,7 +34,8 @@ pub use sse::Sse;
 pub use tls::Tls;
 
 use crate::driver::{Args, DeviceId};
-use crate::runtime::{Event, Runtime};
+use crate::house::command::{Command, Issued};
+use crate::runtime::{Cause, Event, Runtime};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -69,153 +70,41 @@ pub struct Io {
     reopen: BTreeMap<DeviceId, Vec<u8>>,
 }
 
+/// Where a held connection is and how to authenticate to it.
+///
+/// Exists so that opening one needs no runtime. Resolving it is a cheap read of the project;
+/// acting on it can take seconds, and those two must not happen under the same lock.
+struct LineSpec {
+    host: String,
+    port: u16,
+    secure: Secure,
+}
+
+/// How to wrap a held connection.
+///
+/// Three cases, not two. A Caséta bridge demands a client certificate and refuses without one;
+/// a Hue bridge wants ordinary TLS and has no certificate to give; a Denon wants none of it.
+/// Collapsing the middle case into "no TLS" is what left a Hue event stream trying to speak
+/// plaintext to port 443.
+enum Secure {
+    No,
+    /// TLS with only the far end identified — and its certificate is self-signed, which is
+    /// what [`Tls::LOCAL`] is for.
+    Server,
+    /// Mutual TLS: we present a certificate too.
+    Mutual(String, String),
+}
+
 impl Io {
     pub fn new() -> Io {
         Io::default()
     }
 
-    /// Execute one batch of events, then deliver every reply back into the runtime.
-    ///
-    /// Returns whatever those replies caused — a Hue poll reporting a light someone changed
-    /// at the wall becomes state changes, and those can fire automations.
-    pub fn flush(&mut self, rt: &mut Runtime, events: &[Event]) -> Vec<String> {
-        let mut problems = Vec::new();
-        let mut replies: Vec<(DeviceId, &'static str, Args)> = Vec::new();
-
-        for event in events {
-            match event {
-                Event::Http { device, request } => match Http::request(request) {
-                    Ok(response) => {
-                        if response.status >= 400 {
-                            problems.push(format!(
-                                "{} answered {} to {}",
-                                request.url, response.status, request.method
-                            ));
-                        }
-                        // A driver parses either JSON or XML; hand it whichever it got.
-                        let body = parse_body(&response.body);
-                        let mut args = Args::new();
-                        args.insert("body".into(), body);
-                        args.insert("status".into(), json!(response.status));
-                        replies.push((*device, "http_response", args));
-                    }
-                    Err(e) => problems.push(format!("{}: {e}", request.url)),
-                },
-
-                Event::Tx {
-                    device,
-                    control,
-                    data,
-                } if *control == 0 => match self.line_for(rt, *device) {
-                    Ok(line) => {
-                        if let Err(e) = line.send(data) {
-                            problems.push(format!("device {device}: {e}"));
-                            self.lines.remove(device); // force a reconnect next time
-                        } else {
-                            let heard = line.read_available(Duration::from_millis(250));
-                            // A driver asking for an event stream gets its bytes reassembled
-                            // from here on; anything else is handed over exactly as it arrived.
-                            if sse::is_stream_request(&String::from_utf8_lossy(data)) {
-                                self.streams.insert(*device, Sse::new());
-                                self.reopen.insert(*device, data.clone());
-                            }
-                            for text in self.frame(*device, &heard) {
-                                let mut args = Args::new();
-                                args.insert("data".into(), json!(text));
-                                for child in rt.project.children_of(*device).map(|c| c.id) {
-                                    replies.push((child, "rx", args.clone()));
-                                }
-                                replies.push((*device, "rx", args));
-                            }
-                        }
-                    }
-                    Err(e) => problems.push(format!("device {device}: {e}")),
-                },
-
-                _ => {}
-            }
-        }
-
-        for (device, note, args) in replies {
-            match rt.deliver_and_fire(device, note, &args) {
-                Ok((caused, _)) => {
-                    // A reply can produce more requests — a Roku's app list, a Denon's status
-                    // echo. One extra pass is enough; deeper than that is a loop.
-                    if !caused.is_empty() {
-                        problems.extend(self.flush_once(rt, &caused));
-                    }
-                }
-                Err(e) => problems.push(format!("device {device}: {e}")),
-            }
-        }
-        problems
-    }
-
-    /// One pass with no follow-up, so `flush` cannot recurse forever.
-    fn flush_once(&mut self, rt: &mut Runtime, events: &[Event]) -> Vec<String> {
-        let mut problems = Vec::new();
-        for event in events {
-            if let Event::Http { device, request } = event {
-                match Http::request(request) {
-                    Ok(response) => {
-                        let mut args = Args::new();
-                        args.insert("body".into(), parse_body(&response.body));
-                        args.insert("status".into(), json!(response.status));
-                        let _ = rt.deliver_and_fire(*device, "http_response", &args);
-                    }
-                    Err(e) => problems.push(format!("{}: {e}", request.url)),
-                }
-            }
-        }
-        problems
-    }
-
-    /// Drain everything dispatch queued and carry it out, including whatever the replies
-    /// cause. This is the one call a server loop needs.
-    pub fn pump(&mut self, rt: &mut Runtime) -> Vec<String> {
-        let mut problems = Vec::new();
-        // A reply can queue more work — a Roku's app list, a Denon echoing its status. Bound
-        // it: a driver that answers its own request forever is a bug, not a workload.
-        for _ in 0..4 {
-            let pending = rt.take_outbox();
-            if pending.is_empty() {
-                break;
-            }
-            problems.extend(self.flush(rt, &pending));
-        }
-        problems
-    }
-
-    /// Read anything the open sockets have pushed since last time — a wall dimmer press, a
-    /// front-panel volume change.
-    pub fn poll_lines(&mut self, rt: &mut Runtime) -> Vec<Event> {
-        let mut out = Vec::new();
-        // Before reading: anything that should be streaming and is not gets dialled again.
-        // Reported through the same channel as any other I/O problem rather than swallowed.
-        for problem in self.reopen_streams(rt) {
-            eprintln!("{problem}");
-        }
-        let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
-        for device in devices {
-            let heard = match self.lines.get_mut(&device) {
-                Some(line) => line.read_available(Duration::from_millis(50)),
-                None => continue,
-            };
-            if heard.is_empty() {
-                continue;
-            }
-            for text in self.frame(device, &heard) {
-                out.extend(Self::deliver_rx_to(rt, device, &text));
-            }
-        }
-        out
-    }
-
     /// What to hand the drivers, given what just came off a socket.
     ///
     /// One string per whole event for a stream, and the raw text otherwise — a Denon echoing
-    /// its volume has no framing to do and must not acquire any. Empty when a stream has only
-    /// delivered part of an event, or only a keep-alive.
+    /// its volume has no framing to do and must not acquire any. Empty while a stream has only
+    /// part of an event, or only a keep-alive.
     fn frame(&mut self, device: DeviceId, heard: &str) -> Vec<String> {
         if heard.is_empty() {
             return Vec::new();
@@ -236,110 +125,134 @@ impl Io {
         }
     }
 
-    /// Ask again for any stream whose socket has gone.
-    ///
-    /// Called on every pass. A bridge that reboots, a cable pulled, a bridge that hangs up on
-    /// an idle client: all the same thing from here, and all fixed by dialling again. Cheap
-    /// when there is nothing to do, which is the normal case.
-    fn reopen_streams(&mut self, rt: &Runtime) -> Vec<String> {
-        let mut problems = Vec::new();
-        let gone: Vec<DeviceId> = self
-            .reopen
+    /// Streams that should be up and are not. A bridge that reboots overnight must not leave
+    /// the house deaf until somebody restarts the controller.
+    fn dropped_streams(&self) -> Vec<DeviceId> {
+        self.reopen
             .keys()
             .copied()
             .filter(|d| !self.lines.contains_key(d))
-            .collect();
-
-        for device in gone {
-            let Some(request) = self.reopen.get(&device).cloned() else {
-                continue;
-            };
-            match self.line_for(rt, device) {
-                Ok(line) => {
-                    if let Err(e) = line.send(&request) {
-                        problems.push(format!("device {device}: reopening the stream: {e}"));
-                        self.lines.remove(&device);
-                    } else {
-                        // A fresh socket means fresh headers, so the framing starts over.
-                        self.streams.insert(device, Sse::new());
-                    }
-                }
-                Err(e) => problems.push(format!("device {device}: reopening the stream: {e}")),
-            }
-        }
-        problems
+            .collect()
     }
 
-    /// Hand what a socket pushed to the device that owns it **and to everything behind it**.
-    ///
-    /// One connection, many devices. A Caséta dimmer holds its own line and hears its own zone,
-    /// which is fine for a handful; a Hue bridge publishes every bulb in the house on a single
-    /// event stream and expects one subscriber, so twenty-four bulbs each opening their own
-    /// would be twenty-four connections the bridge did not want to give.
-    ///
-    /// So the bridge owns the connection and its children read the same frames. Each one keeps
-    /// only what names it — exactly what the Caséta dimmer already does with its zone — and
-    /// reports for itself, which keeps the rule that a driver only ever speaks for its own
-    /// device. A bridge does not get to notify on a bulb's behalf; the bulb was listening.
-    pub fn deliver_rx_to(rt: &mut Runtime, device: DeviceId, text: &str) -> Vec<Event> {
-        let mut args = Args::new();
-        args.insert("data".into(), json!(text));
-
-        let mut targets = vec![device];
-        targets.extend(rt.project.children_of(device).map(|c| c.id));
-
-        let mut out = Vec::new();
-        for target in targets {
-            if let Ok((events, _)) = rt.deliver_and_fire(target, "rx", &args) {
-                out.extend(events);
-            }
-        }
-        out
+    /// Dial a dropped stream again and ask for it exactly as the driver first did.
+    fn reopen_stream(&mut self, device: DeviceId, spec: Option<LineSpec>) -> Result<(), String> {
+        let Some(request) = self.reopen.get(&device).cloned() else {
+            return Ok(());
+        };
+        // A fresh socket means fresh headers, so the framing starts over.
+        self.streams.insert(device, Sse::new());
+        self.send_and_hear(device, spec, &request).map(|_| ())
     }
 
-    fn line_for(&mut self, rt: &Runtime, device: DeviceId) -> Result<&mut Line, String> {
-        if !self.lines.contains_key(&device) {
-            let inst = rt
-                .instance(device)
-                .ok_or_else(|| "device has no instance".to_string())?;
-            let host = inst
-                .property("Address")
-                .as_str()
-                .or_else(|| inst.property("Bridge address").as_str())
-                .ok_or("no address set on this device")?
-                .to_string();
-            let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
-            let port = transport.and_then(|t| t.port).unwrap_or(23);
+    /// Everything a held connection needs in order to be opened, read out of the project
+    /// while the runtime lock is held — so that opening it does not need the runtime, and the
+    /// lock can be dropped before anything touches a socket.
+    fn spec_for(&self, rt: &Runtime, device: DeviceId) -> Result<Option<LineSpec>, String> {
+        if self.lines.contains_key(&device) {
+            return Ok(None);
+        }
+        let inst = rt
+            .instance(device)
+            .ok_or_else(|| "device has no instance".to_string())?;
+        let host = inst
+            .property("Address")
+            .as_str()
+            .or_else(|| inst.property("Bridge address").as_str())
+            .ok_or("no address set on this device")?
+            .to_string();
+        let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
+        let port = transport.and_then(|t| t.port).unwrap_or(23);
+        // Whether this driver does mutual TLS is read off its manifest rather than a second
+        // transport flag: a driver that presents a client certificate has to have somewhere to
+        // keep one, so declaring the property *is* the declaration. A Caséta bridge does and
+        // must; a Hue bridge does not — it wants ordinary TLS with a self-signed certificate.
+        let wants_cert = rt
+            .manifest_of(device)
+            .is_some_and(|m| m.property.iter().any(|p| p.name == "Client certificate"));
 
-            // Whether this driver does mutual TLS is read off its manifest rather than a second
-            // transport flag: a driver that presents a client certificate has to have somewhere
-            // to keep one, so declaring the property *is* the declaration. A Caséta bridge does
-            // and must; a Hue bridge does not — it wants ordinary TLS with a self-signed
-            // certificate, which is what `connect_secure` is for. Guessing wrong either way
-            // fails at the handshake, so it is worth reading rather than assuming.
-            let mutual = rt
-                .manifest_of(device)
-                .is_some_and(|m| m.property.iter().any(|p| p.name == "Client certificate"));
+        let secure = match (transport.is_some_and(|t| t.tls), wants_cert) {
+            (false, _) => Secure::No,
+            (true, false) => Secure::Server,
+            (true, true) => {
+                let cert = inst.property("Client certificate").as_str().ok_or(
+                    "this device is not paired yet — run its setup flow to get a client certificate",
+                )?;
+                let key = inst
+                    .property("Client key")
+                    .as_str()
+                    .ok_or("this device is not paired yet — no client key")?;
+                Secure::Mutual(cert.to_string(), key.to_string())
+            }
+        };
+        Ok(Some(LineSpec { host, port, secure }))
+    }
 
-            let line = match (transport.is_some_and(|t| t.tls), mutual) {
-                (true, true) => {
-                    let cert = inst.property("Client certificate").as_str().ok_or(
-                        "this device is not paired yet — run its setup flow to get a client certificate",
-                    )?;
-                    let key = inst
-                        .property("Client key")
-                        .as_str()
-                        .ok_or("this device is not paired yet — no client key")?;
-                    Line::connect_tls(&host, port, cert, key)?
-                }
-                (true, false) => Line::connect_secure(&host, port)?,
-                (false, _) => Line::connect(&host, port)?,
+    /// Send on a held connection and hear whatever comes straight back.
+    ///
+    /// No runtime: everything it needs was resolved into `spec` while the lock was held.
+    fn send_and_hear(
+        &mut self,
+        device: DeviceId,
+        spec: Option<LineSpec>,
+        data: &[u8],
+    ) -> Result<Vec<Args>, String> {
+        if let Some(spec) = spec {
+            let line = match &spec.secure {
+                Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
+                Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
+                Secure::No => Line::connect(&spec.host, spec.port)?,
             };
             self.lines.insert(device, line);
         }
-        self.lines
+        let line = self
+            .lines
             .get_mut(&device)
-            .ok_or_else(|| "connection lost".to_string())
+            .ok_or_else(|| "connection lost".to_string())?;
+        if let Err(e) = line.send(data) {
+            self.lines.remove(&device); // force a reconnect next time
+            return Err(e);
+        }
+        let heard = line.read_available(Duration::from_millis(250));
+
+        // A driver asking for an event stream gets its bytes reassembled from here on, and the
+        // request kept so the stream can be asked for again if the socket goes.
+        if sse::is_stream_request(&String::from_utf8_lossy(data)) {
+            self.streams.insert(device, Sse::new());
+            self.reopen.insert(device, data.to_vec());
+        }
+        Ok(self
+            .frame(device, &heard)
+            .into_iter()
+            .map(|text| {
+                let mut args = Args::new();
+                args.insert("data".into(), json!(text));
+                args
+            })
+            .collect())
+    }
+
+    /// Read anything the open sockets have pushed since last time — a wall dimmer press, a
+    /// front-panel volume change. No runtime, so nothing here can stall the house.
+    fn listen(&mut self) -> Vec<(DeviceId, Args)> {
+        let mut heard = Vec::new();
+        let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
+        for device in devices {
+            let Some(line) = self.lines.get_mut(&device) else {
+                continue;
+            };
+            let data = line.read_available(Duration::from_millis(50));
+            if data.is_empty() {
+                continue;
+            }
+            // Whole events for a stream, the raw text for anything else.
+            for text in self.frame(device, &data) {
+                let mut args = Args::new();
+                args.insert("data".into(), json!(text));
+                heard.push((device, args));
+            }
+        }
+        heard
     }
 
     pub fn connected(&self) -> Vec<DeviceId> {
@@ -370,7 +283,7 @@ fn parse_body(body: &str) -> Value {
 mod tests {
     use super::tls::crypto_provider;
     use super::*;
-    
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -400,8 +313,10 @@ mod tests {
     fn a_held_connection_hears_a_device_that_speaks_first() {
         crypto_provider();
         let (_cert_pem, key_pem, cert_der) = self_signed();
-        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-            .unwrap()
+        let key_der =
+            <rustls_pki_types::PrivateKeyDer as rustls_pki_types::pem::PemObject>::from_pem_slice(
+                key_pem.as_bytes(),
+            )
             .unwrap();
         let (listener, port) = listen();
 
@@ -438,8 +353,10 @@ mod tests {
         crypto_provider();
         let (_server_cert_pem, server_key_pem, server_cert_der) = self_signed();
         let (client_cert_pem, client_key_pem, client_cert_der) = self_signed();
-        let server_key_der = rustls_pemfile::private_key(&mut server_key_pem.as_bytes())
-            .unwrap()
+        let server_key_der =
+            <rustls_pki_types::PrivateKeyDer as rustls_pki_types::pem::PemObject>::from_pem_slice(
+                server_key_pem.as_bytes(),
+            )
             .unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
@@ -470,5 +387,254 @@ mod tests {
         let reply = line.read_available(Duration::from_millis(1500));
         assert!(reply.contains("ok"), "heard {reply:?}");
         server.join().unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The pump
+// ---------------------------------------------------------------------------------------
+
+/// One level of chaining per round. A driver that answers its own request forever is a bug,
+/// not a workload — see `tests/pump.rs`.
+const MAX_ROUNDS: u32 = 4;
+
+/// Carry out everything dispatch queued, **without holding the runtime while doing it**.
+///
+/// This is the whole point of the module. The runtime lock is what every request, every rule
+/// and every keypad press needs, so anything held across a socket is a freeze of the entire
+/// house: at a three-second connect timeout, one unplugged thermostat used to stall every
+/// other room until it gave up.
+///
+/// So each round is three phases with the lock released in the middle:
+///
+/// 1. **Take** — under the runtime lock, for microseconds: what did dispatch queue?
+/// 2. **Perform** — no runtime lock at all. HTTP runs concurrently, one request per device, so
+///    a slow device costs its own latency and nobody else's.
+/// 3. **Deliver** — under the runtime lock again, to feed the answers back in.
+///
+/// Anything the answers ask for lands on the outbox and is taken by the next round.
+pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Vec<String> {
+    let mut problems = Vec::new();
+
+    let mut rounds = 0;
+    for _ in 0..MAX_ROUNDS {
+        // -- take -------------------------------------------------------------------------
+        let pending = {
+            let mut rt = rt.lock();
+            rt.take_outbox()
+        };
+        if pending.is_empty() {
+            break;
+        }
+        rounds += 1;
+
+        let mut requests: Vec<(DeviceId, &crate::driver::host::HttpRequest)> = Vec::new();
+        let mut writes: Vec<(DeviceId, &[u8])> = Vec::new();
+        for event in &pending {
+            match event {
+                Event::Http { device, request } => requests.push((*device, request)),
+                Event::Tx {
+                    device,
+                    control,
+                    data,
+                } if *control == 0 => writes.push((*device, data)),
+                _ => {}
+            }
+        }
+
+        // Held connections need their address out of the project. Read it now, while the lock
+        // is cheap to hold, so that opening the socket below does not need it.
+        let specs: Vec<Result<Option<LineSpec>, String>> = {
+            let rt = rt.lock();
+            let io = io.lock();
+            writes
+                .iter()
+                .map(|(device, _)| io.spec_for(&rt, *device))
+                .collect()
+        };
+
+        // -- perform ----------------------------------------------------------------------
+        // No runtime lock is held from here until delivery.
+        let mut replies: Vec<(DeviceId, &'static str, Args)> = Vec::new();
+        for (device, result, url, method) in fetch_all(&requests) {
+            match result {
+                Ok(response) => {
+                    if response.status >= 400 {
+                        problems.push(format!("{url} answered {} to {method}", response.status));
+                    }
+                    // A driver parses either JSON or XML; hand it whichever it got.
+                    let mut args = Args::new();
+                    args.insert("body".into(), parse_body(&response.body));
+                    args.insert("status".into(), json!(response.status));
+                    replies.push((device, "http_response", args));
+                }
+                Err(e) => problems.push(format!("{url}: {e}")),
+            }
+        }
+
+        if !writes.is_empty() {
+            // ponytail: the connection map is one lock, so writes to different devices are
+            // serial — bounded by the 250 ms read after each. The runtime is free throughout,
+            // which is the property that matters; give `Io` a lock per device if a rack full
+            // of serial gear ever makes this show up.
+            let mut io = io.lock();
+            for ((device, data), spec) in writes.into_iter().zip(specs) {
+                match spec.and_then(|spec| io.send_and_hear(device, spec, data)) {
+                    Ok(heard) => {
+                        for args in heard {
+                            replies.push((device, "rx", args));
+                        }
+                    }
+                    Err(e) => problems.push(format!("device {device}: {e}")),
+                }
+            }
+        }
+
+        // -- deliver ----------------------------------------------------------------------
+        if !replies.is_empty() {
+            let mut rt = rt.lock();
+            let at = rt.now();
+            for (device, note, args) in replies {
+                // Through `Issued` for the same reason a keypad press is: this is the data
+                // plane, and a report is the largest share of it. A replica is handed the same
+                // value and reaches the same house. See ARCHITECTURE.md §0d.
+                for target in also_behind(&rt, device, note) {
+                    let issued = Issued::new(
+                        Command::Report {
+                            device: target,
+                            note: note.to_string(),
+                            args: args.clone(),
+                        },
+                        Cause::Device,
+                        at,
+                    );
+                    if let Err(e) = issued.apply(&mut rt) {
+                        problems.push(format!("device {target}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Anything still queued when the rounds run out is work that will not be done: a request
+    // never sent, a device never told. Silence here reads as a device that ignored a command.
+    let left = rt.lock().outbox_len();
+    if left > 0 && rounds == MAX_ROUNDS {
+        problems.push(format!(
+            "gave up after {rounds} rounds with {left} request(s) unsent — a driver is \
+             answering its own replies without finishing"
+        ));
+    }
+
+    problems
+}
+
+/// A report, and who else should hear it.
+///
+/// One connection, many devices. A Caséta dimmer holds its own line and hears its own zone; a
+/// Hue bridge publishes every bulb in the house on a single event stream and expects one
+/// subscriber, so the bridge owns the connection and its children read the same frames. Each
+/// keeps only what names it — which is what lets one socket serve twenty-four bulbs without any
+/// driver ever speaking for a device that is not its own.
+///
+/// Only `rx`: an HTTP response belongs to whoever asked for it.
+fn also_behind(rt: &Runtime, device: DeviceId, note: &str) -> Vec<DeviceId> {
+    let mut out = vec![device];
+    if note == "rx" {
+        out.extend(rt.project.children_of(device).map(|c| c.id));
+    }
+    out
+}
+
+/// Every request at once, so the batch costs the slowest device rather than the sum of them.
+///
+/// This is the difference between one unreachable device delaying its own room and delaying
+/// the whole house: with N devices offline the old serial loop spent N × the connect timeout,
+/// and did it holding the runtime.
+fn fetch_all(
+    requests: &[(DeviceId, &crate::driver::host::HttpRequest)],
+) -> Vec<(DeviceId, Result<HttpResponse, String>, String, String)> {
+    // One request is the common case by far — a keypad turning on one light. Not worth a
+    // thread, a spawn and a join.
+    if requests.len() == 1 {
+        let (device, request) = requests[0];
+        return vec![(
+            device,
+            Http::request(request),
+            request.url.clone(),
+            request.method.clone(),
+        )];
+    }
+
+    std::thread::scope(|scope| {
+        let running: Vec<_> = requests
+            .iter()
+            .map(|(device, request)| {
+                let device = *device;
+                scope.spawn(move || {
+                    (
+                        device,
+                        Http::request(request),
+                        request.url.clone(),
+                        request.method.clone(),
+                    )
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    })
+}
+
+/// Hear whatever the open connections have pushed, and feed it in.
+///
+/// Same rule as [`pump`]: the reading happens with the runtime released, because a rack of
+/// serial devices at 50 ms each would otherwise hold it for a second at a time, every tick.
+pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
+    // Anything that should be streaming and is not gets dialled again before we read. The
+    // address comes out of the project under the lock; the socket is opened without it, which
+    // is the same bargain the rest of this module makes.
+    let dropped = io.lock().dropped_streams();
+    if !dropped.is_empty() {
+        let specs: Vec<(DeviceId, Option<LineSpec>)> = {
+            let rt = rt.lock();
+            let io = io.lock();
+            dropped
+                .into_iter()
+                .map(|d| (d, io.spec_for(&rt, d).ok().flatten()))
+                .collect()
+        };
+        let mut io = io.lock();
+        for (device, spec) in specs {
+            if let Err(e) = io.reopen_stream(device, spec) {
+                eprintln!("device {device}: reopening the event stream: {e}");
+            }
+        }
+    }
+
+    let heard = {
+        let mut io = io.lock();
+        io.listen()
+    };
+    if heard.is_empty() {
+        return;
+    }
+    let mut rt = rt.lock();
+    let at = rt.now();
+    for (device, args) in heard {
+        for target in also_behind(&rt, device, "rx") {
+            let issued = Issued::new(
+                Command::Report {
+                    device: target,
+                    note: "rx".into(),
+                    args: args.clone(),
+                },
+                Cause::Device,
+                at,
+            );
+            let _ = issued.apply(&mut rt);
+        }
     }
 }

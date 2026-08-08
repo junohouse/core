@@ -136,45 +136,33 @@ fn split_host_port(host_port: &str) -> (String, u16) {
 // TLV8
 // ---------------------------------------------------------------------------------------
 
-/// Encode type/value pairs. A value longer than 255 bytes is split across repeated entries of
-/// the same type — a 384-byte SRP public key is always two, so this is the normal path, not an
-/// edge case.
+/// Encode type/value pairs, fragmenting anything over 255 bytes.
+///
+/// `hap-tlv8`'s, not ours. The fragmentation rule has a corner that the hand-written version
+/// got wrong: a 255-byte item means *more of this type follows*, so a value whose length is a
+/// non-zero exact multiple of 255 has to be terminated by a zero-length item — and without it
+/// the accessory sits waiting for a continuation that never arrives. Our own decoder could not
+/// see the mistake, because it merges consecutive items of the same type and is happy either
+/// way; only a real accessory would have noticed, one time in 255, as flaky hardware.
+///
+/// That is the argument for the crate in one line: this is a published format with corners,
+/// and a corner we get wrong in private is a corner we find out about in somebody's house.
 pub fn tlv_encode(items: &[(u8, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
+    let mut writer = hap_tlv8::Tlv8Writer::new(&mut out);
     for (ty, value) in items {
-        if value.is_empty() {
-            out.push(*ty);
-            out.push(0);
-            continue;
-        }
-        for chunk in value.chunks(255) {
-            out.push(*ty);
-            out.push(chunk.len() as u8);
-            out.extend_from_slice(chunk);
-        }
+        writer.push(*ty, value);
     }
     out
 }
 
 /// Decode, rejoining the fragments of any value that was split.
+///
+/// A malformed frame comes back empty rather than as an error: this is fed by a socket, every
+/// caller already has to handle "the accessory said nothing useful", and the alternative is an
+/// error type threaded through the whole pairing flow to say the same thing.
 pub fn tlv_decode(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
-    let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        let ty = bytes[i];
-        let len = bytes[i + 1] as usize;
-        let start = i + 2;
-        let end = (start + len).min(bytes.len());
-        let value = bytes[start..end].to_vec();
-        // Only a *consecutive* repeat is a continuation. The same type appearing again after
-        // something else is a separate item, which is what the separator exists to express.
-        match out.last_mut() {
-            Some((last_ty, buf)) if *last_ty == ty => buf.extend_from_slice(&value),
-            _ => out.push((ty, value)),
-        }
-        i = end;
-    }
-    out
+    hap_tlv8::Tlv8Reader::parse(bytes).unwrap_or_default()
 }
 
 fn tlv_get(items: &[(u8, Vec<u8>)], ty: u8) -> Option<&[u8]> {
@@ -212,16 +200,32 @@ fn tlv_error(items: &[(u8, Vec<u8>)]) -> Option<String> {
 /// HKDF-SHA512 to 32 bytes. Every key HAP derives is one expand block, so the general form is
 /// more machinery than this needs.
 fn hkdf(salt: &[u8], info: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let prk = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA512, salt), ikm);
-    let mut block = info.to_vec();
-    block.push(0x01);
-    let okm = ring::hmac::sign(
-        &ring::hmac::Key::new(ring::hmac::HMAC_SHA512, prk.as_ref()),
-        &block,
-    );
+    // `ring`'s, not ours. This was extract-and-expand written out by hand — an HMAC for the
+    // pseudo-random key, then a second over `info || 0x01` for the one block HAP needs. It was
+    // correct, and it was still a cryptographic primitive implemented in this file when the
+    // crate already in use implements it: the counter, the block boundary and the truncation
+    // are all places to be quietly wrong, and being quietly wrong here means keys that look
+    // fine and decrypt nothing.
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA512, salt).extract(ikm);
+    let info = [info];
+    let okm = prk
+        .expand(&info, HkdfOut)
+        .expect("a 32-byte output is within HKDF-SHA-512's limit");
     let mut out = [0u8; 32];
-    out.copy_from_slice(&okm.as_ref()[..32]);
+    okm.fill(&mut out)
+        .expect("the buffer is exactly the length asked for");
     out
+}
+
+/// HAP wants 32 bytes out of HKDF-SHA-512, which `ring` expresses as the type of the key you
+/// are deriving rather than as a number.
+#[derive(Debug, Clone, Copy)]
+struct HkdfOut;
+
+impl ring::hkdf::KeyType for HkdfOut {
+    fn len(&self) -> usize {
+        32
+    }
 }
 
 fn sha512(parts: &[&[u8]]) -> Vec<u8> {
@@ -797,6 +801,31 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    /// The case a round trip through our own decoder cannot see, because it merges consecutive
+    /// items of the same type and so is happy either way. What matters is the *wire*: a
+    /// 255-byte item means "more of this type follows", so a value whose length is an exact
+    /// multiple of 255 has to be terminated by a zero-length item of the same type — otherwise
+    /// the accessory is still waiting for a continuation that never comes.
+    ///
+    /// The same shape of bug as the `PAD` note above: wrong about one time in 256, and it
+    /// presents as flaky hardware.
+    #[test]
+    fn a_value_that_is_an_exact_multiple_of_255_is_terminated() {
+        let wire = tlv_encode(&[(T_PUBLIC_KEY, vec![7u8; 255])]);
+        assert_eq!(
+            wire.len(),
+            2 + 255 + 2,
+            "expected a 255-byte item and a zero-length terminator, got {} bytes",
+            wire.len()
+        );
+        assert_eq!(&wire[..2], &[T_PUBLIC_KEY, 255]);
+        assert_eq!(
+            &wire[257..],
+            &[T_PUBLIC_KEY, 0],
+            "a 255-byte item says more follows; without a terminator the peer waits forever"
+        );
+    }
+
     #[test]
     fn a_tlv_value_longer_than_255_bytes_survives_the_round_trip() {
         // An SRP public key is 384 bytes, so this is the ordinary case, not a corner.
@@ -811,6 +840,28 @@ mod tests {
         assert_eq!(tlv_get(&back, T_STATE), Some([3u8].as_slice()));
         assert_eq!(tlv_get(&back, T_PUBLIC_KEY), Some(long.as_slice()));
         assert_eq!(tlv_get(&back, T_PROOF), Some([7u8; 64].as_slice()));
+    }
+
+    /// A fixed vector, and the reason it is fixed rather than a round trip.
+    ///
+    /// Both sides of the pairing test derive their keys with *this* function, so they would go
+    /// on agreeing with each other even if the derivation changed — a round trip cannot see a
+    /// mistake it makes twice. A real accessory does not use our code, so what has to hold is
+    /// the value itself. Captured from the implementation that shipped, and it is HAP's
+    /// arrangement of HKDF-SHA-512: extract with the salt, expand one block with the info.
+    #[test]
+    fn key_derivation_stays_bit_for_bit_what_it_was() {
+        let got = hkdf(
+            b"Pair-Setup-Encrypt-Salt",
+            b"Pair-Setup-Encrypt-Info",
+            b"secret",
+        );
+        assert_eq!(
+            hex::encode(got),
+            "9ba61fd9bf136fa77d322023e40aa03824f6d4d1b2524654e5342ef8ec94d468",
+            "the session keys changed — every accessory already paired with this controller \
+             would stop decrypting, and the only way back is a factory reset"
+        );
     }
 
     #[test]

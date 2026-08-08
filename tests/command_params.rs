@@ -5,10 +5,10 @@
 //! silently clamps looks broken to the person using it; a channel list that ignores what the
 //! box reported sends the model after something that is not installed.
 
+use driver_sdk::proxy::ProxyRegistry;
 use junod::api::ai;
 use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
-use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;

@@ -5,14 +5,14 @@
 //! pathfinder really is bypassed, that the id going over the wire is the far system's rather
 //! than Juno's, and that the room's lights are unaffected.
 
-
-use junod::driver::{Args, DriverModule, HostCall, Instance};
-use junod::driver::manifest::LocalId;
-use junod::house::project::RoomId;
 use driver_sdk::proxy::ProxyRegistry;
+use junod::driver::manifest::LocalId;
+use junod::driver::{Args, DriverModule, HostCall, Instance};
+use junod::house::project::RoomId;
 use junod::runtime::Runtime;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Records every command it is given, so a test can see what the far system would have been
 /// asked for.
@@ -29,7 +29,7 @@ impl DriverModule for Spy {
         cmd: &str,
         args: &Args,
     ) -> Vec<HostCall> {
-        self.seen.lock().unwrap().push((cmd.to_string(), args.clone()));
+        self.seen.lock().push((cmd.to_string(), args.clone()));
         Vec::new()
     }
 }
@@ -93,7 +93,9 @@ fn house() -> House {
 
     for manifest in [ZONE, SOURCE, LAMP] {
         let m = toml::from_str(manifest).expect("manifest parses");
-        let spy = Spy { seen: Arc::clone(&seen) };
+        let spy = Spy {
+            seen: Arc::clone(&seen),
+        };
         rt.load_driver_from(m, Arc::new(spy), "test", None)
             .expect("driver loads");
     }
@@ -117,12 +119,24 @@ fn house() -> House {
     let source = add("test.source", "Apple TV", "57");
     let lamp = add("test.lamp", "Sofa Lamp", "41");
 
-    rt.project.rooms.iter_mut().find(|r| r.id == room).unwrap().av_zone = Some(zone);
-    House { rt, room, zone, source, lamp, seen }
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|r| r.id == room)
+        .unwrap()
+        .av_zone = Some(zone);
+    House {
+        rt,
+        room,
+        zone,
+        source,
+        lamp,
+        seen,
+    }
 }
 
 fn commands(h: &House) -> Vec<(String, Args)> {
-    h.seen.lock().unwrap().clone()
+    h.seen.lock().clone()
 }
 
 /// The headline: `watch` forwards, and it forwards the id the far system uses — not the Juno
@@ -133,7 +147,9 @@ fn watch_is_forwarded_with_the_far_systems_own_id() {
     let mut args = Args::new();
     args.insert("source".into(), Value::from(h.source));
 
-    let outcome = h.rt.room_command(h.room, "watch", &args).expect("delegates");
+    let outcome =
+        h.rt.room_command(h.room, "watch", &args)
+            .expect("delegates");
     assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
 
     let seen = commands(&h);
@@ -147,7 +163,10 @@ fn watch_is_forwarded_with_the_far_systems_own_id() {
     assert_eq!(seen[0].1.get("signal"), Some(&json!("video")));
 
     // The room still answers in Juno's terms, or the UI cannot say what is playing.
-    assert_eq!(h.rt.room_state(h.room).get("video_source"), Some(&json!(h.source)));
+    assert_eq!(
+        h.rt.room_state(h.room).get("video_source"),
+        Some(&json!(h.source))
+    );
     assert_eq!(h.rt.room_state(h.room).get("on"), Some(&json!(true)));
 }
 
@@ -160,15 +179,22 @@ fn a_delegated_room_never_touches_the_pathfinder() {
     let mut h = house();
     let mut args = Args::new();
     args.insert("source".into(), Value::from(h.source));
-    h.rt.room_command(h.room, "watch", &args).expect("delegates");
+    h.rt.room_command(h.room, "watch", &args)
+        .expect("delegates");
 
     let seen = commands(&h);
     // One command, and it is one only an `av_zone` has. A solved path would instead be a
     // sequence of `on` and `set_input` against a tv and a receiver.
-    assert_eq!(seen.len(), 1, "a solved path would have touched several devices: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        1,
+        "a solved path would have touched several devices: {seen:?}"
+    );
     assert_eq!(seen[0].0, "select_source");
     assert!(
-        !seen.iter().any(|(cmd, _)| cmd == "on" || cmd == "set_input"),
+        !seen
+            .iter()
+            .any(|(cmd, _)| cmd == "on" || cmd == "set_input"),
         "these are the pathfinder's commands and none should have been issued: {seen:?}"
     );
 }
@@ -178,7 +204,8 @@ fn a_delegated_room_never_touches_the_pathfinder() {
 #[test]
 fn delegation_does_not_take_the_lights() {
     let mut h = house();
-    h.rt.room_command(h.room, "all_lights_off", &Args::new()).expect("lights off");
+    h.rt.room_command(h.room, "all_lights_off", &Args::new())
+        .expect("lights off");
 
     let seen = commands(&h);
     assert!(
@@ -194,7 +221,9 @@ fn delegation_does_not_take_the_lights() {
 #[test]
 fn a_source_on_another_system_is_refused_by_name() {
     let mut h = house();
-    let stray = h.rt.add_device("test.source", "Bedroom Roku").expect("device");
+    let stray =
+        h.rt.add_device("test.source", "Bedroom Roku")
+            .expect("device");
     h.rt.set_property(stray, Runtime::NODE_PROPERTY, Value::from("77"));
     // Left with no parent: a different system's, as far as this room is concerned.
     let stray_binding = h.rt.project.bindings_of(stray).next().unwrap().id;
@@ -216,7 +245,8 @@ fn off_and_volume_are_delegated_too() {
     let mut h = house();
     let mut vol = Args::new();
     vol.insert("level".into(), Value::from(30));
-    h.rt.room_command(h.room, "set_volume", &vol).expect("volume");
+    h.rt.room_command(h.room, "set_volume", &vol)
+        .expect("volume");
     h.rt.room_command(h.room, "off", &Args::new()).expect("off");
 
     let seen = commands(&h);
@@ -231,12 +261,23 @@ fn off_and_volume_are_delegated_too() {
 #[test]
 fn a_room_can_be_taken_back() {
     let mut h = house();
-    h.rt.project.rooms.iter_mut().find(|r| r.id == h.room).unwrap().av_zone = None;
+    h.rt.project
+        .rooms
+        .iter_mut()
+        .find(|r| r.id == h.room)
+        .unwrap()
+        .av_zone = None;
 
     let mut args = Args::new();
     args.insert("source".into(), Value::from(h.source));
     let err = h.rt.room_command(h.room, "watch", &args).unwrap_err();
 
-    assert!(commands(&h).is_empty(), "the zone must not be asked any more");
-    assert!(!err.is_empty(), "and the pathfinder should now be the one refusing");
+    assert!(
+        commands(&h).is_empty(),
+        "the zone must not be asked any more"
+    );
+    assert!(
+        !err.is_empty(),
+        "and the pathfinder should now be the one refusing"
+    );
 }

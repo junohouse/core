@@ -7,9 +7,9 @@
 mod common;
 
 use common::*;
+use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::Declarative;
 use junod::driver::manifest::Manifest;
-use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use junod::runtime::{DispatchError, Event};
 use serde_json::json;

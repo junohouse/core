@@ -12,7 +12,6 @@ use driver_sdk::LocalId;
 use driver_sdk::host::{Args, DriverModule, HostCall, Instance};
 use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
-use junod::transport::Io;
 use serde_json::{Value, json};
 
 /// A light that listens to a shared stream and answers only to its own name.
@@ -132,6 +131,19 @@ fn load(rt: &mut Runtime, manifest: &str, module: std::sync::Arc<dyn DriverModul
     rt.load_driver(m, module).expect("loads");
 }
 
+/// A frame arriving on the bridge's connection, delivered the way the transport does it: to the
+/// bridge and to everything behind it.
+fn push(rt: &mut Runtime, bridge: u32, text: &str) {
+    let mut args = Args::new();
+    args.insert("data".into(), json!(text));
+    let targets: Vec<u32> = std::iter::once(bridge)
+        .chain(rt.project.children_of(bridge).map(|c| c.id))
+        .collect();
+    for target in targets {
+        let _ = rt.deliver_and_fire(target, "rx", &args);
+    }
+}
+
 fn level(rt: &Runtime, device: u32) -> Value {
     let binding = rt
         .project
@@ -164,13 +176,13 @@ fn one_stream_reaches_every_device_behind_the_bridge() {
     }
 
     // One frame, arriving on the bridge's connection, naming only the landing light.
-    Io::deliver_rx_to(&mut rt, hub, "id=L1 level=42\n");
+    push(&mut rt, hub, "id=L1 level=42\n");
 
     assert_eq!(level(&rt, one), json!(42), "the light the frame named moved");
     assert_eq!(level(&rt, two), json!(null), "the one it did not name did not");
 
     // And the other, to show it is the id doing the work rather than the order.
-    Io::deliver_rx_to(&mut rt, hub, "id=L2 level=7\n");
+    push(&mut rt, hub, "id=L2 level=7\n");
     assert_eq!(level(&rt, two), json!(7));
     assert_eq!(level(&rt, one), json!(42), "unchanged by someone else's frame");
 }
@@ -195,7 +207,7 @@ fn a_frame_carrying_several_changes_updates_each_of_them() {
         rt.set_property(device, "Light id", json!(id));
     }
 
-    Io::deliver_rx_to(&mut rt, hub, "id=L1 level=10\nid=L2 level=90\n");
+    push(&mut rt, hub, "id=L1 level=10\nid=L2 level=90\n");
 
     assert_eq!(level(&rt, one), json!(10));
     assert_eq!(level(&rt, two), json!(90));

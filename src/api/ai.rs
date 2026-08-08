@@ -33,8 +33,9 @@
 
 use crate::driver::Args;
 use crate::driver::DeviceId;
+use crate::house::command::{Command, Issued};
 use crate::house::project::{BindingId, Project, RoomId};
-use crate::runtime::Runtime;
+use crate::runtime::{Cause, Runtime, Surface};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -774,6 +775,13 @@ pub struct Ctx<'a> {
     /// The room the request came from — the speaker's location, or the app's current room — and
     /// what makes "turn on the lights" unambiguous.
     pub room: Option<RoomId>,
+    /// How the request arrived.
+    ///
+    /// Carried rather than assumed because it becomes the *cause* of everything the call does,
+    /// and the miner reads causes back as evidence: a spoken command is deliberate and situated,
+    /// a keypad press is a habit, and something that did not say is neither. A field rather than
+    /// a default so the compiler asks every door that opens this one.
+    pub surface: Surface,
     /// History and mined suggestions, when this controller has a store.
     ///
     /// `None` on one running without, and the tools that need it say so out loud. A house cannot
@@ -785,7 +793,11 @@ impl Ctx<'_> {
     /// A context with no store, for the paths that have none — tests, and a controller started
     /// without a data directory.
     pub fn room_only(room: Option<RoomId>) -> Ctx<'static> {
-        Ctx { room, store: None }
+        Ctx {
+            room,
+            surface: Surface::Unknown,
+            store: None,
+        }
     }
 }
 
@@ -1267,11 +1279,26 @@ fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
 
     let args = to_wire_units(&nested_args(a));
 
-    match rt.command(binding, &command, &args) {
+    // Through `Issued` rather than straight at `Runtime::command`: this is the data plane, and
+    // the point of it being data is that a second controller could be handed the same value and
+    // reach the same house. Constructing it here is also what makes the caller name a cause —
+    // before this, every command from every door landed in history as `Person(Unknown)` because
+    // that is what the runtime happens to default to. See ARCHITECTURE.md §0d.
+    let issued = Issued::new(
+        Command::Device {
+            binding,
+            command,
+            args,
+        },
+        Cause::Person(cx.surface),
+        rt.now(),
+    );
+    match issued.apply(rt) {
         // A driver that only logged a warning did not do the thing. Reporting `ok`
         // here is how an assistant ends up cheerfully confirming nothing happened.
-        Ok(events) => {
-            let refused: Vec<&str> = events
+        Ok(outcome) => {
+            let refused: Vec<&str> = outcome
+                .events
                 .iter()
                 .filter_map(|e| match e {
                     crate::runtime::Event::Log { level, msg, .. } if level == "warn" => {
@@ -1293,13 +1320,13 @@ fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         // The contract refused it. Telling the model what IS available turns a dead
         // end into a retry that works.
         Err(e) => json!({
-            "error": e.to_string(),
+            "error": e,
             "available": rt.contract_of(binding).map(|c| c.commands.clone()),
         }),
     }
 }
 
-fn room_command(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     let (Some(room_q), Some(command)) = (str_arg(a, "room"), str_arg(a, "command")) else {
         return json!({ "error": "room and command are both required" });
     };
@@ -1319,7 +1346,18 @@ fn room_command(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         }
     }
 
-    match rt.room_command(room, &command, &call_args) {
+    // The same door as a device command, for the same reason — and here it matters more: one
+    // room command fans out to a dozen devices, and every one of them inherits this cause.
+    let issued = Issued::new(
+        Command::Room {
+            room,
+            command,
+            args: call_args,
+        },
+        Cause::Person(cx.surface),
+        rt.now(),
+    );
+    match issued.apply(rt) {
         Ok(outcome) => json!({
             "ok": true,
             "did": outcome.steps,

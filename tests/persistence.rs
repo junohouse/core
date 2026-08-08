@@ -6,11 +6,11 @@
 //! belong to the bridge. Restore it from its own properties alone and it comes back insisting
 //! you set an address that has been set all along.
 
+use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::host::HttpRequest;
 use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::house::store::Store;
-use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Event;
 use junod::runtime::Runtime;
 use serde_json::json;
@@ -340,8 +340,13 @@ fn an_oversized_driver_config_is_refused_rather_than_silently_dropped() {
     store.set_driver_config("juno.zigbee", 1, &small).unwrap();
 
     let huge = serde_json::json!({ "blob": "x".repeat(junod::house::store::CONFIG_MAX + 1) });
-    let err = store.set_driver_config("juno.zigbee", 1, &huge).unwrap_err();
-    assert!(format!("{err}").contains("limit"), "the refusal names the limit: {err}");
+    let err = store
+        .set_driver_config("juno.zigbee", 1, &huge)
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("limit"),
+        "the refusal names the limit: {err}"
+    );
 
     // And the previous value is intact, not half-written.
     assert_eq!(store.driver_config("juno.zigbee", 1), Some(small));

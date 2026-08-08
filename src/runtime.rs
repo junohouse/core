@@ -13,10 +13,11 @@ use crate::driver::manifest::{LocalId, Manifest};
 use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
 use crate::house::project::{BindingId, Project};
 use driver_sdk::proxy::{CallError, ProxyRegistry, Resolved};
-use serde::Serialize;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A chain of control connections deeper than this is a wiring loop, not a design.
 const MAX_DEPTH: u32 = 16;
@@ -34,7 +35,7 @@ const MAX_JOURNAL: usize = 10_000;
 /// person's own doing from a rule's output. Without that distinction the first rule you accept
 /// starts producing the very pattern that suggested it, the miner reads its own work as fresh
 /// evidence, and proposes the same rule again forever.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cause {
     /// A person, and how they asked.
     ///
@@ -54,7 +55,7 @@ pub enum Cause {
 }
 
 /// How a person asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Surface {
     /// Spoken. Deliberate, situated, and the best evidence there is.
@@ -68,6 +69,23 @@ pub enum Surface {
 }
 
 impl Surface {
+    /// Read one back off a request.
+    ///
+    /// The inverse of [`Surface::tag`], and paired with it deliberately: the intent log and the
+    /// journal are two records of the same act, and they disagreeing about where it came from is
+    /// how the miner ends up weighing a wall keypad as if somebody had spoken.
+    ///
+    /// Anything else is `Unknown` rather than an error. A caller that did not say is not a
+    /// malformed caller — it is a caller that did not say, and that is what `Unknown` means.
+    pub fn from_tag(tag: &str) -> Surface {
+        match tag {
+            "voice" => Surface::Voice,
+            "ui" => Surface::Ui,
+            "panel" => Surface::Panel,
+            _ => Surface::Unknown,
+        }
+    }
+
     pub fn tag(&self) -> &'static str {
         match self {
             Surface::Voice => "voice",
@@ -249,7 +267,19 @@ pub struct Runtime {
     /// Room-level state. Rooms have no driver, so this is core's own bookkeeping: which
     /// source is selected, which device owns the volume, whether the room is on.
     pub(crate) rooms: BTreeMap<crate::house::project::RoomId, Args>,
-    pub(crate) automations: Vec<crate::house::automation::Automation>,
+    /// Private, and it has to stay that way: the compiled program below is derived from this,
+    /// and the only thing keeping the two in step is that [`Runtime::rules_mut`] is the sole
+    /// way in. Make this `pub(crate)` again and the next mutation site will be the one that
+    /// forgets.
+    automations: Vec<crate::house::automation::Automation>,
+    /// What a press looks up. Derived state — see [`crate::house::program`].
+    pub(crate) program: crate::house::program::Program,
+    /// The wiring, prebuilt per signal. Derived state too, but validated against the project
+    /// on read rather than rebuilt on write — see [`crate::house::path::TopologyCache`].
+    ///
+    /// Public for its `builds()` counter, which is how anybody — a test, or somebody watching
+    /// a live controller — checks that control-plane work has not leaked onto the data plane.
+    pub topology: crate::house::path::TopologyCache,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
     /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
@@ -270,6 +300,20 @@ pub struct Runtime {
     pub(crate) last_schedule_minute: Option<i64>,
     /// State changes and rule firings waiting for the store. See [`Journalled`].
     journal: std::collections::VecDeque<Journalled>,
+    /// Bumped whenever something a person could see has changed.
+    ///
+    /// Rendering the house to JSON is a pure function of it, and twenty wall panels polling
+    /// were re-deriving the same answer twenty times a second while holding the runtime lock —
+    /// measured at 3.6 ms a render on a thirteen-device house, so 73 ms of every second on the
+    /// one lock the whole house needs. This is what lets that be rendered once and handed out
+    /// many times.
+    ///
+    /// It is bumped where changes already funnel — the two journal appends, and the recompile
+    /// that follows any rule edit — rather than at every call site that might mutate
+    /// something. That is a smaller surface than the project's, but it is not zero, so the
+    /// cache that reads this also carries a short expiry: a bump that somebody forgets to add
+    /// costs a fraction of a second of staleness, not a permanently wrong screen.
+    revision: u64,
     /// Why whatever is happening right now is happening. Set for the duration of a call by
     /// [`Runtime::attributed`]; nested calls inherit it, so an automation's room command tags
     /// every device command it fans out to.
@@ -370,6 +414,8 @@ impl Runtime {
             state: BTreeMap::new(),
             rooms: BTreeMap::new(),
             automations: Vec::new(),
+            program: crate::house::program::Program::default(),
+            topology: crate::house::path::TopologyCache::default(),
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
             driver_dir: std::path::PathBuf::from("dist"),
@@ -378,6 +424,7 @@ impl Runtime {
             next_poll: BTreeMap::new(),
             last_schedule_minute: None,
             journal: std::collections::VecDeque::new(),
+            revision: 0,
             cause: Cause::PERSON,
             timers: Vec::new(),
             last_person_command: 0,
@@ -536,6 +583,26 @@ impl Runtime {
     /// Nested calls inherit, which is the whole point: an automation's `room_command` fans out
     /// to a dozen device commands through code that has never heard of automations, and every
     /// one of them has to land in history as the rule's doing rather than a person's.
+    /// Run `f` attributed to a cause that arrived with a command rather than being chosen
+    /// here. `as_person` and `as_rule` are the ordinary doors; this one exists because a
+    /// replayed command carries its own cause, and inventing a fresh one would rewrite whose
+    /// doing it was — which is exactly the distinction the miner reads history for.
+    pub fn as_caused_by<T>(&mut self, cause: Cause, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.attributed(cause, f)
+    }
+
+    /// Everything a person could observe about the house, as one value.
+    ///
+    /// For comparing one house with another — a replica against what it replayed. Only state
+    /// is included, not the machinery: two controllers agreeing means agreeing about whether a
+    /// light is on, not about how many sessions they have handed out.
+    pub fn observable(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bindings": self.state.iter().collect::<std::collections::BTreeMap<_, _>>(),
+            "rooms": self.rooms.iter().collect::<std::collections::BTreeMap<_, _>>(),
+        })
+    }
+
     fn attributed<T>(&mut self, cause: Cause, f: impl FnOnce(&mut Self) -> T) -> T {
         let previous = std::mem::replace(&mut self.cause, cause);
         let out = f(self);
@@ -550,6 +617,7 @@ impl Runtime {
         if self.cause.is_person() {
             self.last_person_command = self.now();
         }
+        self.revision += 1;
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -584,6 +652,7 @@ impl Runtime {
         automation: crate::house::automation::AutomationId,
         name: &str,
     ) {
+        self.revision += 1;
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -1455,7 +1524,38 @@ impl Runtime {
     }
 
     pub(crate) fn put_automation(&mut self, a: crate::house::automation::Automation) {
-        self.automations.push(a);
+        self.rules_mut().push(a);
+    }
+
+    /// Raw access for [`crate::house::automation::RulesMut`], which is the only caller and
+    /// recompiles on drop. Everything else goes through `automations()` or `rules_mut()`.
+    pub(crate) fn automations_raw(&self) -> &Vec<crate::house::automation::Automation> {
+        &self.automations
+    }
+
+    pub(crate) fn automations_raw_mut(&mut self) -> &mut Vec<crate::house::automation::Automation> {
+        &mut self.automations
+    }
+
+    /// Rebuild the compiled program from the rules. Control plane: called when programming
+    /// changes, never on the path of a press.
+    pub(crate) fn recompile(&mut self) {
+        self.program = crate::house::program::Program::build(&self.automations);
+        self.revision += 1;
+    }
+
+    /// How many observable changes the house has been through.
+    ///
+    /// Only ever compared for equality, never interpreted: what it answers is "is what I
+    /// rendered still current". See the field's own note for what it does and does not cover.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Say that something a person could see has changed, where that is not already implied by
+    /// a state change or a rule edit — a device renamed, a room created, a driver installed.
+    pub fn touched(&mut self) {
+        self.revision += 1;
     }
 
     pub(crate) fn bump_automation_counter(&mut self, seen: u32) {
@@ -1827,7 +1927,8 @@ impl Runtime {
         // Routable immediately, rather than from the next `Present`. Without this a device
         // works only after its coordinator happens to re-inventory, so the first thing anybody
         // does with a freshly adopted node silently does nothing.
-        if let Ok(mut map) = self.adapters.node_of.lock() {
+        {
+            let mut map = self.adapters.node_of.lock();
             map.insert(device, (coord, node.node.clone()));
         }
 
@@ -1867,9 +1968,8 @@ impl Runtime {
             let started = self
                 .adapters
                 .ensure(driver_id, &decl, &cwd, move |frame| {
-                    if let Ok(mut q) = inbox.lock() {
-                        q.push_back(frame);
-                    }
+                    let mut q = inbox.lock();
+                    q.push_back(frame);
                 })
                 .is_some();
             if !started {
@@ -1886,14 +1986,12 @@ impl Runtime {
                 // adapter takes what it needs and ignores the rest — which properties matter
                 // is the thing its own manifest declared.
                 let props = self.project.resolved_properties(*coord);
-                self.adapters.open(driver_id, *coord, &address, config, props);
+                self.adapters
+                    .open(driver_id, *coord, &address, config, props);
             }
         }
 
-        let drained: Vec<crate::driver::Up> = match self.inbox.lock() {
-            Ok(mut q) => q.drain(..).collect(),
-            Err(_) => Vec::new(),
-        };
+        let drained: Vec<crate::driver::Up> = self.inbox.lock().drain(..).collect();
         for frame in drained {
             self.apply_up(frame, &mut events);
         }
@@ -1962,10 +2060,7 @@ impl Runtime {
                 self.set_property(coord, "adapter config", config);
             }
             Up::Present { coord, nodes } => {
-                let Some(driver_id) = self
-                    .project
-                    .device(coord)
-                    .map(|d| d.driver_id.clone())
+                let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone())
                 else {
                     return;
                 };
@@ -2141,7 +2236,9 @@ impl Runtime {
         decl.validate_args(args)
             .map_err(|e| DispatchError::BadAction(name.to_string(), e))?;
 
-        let (module, _) = self.driver_for(device).ok_or(DispatchError::NoDriver(device))?;
+        let (module, _) = self
+            .driver_for(device)
+            .ok_or(DispatchError::NoDriver(device))?;
         let inst = self
             .instances
             .get_mut(&device)

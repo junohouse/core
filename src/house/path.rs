@@ -137,19 +137,113 @@ impl std::error::Error for RouteError {}
 // Graph
 // ---------------------------------------------------------------------------------------
 
-struct Graph<'a> {
-    rt: &'a Runtime,
-    /// Every declared endpoint, by node.
-    endpoints: HashMap<Node, &'a ConnectionDecl>,
+/// The wiring, as the router sees it — and nothing about the moment.
+///
+/// Control plane. This is a function of the devices, their manifests and the cables between
+/// them, so it changes when somebody moves an HDMI lead or adds a matrix, and not when
+/// somebody presses a button. Building it walks every device crossed with every connection it
+/// declares, which is the expensive half of routing and was previously redone on every call.
+///
+/// What is deliberately *not* in here is whether anything is switched on. That belongs to the
+/// search, because it belongs to the moment — see [`Graph::cost`].
+pub struct Topology {
+    /// The static half of the cost of arriving at a node: cable quality, a property of the
+    /// wiring. Precomputed so the search does no string comparison.
+    base_cost: HashMap<Node, u32>,
+    /// Output jacks per device — where a route from a source can start.
+    providers: HashMap<DeviceId, Vec<Node>>,
+    /// Input jacks per device — where a route into a sink can finish.
+    consumers: HashMap<DeviceId, Vec<Node>>,
     /// Cables: provider node -> consumer nodes.
     cables: HashMap<Node, Vec<Node>>,
     /// Crosspoints: consumer node -> provider nodes on the same device.
     internal: HashMap<Node, Vec<Node>>,
 }
 
-impl<'a> Graph<'a> {
-    fn build(rt: &'a Runtime, signal: Signal) -> Graph<'a> {
-        let mut endpoints = HashMap::new();
+/// A prebuilt [`Topology`] per signal, kept only as long as the wiring it was built from.
+///
+/// **Validated on read, not invalidated on write.** The project is touched in a couple of
+/// hundred places, and this codebase has three separate instances of an invariant that is
+/// documented and then broken a line later. A rebuild hook is something to remember; a
+/// fingerprint is not. Checking it walks the device list and the cable list — about a
+/// microsecond — against the tens of microseconds and several allocations that rebuilding
+/// costs, and it cannot go stale.
+#[derive(Default)]
+pub struct TopologyCache {
+    /// Indexed by signal. `RefCell` because routing asks through `&Runtime` — a shared
+    /// reference held under the runtime's own lock, so this is memoisation, not shared
+    /// mutability.
+    built: std::cell::RefCell<[Option<(u64, std::sync::Arc<Topology>)>; 2]>,
+    /// How many times the wiring has actually been walked. Diagnostic, and the honest way to
+    /// ask whether control-plane work has leaked onto the data plane: in a running house this
+    /// should climb when somebody edits the project and sit still while people use it.
+    builds: std::cell::Cell<u64>,
+}
+
+impl TopologyCache {
+    fn slot(signal: Signal) -> usize {
+        match signal {
+            Signal::Video => 0,
+            Signal::Audio => 1,
+        }
+    }
+
+    /// How many times the wiring has been walked since start.
+    pub fn builds(&self) -> u64 {
+        self.builds.get()
+    }
+
+    /// The topology for this signal, rebuilt only if the wiring it was built from has moved.
+    fn get(&self, rt: &Runtime, signal: Signal) -> std::sync::Arc<Topology> {
+        let now = fingerprint(rt);
+        let index = Self::slot(signal);
+        if let Some((stamp, topology)) = &self.built.borrow()[index]
+            && *stamp == now
+        {
+            return std::sync::Arc::clone(topology);
+        }
+        self.builds.set(self.builds.get() + 1);
+        let built = std::sync::Arc::new(Topology::build(rt, signal));
+        self.built.borrow_mut()[index] = Some((now, std::sync::Arc::clone(&built)));
+        built
+    }
+}
+
+/// Everything [`Topology::build`] reads, reduced to one number.
+///
+/// Devices and the driver behind each — because the driver's manifest is where the jacks come
+/// from, so swapping a driver rewires the graph — and every cable. Nothing else can change
+/// what the router sees, and anything else changing must not cost a rebuild.
+fn fingerprint(rt: &Runtime) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    rt.project.devices.len().hash(&mut h);
+    for device in &rt.project.devices {
+        device.id.hash(&mut h);
+        device.driver_id.hash(&mut h);
+    }
+    rt.project.signal_links.len().hash(&mut h);
+    for link in &rt.project.signal_links {
+        link.from_device.hash(&mut h);
+        link.from_connection.hash(&mut h);
+        link.to_device.hash(&mut h);
+        link.to_connection.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The search: a borrowed topology plus the runtime it is being searched against.
+struct Graph<'a> {
+    rt: &'a Runtime,
+    topology: &'a Topology,
+}
+
+impl Topology {
+    fn build(rt: &Runtime, signal: Signal) -> Topology {
+        let mut base_cost: HashMap<Node, u32> = HashMap::new();
+        let mut providers: HashMap<DeviceId, Vec<Node>> = HashMap::new();
+        let mut consumers: HashMap<DeviceId, Vec<Node>> = HashMap::new();
+        let mut carried: HashMap<Node, bool> = HashMap::new();
         let mut internal: HashMap<Node, Vec<Node>> = HashMap::new();
 
         for device in &rt.project.devices {
@@ -157,7 +251,17 @@ impl<'a> Graph<'a> {
                 continue;
             };
             for c in &manifest.connection {
-                endpoints.insert((device.id, c.id), c);
+                let node = (device.id, c.id);
+                base_cost.insert(node, cable_cost(&c.class));
+                carried.insert(node, signal.ok(&c.class));
+                if signal.ok(&c.class) {
+                    // Exhaustive on purpose: a third direction should stop the build here
+                    // rather than quietly route nothing.
+                    match c.dir {
+                        Direction::Provider => providers.entry(device.id).or_default().push(node),
+                        Direction::Consumer => consumers.entry(device.id).or_default().push(node),
+                    }
+                }
             }
 
             // A device switches if some proxy of it says so. A TV with one input is still a
@@ -189,35 +293,44 @@ impl<'a> Graph<'a> {
             let from = (link.from_device, link.from_connection);
             let to = (link.to_device, link.to_connection);
             // Only follow a cable that carries what we are routing.
-            let ok = endpoints.get(&from).is_some_and(|c| signal.ok(&c.class))
-                && endpoints.get(&to).is_some_and(|c| signal.ok(&c.class));
+            let ok = carried.get(&from).copied().unwrap_or(false)
+                && carried.get(&to).copied().unwrap_or(false);
             if ok {
                 cables.entry(from).or_default().push(to);
             }
         }
 
-        Graph {
-            rt,
-            endpoints,
+        Topology {
+            base_cost,
+            providers,
+            consumers,
             cables,
             internal,
         }
     }
+}
 
+/// Prefer the good cable when the installer wired both. A property of the wiring, so it is
+/// worked out once with the rest of the topology rather than re-derived from a string on every
+/// step of every search.
+fn cable_cost(class: &str) -> u32 {
+    match class.to_ascii_uppercase().as_str() {
+        "HDMI" | "DANTE" | "SDI" => 0,
+        "COMPONENT" | "DIGITAL_OPTICAL" | "DIGITAL_COAX" => 2,
+        "COMPOSITE" | "VGA" | "STEREO" => 4,
+        _ => 1,
+    }
+}
+
+impl<'a> Graph<'a> {
     /// Cost of arriving at a node. Powering a cold device is worth avoiding; so is taking a
     /// worse cable when a better one exists.
     fn cost(&self, node: Node) -> u32 {
-        let mut c = 1;
-        if let Some(decl) = self.endpoints.get(&node) {
-            // Prefer the good cable when the installer wired both.
-            c += match decl.class.to_ascii_uppercase().as_str() {
-                "HDMI" | "DANTE" | "SDI" => 0,
-                "COMPONENT" | "DIGITAL_OPTICAL" | "DIGITAL_COAX" => 2,
-                "COMPOSITE" | "VGA" | "STEREO" => 4,
-                _ => 1,
-            };
-        }
-        // An already-on device beats a cold one: fewer things to wake, fewer warmup waits.
+        // The wiring's half, precomputed with the topology.
+        let mut c = 1 + self.topology.base_cost.get(&node).copied().unwrap_or(0);
+        // The moment's half, which is why this stays in the search: an already-on device beats
+        // a cold one — fewer things to wake, fewer warmup waits — and what is on changes
+        // between one press and the next.
         if !self.is_on(node.0) {
             c += 2;
         }
@@ -234,10 +347,10 @@ impl<'a> Graph<'a> {
 
     fn neighbours(&self, node: Node) -> Vec<Node> {
         let mut out = Vec::new();
-        if let Some(v) = self.cables.get(&node) {
+        if let Some(v) = self.topology.cables.get(&node) {
             out.extend(v.iter().copied());
         }
-        if let Some(v) = self.internal.get(&node) {
+        if let Some(v) = self.topology.internal.get(&node) {
             out.extend(v.iter().copied());
         }
         out
@@ -290,28 +403,25 @@ pub fn route(
         })?
         .device;
 
-    let graph = Graph::build(rt, signal);
+    // Control plane: the wiring, rebuilt only when the wiring has moved.
+    let topology = rt.topology.get(rt, signal);
+    let graph = Graph {
+        rt,
+        topology: &topology,
+    };
 
     // Start at every output the source has that carries this signal.
-    let starts: Vec<Node> = graph
-        .endpoints
-        .iter()
-        .filter(|((d, _), c)| *d == source && c.dir == Direction::Provider && signal.ok(&c.class))
-        .map(|(n, _)| *n)
-        .collect();
+    let starts: Vec<Node> = topology.providers.get(&source).cloned().unwrap_or_default();
     if starts.is_empty() {
         return Err(RouteError::NoSource(source));
     }
 
     // Any input on the sink device that carries this signal is a valid finish.
-    let goals: HashSet<Node> = graph
-        .endpoints
-        .iter()
-        .filter(|((d, _), c)| {
-            *d == sink_device && c.dir == Direction::Consumer && signal.ok(&c.class)
-        })
-        .map(|(n, _)| *n)
-        .collect();
+    let goals: HashSet<Node> = topology
+        .consumers
+        .get(&sink_device)
+        .map(|nodes| nodes.iter().copied().collect())
+        .unwrap_or_default();
     if goals.is_empty() {
         return Err(RouteError::NoSink {
             room: room_obj.title.clone(),

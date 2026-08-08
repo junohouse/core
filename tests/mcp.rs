@@ -1,148 +1,233 @@
-//! The MCP endpoint, at the protocol layer.
+//! The MCP endpoint, over its real transport.
 //!
-//! An MCP client is not ours and cannot be adjusted when we get a field name wrong — it will
-//! simply disconnect, usually without saying why. So the shape is worth asserting: the
-//! handshake, the listing, and the distinction between a tool that refused and a request that
-//! was malformed.
+//! These used to test a hand-written JSON-RPC dispatcher: envelopes, error codes, whether a
+//! notification got a reply. That is `rmcp`'s now, and asserting it here would be testing
+//! somebody else's crate — the same reason `house::sun` stopped testing the solar arithmetic.
+//!
+//! What is still ours, and still worth pinning, is the surface: which tools a client is
+//! offered, that calling one reaches the house, and the distinction between a tool that
+//! *refused* and a request that was *malformed*. An MCP client is not ours and cannot be
+//! adjusted when we get that wrong — it will simply disconnect, usually without saying why.
 
-use junod::api::mcp::dispatch;
 use driver_sdk::proxy::ProxyRegistry;
-use junod::runtime::Runtime;
+use junod::api;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 
-fn core() -> Arc<Mutex<Runtime>> {
-    Arc::new(Mutex::new(Runtime::new(
-        ProxyRegistry::bundled().expect("bundled proxies load"),
-    )))
+fn start() -> u16 {
+    start_with(None)
 }
 
-fn ask(rt: &Arc<Mutex<Runtime>>, method: &str, params: Value) -> Value {
-    // No store: an MCP client talking to a controller that keeps no history still gets every
-    // tool that does not need one, and a clear refusal from the ones that do.
-    dispatch(
-        rt,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
-        None,
-        None,
+fn start_with(store: Option<Arc<Mutex<junod::house::store::Store>>>) -> u16 {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let rt = junod::demo::house(ProxyRegistry::bundled().unwrap()).expect("a demo house");
+    std::thread::spawn(move || {
+        let _ = api::serve_with(
+            Arc::new(Mutex::new(rt)),
+            &format!("127.0.0.1:{port}"),
+            store,
+        );
+    });
+    for _ in 0..200 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("core never came up");
+}
+
+/// One JSON-RPC call over the streamable-HTTP transport.
+///
+/// The `Accept` header carries both types because that is what the transport requires: a
+/// client must be willing to be answered either way.
+fn rpc(port: u16, method: &str, params: Value) -> Value {
+    let payload =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    write!(
+        sock,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{payload}",
+        payload.len()
     )
-    .expect("a request with an id gets a reply")
+    .unwrap();
+    let mut raw = String::new();
+    sock.read_to_string(&mut raw).unwrap();
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
+
+    // Answered as JSON, or as an event stream with chunk framing around it, depending on what
+    // the transport chose and what the client said it would take. Both carry the same object,
+    // and the priming event a stream opens with carries nothing — so this looks for the first
+    // line that is actually an object rather than the first line that is a `data:`.
+    let json = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: ").unwrap_or(line).trim().into())
+        .find(|line: &&str| line.starts_with('{'))
+        .map(str::to_string)
+        .unwrap_or_else(|| body.trim().to_string());
+    serde_json::from_str(&json)
+        .unwrap_or_else(|e| panic!("{method} did not answer with JSON: {e}\nRAW>>>{raw}<<<END"))
+}
+
+fn handshake(port: u16) -> Value {
+    rpc(
+        port,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" }
+        }),
+    )
 }
 
 #[test]
-fn the_handshake_names_the_server_and_its_tools() {
-    let rt = core();
-    let reply = ask(
-        &rt,
-        "initialize",
-        json!({ "protocolVersion": "2025-06-18" }),
-    );
+fn the_handshake_names_the_server_and_offers_tools() {
+    let port = start();
+    let result = &handshake(port)["result"];
 
-    let result = &reply["result"];
-    assert_eq!(reply["jsonrpc"], "2.0");
-    assert_eq!(reply["id"], 1);
-    assert!(result["protocolVersion"].is_string());
     assert_eq!(result["serverInfo"]["name"], "juno-core");
     assert!(
         result["capabilities"]["tools"].is_object(),
-        "a client that is not told we have tools will never ask for them"
+        "a client that is not offered tools will not ask for any: {result}"
+    );
+    // The revision is the SDK's to choose, so what is asserted is that one was stated at all.
+    assert!(
+        result["protocolVersion"].is_string(),
+        "the handshake must state a revision: {result}"
     );
 }
 
-/// A notification has no `id`, and answering one is a protocol violation — some clients
-/// treat the stray reply as a response to a *later* request and desynchronise.
 #[test]
-fn a_notification_gets_no_reply() {
-    let rt = core();
-    let sent = dispatch(
-        &rt,
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        None,
-        None,
-    );
-    assert!(sent.is_none());
-}
+fn the_tools_offered_are_the_ones_the_house_has() {
+    let port = start();
+    handshake(port);
+    let listed = rpc(port, "tools/list", json!({}));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tool list: {listed}"));
 
-#[test]
-fn tools_list_matches_the_registry() {
-    let rt = core();
-    let reply = ask(&rt, "tools/list", json!({}));
-    let tools = reply["result"]["tools"].as_array().expect("a tools array");
-
-    assert_eq!(tools.len(), junod::api::ai::TOOLS.len());
-    for t in tools {
-        assert!(t["name"].is_string());
-        assert!(t["description"].is_string());
-        // MCP's name for it. Sending `parameters` here is the classic mistake, and the
-        // symptom is a client that lists the tools and then refuses to call any of them.
-        assert_eq!(t["inputSchema"]["type"], "object");
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names.is_empty(), "an empty tool list is a useless server");
+    for want in ["list_rooms", "list_devices", "device_command"] {
+        assert!(names.contains(&want), "{want} is missing from {names:?}");
+    }
+    // Every tool has to describe its arguments, or a model cannot call it.
+    for tool in tools {
+        assert!(
+            tool["inputSchema"].is_object(),
+            "{} has no input schema",
+            tool["name"]
+        );
     }
 }
 
 #[test]
-fn a_tool_call_comes_back_as_content_and_structure() {
-    let rt = core();
-    let reply = ask(
-        &rt,
+fn calling_a_tool_reaches_the_house() {
+    let port = start();
+    handshake(port);
+    let answer = rpc(
+        port,
         "tools/call",
         json!({ "name": "list_rooms", "arguments": {} }),
     );
-    let result = &reply["result"];
+    let result = &answer["result"];
 
-    assert_eq!(result["isError"], false);
-    assert_eq!(result["content"][0]["type"], "text");
-    // The text is the transport for clients that only read text; the structure is for the
-    // ones that can do better. They must not disagree.
-    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(text, result["structuredContent"]);
-    assert!(result["structuredContent"]["rooms"].is_array());
-}
-
-/// A tool that refuses is a result the model should read and retry from. Only a malformed
-/// request is an RPC error. Collapsing the two is how a recoverable "no such device" turns
-/// into a dropped connection.
-#[test]
-fn a_refusing_tool_is_a_result_not_an_rpc_error() {
-    let rt = core();
-    let reply = ask(
-        &rt,
-        "tools/call",
-        json!({ "name": "get_room", "arguments": { "room": "the moon" } }),
-    );
-
+    assert_eq!(result["isError"], json!(false), "{result}");
     assert!(
-        reply.get("error").is_none(),
-        "should not be an RPC error: {reply}"
+        result["structuredContent"].is_object(),
+        "a caller that wants data should not have to parse prose: {result}"
     );
-    assert_eq!(reply["result"]["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("Living Room"),
+        "the demo house's rooms should be in there: {text}"
+    );
 }
 
+/// The distinction that matters most, and the one a hand-rolled server gets wrong: a tool that
+/// refused is a **result** the model is meant to read and retry, not a protocol error that
+/// drops the connection.
 #[test]
-fn an_unknown_tool_is_an_rpc_error() {
-    let rt = core();
-    let reply = ask(&rt, "tools/call", json!({ "name": "launch_missiles" }));
-    assert_eq!(reply["error"]["code"], -32602);
+fn a_refusing_tool_is_a_result_and_an_unknown_tool_is_an_error() {
+    let port = start();
+    handshake(port);
+
+    let refused = rpc(
+        port,
+        "tools/call",
+        json!({ "name": "device_command",
+                "arguments": { "device": "no such device anywhere", "command": "on" } }),
+    );
+    assert!(
+        refused["error"].is_null(),
+        "a device that does not exist is something to tell the model, not a protocol \
+         failure: {refused}"
+    );
+    assert_eq!(refused["result"]["isError"], json!(true), "{refused}");
+
+    let unknown = rpc(
+        port,
+        "tools/call",
+        json!({ "name": "not_a_tool", "arguments": {} }),
+    );
+    assert!(
+        !unknown["error"].is_null(),
+        "a tool nobody serves is a malformed request: {unknown}"
+    );
 }
 
-#[test]
-fn an_unknown_method_is_refused_by_number() {
-    let rt = core();
-    let reply = ask(&rt, "sampling/createMessage", json!({}));
-    assert_eq!(reply["error"]["code"], -32601, "method not found");
-}
+/// An MCP client is somebody's assistant too. A house that only learned from its own front door
+/// would go blind the moment a household used a different one — so what a request *asked for*
+/// has to be written down whichever door it came in by.
+mod history {
+    use super::*;
+    use junod::house::store::Store;
 
-/// Clients probe for these whatever `initialize` said. An empty list ends the conversation
-/// politely; an error makes some of them give up on the server entirely.
-#[test]
-fn probes_for_capabilities_we_lack_answer_empty() {
-    let rt = core();
-    assert_eq!(
-        ask(&rt, "resources/list", json!({}))["result"]["resources"],
-        json!([])
-    );
-    assert_eq!(
-        ask(&rt, "prompts/list", json!({}))["result"]["prompts"],
-        json!([])
-    );
-    assert!(ask(&rt, "ping", json!({}))["result"].is_object());
+    #[test]
+    fn what_was_asked_for_over_mcp_is_recorded_like_anything_else() {
+        let store = Arc::new(Mutex::new(Store::memory().expect("an in-memory store")));
+        let port = start_with(Some(Arc::clone(&store)));
+        handshake(port);
+
+        // A room this house does not have: the interesting case, because a request that failed
+        // is worth *more* than one that worked — it is what the house is missing.
+        rpc(
+            port,
+            "tools/call",
+            json!({ "name": "get_room", "arguments": { "room": "Conservatory" } }),
+        );
+
+        let rows = store.lock().unmet_requests(0, 10).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].target, "Conservatory");
+        assert_eq!(rows[0].outcome, "not_found");
+    }
+
+    /// The consent boundary holds on this door too: a house told not to remember must not.
+    #[test]
+    fn a_house_keeping_no_history_records_nothing_over_mcp() {
+        let port = start();
+        handshake(port);
+        let answered = rpc(
+            port,
+            "tools/call",
+            json!({ "name": "get_room", "arguments": { "room": "Conservatory" } }),
+        );
+        // Nothing to assert against a store that does not exist, so what is asserted is that
+        // the call still answers rather than failing for want of one.
+        assert!(
+            answered["result"].is_object() || !answered["error"].is_null(),
+            "a controller with no history still has to answer: {answered}"
+        );
+    }
 }

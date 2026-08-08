@@ -1,0 +1,236 @@
+//! Pairing a device must not stop the house, or the person doing it.
+//!
+//! A pairing is a conversation with hardware: "press the link button", then poll until it has
+//! been pressed. Control4 and Crestron both answer that the same way — a Crestron module raises
+//! Busy and later Success on a signal; a Control4 authorise action returns at once and the
+//! driver polls the bridge. Neither makes the program wait for somebody to walk across a room.
+//!
+//! So `/setup/start` answers with a job, and the turn runs behind it.
+
+use driver_sdk::proxy::ProxyRegistry;
+use junod::api;
+use junod::driver::host::{HttpRequest, SetupStep};
+use junod::driver::manifest::{LocalId, Manifest};
+use junod::driver::{Args, DriverModule, Instance};
+use parking_lot::Mutex;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const BRIDGE: &str = r#"
+[driver]
+id = "test.slowbridge"
+name = "Slow Bridge"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+"#;
+
+/// A bridge that has to be asked several times before it admits the button was pressed. Three
+/// polls at half a second is a fast pairing by the standards of real hardware.
+struct SlowBridge {
+    port: u16,
+    polls: AtomicUsize,
+}
+
+impl DriverModule for SlowBridge {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: LocalId,
+        _cmd: &str,
+        _args: &Args,
+    ) -> Vec<junod::driver::HostCall> {
+        Vec::new()
+    }
+
+    fn discover(&self, _driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        self.setup(_driver_id, state, input)
+    }
+
+    fn setup(&self, _driver_id: &str, _state: &Value, _input: &Args) -> (SetupStep, Value) {
+        if self.polls.fetch_add(1, Ordering::SeqCst) < 3 {
+            return (
+                SetupStep::Fetch {
+                    request: HttpRequest {
+                        method: "GET".into(),
+                        url: format!("http://127.0.0.1:{}/link", self.port),
+                        headers: Vec::new(),
+                        body: None,
+                    },
+                    note: "waiting for the link button".into(),
+                },
+                Value::Null,
+            );
+        }
+        (
+            SetupStep::Instruct {
+                title: "Paired".into(),
+                body: String::new(),
+                continue_label: "Continue".into(),
+            },
+            Value::Null,
+        )
+    }
+}
+
+/// Answers slowly, the way a bridge that is refusing you does.
+fn slow_bridge_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(500));
+                let _ = sock.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\
+                      Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            });
+        }
+    });
+    port
+}
+
+fn serve() -> (u16, Arc<Mutex<junod::runtime::Runtime>>) {
+    let bridge = slow_bridge_server();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut rt = junod::runtime::Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(
+        Manifest::parse(BRIDGE).unwrap(),
+        Arc::new(SlowBridge {
+            port: bridge,
+            polls: AtomicUsize::new(0),
+        }),
+    )
+    .unwrap();
+    let rt = Arc::new(Mutex::new(rt));
+    let serving = Arc::clone(&rt);
+    std::thread::spawn(move || {
+        let _ = api::serve_with(serving, &format!("127.0.0.1:{port}"), None);
+    });
+    for _ in 0..200 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return (port, rt);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("core never came up");
+}
+
+fn body_of(raw: String) -> String {
+    raw.split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or(raw)
+}
+
+fn post(port: u16, path: &str, body: &str) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    write!(
+        sock,
+        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    sock.read_to_string(&mut out).unwrap();
+    body_of(out)
+}
+
+fn get(port: u16, path: &str) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    write!(
+        sock,
+        "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    sock.read_to_string(&mut out).unwrap();
+    body_of(out)
+}
+
+#[test]
+fn pairing_answers_at_once_and_leaves_the_house_running() {
+    let (port, rt) = serve();
+
+    let asked = Instant::now();
+    let answer = post(port, "/setup/start", r#"{"driver_id":"test.slowbridge"}"#);
+    let answered_in = asked.elapsed();
+
+    assert!(
+        answer.contains("\"job\""),
+        "pairing should hand back something to watch: {answer}"
+    );
+    assert!(
+        answered_in < Duration::from_millis(600),
+        "the pairing request took {answered_in:?} to answer — the installer is watching a \
+         spinner while a bridge is polled"
+    );
+
+    // Mid-conversation, the house is not held.
+    std::thread::sleep(Duration::from_millis(300));
+    let free = Instant::now();
+    let held = rt.lock();
+    let waited = free.elapsed();
+    drop(held);
+    assert!(
+        waited < Duration::from_millis(200),
+        "the runtime was held for {waited:?} while a device was being paired"
+    );
+    assert!(
+        get(port, "/health").contains("\"ok\":true"),
+        "the API stopped answering during a pairing"
+    );
+
+    // And it says what it is doing, in the driver's own words.
+    let jobs = get(port, "/jobs");
+    assert!(
+        jobs.contains("link button") || jobs.contains("talking to the device"),
+        "a pairing in flight should say what it is waiting for: {jobs}"
+    );
+}
+
+/// The conversation still finishes, and comes back with the session for the next turn — the
+/// speed is worth nothing if the pairing no longer works.
+#[test]
+fn the_conversation_still_reaches_the_person() {
+    let (port, _rt) = serve();
+    let started = post(port, "/setup/start", r#"{"driver_id":"test.slowbridge"}"#);
+    let id = started
+        .split("\"job\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no job id in {started}"))
+        .to_string();
+
+    for _ in 0..200 {
+        let job: Value = serde_json::from_str(&get(port, &format!("/job?id={id}"))).unwrap();
+        if job["state"] == "done" {
+            let step = &job["detail"]["step"];
+            assert_eq!(
+                step["step"], "instruct",
+                "the flow should have run its polls and reached the person: {job}"
+            );
+            assert_eq!(step["title"], "Paired");
+            return;
+        }
+        assert_ne!(job["state"], "failed", "the pairing failed: {job}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the pairing never reached a person");
+}

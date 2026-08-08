@@ -5,8 +5,8 @@
 
 mod common;
 
-use junod::driver::host::SetupStep;
 use driver_sdk::proxy::ProxyRegistry;
+use junod::driver::host::SetupStep;
 use junod::runtime::Runtime;
 
 fn rt_with_leap_driver() -> Runtime {

@@ -306,7 +306,8 @@ fn main() -> Result<()> {
 
         Cmd::Catalog { channel } => {
             let channel: junod::driver::catalog::Channel = channel.into();
-            let index = junod::driver::catalog::fetch_index(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let index = junod::driver::catalog::fetch_index(&channel.url())
+                .map_err(|e| anyhow::anyhow!(e))?;
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
 
             println!("{} drivers ({})", index.drivers.len(), channel.url());
@@ -333,7 +334,8 @@ fn main() -> Result<()> {
             out,
         } => {
             let channel: junod::driver::catalog::Channel = channel.into();
-            let index = junod::driver::catalog::fetch_index(&channel.url()).map_err(|e| anyhow::anyhow!(e))?;
+            let index = junod::driver::catalog::fetch_index(&channel.url())
+                .map_err(|e| anyhow::anyhow!(e))?;
             let entry = index
                 .get(&driver_id)
                 .ok_or_else(|| anyhow::anyhow!("no driver `{driver_id}` in the catalog"))?;
@@ -351,7 +353,8 @@ fn main() -> Result<()> {
                 }
             })?;
 
-            let path = junod::driver::catalog::download_release(&release, &out).map_err(|e| anyhow::anyhow!(e))?;
+            let path = junod::driver::catalog::download_release(&release, &out)
+                .map_err(|e| anyhow::anyhow!(e))?;
             // Opening it validates against the proxy contracts, so a package that would not
             // install is reported here rather than at the next controller start.
             let reg = registry(proxies.as_deref())?;
@@ -421,7 +424,8 @@ fn main() -> Result<()> {
         } => {
             use junod::house::store::Store;
             use junod::runtime::Runtime;
-            use std::sync::{Arc, Mutex};
+            use parking_lot::Mutex;
+            use std::sync::Arc;
 
             let reg = registry(proxies.as_deref())?;
             let store = Store::open(&data)
@@ -491,7 +495,10 @@ fn main() -> Result<()> {
             if demo && rt.project.rooms.is_empty() && rt.project.devices.is_empty() {
                 junod::demo::seed(&mut rt).map_err(|e| anyhow::anyhow!(e))?;
                 rt.save(&store)?;
-                println!("seeded a dummy house at {} — no hardware behind it", data.display());
+                println!(
+                    "seeded a dummy house at {} — no hardware behind it",
+                    data.display()
+                );
             }
 
             let devices = rt.project.devices.len();

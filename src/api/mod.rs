@@ -1,7 +1,14 @@
 //! A small HTTP API over the AI tool surface.
 //!
-//! `tiny_http` for the socket and the framing — blocking, no async runtime, which is the right
-//! size for a fanless box whose whole job is to be up.
+//! **Async shell, synchronous core.** `axum` answers the socket, and every route that touches
+//! the house hands off to a blocking thread — see [`in_the_house`]. Nothing behind that seam
+//! knows tokio exists: dispatch, the rule engine and the drivers are ordinary blocking code,
+//! and the driver ABI is `extern \"C\"` and could not be awaited even if they were not.
+//!
+//! The edge is async because the things at the edge want it — many idle connections, held
+//! event streams, and an MCP server that ships as a tower service. The core is synchronous
+//! because the work is microseconds of decision behind one lock, and because an `await` in the
+//! middle of a state transition is exactly the hazard §0 exists to prevent.
 //!
 //! **This serves data, not pages.** The configurator is served by the `juno-ui` binary and
 //! the resident-facing screen is `webui`, which is why every answer here carries
@@ -18,7 +25,7 @@
 //!        &scope=house           the whole-house prompt, for the frontier tier
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"...", "said":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
-//!   POST /mcp                   Model Context Protocol — see [`crate::api::mcp`]
+//!   POST /mcp                   Model Context Protocol, via the `rmcp` SDK
 //!
 //!   -- what the house has worked out, and the gate in front of it --
 //!   GET  /suggestions           mined routines; /refresh, /accept, /dismiss
@@ -35,21 +42,26 @@
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
 //!   GET  /snapshot              rooms, devices, automations — what webui polls
+//!        (no `sensors`: it existed for the deleted dashboard's Simulate button, nothing
+//!         read it, and it was bytes on the path a screen polls most)
+//!   GET  /events                server-sent events: one line whenever the house changes
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
 //!
 //! ponytail: no TLS, no auth. It is a LAN service on a trusted network, and the request rate
-//! is "a person talking". Revisit when it fronts the internet.
+//! is "a person talking". Revisit when it fronts the internet — and note that `api::mcp`
+//! turns off the SDK's own host check for the same reason, so the two move together.
 //! - [`ai`] the assistant's tool surface, and [`mcp`] the same surface as MCP.
 
 pub mod ai;
+pub mod job;
 pub mod mcp;
 
 use crate::runtime::Runtime;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
-use tiny_http::{Header, Request, Response, Server};
+use std::sync::Arc;
 
 /// Serve without writing anything down. The demo house is rebuilt from code each start, so
 /// there is nothing worth keeping; a real controller uses [`serve_with`].
@@ -76,62 +88,244 @@ pub fn serve_with(
     addr: &str,
     store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
-    let server = Server::http(addr)
-        .map_err(|e| std::io::Error::other(format!("cannot listen on {addr}: {e}")))?;
-    let io: Arc<Mutex<crate::transport::Io>> = Arc::new(Mutex::new(crate::transport::Io::new()));
-    // The last network scan. Shared rather than per-request so the configurator gets an answer
-    // the moment it asks, and one scan serves everyone looking at the same page.
-    let survey: Arc<Mutex<crate::discovery::survey::SurveyCache>> =
-        Arc::new(Mutex::new(Default::default()));
+    // The runtime is built here rather than by the caller, so `main` and every test call this
+    // exactly as they did when it was blocking. Async is an edge concern — see the note at the
+    // top of this module — and the fewer places that have to know about it, the better.
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    tokio.block_on(serve_async(rt, addr, store))
+}
+
+/// Shared by every request, cheaply cloned.
+#[derive(Clone)]
+pub(crate) struct App {
+    pub(crate) rt: Arc<Mutex<Runtime>>,
+    pub(crate) io: Arc<Mutex<crate::transport::Io>>,
+    pub(crate) survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    pub(crate) renders: Arc<Mutex<Renders>>,
+    /// Work too slow to answer inside a request — see [`job`].
+    pub(crate) jobs: Arc<job::Jobs>,
+    pub(crate) store: Option<Arc<Mutex<crate::house::store::Store>>>,
+}
+
+async fn serve_async(
+    rt: Arc<Mutex<Runtime>>,
+    addr: &str,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+) -> std::io::Result<()> {
+    let app = App {
+        rt: Arc::clone(&rt),
+        io: Arc::new(Mutex::new(crate::transport::Io::new())),
+        // The last network scan. Shared rather than per-request so the configurator gets an
+        // answer the moment it asks, and one scan serves everyone looking at the same page.
+        survey: Arc::new(Mutex::new(Default::default())),
+        // Rendered once per change, handed out to everyone who asks — see `Renders`.
+        renders: Arc::new(Mutex::new(Renders::default())),
+        jobs: Arc::new(job::Jobs::default()),
+        store: store.clone(),
+    };
 
     // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
     // something reading the open sockets, the house only ever learns what it did itself.
+    //
+    // A plain thread, not a task: everything it calls is synchronous, and the whole point of
+    // the split is that the core stays that way.
     {
-        let rt = Arc::clone(&rt);
-        let io = Arc::clone(&io);
-        let store = store.clone();
-        std::thread::spawn(move || {
-            let mut housekeeping = Housekeeping::default();
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                {
-                    let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
-                    // Ask whatever is due where it stands, then carry out the requests that
-                    // asking queued. A thermostat behind a cloud API or a HomeKit session has no
-                    // other way to tell us someone changed it at the wall.
-                    rt.poll_due();
-                    // A rule set for 07:00 has nothing to wait for but the clock.
-                    rt.tick_schedules();
-                    // And one waiting for a room to stay empty has nothing to wait for but
-                    // the room staying empty.
-                    rt.tick_timers();
-                    // Adapters: start what the project asks for, and turn whatever their
-                    // reader threads parked into ordinary state. Reader threads never take
-                    // this lock, so this is the only place their traffic lands.
-                    rt.tick_adapters();
-                    io.pump(&mut rt);
-                    io.poll_lines(&mut rt);
-                }
-                // Locks released before touching the disk: writing history must never be the
-                // reason a light takes a moment to come on.
-                housekeeping.run(&rt, store.as_ref());
-            }
-        });
+        let (rt, io, store) = (Arc::clone(&rt), Arc::clone(&app.io), store.clone());
+        std::thread::spawn(move || housekeeping_loop(rt, io, store));
     }
 
-    for request in server.incoming_requests() {
-        let rt = Arc::clone(&rt);
-        let io = Arc::clone(&io);
-        let survey = Arc::clone(&survey);
-        let store = store.clone();
-        // A panic while handling one request must not take the house down with it.
-        std::thread::spawn(move || {
-            if let Err(e) = handle(request, rt, io, survey, store) {
-                eprintln!("api: {e}");
-            }
-        });
+    let router = axum::Router::new()
+        .route("/events", axum::routing::get(events_route))
+        .route("/artwork", axum::routing::get(artwork_route))
+        .route("/export", axum::routing::get(export_route))
+        .route("/project", axum::routing::get(project_route))
+        .route("/snapshot", axum::routing::get(snapshot_route))
+        .nest_service(
+            "/mcp",
+            crate::api::mcp::service(Arc::clone(&rt), Arc::clone(&app.io), store.clone()),
+        )
+        // Everything else is `route`, which answers with one JSON object and has not had to
+        // change: the edge became async, the surface did not.
+        .fallback(json_route)
+        .with_state(app);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router).await
+}
+
+/// Everything that reads or writes the house happens on a blocking thread.
+///
+/// This is the seam between the async edge and the synchronous core. Nothing behind it knows
+/// tokio exists — dispatch, the rule engine and the drivers are all ordinary blocking code, and
+/// the driver ABI is `extern "C"` and could not be awaited even if they were not. Running it on
+/// an executor thread would stall every other connection the moment a device was slow.
+pub(crate) async fn in_the_house<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("the house panicked while answering a request")
+}
+
+fn cors(mut response: axum::response::Response) -> axum::response::Response {
+    response.headers_mut().insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        axum::http::HeaderValue::from_static("*"),
+    );
+    response
+}
+
+fn json_body(status: u16, body: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    cors(
+        (
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::OK),
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
+    )
+}
+
+/// The catch-all: everything `route` answers.
+async fn json_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let method = request.method().as_str().to_string();
+    let uri = request.uri().clone();
+    let body = match axum::body::to_bytes(request.into_body(), MAX_BODY).await {
+        Ok(bytes) => bytes,
+        // A claimed length is not a promise. Allocating whatever a client says it is about to
+        // send is how a typo in a header becomes an out-of-memory kill.
+        Err(_) => {
+            return json_body(
+                413,
+                json!({ "error": format!("body exceeds the {MAX_BODY} byte limit") }).to_string(),
+            );
+        }
+    };
+
+    let value = in_the_house(move || {
+        let path = uri.path().to_string();
+        let query = uri.query().unwrap_or("").to_string();
+        let param = |key: &str| {
+            form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        let answer = route(
+            &app.rt,
+            &app.survey,
+            &app.jobs,
+            app.store.as_ref(),
+            &method,
+            &path,
+            &param,
+            &body,
+        );
+        // Only a non-GET can have changed anything, so a screen polling costs nothing.
+        settle(&app.rt, &app.io, app.store.as_ref(), method != "GET");
+        answer
+    })
+    .await;
+
+    json_body(200, value.to_string())
+}
+
+async fn project_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    let body =
+        in_the_house(move || rendered(&app.renders, &app.rt, Which::Project, project_json)).await;
+    json_body(200, body.to_string())
+}
+
+async fn snapshot_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    let body =
+        in_the_house(move || rendered(&app.renders, &app.rt, Which::Snapshot, snapshot)).await;
+    json_body(200, body.to_string())
+}
+
+/// A project archive is a zip, so it cannot go through `route`, which answers with JSON. The
+/// filename is set here rather than left to the browser: a download called `export` with no
+/// extension is one nobody can open six months later.
+async fn export_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let archive = in_the_house(move || app.rt.lock().export_archive()).await;
+    match archive {
+        Ok(bytes) => {
+            let name = format!(
+                "juno-{}.junoproj",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+            cors(
+                (
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            "application/zip".to_string(),
+                        ),
+                        (
+                            axum::http::header::CONTENT_DISPOSITION,
+                            format!("attachment; filename=\"{name}\""),
+                        ),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+            )
+        }
+        Err(e) => json_body(500, json!({ "error": e.to_string() }).to_string()),
     }
-    Ok(())
+}
+
+/// The 200 ms tick: decide, then act with nothing held.
+///
+/// Synchronous on purpose and not a tokio task — see [`in_the_house`].
+fn housekeeping_loop(
+    rt: Arc<Mutex<Runtime>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+) {
+    let mut housekeeping = Housekeeping::default();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        {
+            // Deciding only: all of this is in-memory bookkeeping, so the lock is held for
+            // microseconds. Anything that touches a network is below, with it released.
+            let mut rt = rt.lock();
+            // Ask whatever is due where it stands. A thermostat behind a cloud API or a
+            // HomeKit session has no other way to tell us someone changed it at the wall.
+            rt.poll_due();
+            // A rule set for 07:00 has nothing to wait for but the clock.
+            rt.tick_schedules();
+            // And one waiting for a room to stay empty has nothing to wait for but the room
+            // staying empty.
+            rt.tick_timers();
+            // Adapters: start what the project asks for, and turn whatever their reader
+            // threads parked into ordinary state. Reader threads never take this lock, so
+            // this is the only place their traffic lands.
+            rt.tick_adapters();
+        }
+        // The blocking half, with nothing held. A device that has been unplugged costs its
+        // own timeout here and nobody else's.
+        for problem in crate::transport::pump(&rt, &io) {
+            eprintln!("io: {problem}");
+        }
+        crate::transport::listen(&rt, &io);
+
+        // Locks released before touching the disk: writing history must never be the reason a
+        // light takes a moment to come on.
+        housekeeping.run(&rt, store.as_ref());
+    }
 }
 
 /// The background thread's slow half: writing history, pruning it, and looking for habits.
@@ -166,17 +360,17 @@ impl Housekeeping {
         let Some(store) = store else {
             // Nothing to write to. Drop what has accumulated rather than growing a queue for a
             // reader that does not exist.
-            rt.lock().unwrap().take_journal();
+            rt.lock().take_journal();
             return;
         };
 
         // History first, and every tick: this is the feed everything else here reads.
         let entries = {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             rt.take_journal()
         };
         if !entries.is_empty()
-            && let Err(e) = store.lock().unwrap().record(&entries)
+            && let Err(e) = store.lock().record(&entries)
         {
             eprintln!("history: {e:#}");
         }
@@ -189,7 +383,7 @@ impl Housekeeping {
 
         if elapsed(self.last_prune) > std::time::Duration::from_secs(6 * 3600) {
             self.last_prune = Some(now);
-            let store = store.lock().unwrap();
+            let store = store.lock();
             let cutoff = crate::house::automation::unix_now() - Self::retention_days() * 86_400;
             match store.prune_before(cutoff) {
                 Ok(0) => {}
@@ -207,10 +401,18 @@ impl Housekeeping {
 
         if elapsed(self.last_mine) > std::time::Duration::from_secs(3600) {
             self.last_mine = Some(now);
-            // A snapshot rather than the live runtime: mining reads a month of history and the
-            // whole project, and holding the runtime lock for that would stall the house.
-            let rt = rt.lock().unwrap();
-            let store = store.lock().unwrap();
+            // This holds the runtime lock for the whole mine, and that is a considered
+            // choice rather than an oversight: measured at roughly 30 ms over a month of
+            // history at demo-house scale — see `tests/mine_timing.rs`, which bounds it.
+            //
+            // It is the one place control-plane work runs against live state, and it gets
+            // away with it because it is hourly and small. If that bound is ever tripped the
+            // answer is to mine against a detached copy of the project and rules rather than
+            // to raise the number, because every room feels this at the same moment.
+            //
+            // (An earlier comment here claimed it already took a snapshot. It never did.)
+            let rt = rt.lock();
+            let store = store.lock();
             match crate::house::insight::mine_and_save(
                 &rt,
                 &store,
@@ -226,96 +428,210 @@ impl Housekeeping {
     }
 }
 
-fn handle(
-    mut request: Request,
-    rt: Arc<Mutex<Runtime>>,
-    io: Arc<Mutex<crate::transport::Io>>,
-    survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
-    store: Option<Arc<Mutex<crate::house::store::Store>>>,
-) -> std::io::Result<()> {
-    let method = request.method().as_str().to_string();
-    let target = request.url().to_string();
+// ---------------------------------------------------------------------------------------
+// Rendered answers
+// ---------------------------------------------------------------------------------------
 
-    // A claimed length is not a promise. Uploads made this reachable with a file on the other
-    // end, and allocating whatever a client says it is about to send is how a typo in a header
-    // becomes an out-of-memory kill.
-    let claimed = request.body_length().unwrap_or(0);
-    if claimed > MAX_BODY {
-        let msg = json!({
-            "error": format!("body of {claimed} bytes exceeds the {MAX_BODY} byte limit")
-        });
-        return request.respond(json_response(413, &msg.to_string()));
+/// How stale a cached render may get before it is rebuilt regardless.
+///
+/// The backstop, not the mechanism: a render is normally dropped the moment the house changes.
+/// This exists because [`Runtime::revision`] is bumped where changes funnel rather than at
+/// every possible site, so a change nobody thought to announce shows up within a fraction of a
+/// second instead of never. Well inside "synchronised, but it need not be instant".
+const RENDER_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The big read-only answers, rendered once per change rather than once per asker.
+///
+/// `/project` is 3.6 ms of JSON on a thirteen-device house and grows with it. Twenty panels
+/// polling it once a second spent 73 ms of every second re-deriving an identical answer while
+/// holding the runtime lock. Rendering is a pure function of the house — control-plane work
+/// that had ended up on the data plane, which is the shape §0 exists to catch.
+///
+/// The point is not that a render is faster. It is that the cost stops scaling with the number
+/// of people looking: one panel and forty panels now cost the house the same.
+#[derive(Default)]
+pub(crate) struct Renders {
+    project: Option<Rendered>,
+    snapshot: Option<Rendered>,
+}
+
+struct Rendered {
+    body: Arc<str>,
+    revision: u64,
+    at: std::time::Instant,
+}
+
+impl Rendered {
+    fn still_good(&self, revision: u64) -> bool {
+        self.revision == revision && self.at.elapsed() < RENDER_MAX_AGE
     }
-    let mut body = Vec::with_capacity(claimed);
-    request.as_reader().read_to_end(&mut body)?;
+}
 
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-    let param = |key: &str| {
-        form_urlencoded::parse(query.as_bytes())
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
+/// Render `what` if the house has moved since last time, and hand out the answer either way.
+///
+/// The runtime lock is taken to read the revision and, only when it is stale, to render. It is
+/// never held while the answer is written to a socket.
+fn rendered(
+    cache: &Mutex<Renders>,
+    rt: &Arc<Mutex<Runtime>>,
+    which: Which,
+    build: impl FnOnce(&Runtime) -> Value,
+) -> Arc<str> {
+    let revision = rt.lock().revision();
+    {
+        let cache = cache.lock();
+        let slot = match which {
+            Which::Project => &cache.project,
+            Which::Snapshot => &cache.snapshot,
+        };
+        if let Some(hit) = slot
+            && hit.still_good(revision)
+        {
+            return Arc::clone(&hit.body);
+        }
+    }
+
+    // Rendered under the lock because it reads the whole house; the lock is released before
+    // this goes anywhere near a client.
+    let body: Arc<str> = {
+        let rt = rt.lock();
+        Arc::from(build(&rt).to_string().as_str())
+    };
+    let fresh = Rendered {
+        body: Arc::clone(&body),
+        revision,
+        at: std::time::Instant::now(),
+    };
+    let mut cache = cache.lock();
+    match which {
+        Which::Project => cache.project = Some(fresh),
+        Which::Snapshot => cache.snapshot = Some(fresh),
+    }
+    body
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Project,
+    Snapshot,
+}
+
+// ---------------------------------------------------------------------------------------
+// Telling a screen that something happened
+// ---------------------------------------------------------------------------------------
+
+/// How often a held stream looks to see whether the house has moved.
+///
+/// Reading a `u64` under the runtime lock, so twenty panels cost about twenty microseconds a
+/// second between them. The number is a latency budget rather than a load one: a wall panel
+/// should show a light coming on faster than a person can look up at it.
+const EVENT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Nothing has happened for this long, so say so. Idle streams get closed by anything in the
+/// middle — a proxy, a phone's radio going to sleep — and a comment line is the cheapest way
+/// to find out before a person does.
+const EVENT_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `GET /events` — server-sent events, one line per change.
+///
+/// **What it deliberately does not send is the change itself.** It sends the revision, and the
+/// screen re-reads whatever view it draws. That costs almost nothing now that a view is
+/// rendered once per change rather than once per asker, and it means a client cannot drift:
+/// there is no incremental state to apply wrongly, no ordering to get wrong, and a client that
+/// misses an event catches up on the next one. Diffs can come later if a payload ever gets big
+/// enough to be worth the bugs.
+///
+/// SSE rather than a websocket because the traffic is one-directional — commands already have
+/// a perfectly good POST — and because it reconnects by itself.
+///
+/// ponytail: a thread per held stream, and it polls a counter rather than being woken. That is
+/// twenty threads asleep for twenty panels, which is nothing, and it keeps the notification out
+/// of the dispatch path entirely. Wake it with a condvar if the thread count ever matters.
+async fn events_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let rt = Arc::clone(&app.rt);
+    // Told immediately what the house is at, so a screen that has just connected does not have
+    // to wait for something to happen before it knows it is current.
+    let mut sent = rt.lock().revision();
+
+    let stream = async_stream::stream! {
+        // `retry` tells the browser how soon to come back if this drops. Two seconds because
+        // a controller restart should have a screen current again before somebody has walked
+        // to it, and the default is a guess made by whoever wrote the browser.
+        yield Ok::<_, std::convert::Infallible>(
+            axum::response::sse::Event::default()
+                .retry(std::time::Duration::from_secs(2))
+                .data(json!({ "revision": sent }).to_string()),
+        );
+        loop {
+            tokio::time::sleep(EVENT_POLL).await;
+            // Reading a `u64`, so this is microseconds and cannot be the thing that stalls
+            // anybody. It is a lock rather than a channel because being woken would mean the
+            // dispatch path knowing about subscribers, and it does not need to.
+            let now = rt.lock().revision();
+            if now != sent {
+                sent = now;
+                yield Ok(axum::response::sse::Event::default()
+                    .data(json!({ "revision": now }).to_string()));
+            }
+        }
     };
 
-    // MCP frames its own responses — a notification gets no body at all, and a batch gets an
-    // array — so it cannot go through `route`, which always answers with one JSON object. It
-    // settles for itself too, which is why `store` goes with it.
-    if path == "/mcp" {
-        return crate::api::mcp::serve(
-            request,
-            &method,
-            &rt,
-            &io,
-            store.as_ref(),
-            &param,
-            &body,
-        );
-    }
+    cors(
+        axum::response::Sse::new(stream)
+            .keep_alive(
+                axum::response::sse::KeepAlive::new()
+                    .interval(EVENT_HEARTBEAT)
+                    .text("still here"),
+            )
+            .into_response(),
+    )
+}
 
-    // Artwork answers with an image, not JSON, so it cannot go through `route` either.
-    if method == "GET" && path == "/artwork" {
-        return serve_artwork(request, &rt, &param);
-    }
-
-    // A project archive is a zip, so it cannot go through `route`, which answers with JSON.
-    // The filename is set here rather than left to the browser: a download called `export`
-    // with no extension is one nobody can open six months later.
-    if method == "GET" && path == "/export" {
-        let archive = { rt.lock().unwrap().export_archive() };
-        return match archive {
-            Ok(bytes) => {
-                let name = format!(
-                    "juno-{}.junoproj",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                );
-                request.respond(
-                    byte_response(200, bytes, "application/zip").with_header(header(
-                        "content-disposition",
-                        &format!("attachment; filename=\"{name}\""),
-                    )),
-                )
-            }
-            Err(e) => request.respond(json_response(
-                500,
-                &json!({ "error": e.to_string() }).to_string(),
-            )),
-        };
-    }
-
-    let response = route(&rt, &survey, store.as_ref(), &method, path, &param, &body);
-
-    // Only a non-GET can have changed anything, so webui polling `/snapshot` four times
-    // a second costs nothing.
-    settle(&rt, &io, store.as_ref(), method != "GET");
-
-    request.respond(json_response(200, &response.to_string()))
+/// Run a turn of a setup conversation as a job, and answer with what to watch.
+///
+/// The answer is `{ job }`, not `{ session }`: a turn takes as long as somebody takes to walk
+/// over and press a button, and a request that waited for that is a spinner. Whoever asked
+/// watches `/events` and reads the job, whose `detail` carries the session once the flow needs
+/// them again — which is the same feedback shape a Crestron module gives with Busy and
+/// Success, and the same one a Control4 authorise action gives.
+///
+/// Keyed on the driver and the session, so a second press of the button joins the turn already
+/// running instead of starting a rival conversation with the same bridge.
+fn setup_job(
+    rt: &Arc<Mutex<Runtime>>,
+    jobs: &Arc<job::Jobs>,
+    driver_id: &str,
+    session: Option<u32>,
+    turn: impl FnOnce(
+        &Arc<Mutex<Runtime>>,
+        &dyn Fn(&str),
+        &dyn Fn() -> bool,
+    ) -> Result<crate::discovery::Session, String>
+    + Send
+    + 'static,
+) -> Value {
+    let about = match session {
+        Some(id) => format!("{driver_id}#{id}"),
+        None => driver_id.to_string(),
+    };
+    let house = Arc::clone(rt);
+    let started = jobs.start(rt, "setup", &about, move |progress| {
+        progress.note("talking to the device");
+        let session = turn(&house, &|note| progress.note(note), &|| {
+            progress.cancelled()
+        })?;
+        serde_json::to_value(session).map_err(|e| e.to_string())
+    });
+    json!({ "ok": true, "job": started })
 }
 
 fn route(
     rt: &Arc<Mutex<Runtime>>,
     survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    jobs: &Arc<job::Jobs>,
     store: Option<&Arc<Mutex<crate::house::store::Store>>>,
     method: &str,
     path: &str,
@@ -325,10 +641,24 @@ fn route(
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
 
+        // What is going on that could not be answered inside a request.
+        ("GET", "/jobs") => json!({ "jobs": jobs.list() }),
+        ("GET", "/job") => match param("id").and_then(|id| jobs.get(&id)) {
+            Some(job) => job,
+            None => json!({ "error": "no such job" }),
+        },
+        ("POST", "/job/cancel") => match param("id") {
+            // Stops between steps rather than mid-socket — see `job`. Saying so plainly beats
+            // a caller assuming the download died the instant they asked.
+            Some(id) if jobs.cancel(&id) => json!({ "ok": true, "stopping": id }),
+            Some(_) => json!({ "error": "no job of that id is running" }),
+            None => json!({ "error": "id is required" }),
+        },
+
         ("GET", "/tools") => ai::tools(),
 
         ("GET", "/rooms") => {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             ai::execute(
                 &mut rt,
                 &ai::ToolCall {
@@ -343,7 +673,7 @@ fn route(
             let Some(name) = param("name") else {
                 return json!({ "error": "name is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             ai::execute(
                 &mut rt,
                 &ai::ToolCall {
@@ -355,7 +685,7 @@ fn route(
         }
 
         ("GET", "/prompt") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let room = param("room").and_then(|r| ai::resolve_room(&rt.project, &r).ok());
             // `daypart` comes from the caller because the caller is the one with a real
             // local clock — core's own wall time is a fixed offset that is wrong twice a
@@ -382,7 +712,7 @@ fn route(
             let Some(name) = req.get("name").and_then(Value::as_str) else {
                 return json!({ "error": "name is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let room = req
                 .get("room")
                 .and_then(Value::as_str)
@@ -394,12 +724,13 @@ fn route(
             // The store is held for the whole call rather than fetched inside the handler: a
             // tool either has history available or does not, and finding out halfway through
             // would leave half an answer.
-            let held = store.map(|s| s.lock().unwrap());
+            let held = store.map(|s| s.lock());
             let result = ai::execute(
                 &mut rt,
                 &call,
                 &ai::Ctx {
                     room,
+                    surface: surface_of(&req),
                     store: held.as_deref(),
                 },
             );
@@ -426,13 +757,13 @@ fn route(
                 return json!({ "error": "calls must be a non-empty array" });
             }
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let room = req
                 .get("room")
                 .and_then(Value::as_str)
                 .and_then(|r| ai::resolve_room(&rt.project, r).ok());
 
-            let held = store.map(|s| s.lock().unwrap());
+            let held = store.map(|s| s.lock());
             let results: Vec<Value> = calls
                 .iter()
                 .map(|c| {
@@ -448,6 +779,7 @@ fn route(
                         &call,
                         &ai::Ctx {
                             room,
+                            surface: surface_of(&req),
                             store: held.as_deref(),
                         },
                     );
@@ -461,18 +793,13 @@ fn route(
             json!({ "results": results })
         }
 
-        ("GET", "/snapshot") => {
-            let rt = rt.lock().unwrap();
-            snapshot(&rt)
-        }
-
         ("GET", "/automations") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             // Which rules keep being reversed by hand comes along with the list rather than
             // living on its own page: the place you decide to keep a rule is the place you are
             // already looking at it.
             let regrets = store
-                .and_then(|s| crate::house::insight::regrets(&rt, &s.lock().unwrap()).ok())
+                .and_then(|s| crate::house::insight::regrets(&rt, &s.lock()).ok())
                 .unwrap_or_default();
             json!({ "automations": automations_json(&rt), "regrets": regrets })
         }
@@ -493,7 +820,7 @@ fn route(
                 Ok(a) => a,
                 Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let outcome = match replace {
                 Some(id) => rt.replace_automation(id, rule).map(|_| id),
                 None => rt.add_automation(rule),
@@ -512,7 +839,7 @@ fn route(
                 return json!({ "error": "automation is required" });
             };
             let enabled = req.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             if rt.set_automation_enabled(id as u32, enabled) {
                 json!({ "ok": true, "enabled": enabled })
             } else {
@@ -528,7 +855,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "this controller is running without a store, so there is no history to learn from" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             let pending = match crate::house::insight::pending(&rt, &store, now) {
                 Ok(p) => p,
@@ -555,7 +882,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             match crate::house::insight::awaiting_review(&rt, &store) {
                 Ok(list) => json!({
                     "routines": list.iter().map(|s| for_review(&rt, &store, s)).collect::<Vec<_>>(),
@@ -596,7 +923,7 @@ fn route(
             else {
                 return json!({ "error": "a proposal needs a routine and a checkable claim" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::insight::propose(&rt, &store, &proposal, now) {
                 Ok(s) => json!({
@@ -632,7 +959,7 @@ fn route(
             else {
                 return json!({ "error": "a note needs a room and something to remember" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::memory::propose(&rt, &store, &proposal, now) {
                 Ok(note) => json!({
@@ -650,7 +977,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let review = param("review");
             match store.notes(review.as_deref()) {
                 Ok(list) => json!({
@@ -678,7 +1005,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             match crate::house::memory::awaiting_review(&rt, &store) {
                 Ok(list) => json!({ "notes": list }),
                 Err(e) => json!({ "error": e.to_string() }),
@@ -697,8 +1024,8 @@ fn route(
             };
             let verdict = req.get("verdict").and_then(Value::as_str).unwrap_or("");
             let notes = req.get("notes").and_then(Value::as_str).unwrap_or("");
-            let mut rt = rt.lock().unwrap();
-            let store = store.lock().unwrap();
+            let mut rt = rt.lock();
+            let store = store.lock();
             let now = crate::house::automation::unix_now();
             // Two verdicts, not four. A note is either worth believing or it is not — there is no
             // useful "amend" (a reviewer that wants different words should reject this and propose
@@ -730,8 +1057,8 @@ fn route(
             let Some(id) = req.get("note").and_then(Value::as_i64) else {
                 return json!({ "error": "which note?" });
             };
-            let mut rt = rt.lock().unwrap();
-            let store = store.lock().unwrap();
+            let mut rt = rt.lock();
+            let store = store.lock();
             match crate::house::memory::forget(&mut rt, &store, id) {
                 Ok(true) => {
                     let _ = store.save_project(&rt.project);
@@ -749,7 +1076,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "regrets": [] });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::insight::regrets_with_pattern(&rt, &store, now) {
                 Ok(regrets) => json!({ "regrets": regrets }),
@@ -772,7 +1099,7 @@ fn route(
                 Ok(v) => v,
                 Err(e) => return json!({ "error": format!("could not read that verdict: {e}") }),
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             match crate::house::insight::record_review(&rt, &store, id, &verdict) {
                 Ok(review) => json!({ "ok": true, "review": review.tag() }),
                 Err(e) => json!({ "error": e }),
@@ -786,11 +1113,11 @@ fn route(
         // Polled by the `ai` layer. Core decides *when* because it is the only thing that knows
         // who is about, what is playing, and when anybody last asked it for anything.
         ("GET", "/moment") => {
-            let (rt, last) = (rt.lock().unwrap(), last_offer(store));
+            let (rt, last) = (rt.lock(), last_offer(store));
             let moment = rt.moment(last);
             let offerable = store
                 .and_then(|s| {
-                    let store = s.lock().unwrap();
+                    let store = s.lock();
                     crate::house::insight::pending(
                         &rt,
                         &store,
@@ -819,7 +1146,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let store = store.lock().unwrap();
+            let store = store.lock();
             let now = crate::house::automation::unix_now();
             match store.set_meta("last_offer_at", &now.to_string()) {
                 Ok(()) => json!({ "ok": true, "at": now }),
@@ -833,7 +1160,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::insight::mine_and_save(&rt, &store, now) {
                 Ok(pending) => {
@@ -859,7 +1186,7 @@ fn route(
             let Some(id) = req.get("suggestion").and_then(Value::as_i64) else {
                 return json!({ "error": "suggestion is required" });
             };
-            let (mut rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (mut rt, store) = (rt.lock(), store.lock());
             accept_suggestion(&mut rt, &store, id)
         }
 
@@ -875,7 +1202,7 @@ fn route(
             };
             // Snoozing carries a deadline; dismissing does not, and never asks again.
             let days = req.get("snooze_days").and_then(Value::as_i64);
-            let store = store.lock().unwrap();
+            let store = store.lock();
             let (status, until) = match days {
                 Some(d) if d > 0 => ("snoozed", crate::house::automation::unix_now() + d * 86_400),
                 _ => ("dismissed", 0),
@@ -901,7 +1228,7 @@ fn route(
             if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
                 return json!({ "error": "that is not a place on Earth" });
             }
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             rt.project.position = Some(crate::house::project::Position {
                 latitude,
                 longitude,
@@ -933,10 +1260,20 @@ fn route(
                         { "type": "occupancy", "value": detected.to_string() } ] }]}]}),
             );
 
-            let mut rt = rt.lock().unwrap();
-            match rt.deliver_and_fire(device as u32, "http_response", &args) {
-                Ok((_, fired)) => json!({ "ok": true, "fired": fired }),
-                Err(e) => json!({ "error": e.to_string() }),
+            let mut rt = rt.lock();
+            let at = rt.now();
+            let issued = crate::house::command::Issued::new(
+                crate::house::command::Command::Report {
+                    device: device as u32,
+                    note: "http_response".into(),
+                    args,
+                },
+                crate::runtime::Cause::Device,
+                at,
+            );
+            match issued.apply(&mut rt) {
+                Ok(outcome) => json!({ "ok": true, "fired": outcome.fired }),
+                Err(e) => json!({ "error": e }),
             }
         }
 
@@ -948,7 +1285,7 @@ fn route(
         // own page until it finished — and doing it under the runtime lock, as this used to,
         // stalled every other request in the house for the same seconds.
         ("GET", "/discover") => {
-            let cache = survey.lock().unwrap();
+            let cache = survey.lock();
             let mut out = cache.snapshot();
             // A controller that has never scanned should start one by being asked, so the
             // configurator loading is enough to fill the pane.
@@ -973,7 +1310,7 @@ fn route(
                 crate::driver::catalog::Channel::Stable
             };
             let index = crate::driver::catalog::fetch_index(&channel.url()).ok();
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
 
             let mut out: Vec<Value> = rt
@@ -1037,15 +1374,36 @@ fn route(
             } else {
                 crate::driver::catalog::Channel::Stable
             };
-            let mut rt = rt.lock().unwrap();
-            match rt.install_from_registry(driver_id, channel) {
-                Ok(installed) => json!({ "ok": true, "installed": installed }),
-                Err(e) => json!({ "error": e }),
-            }
+            // Core never waits. Fetching a package crosses the internet twice and can take
+            // minutes over a bad link, so this starts the work and answers with its id —
+            // whoever asked watches `/events` like they watch everything else.
+            let dir = rt.lock().driver_dir();
+            let house = Arc::clone(rt);
+            let wanted = driver_id.to_string();
+            let started = jobs.start(&house, "install", driver_id, {
+                let house = Arc::clone(&house);
+                move |progress| {
+                    progress.note(format!("asking the catalog about {wanted}"));
+                    let fetched = crate::discovery::survey::fetch_for_install(
+                        &wanted,
+                        channel,
+                        &dir,
+                        env!("CARGO_PKG_VERSION"),
+                    )?;
+                    if progress.cancelled() {
+                        return Ok(json!({ "cancelled": true }));
+                    }
+                    // The one step that needs the house, and it is the fast one.
+                    progress.note("installing");
+                    let installed = house.lock().install_fetched(fetched)?;
+                    Ok(json!({ "installed": installed }))
+                }
+            });
+            json!({ "ok": true, "job": started })
         }
 
         ("GET", "/drivers") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let drivers: Vec<Value> = rt
                 .available_drivers()
                 .into_iter()
@@ -1097,7 +1455,7 @@ fn route(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let mut events = Vec::new();
             match rt.action(device as u32, action, &args, &mut events) {
                 Ok(()) => json!({ "ok": true, "events": events.len() }),
@@ -1111,7 +1469,7 @@ fn route(
             let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
                 return json!({ "error": "device is required" });
             };
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             match rt.manifest_of(device) {
                 Some(m) => json!({ "actions": m.action }),
                 None => json!({ "error": format!("no driver for device {device}") }),
@@ -1119,7 +1477,7 @@ fn route(
         }
 
         ("POST", "/drivers/upload") => {
-            let proxies = { rt.lock().unwrap().proxies.clone() };
+            let proxies = { rt.lock().proxies.clone() };
             let pkg = match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
                 Ok(p) => p,
                 Err(e) => return json!({ "error": format!("{e:#}") }),
@@ -1129,7 +1487,7 @@ fn route(
                 "{}-{}.junodrv",
                 pkg.manifest.driver.id, pkg.manifest.driver.version
             );
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let dir = rt.driver_dir();
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return json!({ "error": format!("creating {}: {e}", dir.display()) });
@@ -1157,10 +1515,10 @@ fn route(
 
         // What a `.junodrv` contains, without installing it. What the drop prompt reads.
         ("POST", "/drivers/inspect") => {
-            let proxies = { rt.lock().unwrap().proxies.clone() };
+            let proxies = { rt.lock().proxies.clone() };
             match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
                 Ok(pkg) => {
-                    let rt = rt.lock().unwrap();
+                    let rt = rt.lock();
                     json!({
                         "ok": true,
                         "name": pkg.manifest.driver.name,
@@ -1192,7 +1550,7 @@ fn route(
                 .get("origin")
                 .and_then(Value::as_str)
                 .unwrap_or("sideloaded");
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.install_package(std::path::Path::new(path), origin) {
                 Ok(id) => json!({ "ok": true, "driver_id": id }),
                 Err(e) => json!({ "error": format!("{e:#}") }),
@@ -1206,17 +1564,11 @@ fn route(
             let Some(id) = req.get("driver_id").and_then(Value::as_str) else {
                 return json!({ "error": "driver_id is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.remove_driver(id) {
                 Ok(()) => json!({ "ok": true }),
                 Err(e) => json!({ "error": e }),
             }
-        }
-
-        // The configurator's view: everything it needs to draw the tree in one request.
-        ("GET", "/project") => {
-            let rt = rt.lock().unwrap();
-            project_json(&rt)
         }
 
         // Put a dummy device where it would be if the hardware existed: trip a motion sensor,
@@ -1240,7 +1592,7 @@ fn route(
             };
             let value = req.get("value").cloned().unwrap_or(Value::Null);
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Some(b) = rt.project.binding(binding as u32) else {
                 return json!({ "error": format!("no binding {binding}") });
             };
@@ -1259,9 +1611,19 @@ fn route(
             args.insert("proxy".into(), json!(local));
             args.insert("key".into(), json!(key));
             args.insert("value".into(), value);
-            match rt.deliver_and_fire(device, crate::driver::dummy::SET, &args) {
-                Ok((_, fired)) => json!({ "ok": true, "fired": fired.len() }),
-                Err(e) => json!({ "error": e.to_string() }),
+            let at = rt.now();
+            let issued = crate::house::command::Issued::new(
+                crate::house::command::Command::Report {
+                    device,
+                    note: crate::driver::dummy::SET.into(),
+                    args,
+                },
+                crate::runtime::Cause::Device,
+                at,
+            );
+            match issued.apply(&mut rt) {
+                Ok(outcome) => json!({ "ok": true, "fired": outcome.fired.len() }),
+                Err(e) => json!({ "error": e }),
             }
         }
 
@@ -1276,7 +1638,7 @@ fn route(
         // its own request rather than a passenger on `/snapshot` — which is polled once a
         // second and would otherwise carry the whole plan around forever.
         ("GET", "/floorplan") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             serde_json::to_value(&rt.project.floorplan)
                 .unwrap_or_else(|e| json!({ "error": e.to_string() }))
         }
@@ -1295,7 +1657,7 @@ fn route(
                 // with a drawing nobody drew.
                 return json!({ "error": "the plan is not drawable", "problems": problems });
             }
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let known: Vec<u32> = rt.project.rooms.iter().map(|r| r.id).collect();
             let mut plan = plan;
             // A shape claiming to be a room that does not exist would be drawn live and
@@ -1315,7 +1677,7 @@ fn route(
         }
 
         ("POST", "/import") => {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let into = rt.driver_dir();
             match rt.import_archive(body, &into) {
                 Ok((problems, installed)) => json!({
@@ -1344,7 +1706,7 @@ fn route(
             ) else {
                 return json!({ "error": "device and parent are both required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.set_parent(device as u32, parent as u32) {
                 Ok(()) => json!({ "ok": true }),
                 Err(e) => json!({ "error": e }),
@@ -1362,7 +1724,7 @@ fn route(
             ) else {
                 return json!({ "error": "device and room are both required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
                 return json!({ "error": format!("no room matching `{room_q}`") });
             };
@@ -1409,7 +1771,7 @@ fn route(
                 return json!({ "error": "a group needs at least one device in it" });
             }
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             // The group lands where its members already are, so it does not arrive unplaced in
             // a house where everything else has a room.
             let room = members.iter().find_map(|m| {
@@ -1455,7 +1817,7 @@ fn route(
                 return json!({ "error": "device is required" });
             };
             let group = req.get("group").and_then(Value::as_u64).map(|g| g as u32);
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.set_group(device as u32, group) {
                 Ok(()) => json!({ "ok": true }),
                 Err(e) => json!({ "error": e }),
@@ -1476,7 +1838,7 @@ fn route(
             };
             let value = req.get("value").cloned().unwrap_or(Value::Null);
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let device = device as u32;
             if rt.project.device(device).is_none() {
                 return json!({ "error": format!("no device {device}") });
@@ -1502,7 +1864,7 @@ fn route(
             let Some(id) = req.get("room").and_then(Value::as_u64) else {
                 return json!({ "error": "room is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id as u32) else {
                 return json!({ "error": format!("no room {id}") });
             };
@@ -1558,7 +1920,7 @@ fn route(
                 },
             };
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             if let Some(b) = binding {
                 match rt.project.binding(b) {
                     None => return json!({ "error": format!("no binding {b}") }),
@@ -1587,7 +1949,7 @@ fn route(
             let Some(id) = req.get("room").and_then(Value::as_u64) else {
                 return json!({ "error": "room is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let id = id as u32;
             // Devices outlive the room; they just stop being anywhere.
             rt.project.rooms.retain(|r| r.id != id);
@@ -1608,7 +1970,7 @@ fn route(
             ) else {
                 return json!({ "error": "device and name are both required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let device = device as u32;
             let old = rt.project.device(device).map(|d| d.name.clone());
             if let Some(d) = rt.project.devices.iter_mut().find(|d| d.id == device) {
@@ -1640,7 +2002,7 @@ fn route(
             let Some(device) = req.get("device").and_then(Value::as_u64) else {
                 return json!({ "error": "device is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let device = device as u32;
             // Removing a bridge would strand everything behind it.
             let children = rt.project.children_of(device).count();
@@ -1665,7 +2027,7 @@ fn route(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| title.to_lowercase().replace(' ', "_"));
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let id = rt.project.add_room(&key, title);
             json!({ "ok": true, "room": id })
         }
@@ -1676,24 +2038,33 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let mut rt = rt.lock().unwrap();
-
             // Browsing an existing bridge rather than pairing a new one: a second bulb should
             // not mean pressing the link button again.
-            if let Some(bridge) = req.get("device").and_then(Value::as_u64) {
-                return match rt.setup_browse(bridge as u32) {
-                    Ok(session) => json!({ "ok": true, "session": session }),
-                    Err(e) => json!({ "error": e }),
+            let (driver_id, seed) = if let Some(bridge) = req.get("device").and_then(Value::as_u64)
+            {
+                match crate::discovery::browse_seed(&rt.lock(), bridge as u32) {
+                    Ok(pair) => pair,
+                    Err(e) => return json!({ "error": e }),
+                }
+            } else {
+                let Some(driver) = req.get("driver_id").and_then(Value::as_str) else {
+                    return json!({ "error": "driver_id or device is required" });
                 };
-            }
-
-            let Some(driver) = req.get("driver_id").and_then(Value::as_str) else {
-                return json!({ "error": "driver_id or device is required" });
+                (driver.to_string(), Value::Null)
             };
-            match rt.setup_start(driver) {
-                Ok(session) => json!({ "ok": true, "session": session }),
-                Err(e) => json!({ "error": e }),
-            }
+
+            // A pairing is a conversation with hardware — "press the link button", then poll
+            // until it has been. Answering when it is *ready for a person* rather than when
+            // it is finished is the whole design; see `api::job`.
+            let wanted = driver_id.clone();
+            setup_job(rt, jobs, &driver_id, None, move |rt, say, stop| {
+                let seeded = if seed.is_null() {
+                    crate::discovery::start_seed(&rt.lock(), &wanted)
+                } else {
+                    seed
+                };
+                crate::discovery::begin(rt, &wanted, seeded, say, stop)
+            })
         }
 
         ("POST", "/setup/advance") => {
@@ -1711,11 +2082,13 @@ fn route(
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
 
-            let mut rt = rt.lock().unwrap();
-            match rt.setup_advance(session, &input) {
-                Ok(session) => json!({ "ok": true, "session": session }),
-                Err(e) => json!({ "error": e }),
-            }
+            // Resumed rather than restarted: the session carries where the conversation had
+            // got to, so this is the next turn of it, run the same way.
+            let session: crate::discovery::Session = session;
+            let about = session.driver_id.clone();
+            setup_job(rt, jobs, &about, Some(session.id), move |rt, say, stop| {
+                crate::discovery::resume(rt, session, &input, say, stop)
+            })
         }
 
         // Adopt what a finished flow confirmed.
@@ -1738,7 +2111,10 @@ fn route(
                 .and_then(|d| serde_json::from_value(d.clone()).ok())
                 .unwrap_or_default();
 
-            let mut rt = rt.lock().unwrap();
+            // Upstream's lock, and an optional room: no room is a legitimate answer for a
+            // bridge paired in a cupboard, but a room that was *named* and does not exist is
+            // still a typo rather than a decision.
+            let mut rt = rt.lock();
             let room = match room_q {
                 Some(q) => match ai::resolve_room(&rt.project, q) {
                     Ok(r) => Some(r),
@@ -1796,7 +2172,7 @@ fn route(
         // The mesh equivalent of the discovery list, and offered for the same reason: a
         // coordinator listing a device is not consent to put it in somebody's house.
         ("GET", "/adapter/nodes") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let offers: Vec<Value> = rt
                 .pending_nodes()
                 .iter()
@@ -1828,11 +2204,14 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let Some(coord) = req.get("coordinator").and_then(Value::as_u64).map(|c| c as u32)
+            let Some(coord) = req
+                .get("coordinator")
+                .and_then(Value::as_u64)
+                .map(|c| c as u32)
             else {
                 return json!({ "error": "coordinator is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Some(driver) = rt.project.device(coord).map(|d| d.driver_id.clone()) else {
                 return json!({ "error": format!("no device {coord}") });
             };
@@ -1882,7 +2261,7 @@ fn route(
 
         // What every installed driver declared, and what looks off about it.
         ("GET", "/drivers/check") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let checks: Vec<Value> = rt
                 .available_drivers()
                 .into_iter()
@@ -1923,17 +2302,23 @@ pub(crate) fn settle(
     store: Option<&Arc<Mutex<crate::house::store::Store>>>,
     persist: bool,
 ) {
-    {
-        let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
-        if rt.outbox_len() > 0 {
-            for problem in io.pump(&mut rt) {
-                eprintln!("io: {problem}");
-            }
+    // The request has decided what should happen; this is where it happens. `pump` takes and
+    // releases the runtime lock itself, so a press waiting on a slow device does not stop the
+    // rest of the house from being served meanwhile.
+    if rt.lock().outbox_len() > 0 {
+        for problem in crate::transport::pump(rt, io) {
+            eprintln!("io: {problem}");
         }
     }
 
+    if persist {
+        // A device renamed or a room created changes what the views show without changing any
+        // device state, so it would not have bumped the revision by itself.
+        rt.lock().touched();
+    }
+
     if persist && let Some(store) = store {
-        let (mut rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+        let (mut rt, store) = (rt.lock(), store.lock());
         if let Err(e) = rt.save(&store) {
             // Losing a pairing key silently is the failure this whole path exists to avoid,
             // so it is said out loud even though the request itself succeeded.
@@ -1954,6 +2339,20 @@ pub(crate) fn settle(
 // ---------------------------------------------------------------------------------------
 // What was asked for
 // ---------------------------------------------------------------------------------------
+
+/// Where a request said it came from.
+///
+/// Defaults to `Ui`, because that is what a caller that did not say is: something clicked a
+/// control. A voice turn knows it is voice and says so. Read once and used twice — as the cause
+/// the runtime journals and as the surface the intent log stores — because they are two records
+/// of the same act, and the miner weighs them against each other.
+fn surface_of(req: &Value) -> crate::runtime::Surface {
+    req.get("surface")
+        .and_then(Value::as_str)
+        .map(crate::runtime::Surface::from_tag)
+        .filter(|s| *s != crate::runtime::Surface::Unknown)
+        .unwrap_or(crate::runtime::Surface::Ui)
+}
 
 /// Write one tool call into the intent log.
 ///
@@ -1976,14 +2375,7 @@ fn record_intent(
 ) {
     let Some(store) = store else { return };
     let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
-    // Defaults to `ui`, because that is what a caller that did not say is: something clicked a
-    // control. A voice turn knows it is voice and says so.
-    let surface = req
-        .get("surface")
-        .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "voice" | "ui" | "panel"))
-        .unwrap_or("ui");
-    let intent = ai::intent_of(call, result, room, said, surface);
+    let intent = ai::intent_of(call, result, room, said, surface_of(req).tag());
     if let Err(e) = store.record_intent(&intent) {
         eprintln!("history: intent: {e:#}");
     }
@@ -1996,30 +2388,6 @@ fn record_intent(
 // `route` answers every request the same way: 200, one JSON object. These are for the
 // handlers that cannot — today that is [`crate::api::mcp`], which has to answer a notification
 // with no body at all and a batch with an array.
-
-/// A header, or nothing. `Header::from_bytes` only fails on a name or value that is not ASCII,
-/// and every one built here is a literal — so a `None` is this module's own bug, not a
-/// client's, and dropping the header is a better answer than refusing the response.
-pub(crate) fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name, value).expect("a header this module wrote is valid ASCII")
-}
-
-pub(crate) fn json_response(status: u16, payload: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    byte_response(status, payload.as_bytes().to_vec(), "application/json")
-}
-
-/// Every answer this server gives carries the CORS header, which is what lets the UI run as
-/// its own process on its own port — see the note at the top of this module.
-pub(crate) fn byte_response(
-    status: u16,
-    body: Vec<u8>,
-    mime: &str,
-) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_data(body)
-        .with_status_code(status)
-        .with_header(header("content-type", mime))
-        .with_header(header("access-control-allow-origin", "*"))
-}
 
 /// Which picture `GET /artwork?binding=..&i=..` means, or `None` if that is not a picture.
 ///
@@ -2048,36 +2416,61 @@ pub fn artwork_url(rt: &Runtime, binding: u32, index: usize) -> Option<String> {
 /// the device, and it should not need to be. Core can already reach everything it controls,
 /// so it fetches the picture and hands it on. Nothing about this is Roku-specific — any
 /// `media_player` that reports `app_icons` is served the same way.
-fn serve_artwork(
-    request: Request,
-    rt: &Arc<Mutex<Runtime>>,
-    param: &dyn Fn(&str) -> Option<String>,
-) -> std::io::Result<()> {
-    let binding = param("binding").and_then(|b| b.parse::<u32>().ok());
-    let index = param("i")
+async fn artwork_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let binding = q.get("binding").and_then(|b| b.parse::<u32>().ok());
+    let index = q
+        .get("i")
         .and_then(|i| i.parse::<usize>().ok())
         .unwrap_or(0);
 
-    // Resolve under the lock, fetch outside it. Holding the runtime across a network call
-    // would stop the whole house every time a slow device is asked for a picture.
-    let url = binding.and_then(|b| artwork_url(&rt.lock().unwrap(), b, index));
-    let Some(url) = url else {
-        return request.respond(byte_response(404, b"no artwork there".to_vec(), "text/plain"));
+    let fetched = in_the_house(move || {
+        // Resolve under the lock, fetch outside it. Holding the runtime across a network call
+        // would stop the whole house every time a slow device is asked for a picture.
+        let url = binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?;
+        Some(crate::transport::Http::fetch_binary(&url))
+    })
+    .await;
+
+    let Some(result) = fetched else {
+        return cors(
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                "no artwork there",
+            )
+                .into_response(),
+        );
     };
 
-    let response = match crate::transport::Http::fetch_binary(&url) {
-        Ok((200, mime, bytes)) => byte_response(200, bytes, &mime)
-            // A channel logo changes about as often as the channel is renamed. Let the browser
-            // keep it, so opening a remote is one request rather than twenty.
-            .with_header(header("cache-control", "public, max-age=86400")),
-        Ok((status, _, _)) => byte_response(
-            502,
-            format!("device answered {status}").into_bytes(),
-            "text/plain",
+    match result {
+        Ok((200, mime, bytes)) => cors(
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    // A channel logo changes about as often as the channel is renamed. Let the
+                    // browser keep it, so opening a remote is one request rather than twenty.
+                    (
+                        axum::http::header::CACHE_CONTROL,
+                        "public, max-age=86400".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response(),
         ),
-        Err(e) => byte_response(502, e.into_bytes(), "text/plain"),
-    };
-    request.respond(response)
+        Ok((status, _, _)) => cors(
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                format!("device answered {status}"),
+            )
+                .into_response(),
+        ),
+        Err(e) => cors((axum::http::StatusCode::BAD_GATEWAY, e).into_response()),
+    }
 }
 
 /// Start a scan on its own thread, unless one is already running.
@@ -2091,7 +2484,7 @@ fn start_scan(
     beta: bool,
 ) -> bool {
     {
-        let mut cache = survey.lock().unwrap();
+        let mut cache = survey.lock();
         if cache.scanning {
             return false;
         }
@@ -2117,11 +2510,11 @@ fn start_scan(
             }
         });
 
-        let (mdns, ssdp) = { rt.lock().unwrap().survey_targets(&index) };
+        let (mdns, ssdp) = { rt.lock().survey_targets(&index) };
         let raw = crate::discovery::survey::scan(&mdns, &ssdp);
-        let found = { rt.lock().unwrap().describe_scan(&index, raw) };
+        let found = { rt.lock().describe_scan(&index, raw) };
 
-        let mut cache = survey.lock().unwrap();
+        let mut cache = survey.lock();
         cache.found = found;
         cache.finished_at = Some(std::time::Instant::now());
         cache.scanning = false;
@@ -2178,7 +2571,7 @@ fn suggestion_with_replay(
 /// When anything was last put to the household. Zero if never, or if there is no store.
 fn last_offer(store: Option<&Arc<Mutex<crate::house::store::Store>>>) -> i64 {
     store
-        .and_then(|s| s.lock().unwrap().meta("last_offer_at").ok().flatten())
+        .and_then(|s| s.lock().meta("last_offer_at").ok().flatten())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
 }
@@ -2475,37 +2868,10 @@ fn snapshot(rt: &Runtime) -> Value {
         })
         .collect();
 
-    // Occupancy sensors are listed apart so a client can offer a button for `/simulate`,
-    // which is how a rule gets shown firing without waiting for somebody to walk past one.
-    let sensors: Vec<Value> = rt
-        .project
-        .bindings
-        .iter()
-        .filter(|b| b.proxy_type == "sensor")
-        .filter(|b| {
-            rt.contract_of(b.id)
-                .is_some_and(|c| c.cap("kind") == "occupancy")
-        })
-        .filter_map(|b| {
-            let sensor_id = rt
-                .instance(b.device)?
-                .properties
-                .get("Sensor id")
-                .and_then(Value::as_str)
-                .unwrap_or("rs:100");
-            Some(json!({
-                "device": b.device,
-                "sensor_id": sensor_id,
-                "name": b.name,
-            }))
-        })
-        .collect();
-
     json!({
         "rooms": rooms,
         "device_count": rt.project.devices.len(),
         "automations": automations_json(rt),
-        "sensors": sensors,
     })
 }
 
