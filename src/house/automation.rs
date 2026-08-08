@@ -758,7 +758,10 @@ impl Runtime {
     /// Run anything scheduled for the wall-clock minute we are now in, and whatever that sets
     /// off. Call it often — it does nothing until the minute changes.
     pub fn tick_schedules(&mut self) -> Vec<Fired> {
-        let now = unix_now();
+        // `self.now()`, not `unix_now()`: inside `at_time` the house is being run at a stated
+        // instant, and a transition that reaches past that to the wall clock is not replayable.
+        // See §0 on why that matters before there is a second controller.
+        let now = self.now();
         // The *local* minute, so a rule set for 07:00 fires when the wall clock says so — which
         // on the morning the clocks change is not 3600 seconds after it was yesterday.
         let minute = (now + crate::house::clock::offset_minutes(now) * 60).div_euclid(60);
@@ -802,9 +805,14 @@ impl Runtime {
         fired
     }
 
-    /// The sun's times for today, at this house's position.
+    /// The sun's times for the day the house is currently being run at.
+    ///
+    /// `self.now()` rather than the wall clock, so replaying a sunset rule against last month
+    /// asks about *last month's* sunset. Those are the same instant in a live house, which is
+    /// why this was invisible; they are not the same in a backtest, a test, or a replayed
+    /// command log.
     pub(crate) fn sun_today(&self) -> crate::house::sun::SunDay {
-        self.sun_on(unix_now())
+        self.sun_on(self.now())
     }
 
     /// The sun's times on the local day containing an instant.
@@ -910,7 +918,8 @@ impl Runtime {
 
     /// Run anything whose wait is over. Call it often; it does nothing until something is due.
     pub fn tick_timers(&mut self) -> Vec<Fired> {
-        self.tick_timers_at(unix_now())
+        let now = self.now();
+        self.tick_timers_at(now)
     }
 
     /// The same, at a given time — so a test can watch a ten-minute rule fire without waiting

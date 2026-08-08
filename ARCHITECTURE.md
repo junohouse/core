@@ -147,8 +147,18 @@ because there is no command stream to replicate.
 Two things must be true before that is possible, and both are cheap now and expensive later:
 
 - **Transitions must be deterministic.** No wall clock or randomness *inside* a transition;
-  time arrives as part of the command. Half-done already — `Runtime::now()` reads an
-  injectable `clock`, and `at_time` pins it.
+  time arrives as part of the command. `Runtime::now()` reads an injectable clock, `at_time`
+  pins it, and the transition path honours it — `tick_schedules`, `tick_timers` and the solar
+  conditions all ask the instant the house is being run at rather than reaching past it to the
+  wall. `tests/determinism.rs` holds that: replaying a sunset rule at midwinter and midsummer
+  must reach opposite conclusions, and the same question at the same instant must always give
+  the same answer.
+
+  Two wall-clock reads remain, deliberately. `Runtime::waiting()` reports how many seconds a
+  rule has left, which is a live query for the editor rather than a transition — it does mean
+  a countdown can sit still for up to the render expiry, which is what that backstop is for.
+  `poll_due` schedules polling off an `Instant`, and polling is a node-local decision about
+  which controller talks to which device, so it would not be replicated anyway.
 - **Commands must be serialisable.** Effectively true.
 
 Clustering here is for **reach and resilience, not load**: radios have range, wings have their
