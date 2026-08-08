@@ -25,10 +25,12 @@
 pub mod hap;
 pub mod http;
 pub mod line;
+pub mod sse;
 pub mod tls;
 
 pub use http::{Http, HttpResponse};
 pub use line::Line;
+pub use sse::Sse;
 pub use tls::Tls;
 
 use crate::driver::{Args, DeviceId};
@@ -58,6 +60,13 @@ pub(crate) fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
 #[derive(Default)]
 pub struct Io {
     lines: BTreeMap<DeviceId, Line>,
+    /// Event-stream reassembly, for the connections that turned out to be one. Absent for a
+    /// telnet or LEAP socket, which is how those go past untouched.
+    streams: BTreeMap<DeviceId, Sse>,
+    /// The request that opened each stream, kept so a dropped one can be asked for again. A
+    /// bridge that reboots overnight must not leave the house deaf until somebody restarts the
+    /// controller.
+    reopen: BTreeMap<DeviceId, Vec<u8>>,
 }
 
 impl Io {
@@ -104,9 +113,18 @@ impl Io {
                             self.lines.remove(device); // force a reconnect next time
                         } else {
                             let heard = line.read_available(Duration::from_millis(250));
-                            if !heard.is_empty() {
+                            // A driver asking for an event stream gets its bytes reassembled
+                            // from here on; anything else is handed over exactly as it arrived.
+                            if sse::is_stream_request(&String::from_utf8_lossy(data)) {
+                                self.streams.insert(*device, Sse::new());
+                                self.reopen.insert(*device, data.clone());
+                            }
+                            for text in self.frame(*device, &heard) {
                                 let mut args = Args::new();
-                                args.insert("data".into(), json!(heard));
+                                args.insert("data".into(), json!(text));
+                                for child in rt.project.children_of(*device).map(|c| c.id) {
+                                    replies.push((child, "rx", args.clone()));
+                                }
                                 replies.push((*device, "rx", args));
                             }
                         }
@@ -172,6 +190,11 @@ impl Io {
     /// front-panel volume change.
     pub fn poll_lines(&mut self, rt: &mut Runtime) -> Vec<Event> {
         let mut out = Vec::new();
+        // Before reading: anything that should be streaming and is not gets dialled again.
+        // Reported through the same channel as any other I/O problem rather than swallowed.
+        for problem in self.reopen_streams(rt) {
+            eprintln!("{problem}");
+        }
         let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
         for device in devices {
             let heard = match self.lines.get_mut(&device) {
@@ -181,9 +204,93 @@ impl Io {
             if heard.is_empty() {
                 continue;
             }
-            let mut args = Args::new();
-            args.insert("data".into(), json!(heard));
-            if let Ok((events, _)) = rt.deliver_and_fire(device, "rx", &args) {
+            for text in self.frame(device, &heard) {
+                out.extend(Self::deliver_rx_to(rt, device, &text));
+            }
+        }
+        out
+    }
+
+    /// What to hand the drivers, given what just came off a socket.
+    ///
+    /// One string per whole event for a stream, and the raw text otherwise — a Denon echoing
+    /// its volume has no framing to do and must not acquire any. Empty when a stream has only
+    /// delivered part of an event, or only a keep-alive.
+    fn frame(&mut self, device: DeviceId, heard: &str) -> Vec<String> {
+        if heard.is_empty() {
+            return Vec::new();
+        }
+        match self.streams.get_mut(&device) {
+            Some(stream) => {
+                let events = stream.feed(heard);
+                if stream.refused() {
+                    // It answered, but not with a stream — a wrong path, a missing key. Stop
+                    // pretending and let the driver see the answer it actually got.
+                    self.streams.remove(&device);
+                    self.reopen.remove(&device);
+                    return vec![heard.to_string()];
+                }
+                events
+            }
+            None => vec![heard.to_string()],
+        }
+    }
+
+    /// Ask again for any stream whose socket has gone.
+    ///
+    /// Called on every pass. A bridge that reboots, a cable pulled, a bridge that hangs up on
+    /// an idle client: all the same thing from here, and all fixed by dialling again. Cheap
+    /// when there is nothing to do, which is the normal case.
+    fn reopen_streams(&mut self, rt: &Runtime) -> Vec<String> {
+        let mut problems = Vec::new();
+        let gone: Vec<DeviceId> = self
+            .reopen
+            .keys()
+            .copied()
+            .filter(|d| !self.lines.contains_key(d))
+            .collect();
+
+        for device in gone {
+            let Some(request) = self.reopen.get(&device).cloned() else {
+                continue;
+            };
+            match self.line_for(rt, device) {
+                Ok(line) => {
+                    if let Err(e) = line.send(&request) {
+                        problems.push(format!("device {device}: reopening the stream: {e}"));
+                        self.lines.remove(&device);
+                    } else {
+                        // A fresh socket means fresh headers, so the framing starts over.
+                        self.streams.insert(device, Sse::new());
+                    }
+                }
+                Err(e) => problems.push(format!("device {device}: reopening the stream: {e}")),
+            }
+        }
+        problems
+    }
+
+    /// Hand what a socket pushed to the device that owns it **and to everything behind it**.
+    ///
+    /// One connection, many devices. A Caséta dimmer holds its own line and hears its own zone,
+    /// which is fine for a handful; a Hue bridge publishes every bulb in the house on a single
+    /// event stream and expects one subscriber, so twenty-four bulbs each opening their own
+    /// would be twenty-four connections the bridge did not want to give.
+    ///
+    /// So the bridge owns the connection and its children read the same frames. Each one keeps
+    /// only what names it — exactly what the Caséta dimmer already does with its zone — and
+    /// reports for itself, which keeps the rule that a driver only ever speaks for its own
+    /// device. A bridge does not get to notify on a bulb's behalf; the bulb was listening.
+    pub fn deliver_rx_to(rt: &mut Runtime, device: DeviceId, text: &str) -> Vec<Event> {
+        let mut args = Args::new();
+        args.insert("data".into(), json!(text));
+
+        let mut targets = vec![device];
+        targets.extend(rt.project.children_of(device).map(|c| c.id));
+
+        let mut out = Vec::new();
+        for target in targets {
+            if let Ok((events, _)) = rt.deliver_and_fire(target, "rx", &args) {
                 out.extend(events);
             }
         }
@@ -204,17 +311,29 @@ impl Io {
             let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
             let port = transport.and_then(|t| t.port).unwrap_or(23);
 
-            let line = if transport.is_some_and(|t| t.tls) {
-                let cert = inst.property("Client certificate").as_str().ok_or(
-                    "this device is not paired yet — run its setup flow to get a client certificate",
-                )?;
-                let key = inst
-                    .property("Client key")
-                    .as_str()
-                    .ok_or("this device is not paired yet — no client key")?;
-                Line::connect_tls(&host, port, cert, key)?
-            } else {
-                Line::connect(&host, port)?
+            // Whether this driver does mutual TLS is read off its manifest rather than a second
+            // transport flag: a driver that presents a client certificate has to have somewhere
+            // to keep one, so declaring the property *is* the declaration. A Caséta bridge does
+            // and must; a Hue bridge does not — it wants ordinary TLS with a self-signed
+            // certificate, which is what `connect_secure` is for. Guessing wrong either way
+            // fails at the handshake, so it is worth reading rather than assuming.
+            let mutual = rt
+                .manifest_of(device)
+                .is_some_and(|m| m.property.iter().any(|p| p.name == "Client certificate"));
+
+            let line = match (transport.is_some_and(|t| t.tls), mutual) {
+                (true, true) => {
+                    let cert = inst.property("Client certificate").as_str().ok_or(
+                        "this device is not paired yet — run its setup flow to get a client certificate",
+                    )?;
+                    let key = inst
+                        .property("Client key")
+                        .as_str()
+                        .ok_or("this device is not paired yet — no client key")?;
+                    Line::connect_tls(&host, port, cert, key)?
+                }
+                (true, false) => Line::connect_secure(&host, port)?,
+                (false, _) => Line::connect(&host, port)?,
             };
             self.lines.insert(device, line);
         }
