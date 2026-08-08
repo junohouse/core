@@ -5,11 +5,11 @@
 //!   Apple TV ──HDMI──┘        └──SPEAKER──▶ (room audio)
 //! ```
 
+use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::manifest::LocalId;
 use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::house::path::{self, Signal};
-use driver_sdk::proxy::ProxyRegistry;
 use junod::runtime::Runtime;
 use serde_json::json;
 use std::sync::Arc;

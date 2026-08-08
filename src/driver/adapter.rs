@@ -53,12 +53,12 @@
 use crate::driver::host::{HostCall, Instance};
 use crate::driver::manifest::LocalId;
 use crate::driver::{Args, DriverModule};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
 
 /// How many frames may sit queued for an adapter before the oldest are dropped.
 ///
@@ -336,7 +336,7 @@ impl RemoteModule {
 
     /// Which coordinator a device is behind, and what that coordinator calls it.
     fn route(&self, device: u32) -> Option<(u32, String)> {
-        self.node_of.lock().ok()?.get(&device).cloned()
+        Some(self.node_of.lock())?.get(&device).cloned()
     }
 
     /// Queue a frame, holding the adapter lock for exactly as long as the push takes.
@@ -353,15 +353,14 @@ impl RemoteModule {
         // whoever called into `DriverModule`; reaching for it here is the deadlock the module
         // docs describe.
         let handle = {
-            let Ok(map) = self.adapters.lock() else {
-                return false;
-            };
+            let map = self.adapters.lock();
             map.get(&self.driver_id).cloned()
         };
         let Some(handle) = handle else {
             return false;
         };
-        if let Ok(mut a) = handle.lock() {
+        {
+            let mut a = handle.lock();
             a.send(frame);
         }
         self.sent.fetch_add(1, Ordering::Relaxed);
@@ -446,9 +445,15 @@ mod tests {
         let Ok(Up::Present { coord, nodes }) = serde_json::from_str::<Up>(present) else {
             panic!("present should parse");
         };
-        assert_eq!(coord, 4, "an inventory belongs to one coordinator, not to the process");
+        assert_eq!(
+            coord, 4,
+            "an inventory belongs to one coordinator, not to the process"
+        );
         assert_eq!(nodes[0].node, "0x00124b");
-        assert!(nodes[0].online, "a node is present unless it says otherwise");
+        assert!(
+            nodes[0].online,
+            "a node is present unless it says otherwise"
+        );
     }
 
     /// A newer adapter will send fields and frames this core has never heard of. Dropping one
@@ -544,18 +549,16 @@ impl Adapters {
     }
 
     pub fn get(&self, driver_id: &str) -> Option<Arc<Mutex<Adapter>>> {
-        self.running.lock().ok()?.get(driver_id).cloned()
+        self.running.lock().get(driver_id).cloned()
     }
 
     /// What each adapter is doing, for the configurator. Owned data, per the lock rule.
     pub fn health(&self) -> Vec<(String, bool, u64, u32)> {
-        let Ok(running) = self.running.lock() else {
-            return Vec::new();
-        };
+        let running = self.running.lock();
         running
             .iter()
             .filter_map(|(id, a)| {
-                let a = a.lock().ok()?;
+                let a = a.lock();
                 Some((id.clone(), !a.ended(), a.dropped, a.restarts))
             })
             .collect()
@@ -575,20 +578,25 @@ impl Adapters {
         on_up: impl Fn(Up) + Send + 'static,
     ) -> Option<Arc<Mutex<Adapter>>> {
         {
-            let mut running = self.running.lock().ok()?;
+            let mut running = self.running.lock();
             if let Some(existing) = running.get(driver_id) {
-                let dead = existing.lock().map(|a| a.ended()).unwrap_or(true);
+                let dead = existing.lock().ended();
                 if !dead {
                     return Some(existing.clone());
                 }
-                let restarts = existing.lock().map(|a| a.restarts).unwrap_or(0);
+                let restarts = existing.lock().restarts;
                 running.remove(driver_id);
                 drop(running);
                 let wait = std::time::Duration::from_secs(2u64.saturating_pow(restarts.min(5)));
-                self.backoff
-                    .insert(driver_id.to_string(), (std::time::Instant::now() + wait, restarts + 1));
+                self.backoff.insert(
+                    driver_id.to_string(),
+                    (std::time::Instant::now() + wait, restarts + 1),
+                );
                 self.open.remove(driver_id);
-                eprintln!("{driver_id}: adapter exited, restarting in {}s", wait.as_secs());
+                eprintln!(
+                    "{driver_id}: adapter exited, restarting in {}s",
+                    wait.as_secs()
+                );
                 return None;
             }
         }
@@ -630,7 +638,6 @@ impl Adapters {
                 let handle = Arc::new(Mutex::new(adapter));
                 self.running
                     .lock()
-                    .ok()?
                     .insert(driver_id.to_string(), handle.clone());
                 Some(handle)
             }
@@ -638,8 +645,10 @@ impl Adapters {
                 // A backoff on spawn failure too: an exec that does not exist fails instantly
                 // and would otherwise be retried on every tick.
                 let wait = std::time::Duration::from_secs(2u64.saturating_pow(restarts.min(5)));
-                self.backoff
-                    .insert(driver_id.to_string(), (std::time::Instant::now() + wait, restarts + 1));
+                self.backoff.insert(
+                    driver_id.to_string(),
+                    (std::time::Instant::now() + wait, restarts + 1),
+                );
                 eprintln!("{driver_id}: could not start adapter: {e}");
                 None
             }
@@ -663,15 +672,14 @@ impl Adapters {
             return;
         }
         let adapter = {
-            let Ok(running) = self.running.lock() else {
-                return;
-            };
+            let running = self.running.lock();
             let Some(a) = running.get(driver_id) else {
                 return;
             };
             a.clone()
         };
-        if let Ok(mut a) = adapter.lock() {
+        {
+            let mut a = adapter.lock();
             a.send(&Down::Open {
                 coord,
                 address: address.to_string(),
@@ -680,14 +688,16 @@ impl Adapters {
             });
             a.flush();
         }
-        self.open.entry(driver_id.to_string()).or_default().insert(coord);
+        self.open
+            .entry(driver_id.to_string())
+            .or_default()
+            .insert(coord);
     }
 
     /// Take a coordinator down, leaving the process and its other coordinators alone.
     pub fn close(&mut self, driver_id: &str, coord: u32) {
-        if let Some(adapter) = self.get(driver_id)
-            && let Ok(mut a) = adapter.lock()
-        {
+        if let Some(adapter) = self.get(driver_id) {
+            let mut a = adapter.lock();
             a.send(&Down::Close { coord });
             a.flush();
         }
@@ -698,14 +708,9 @@ impl Adapters {
 
     /// Stop an adapter that should no longer be running — the last coordinator using it is gone.
     pub fn stop(&mut self, driver_id: &str) {
-        let removed = self
-            .running
-            .lock()
-            .ok()
-            .and_then(|mut r| r.remove(driver_id));
-        if let Some(adapter) = removed
-            && let Ok(mut a) = adapter.lock()
-        {
+        let removed = self.running.lock().remove(driver_id);
+        if let Some(adapter) = removed {
+            let mut a = adapter.lock();
             a.stop();
         }
         self.open.remove(driver_id);
@@ -714,9 +719,7 @@ impl Adapters {
 
     /// Which drivers are running but no longer wanted.
     pub fn surplus(&self, wanted: &std::collections::BTreeSet<String>) -> Vec<String> {
-        let Ok(running) = self.running.lock() else {
-            return Vec::new();
-        };
+        let running = self.running.lock();
         running
             .keys()
             .filter(|id| !wanted.contains(*id))
@@ -726,11 +729,10 @@ impl Adapters {
 
     /// Push queued frames. Called from the tick, never under the `Runtime` lock.
     pub fn flush(&self) {
-        let Ok(running) = self.running.lock() else {
-            return;
-        };
+        let running = self.running.lock();
         for adapter in running.values() {
-            if let Ok(mut a) = adapter.lock() {
+            {
+                let mut a = adapter.lock();
                 a.flush();
             }
         }
@@ -741,10 +743,13 @@ impl Adapters {
     /// Devices are matched to nodes by the `node` a coordinator reports, which core stores on
     /// the device. A node that matches nothing is not adopted here: a broadcast on a mesh is not
     /// consent to add a device to someone's house, so it is offered and waits.
-    pub fn reconcile(&mut self, coord: u32, nodes: &[Node], device_of: &dyn Fn(u32, &str) -> Option<u32>) {
-        let Ok(mut map) = self.node_of.lock() else {
-            return;
-        };
+    pub fn reconcile(
+        &mut self,
+        coord: u32,
+        nodes: &[Node],
+        device_of: &dyn Fn(u32, &str) -> Option<u32>,
+    ) {
+        let mut map = self.node_of.lock();
         // Only this coordinator's entries, so a second network's routes are left alone.
         map.retain(|_, (c, _)| *c != coord);
         for node in nodes {

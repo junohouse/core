@@ -5,7 +5,7 @@
 //! the instant it was given, to the wall clock, is not replayable. It is also, today, a
 //! backtest that asks about the wrong day's sunset.
 //!
-//! See ARCHITECTURE.md §0c.
+//! See ARCHITECTURE.md §0d.
 
 mod common;
 

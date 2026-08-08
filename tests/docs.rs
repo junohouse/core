@@ -5,8 +5,8 @@
 //! header is perfectly good TOML that silently binds to the wrong table. Syntax checking
 //! passed; the example was still wrong. So we deserialize into the real types.
 
-use junod::driver::manifest::Manifest;
 use driver_sdk::proxy::Proxy;
+use junod::driver::manifest::Manifest;
 use std::path::{Path, PathBuf};
 
 fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {

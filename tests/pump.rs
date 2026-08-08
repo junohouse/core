@@ -8,9 +8,10 @@ use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::manifest::{LocalId, Manifest};
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::runtime::Runtime;
+use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const CHAINER: &str = r#"
 [driver]
@@ -89,7 +90,7 @@ fn counting_server() -> (u16, Arc<Mutex<Vec<String>>>) {
                 let Ok(n) = sock.read(&mut buf) else { return };
                 let head = String::from_utf8_lossy(&buf[..n]);
                 if let Some(path) = head.split_whitespace().nth(1) {
-                    log.lock().unwrap().push(path.to_string());
+                    log.lock().push(path.to_string());
                 }
                 let body = "{}";
                 let _ = sock.write_all(
@@ -132,7 +133,7 @@ fn a_reply_that_asks_for_more_asks_once() {
 
     // Give the server threads a moment to record everything that reached them.
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let asked = seen.lock().unwrap().clone();
+    let asked = seen.lock().clone();
 
     let firsts = asked.iter().filter(|p| p.as_str() == "/first").count();
     let seconds = asked.iter().filter(|p| p.as_str() == "/second").count();
@@ -227,7 +228,7 @@ mod freeze {
         std::thread::sleep(Duration::from_millis(250));
 
         let asked_at = Instant::now();
-        let held = rt.lock().unwrap();
+        let held = rt.lock();
         let waited = asked_at.elapsed();
         drop(held);
 

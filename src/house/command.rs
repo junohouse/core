@@ -16,7 +16,7 @@
 //! closure does not cross a wire. An actor whose input is an ordered stream of *serialisable*
 //! commands, applied by deterministic transitions, is the definition of a replicated state
 //! machine — which is why this type exists before there is a second box to run one on, and why
-//! `tests/determinism.rs` came first. See ARCHITECTURE.md §0c.
+//! `tests/determinism.rs` came first. See ARCHITECTURE.md §0d.
 //!
 //! # What is here and what is not
 //!

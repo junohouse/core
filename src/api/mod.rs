@@ -57,8 +57,9 @@ pub mod job;
 pub mod mcp;
 
 use crate::runtime::Runtime;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Serve without writing anything down. The demo house is rebuilt from code each start, so
 /// there is nothing worth keeping; a real controller uses [`serve_with`].
@@ -253,7 +254,7 @@ async fn export_route(
     axum::extract::State(app): axum::extract::State<App>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let archive = in_the_house(move || app.rt.lock().unwrap().export_archive()).await;
+    let archive = in_the_house(move || app.rt.lock().export_archive()).await;
     match archive {
         Ok(bytes) => {
             let name = format!(
@@ -298,7 +299,7 @@ fn housekeeping_loop(
         {
             // Deciding only: all of this is in-memory bookkeeping, so the lock is held for
             // microseconds. Anything that touches a network is below, with it released.
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             // Ask whatever is due where it stands. A thermostat behind a cloud API or a
             // HomeKit session has no other way to tell us someone changed it at the wall.
             rt.poll_due();
@@ -357,17 +358,17 @@ impl Housekeeping {
         let Some(store) = store else {
             // Nothing to write to. Drop what has accumulated rather than growing a queue for a
             // reader that does not exist.
-            rt.lock().unwrap().take_journal();
+            rt.lock().take_journal();
             return;
         };
 
         // History first, and every tick: this is the feed everything else here reads.
         let entries = {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             rt.take_journal()
         };
         if !entries.is_empty()
-            && let Err(e) = store.lock().unwrap().record(&entries)
+            && let Err(e) = store.lock().record(&entries)
         {
             eprintln!("history: {e:#}");
         }
@@ -380,7 +381,7 @@ impl Housekeeping {
 
         if elapsed(self.last_prune) > std::time::Duration::from_secs(6 * 3600) {
             self.last_prune = Some(now);
-            let store = store.lock().unwrap();
+            let store = store.lock();
             let cutoff = crate::house::automation::unix_now() - Self::retention_days() * 86_400;
             match store.prune_before(cutoff) {
                 Ok(0) => {}
@@ -408,8 +409,8 @@ impl Housekeeping {
             // to raise the number, because every room feels this at the same moment.
             //
             // (An earlier comment here claimed it already took a snapshot. It never did.)
-            let rt = rt.lock().unwrap();
-            let store = store.lock().unwrap();
+            let rt = rt.lock();
+            let store = store.lock();
             match crate::house::insight::mine_and_save(
                 &rt,
                 &store,
@@ -474,9 +475,9 @@ fn rendered(
     which: Which,
     build: impl FnOnce(&Runtime) -> Value,
 ) -> Arc<str> {
-    let revision = rt.lock().unwrap().revision();
+    let revision = rt.lock().revision();
     {
-        let cache = cache.lock().unwrap();
+        let cache = cache.lock();
         let slot = match which {
             Which::Project => &cache.project,
             Which::Snapshot => &cache.snapshot,
@@ -491,7 +492,7 @@ fn rendered(
     // Rendered under the lock because it reads the whole house; the lock is released before
     // this goes anywhere near a client.
     let body: Arc<str> = {
-        let rt = rt.lock().unwrap();
+        let rt = rt.lock();
         Arc::from(build(&rt).to_string().as_str())
     };
     let fresh = Rendered {
@@ -499,7 +500,7 @@ fn rendered(
         revision,
         at: std::time::Instant::now(),
     };
-    let mut cache = cache.lock().unwrap();
+    let mut cache = cache.lock();
     match which {
         Which::Project => cache.project = Some(fresh),
         Which::Snapshot => cache.snapshot = Some(fresh),
@@ -551,7 +552,7 @@ async fn events_route(
     let rt = Arc::clone(&app.rt);
     // Told immediately what the house is at, so a screen that has just connected does not have
     // to wait for something to happen before it knows it is current.
-    let mut sent = rt.lock().unwrap().revision();
+    let mut sent = rt.lock().revision();
 
     let stream = async_stream::stream! {
         // `retry` tells the browser how soon to come back if this drops. Two seconds because
@@ -567,7 +568,7 @@ async fn events_route(
             // Reading a `u64`, so this is microseconds and cannot be the thing that stalls
             // anybody. It is a lock rather than a channel because being woken would mean the
             // dispatch path knowing about subscribers, and it does not need to.
-            let now = rt.lock().unwrap().revision();
+            let now = rt.lock().revision();
             if now != sent {
                 sent = now;
                 yield Ok(axum::response::sse::Event::default()
@@ -655,7 +656,7 @@ fn route(
         ("GET", "/tools") => ai::tools(),
 
         ("GET", "/rooms") => {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             ai::execute(
                 &mut rt,
                 &ai::ToolCall {
@@ -670,7 +671,7 @@ fn route(
             let Some(name) = param("name") else {
                 return json!({ "error": "name is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             ai::execute(
                 &mut rt,
                 &ai::ToolCall {
@@ -682,7 +683,7 @@ fn route(
         }
 
         ("GET", "/prompt") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let room = param("room").and_then(|r| ai::resolve_room(&rt.project, &r).ok());
             // `daypart` comes from the caller because the caller is the one with a real
             // local clock — core's own wall time is a fixed offset that is wrong twice a
@@ -709,7 +710,7 @@ fn route(
             let Some(name) = req.get("name").and_then(Value::as_str) else {
                 return json!({ "error": "name is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let room = req
                 .get("room")
                 .and_then(Value::as_str)
@@ -721,7 +722,7 @@ fn route(
             // The store is held for the whole call rather than fetched inside the handler: a
             // tool either has history available or does not, and finding out halfway through
             // would leave half an answer.
-            let held = store.map(|s| s.lock().unwrap());
+            let held = store.map(|s| s.lock());
             let result = ai::execute(
                 &mut rt,
                 &call,
@@ -753,13 +754,13 @@ fn route(
                 return json!({ "error": "calls must be a non-empty array" });
             }
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let room = req
                 .get("room")
                 .and_then(Value::as_str)
                 .and_then(|r| ai::resolve_room(&rt.project, r).ok());
 
-            let held = store.map(|s| s.lock().unwrap());
+            let held = store.map(|s| s.lock());
             let results: Vec<Value> = calls
                 .iter()
                 .map(|c| {
@@ -789,12 +790,12 @@ fn route(
         }
 
         ("GET", "/automations") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             // Which rules keep being reversed by hand comes along with the list rather than
             // living on its own page: the place you decide to keep a rule is the place you are
             // already looking at it.
             let regrets = store
-                .and_then(|s| crate::house::insight::regrets(&rt, &s.lock().unwrap()).ok())
+                .and_then(|s| crate::house::insight::regrets(&rt, &s.lock()).ok())
                 .unwrap_or_default();
             json!({ "automations": automations_json(&rt), "regrets": regrets })
         }
@@ -815,7 +816,7 @@ fn route(
                 Ok(a) => a,
                 Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let outcome = match replace {
                 Some(id) => rt.replace_automation(id, rule).map(|_| id),
                 None => rt.add_automation(rule),
@@ -834,7 +835,7 @@ fn route(
                 return json!({ "error": "automation is required" });
             };
             let enabled = req.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             if rt.set_automation_enabled(id as u32, enabled) {
                 json!({ "ok": true, "enabled": enabled })
             } else {
@@ -850,7 +851,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "this controller is running without a store, so there is no history to learn from" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             let pending = match crate::house::insight::pending(&rt, &store, now) {
                 Ok(p) => p,
@@ -877,7 +878,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             match crate::house::insight::awaiting_review(&rt, &store) {
                 Ok(list) => json!({
                     "routines": list.iter().map(|s| for_review(&rt, &store, s)).collect::<Vec<_>>(),
@@ -918,7 +919,7 @@ fn route(
             else {
                 return json!({ "error": "a proposal needs a routine and a checkable claim" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::insight::propose(&rt, &store, &proposal, now) {
                 Ok(s) => json!({
@@ -954,7 +955,7 @@ fn route(
             else {
                 return json!({ "error": "a note needs a room and something to remember" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::memory::propose(&rt, &store, &proposal, now) {
                 Ok(note) => json!({
@@ -972,7 +973,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let review = param("review");
             match store.notes(review.as_deref()) {
                 Ok(list) => json!({
@@ -1000,7 +1001,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             match crate::house::memory::awaiting_review(&rt, &store) {
                 Ok(list) => json!({ "notes": list }),
                 Err(e) => json!({ "error": e.to_string() }),
@@ -1019,8 +1020,8 @@ fn route(
             };
             let verdict = req.get("verdict").and_then(Value::as_str).unwrap_or("");
             let notes = req.get("notes").and_then(Value::as_str).unwrap_or("");
-            let mut rt = rt.lock().unwrap();
-            let store = store.lock().unwrap();
+            let mut rt = rt.lock();
+            let store = store.lock();
             let now = crate::house::automation::unix_now();
             // Two verdicts, not four. A note is either worth believing or it is not — there is no
             // useful "amend" (a reviewer that wants different words should reject this and propose
@@ -1052,8 +1053,8 @@ fn route(
             let Some(id) = req.get("note").and_then(Value::as_i64) else {
                 return json!({ "error": "which note?" });
             };
-            let mut rt = rt.lock().unwrap();
-            let store = store.lock().unwrap();
+            let mut rt = rt.lock();
+            let store = store.lock();
             match crate::house::memory::forget(&mut rt, &store, id) {
                 Ok(true) => {
                     let _ = store.save_project(&rt.project);
@@ -1071,7 +1072,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "regrets": [] });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::insight::regrets_with_pattern(&rt, &store, now) {
                 Ok(regrets) => json!({ "regrets": regrets }),
@@ -1094,7 +1095,7 @@ fn route(
                 Ok(v) => v,
                 Err(e) => return json!({ "error": format!("could not read that verdict: {e}") }),
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             match crate::house::insight::record_review(&rt, &store, id, &verdict) {
                 Ok(review) => json!({ "ok": true, "review": review.tag() }),
                 Err(e) => json!({ "error": e }),
@@ -1108,11 +1109,11 @@ fn route(
         // Polled by the `ai` layer. Core decides *when* because it is the only thing that knows
         // who is about, what is playing, and when anybody last asked it for anything.
         ("GET", "/moment") => {
-            let (rt, last) = (rt.lock().unwrap(), last_offer(store));
+            let (rt, last) = (rt.lock(), last_offer(store));
             let moment = rt.moment(last);
             let offerable = store
                 .and_then(|s| {
-                    let store = s.lock().unwrap();
+                    let store = s.lock();
                     crate::house::insight::pending(
                         &rt,
                         &store,
@@ -1141,7 +1142,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let store = store.lock().unwrap();
+            let store = store.lock();
             let now = crate::house::automation::unix_now();
             match store.set_meta("last_offer_at", &now.to_string()) {
                 Ok(()) => json!({ "ok": true, "at": now }),
@@ -1155,7 +1156,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let (rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (rt, store) = (rt.lock(), store.lock());
             let now = crate::house::automation::unix_now();
             match crate::house::insight::mine_and_save(&rt, &store, now) {
                 Ok(pending) => {
@@ -1181,7 +1182,7 @@ fn route(
             let Some(id) = req.get("suggestion").and_then(Value::as_i64) else {
                 return json!({ "error": "suggestion is required" });
             };
-            let (mut rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+            let (mut rt, store) = (rt.lock(), store.lock());
             accept_suggestion(&mut rt, &store, id)
         }
 
@@ -1197,7 +1198,7 @@ fn route(
             };
             // Snoozing carries a deadline; dismissing does not, and never asks again.
             let days = req.get("snooze_days").and_then(Value::as_i64);
-            let store = store.lock().unwrap();
+            let store = store.lock();
             let (status, until) = match days {
                 Some(d) if d > 0 => ("snoozed", crate::house::automation::unix_now() + d * 86_400),
                 _ => ("dismissed", 0),
@@ -1223,7 +1224,7 @@ fn route(
             if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
                 return json!({ "error": "that is not a place on Earth" });
             }
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             rt.project.position = Some(crate::house::project::Position {
                 latitude,
                 longitude,
@@ -1255,7 +1256,7 @@ fn route(
                         { "type": "occupancy", "value": detected.to_string() } ] }]}]}),
             );
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.deliver_and_fire(device as u32, "http_response", &args) {
                 Ok((_, fired)) => json!({ "ok": true, "fired": fired }),
                 Err(e) => json!({ "error": e.to_string() }),
@@ -1270,7 +1271,7 @@ fn route(
         // own page until it finished — and doing it under the runtime lock, as this used to,
         // stalled every other request in the house for the same seconds.
         ("GET", "/discover") => {
-            let cache = survey.lock().unwrap();
+            let cache = survey.lock();
             let mut out = cache.snapshot();
             // A controller that has never scanned should start one by being asked, so the
             // configurator loading is enough to fill the pane.
@@ -1295,7 +1296,7 @@ fn route(
                 crate::driver::catalog::Channel::Stable
             };
             let index = crate::driver::catalog::fetch_index(&channel.url()).ok();
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
 
             let mut out: Vec<Value> = rt
@@ -1362,7 +1363,7 @@ fn route(
             // Core never waits. Fetching a package crosses the internet twice and can take
             // minutes over a bad link, so this starts the work and answers with its id —
             // whoever asked watches `/events` like they watch everything else.
-            let dir = rt.lock().unwrap().driver_dir();
+            let dir = rt.lock().driver_dir();
             let house = Arc::clone(rt);
             let wanted = driver_id.to_string();
             let started = jobs.start(&house, "install", driver_id, {
@@ -1380,7 +1381,7 @@ fn route(
                     }
                     // The one step that needs the house, and it is the fast one.
                     progress.note("installing");
-                    let installed = house.lock().unwrap().install_fetched(fetched)?;
+                    let installed = house.lock().install_fetched(fetched)?;
                     Ok(json!({ "installed": installed }))
                 }
             });
@@ -1388,7 +1389,7 @@ fn route(
         }
 
         ("GET", "/drivers") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let drivers: Vec<Value> = rt
                 .available_drivers()
                 .into_iter()
@@ -1440,7 +1441,7 @@ fn route(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let mut events = Vec::new();
             match rt.action(device as u32, action, &args, &mut events) {
                 Ok(()) => json!({ "ok": true, "events": events.len() }),
@@ -1454,7 +1455,7 @@ fn route(
             let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
                 return json!({ "error": "device is required" });
             };
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             match rt.manifest_of(device) {
                 Some(m) => json!({ "actions": m.action }),
                 None => json!({ "error": format!("no driver for device {device}") }),
@@ -1462,7 +1463,7 @@ fn route(
         }
 
         ("POST", "/drivers/upload") => {
-            let proxies = { rt.lock().unwrap().proxies.clone() };
+            let proxies = { rt.lock().proxies.clone() };
             let pkg = match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
                 Ok(p) => p,
                 Err(e) => return json!({ "error": format!("{e:#}") }),
@@ -1472,7 +1473,7 @@ fn route(
                 "{}-{}.junodrv",
                 pkg.manifest.driver.id, pkg.manifest.driver.version
             );
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let dir = rt.driver_dir();
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return json!({ "error": format!("creating {}: {e}", dir.display()) });
@@ -1500,10 +1501,10 @@ fn route(
 
         // What a `.junodrv` contains, without installing it. What the drop prompt reads.
         ("POST", "/drivers/inspect") => {
-            let proxies = { rt.lock().unwrap().proxies.clone() };
+            let proxies = { rt.lock().proxies.clone() };
             match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
                 Ok(pkg) => {
-                    let rt = rt.lock().unwrap();
+                    let rt = rt.lock();
                     json!({
                         "ok": true,
                         "name": pkg.manifest.driver.name,
@@ -1535,7 +1536,7 @@ fn route(
                 .get("origin")
                 .and_then(Value::as_str)
                 .unwrap_or("sideloaded");
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.install_package(std::path::Path::new(path), origin) {
                 Ok(id) => json!({ "ok": true, "driver_id": id }),
                 Err(e) => json!({ "error": format!("{e:#}") }),
@@ -1549,7 +1550,7 @@ fn route(
             let Some(id) = req.get("driver_id").and_then(Value::as_str) else {
                 return json!({ "error": "driver_id is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.remove_driver(id) {
                 Ok(()) => json!({ "ok": true }),
                 Err(e) => json!({ "error": e }),
@@ -1577,7 +1578,7 @@ fn route(
             };
             let value = req.get("value").cloned().unwrap_or(Value::Null);
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Some(b) = rt.project.binding(binding as u32) else {
                 return json!({ "error": format!("no binding {binding}") });
             };
@@ -1613,7 +1614,7 @@ fn route(
         // its own request rather than a passenger on `/snapshot` — which is polled once a
         // second and would otherwise carry the whole plan around forever.
         ("GET", "/floorplan") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             serde_json::to_value(&rt.project.floorplan)
                 .unwrap_or_else(|e| json!({ "error": e.to_string() }))
         }
@@ -1632,7 +1633,7 @@ fn route(
                 // with a drawing nobody drew.
                 return json!({ "error": "the plan is not drawable", "problems": problems });
             }
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let known: Vec<u32> = rt.project.rooms.iter().map(|r| r.id).collect();
             let mut plan = plan;
             // A shape claiming to be a room that does not exist would be drawn live and
@@ -1652,7 +1653,7 @@ fn route(
         }
 
         ("POST", "/import") => {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let into = rt.driver_dir();
             match rt.import_archive(body, &into) {
                 Ok((problems, installed)) => json!({
@@ -1681,7 +1682,7 @@ fn route(
             ) else {
                 return json!({ "error": "device and parent are both required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             match rt.set_parent(device as u32, parent as u32) {
                 Ok(()) => json!({ "ok": true }),
                 Err(e) => json!({ "error": e }),
@@ -1699,7 +1700,7 @@ fn route(
             ) else {
                 return json!({ "error": "device and room are both required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
                 return json!({ "error": format!("no room matching `{room_q}`") });
             };
@@ -1737,7 +1738,7 @@ fn route(
             };
             let value = req.get("value").cloned().unwrap_or(Value::Null);
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let device = device as u32;
             if rt.project.device(device).is_none() {
                 return json!({ "error": format!("no device {device}") });
@@ -1763,7 +1764,7 @@ fn route(
             let Some(id) = req.get("room").and_then(Value::as_u64) else {
                 return json!({ "error": "room is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id as u32) else {
                 return json!({ "error": format!("no room {id}") });
             };
@@ -1819,7 +1820,7 @@ fn route(
                 },
             };
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             if let Some(b) = binding {
                 match rt.project.binding(b) {
                     None => return json!({ "error": format!("no binding {b}") }),
@@ -1848,7 +1849,7 @@ fn route(
             let Some(id) = req.get("room").and_then(Value::as_u64) else {
                 return json!({ "error": "room is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let id = id as u32;
             // Devices outlive the room; they just stop being anywhere.
             rt.project.rooms.retain(|r| r.id != id);
@@ -1869,7 +1870,7 @@ fn route(
             ) else {
                 return json!({ "error": "device and name are both required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let device = device as u32;
             let old = rt.project.device(device).map(|d| d.name.clone());
             if let Some(d) = rt.project.devices.iter_mut().find(|d| d.id == device) {
@@ -1901,7 +1902,7 @@ fn route(
             let Some(device) = req.get("device").and_then(Value::as_u64) else {
                 return json!({ "error": "device is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let device = device as u32;
             // Removing a bridge would strand everything behind it.
             let children = rt.project.children_of(device).count();
@@ -1926,7 +1927,7 @@ fn route(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| title.to_lowercase().replace(' ', "_"));
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let id = rt.project.add_room(&key, title);
             json!({ "ok": true, "room": id })
         }
@@ -1941,7 +1942,7 @@ fn route(
             // not mean pressing the link button again.
             let (driver_id, seed) = if let Some(bridge) = req.get("device").and_then(Value::as_u64)
             {
-                match crate::discovery::browse_seed(&rt.lock().unwrap(), bridge as u32) {
+                match crate::discovery::browse_seed(&rt.lock(), bridge as u32) {
                     Ok(pair) => pair,
                     Err(e) => return json!({ "error": e }),
                 }
@@ -1958,7 +1959,7 @@ fn route(
             let wanted = driver_id.clone();
             setup_job(rt, jobs, &driver_id, None, move |rt, say, stop| {
                 let seeded = if seed.is_null() {
-                    crate::discovery::start_seed(&rt.lock().unwrap(), &wanted)
+                    crate::discovery::start_seed(&rt.lock(), &wanted)
                 } else {
                     seed
                 };
@@ -2004,7 +2005,7 @@ fn route(
                 .and_then(|d| serde_json::from_value(d.clone()).ok())
                 .unwrap_or_default();
 
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
                 return json!({ "error": format!("no room matching `{room_q}`") });
             };
@@ -2058,7 +2059,7 @@ fn route(
         // The mesh equivalent of the discovery list, and offered for the same reason: a
         // coordinator listing a device is not consent to put it in somebody's house.
         ("GET", "/adapter/nodes") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let offers: Vec<Value> = rt
                 .pending_nodes()
                 .iter()
@@ -2097,7 +2098,7 @@ fn route(
             else {
                 return json!({ "error": "coordinator is required" });
             };
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             let Some(driver) = rt.project.device(coord).map(|d| d.driver_id.clone()) else {
                 return json!({ "error": format!("no device {coord}") });
             };
@@ -2147,7 +2148,7 @@ fn route(
 
         // What every installed driver declared, and what looks off about it.
         ("GET", "/drivers/check") => {
-            let rt = rt.lock().unwrap();
+            let rt = rt.lock();
             let checks: Vec<Value> = rt
                 .available_drivers()
                 .into_iter()
@@ -2191,7 +2192,7 @@ pub(crate) fn settle(
     // The request has decided what should happen; this is where it happens. `pump` takes and
     // releases the runtime lock itself, so a press waiting on a slow device does not stop the
     // rest of the house from being served meanwhile.
-    if rt.lock().unwrap().outbox_len() > 0 {
+    if rt.lock().outbox_len() > 0 {
         for problem in crate::transport::pump(rt, io) {
             eprintln!("io: {problem}");
         }
@@ -2200,11 +2201,11 @@ pub(crate) fn settle(
     if persist {
         // A device renamed or a room created changes what the views show without changing any
         // device state, so it would not have bumped the revision by itself.
-        rt.lock().unwrap().touched();
+        rt.lock().touched();
     }
 
     if persist && let Some(store) = store {
-        let (mut rt, store) = (rt.lock().unwrap(), store.lock().unwrap());
+        let (mut rt, store) = (rt.lock(), store.lock());
         if let Err(e) = rt.save(&store) {
             // Losing a pairing key silently is the failure this whole path exists to avoid,
             // so it is said out loud even though the request itself succeeded.
@@ -2309,7 +2310,7 @@ async fn artwork_route(
     let fetched = in_the_house(move || {
         // Resolve under the lock, fetch outside it. Holding the runtime across a network call
         // would stop the whole house every time a slow device is asked for a picture.
-        let url = binding.and_then(|b| artwork_url(&app.rt.lock().unwrap(), b, index))?;
+        let url = binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?;
         Some(crate::transport::Http::fetch_binary(&url))
     })
     .await;
@@ -2363,7 +2364,7 @@ fn start_scan(
     beta: bool,
 ) -> bool {
     {
-        let mut cache = survey.lock().unwrap();
+        let mut cache = survey.lock();
         if cache.scanning {
             return false;
         }
@@ -2389,11 +2390,11 @@ fn start_scan(
             }
         });
 
-        let (mdns, ssdp) = { rt.lock().unwrap().survey_targets(&index) };
+        let (mdns, ssdp) = { rt.lock().survey_targets(&index) };
         let raw = crate::discovery::survey::scan(&mdns, &ssdp);
-        let found = { rt.lock().unwrap().describe_scan(&index, raw) };
+        let found = { rt.lock().describe_scan(&index, raw) };
 
-        let mut cache = survey.lock().unwrap();
+        let mut cache = survey.lock();
         cache.found = found;
         cache.finished_at = Some(std::time::Instant::now());
         cache.scanning = false;
@@ -2450,7 +2451,7 @@ fn suggestion_with_replay(
 /// When anything was last put to the household. Zero if never, or if there is no store.
 fn last_offer(store: Option<&Arc<Mutex<crate::house::store::Store>>>) -> i64 {
     store
-        .and_then(|s| s.lock().unwrap().meta("last_offer_at").ok().flatten())
+        .and_then(|s| s.lock().meta("last_offer_at").ok().flatten())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
 }

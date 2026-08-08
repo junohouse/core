@@ -37,9 +37,10 @@
 //! download", which is the case people actually hit, and not "abandon this socket now". Give
 //! the fetcher a deadline it polls if that becomes the complaint.
 
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// How many finished jobs are kept for someone to read the outcome of.
 ///
@@ -119,17 +120,17 @@ impl Progress {
     pub fn note(&self, what: impl Into<String>) {
         let what = what.into();
         {
-            let mut inner = self.jobs.inner.lock().unwrap();
+            let mut inner = self.jobs.inner.lock();
             if let Some(job) = inner.jobs.get_mut(&self.id) {
                 job.state = State::Running(what);
             }
         }
-        self.rt.lock().unwrap().touched();
+        self.rt.lock().touched();
     }
 
     /// Whether somebody has asked this to stop. Checked between steps — see the module note.
     pub fn cancelled(&self) -> bool {
-        self.jobs.inner.lock().unwrap().cancelled.contains(&self.id)
+        self.jobs.inner.lock().cancelled.contains(&self.id)
     }
 }
 
@@ -146,7 +147,7 @@ impl Jobs {
         body: impl FnOnce(&Progress) -> Result<Value, String> + Send + 'static,
     ) -> JobId {
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock();
             if let Some(running) = inner.jobs.values().find(|j| {
                 j.kind == kind && j.about == about && matches!(j.state, State::Running(_))
             }) {
@@ -156,7 +157,7 @@ impl Jobs {
 
         let id = uuid::Uuid::new_v4().to_string();
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             inner.jobs.insert(
                 id.clone(),
                 Job {
@@ -170,7 +171,7 @@ impl Jobs {
             inner.order.push(id.clone());
             inner.forget_old();
         }
-        rt.lock().unwrap().touched();
+        rt.lock().touched();
 
         let progress = Progress {
             jobs: Arc::clone(self),
@@ -181,7 +182,7 @@ impl Jobs {
         std::thread::spawn(move || {
             let outcome = body(&progress);
             {
-                let mut inner = jobs.inner.lock().unwrap();
+                let mut inner = jobs.inner.lock();
                 let cancelled = inner.cancelled.remove(&finished);
                 if let Some(job) = inner.jobs.get_mut(&finished) {
                     job.state = match (cancelled, outcome) {
@@ -192,7 +193,7 @@ impl Jobs {
                 }
             }
             // The screen finds out the same way it finds out about everything else.
-            rt.lock().unwrap().touched();
+            rt.lock().touched();
         });
 
         id
@@ -200,7 +201,7 @@ impl Jobs {
 
     /// Ask a job to stop. It stops between steps, not mid-socket — see the module note.
     pub fn cancel(&self, id: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let running = inner
             .jobs
             .get(id)
@@ -212,12 +213,12 @@ impl Jobs {
     }
 
     pub fn get(&self, id: &str) -> Option<Value> {
-        self.inner.lock().unwrap().jobs.get(id).map(Job::json)
+        self.inner.lock().jobs.get(id).map(Job::json)
     }
 
     /// Newest first, which is the order somebody wants to read them in.
     pub fn list(&self) -> Vec<Value> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         inner
             .order
             .iter()
@@ -338,7 +339,7 @@ mod tests {
     #[test]
     fn progress_moves_the_revision_so_a_screen_hears_about_it() {
         let (jobs, rt) = (Arc::new(Jobs::default()), house());
-        let before = rt.lock().unwrap().revision();
+        let before = rt.lock().revision();
         let (tx, rx) = std::sync::mpsc::channel();
         let id = jobs.start(&rt, "test", "noisy", move |progress| {
             progress.note("downloading");
@@ -354,7 +355,7 @@ mod tests {
         }
         assert_eq!(jobs.get(&id).unwrap()["detail"], json!("downloading"));
         assert!(
-            rt.lock().unwrap().revision() > before,
+            rt.lock().revision() > before,
             "a job that says nothing the revision can see is a job nobody is told about"
         );
         tx.send(()).unwrap();

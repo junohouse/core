@@ -12,11 +12,12 @@ use junod::api;
 use junod::driver::host::{HttpRequest, SetupStep};
 use junod::driver::manifest::{LocalId, Manifest};
 use junod::driver::{Args, DriverModule, Instance};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BRIDGE: &str = r#"
@@ -184,7 +185,7 @@ fn pairing_answers_at_once_and_leaves_the_house_running() {
     // Mid-conversation, the house is not held.
     std::thread::sleep(Duration::from_millis(300));
     let free = Instant::now();
-    let held = rt.lock().unwrap();
+    let held = rt.lock();
     let waited = free.elapsed();
     drop(held);
     assert!(

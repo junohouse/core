@@ -7,8 +7,8 @@
 
 mod common;
 
-use junod::api::ai;
 use driver_sdk::proxy::ProxyRegistry;
+use junod::api::ai;
 use junod::runtime::Runtime;
 use serde_json::Value;
 

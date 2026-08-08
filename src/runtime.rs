@@ -13,10 +13,11 @@ use crate::driver::manifest::{LocalId, Manifest};
 use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
 use crate::house::project::{BindingId, Project};
 use driver_sdk::proxy::{CallError, ProxyRegistry, Resolved};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A chain of control connections deeper than this is a wiring loop, not a design.
 const MAX_DEPTH: u32 = 16;
@@ -1650,7 +1651,8 @@ impl Runtime {
         // Routable immediately, rather than from the next `Present`. Without this a device
         // works only after its coordinator happens to re-inventory, so the first thing anybody
         // does with a freshly adopted node silently does nothing.
-        if let Ok(mut map) = self.adapters.node_of.lock() {
+        {
+            let mut map = self.adapters.node_of.lock();
             map.insert(device, (coord, node.node.clone()));
         }
 
@@ -1690,9 +1692,8 @@ impl Runtime {
             let started = self
                 .adapters
                 .ensure(driver_id, &decl, &cwd, move |frame| {
-                    if let Ok(mut q) = inbox.lock() {
-                        q.push_back(frame);
-                    }
+                    let mut q = inbox.lock();
+                    q.push_back(frame);
                 })
                 .is_some();
             if !started {
@@ -1714,10 +1715,7 @@ impl Runtime {
             }
         }
 
-        let drained: Vec<crate::driver::Up> = match self.inbox.lock() {
-            Ok(mut q) => q.drain(..).collect(),
-            Err(_) => Vec::new(),
-        };
+        let drained: Vec<crate::driver::Up> = self.inbox.lock().drain(..).collect();
         for frame in drained {
             self.apply_up(frame, &mut events);
         }

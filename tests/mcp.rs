@@ -11,10 +11,11 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::api;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn start() -> u16 {
     start_with(None)
@@ -206,7 +207,7 @@ mod history {
             json!({ "name": "get_room", "arguments": { "room": "Conservatory" } }),
         );
 
-        let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
+        let rows = store.lock().unmet_requests(0, 10).unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].target, "Conservatory");
         assert_eq!(rows[0].outcome, "not_found");

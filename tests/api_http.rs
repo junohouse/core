@@ -12,10 +12,11 @@ use driver_sdk::proxy::ProxyRegistry;
 use junod::api;
 use junod::house::store::Store;
 use junod::runtime::Runtime;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Start core on a free port and return it.
 fn start() -> u16 {
@@ -368,7 +369,7 @@ struct House {
 /// something in, or they would pass by finding nothing.
 fn a_month_of_evenings(store: &Arc<Mutex<Store>>, house: &House) {
     use junod::runtime::{Cause, Journalled};
-    let store = store.lock().unwrap();
+    let store = store.lock();
     // Counted back from today rather than from a fixed date, because these go through the real
     // endpoint and the miner only looks at the last month. A fixed date passes for a while and
     // then quietly stops finding anything.
@@ -414,7 +415,7 @@ fn a_month_of_evenings(store: &Arc<Mutex<Store>>, house: &House) {
 
 /// The intent rows, oldest first, as `(surface, tool, target, outcome)`.
 fn intents(store: &Arc<Mutex<Store>>) -> Vec<(String, String, String, String)> {
-    let store = store.lock().unwrap();
+    let store = store.lock();
     // Read through the public window rather than the table: `unmet_requests` is what anything
     // downstream actually sees, so a row it cannot see may as well not be there.
     let all = store.unmet_requests(0, 50).unwrap();
@@ -474,7 +475,7 @@ fn asking_the_same_missing_thing_repeatedly_aggregates_into_one_finding() {
         );
     }
 
-    let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
+    let rows = store.lock().unmet_requests(0, 10).unwrap();
     assert_eq!(rows.len(), 1, "one target, one finding: {rows:?}");
     assert_eq!(rows[0].times, 4);
     // Three distinct phrasings out of four attempts: somebody hunting for the words for something
@@ -504,7 +505,7 @@ fn a_request_that_worked_is_not_an_unmet_one() {
     );
     // It is still recorded — the summary counts it — because "412 requests, 3 refused" is a
     // different and useful statement from a list of failures with no denominator.
-    let (total, refused) = store.lock().unwrap().intent_summary(0).unwrap();
+    let (total, refused) = store.lock().intent_summary(0).unwrap();
     assert_eq!((total, refused), (1, 0));
 }
 
@@ -526,7 +527,7 @@ fn a_command_the_device_cannot_do_is_recorded_as_unsupported_not_missing() {
     );
     assert!(answer.get("error").is_some(), "{answer}");
 
-    let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
+    let rows = store.lock().unmet_requests(0, 10).unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].outcome, "unsupported", "{:?}", rows[0]);
 }
@@ -550,9 +551,9 @@ fn a_batch_records_every_call_in_it_separately() {
         }),
     );
 
-    let (total, refused) = store.lock().unwrap().intent_summary(0).unwrap();
+    let (total, refused) = store.lock().intent_summary(0).unwrap();
     assert_eq!((total, refused), (2, 1), "both calls, one of them refused");
-    let rows = store.lock().unwrap().unmet_requests(0, 10).unwrap();
+    let rows = store.lock().unmet_requests(0, 10).unwrap();
     assert_eq!(rows[0].target, "Porch Light");
     // And the sentence is the one the person said, shared across both calls of the turn — a
     // batch is one utterance, however many tools it took.

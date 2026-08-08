@@ -1,8 +1,8 @@
 //! Driver manifests: what a package declares, and what core refuses to install.
 
+use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::manifest::ControlKind;
 use junod::driver::manifest::Manifest;
-use driver_sdk::proxy::ProxyRegistry;
 
 fn registry() -> ProxyRegistry {
     ProxyRegistry::bundled().unwrap()
@@ -362,16 +362,25 @@ fn a_bridge_can_declare_actions_a_contract_does_not() {
     assert!(m.validate(&reg).is_empty(), "{:?}", m.validate(&reg));
 
     let action = m.action("permit_join").expect("declared");
-    assert!(action.confirm, "opening a network for joining is worth a prompt");
+    assert!(
+        action.confirm,
+        "opening a network for joining is worth a prompt"
+    );
 
     let ok = serde_json::from_value(serde_json::json!({ "seconds": 60 })).unwrap();
     assert!(action.validate_args(&ok).is_ok());
 
     // Out of range, and an argument nobody declared — both caught before the driver sees them.
     let high = serde_json::from_value(serde_json::json!({ "seconds": 900 })).unwrap();
-    assert!(action.validate_args(&high).is_err(), "254 is the protocol maximum");
+    assert!(
+        action.validate_args(&high).is_err(),
+        "254 is the protocol maximum"
+    );
     let typo = serde_json::from_value(serde_json::json!({ "second": 60 })).unwrap();
-    assert!(action.validate_args(&typo).is_err(), "a typo'd argument must not pass silently");
+    assert!(
+        action.validate_args(&typo).is_err(),
+        "a typo'd argument must not pass silently"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -411,7 +420,11 @@ fn an_adapter_and_its_table_imply_each_other() {
     let proxies = ProxyRegistry::bundled().unwrap();
 
     let good = Manifest::parse(&adapter_manifest("adapter", ADAPTER_TABLE)).unwrap();
-    assert!(good.validate(&proxies).is_empty(), "{:?}", good.validate(&proxies));
+    assert!(
+        good.validate(&proxies).is_empty(),
+        "{:?}",
+        good.validate(&proxies)
+    );
 
     let no_table = Manifest::parse(&adapter_manifest("adapter", "")).unwrap();
     let errs = no_table.validate(&proxies);
@@ -425,7 +438,8 @@ fn an_adapter_and_its_table_imply_each_other() {
     let wrong_runtime = Manifest::parse(&adapter_manifest("native", ADAPTER_TABLE)).unwrap();
     let errs = wrong_runtime.validate(&proxies);
     assert!(
-        errs.iter().any(|e| e.contains("[adapter] table but runtime is")),
+        errs.iter()
+            .any(|e| e.contains("[adapter] table but runtime is")),
         "{errs:?}"
     );
 }
@@ -436,7 +450,10 @@ fn an_adapter_is_asked_for_no_payload() {
     // platform further down, and an adapter genuinely has none. Demanding one is how an adapter
     // fails to package with a message about a missing file.
     let manifest = Manifest::parse(&adapter_manifest("adapter", ADAPTER_TABLE)).unwrap();
-    assert_eq!(manifest.driver.runtime, junod::driver::manifest::Runtime::Adapter);
+    assert_eq!(
+        manifest.driver.runtime,
+        junod::driver::manifest::Runtime::Adapter
+    );
     assert!(manifest.adapter.is_some());
     assert_eq!(manifest.adapter.as_ref().unwrap().exec, "node");
 }

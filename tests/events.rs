@@ -9,9 +9,10 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::api;
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn start() -> (u16, Arc<Mutex<junod::runtime::Runtime>>) {
@@ -95,10 +96,9 @@ fn a_change_reaches_a_screen_without_it_asking() {
     next_event(&mut events, Duration::from_secs(2)).expect("the opening revision");
 
     // Something happens in the house, by a route that is not this connection.
-    let binding = rt.lock().unwrap().project.bindings.first().unwrap().id;
+    let binding = rt.lock().project.bindings.first().unwrap().id;
     let changed_at = Instant::now();
     rt.lock()
-        .unwrap()
         .command(binding, "on", &Default::default())
         .expect("a light turns on");
 
@@ -135,7 +135,7 @@ fn the_house_is_not_held_hostage_by_a_listening_screen() {
 
     // A held stream reads a counter, briefly. It must not be sitting on the runtime.
     let asked = Instant::now();
-    let held = rt.lock().unwrap();
+    let held = rt.lock();
     let waited = asked.elapsed();
     drop(held);
     assert!(

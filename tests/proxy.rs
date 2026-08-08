@@ -213,7 +213,10 @@ fn every_shipped_proxy_resolves_with_no_declared_capabilities() {
 
 /// Capability values as a driver declares them.
 fn caps(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -231,10 +234,17 @@ fn a_temperature_probe_is_still_read_only() {
     let registry = ProxyRegistry::bundled().unwrap();
     let sensor = registry.get("sensor").expect("a sensor contract");
     let probe = sensor
-        .resolve(&caps(&[("kind", json!("temperature")), ("unit", json!("°C"))]))
+        .resolve(&caps(&[
+            ("kind", json!("temperature")),
+            ("unit", json!("°C")),
+        ]))
         .expect("a plain probe resolves");
 
-    assert!(probe.commands.is_empty(), "a probe grew a command: {:?}", probe.commands);
+    assert!(
+        probe.commands.is_empty(),
+        "a probe grew a command: {:?}",
+        probe.commands
+    );
     assert!(!probe.supports("set_hold_seconds"));
     assert!(!probe.supports("set_sensitivity"));
     // And it cannot be sent one. `requires` means the command does not exist on this device, so
@@ -303,7 +313,11 @@ fn a_hold_the_device_manages_is_not_core_clearing_it() {
         ]))
         .unwrap();
 
-    assert_eq!(resolved.cap("auto_clear_seconds"), &json!(0), "the device reports its own clear");
+    assert_eq!(
+        resolved.cap("auto_clear_seconds"),
+        &json!(0),
+        "the device reports its own clear"
+    );
     assert_eq!(resolved.cap("has_adjustable_hold"), &json!(true));
     assert!(sensor.capabilities.contains_key("hold_min"));
     assert!(sensor.capabilities.contains_key("hold_max"));
@@ -315,6 +329,9 @@ fn sensitivity_is_three_steps_because_the_scale_is_arbitrary() {
     // imply a precision that does not exist.
     let registry = ProxyRegistry::bundled().unwrap();
     let sensor = registry.get("sensor").unwrap();
-    let level = sensor.commands["set_sensitivity"].params.get("level").unwrap();
+    let level = sensor.commands["set_sensitivity"]
+        .params
+        .get("level")
+        .unwrap();
     assert_eq!(level.values, vec!["low", "medium", "high"]);
 }

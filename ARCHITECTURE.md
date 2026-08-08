@@ -65,7 +65,7 @@ tests pass untouched.
 
 **The rendered house** — `api::Renders`. `/project` is a pure function of the house, and twenty
 panels polling it were re-deriving the same answer twenty times a second while holding the
-runtime lock. See §0a.
+runtime lock. See §0b.
 
 ### What was measured
 
@@ -187,6 +187,14 @@ Two locks exist. `rt` protects the house; `io` protects the map of held connecti
 may be held while `rt` is not. `rt` must never be held while a socket is open** — and now also:
 **never across an `.await`.**
 
+Neither poisons. `std::sync::Mutex` marks itself poisoned if a thread panics while holding it,
+and every later `lock()` fails — so one bug in one request took the entire house down until
+somebody restarted it, permanently, from a fault that affected a single light. That trade makes
+sense for a program that can abort; it is the wrong one for a house. `parking_lot` does not
+poison, and the guard is still `!Send`, so the compiler still refuses to let one be held across
+an `.await`. Panicking mid-transition may leave a value stale, and the next poll of that device
+corrects it — a house that recovers by itself beats one that is certainly dead.
+
 `juno-ui` is the same shape and the same stack — axum, `tower-http`'s `ServeDir` for the
 files, `hyper` for the forwarding. It holds no shared state at all, so it needs none of the
 lock discipline above; what it needs is to not have been written by hand, which is the whole
@@ -214,7 +222,95 @@ likely to matter next.
   cannot be fully precomputed, only the wiring. Enumerate candidate paths on the control plane
   and score them on the data plane if the search ever matters.
 
-## 0a. Keeping a screen current
+## 0a. Three things, followed all the way through
+
+The invariants above say what may not happen. These say what does. Everything here is one path
+through the code, in order, with the reason for each hand-off — because the shape only makes
+sense once you have watched something cross it.
+
+### A keypad press turns on a light
+
+1. **The press arrives.** A driver's reader thread has been sitting on a held connection and
+   hears a button. It parks a frame; it does not touch the runtime. Reader threads never take
+   that lock — `tick_adapters` is the only place their traffic lands, which is what stops a
+   chatty device from competing with a person.
+
+2. **The 200 ms tick picks it up.** `housekeeping_loop` takes the runtime, runs `poll_due`,
+   `tick_schedules`, `tick_timers`, `tick_adapters`, and releases. All of it is in-memory
+   bookkeeping — microseconds — because everything that touches a network is below, with the
+   lock released.
+
+3. **The frame becomes an event.** `deliver_and_fire` hands it to the driver, which returns
+   `HostCall`s: what it *wants*, never what it did. A `Notification` for the button, perhaps a
+   `SetState`. Drivers never open sockets; that is the property that makes the whole rest of
+   this possible.
+
+4. **Rules are woken by lookup, not by scanning.** `fire` asks the compiled index which rules
+   named this binding and this key. Two hash probes. The index only narrows — `matches` still
+   decides, so `to` and `op` mean exactly what they say — and candidates come back in
+   declaration order, because a person who wrote "arm the alarm" after "lights off" is entitled
+   to that order.
+
+5. **The rule's action dispatches.** `command(binding, "on", …)` crosses the proxy boundary
+   into the light's driver, which returns more `HostCall`s. An `Http` or `Tx` among them goes
+   onto the **outbox** and is *also* returned. Both are needed — the outbox is the work queue,
+   the return value is what the caller reports — and executing both is the bug that once sent
+   every follow-up twenty-nine times.
+
+6. **The lock is released.** Nothing has gone on a wire yet.
+
+7. **`transport::pump` performs it.** Take the outbox under the lock; release; run every HTTP
+   request *concurrently, holding nothing*; re-acquire only to feed the answers back. A device
+   that has been unplugged costs its own timeout and nobody else's.
+
+8. **The answer comes back as an event.** `http_response` is delivered to the driver like any
+   other notification. Anything it asks for lands on the outbox for the next round — one level
+   of chaining per round, bounded.
+
+9. **The revision moves**, because state changed. Every held `/events` stream sees it within
+   50 ms and every screen re-reads a view that costs 193 µs.
+
+10. **History is written later.** The journal is drained by `Housekeeping` with no lock held.
+    A light must never wait for a disk.
+
+### Somebody installs a driver
+
+1. **The request returns immediately** with a job id. It does not wait, and that is not about
+   locks: a registry fetch can take minutes, and a held socket is a configurator showing a
+   spinner and a phone deciding the network is broken.
+
+2. **Asking again joins it.** Keyed on kind and subject. Without this, the fix for the spinner
+   *causes* a second download into the same directory.
+
+3. **The job fetches with no runtime at all.** `fetch_for_install` is a free function — the
+   compiler cannot stop somebody holding a lock across it, but there is no `self` here to have
+   come from a guard.
+
+4. **It says what it is doing** by bumping the revision, so progress arrives on the same
+   channel as everything else rather than needing one of its own.
+
+5. **Only the last step takes the house**, and it is the fast one: `install_fetched` registers
+   what is already on disk.
+
+### Somebody pairs a device
+
+A pairing is not one long operation. It is turns — "press the link button", then poll until it
+has been — with a person in the middle. So:
+
+1. **`/setup/start` answers with a job**, and the turn runs behind it.
+
+2. **The flow drives itself.** `discovery::drive` asks the driver what to do next. `Fetch` and
+   `Session` are the two steps core performs itself; everything else means a person is needed.
+
+3. **The lock is taken per driver turn and never for the network.** `drive_shared` gives the
+   state machine that policy; the `&mut Runtime` path gives it the other, holding throughout,
+   and the tests use that one. One machine, two policies — rather than two machines that drift.
+
+4. **When the flow needs a person it parks**, the job finishes carrying the session, and the
+   next request resumes from it. That parking already existed; what changed is that the polling
+   *between* parks stopped happening inside a request.
+
+## 0b. Keeping a screen current
 
 Two halves, and they only work together.
 
@@ -240,7 +336,7 @@ That combination is why the polling half had to come first — push is only chea
 re-read is. Latency is under the 50 ms the stream looks at the counter on; a thread per held
 stream, asleep, which is nothing for the number of screens a house has.
 
-## 0b. Work that takes longer than an answer should
+## 0c. Work that takes longer than an answer should
 
 `driver::adapter` states the rule and calls it load-bearing: **core never waits.** A command to
 a radio queues a frame and returns; the light's new level arrives later as an ordinary
@@ -294,7 +390,7 @@ so the isolation is about foreign code and unbounded memory. A download is our o
 I/O; a process would buy IPC to debug and nothing else. What the child was there for is the
 rule, not the mechanism.
 
-## 0c. Where a cluster would attach
+## 0d. Where a cluster would attach
 
 Not built, and worth knowing the shape before it is. The reason `Runtime` is moving toward
 being an actor — one owner, an ordered command stream — is that **an actor is a replicated
@@ -1205,7 +1301,7 @@ at `/`. It is gone — `webui` is the resident screen.
 ### Configurator
 
 React, served by `juno-ui`. It draws from `/project` and is told when to re-read it by
-`/events` — see §0a. VS Code layout — activity bar → tree → central
+`/events` — see §0b. VS Code layout — activity bar → tree → central
 pane — because it is the right shape for this.
 
 ```
@@ -1308,7 +1404,7 @@ which is public and which core depends on — see §12.
 
 - Driver *signing*. The registry gives provenance (built by our CI from a known repo);
   cryptographic signing waits until sideloading is common enough to be worth attacking.
-- Multi-controller. Single node until someone hits its ceiling — but see §0 for the shape it
+- Multi-controller. Single node until someone hits its ceiling — but see §0d for the shape it
   would take and the two things (deterministic transitions, serialisable commands) that are
   cheap to keep true now and expensive to retrofit.
 - Accounts and permissions. One trusted LAN.

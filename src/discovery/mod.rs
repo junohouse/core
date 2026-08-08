@@ -187,7 +187,7 @@ impl Runtime {
 /// then Success on a signal; a Control4 driver's authorise action returns at once and the
 /// driver polls the bridge. Neither makes the program wait for somebody to walk across a room.
 pub fn drive_shared(
-    rt: &std::sync::Arc<std::sync::Mutex<Runtime>>,
+    rt: &std::sync::Arc<parking_lot::Mutex<Runtime>>,
     session: Session,
     input: &Args,
     first: bool,
@@ -199,7 +199,7 @@ pub fn drive_shared(
         session,
         input,
         first,
-        &mut |request| rt.lock().unwrap().ask_driver(&driver_id, request),
+        &mut |request| rt.lock().ask_driver(&driver_id, request),
         say,
         stop,
     )
@@ -569,14 +569,14 @@ pub fn browse_seed(rt: &Runtime, bridge: DeviceId) -> Result<(String, Value), St
 
 /// Open a flow and run it until it needs a person.
 pub fn begin(
-    rt: &std::sync::Arc<std::sync::Mutex<Runtime>>,
+    rt: &std::sync::Arc<parking_lot::Mutex<Runtime>>,
     driver_id: &str,
     state: Value,
     say: &dyn Fn(&str),
     stop: &dyn Fn() -> bool,
 ) -> Result<Session, String> {
     let session = {
-        let mut held = rt.lock().unwrap();
+        let mut held = rt.lock();
         if !held.driver_loaded(driver_id) {
             return Err(format!("no driver `{driver_id}` is installed"));
         }
@@ -597,7 +597,7 @@ pub fn begin(
 
 /// Hand the installer's answers back and run the next turn.
 pub fn resume(
-    rt: &std::sync::Arc<std::sync::Mutex<Runtime>>,
+    rt: &std::sync::Arc<parking_lot::Mutex<Runtime>>,
     mut session: Session,
     input: &Args,
     say: &dyn Fn(&str),
@@ -611,7 +611,7 @@ pub fn resume(
         session.step,
         SetupStep::Instruct { .. } | SetupStep::Form { .. } | SetupStep::Wait { .. }
     ) {
-        let found = { rt.lock().unwrap().mdns_seed(&session.driver_id) };
+        let found = { rt.lock().mdns_seed(&session.driver_id) };
         if let Some(found) = found.get("mdns_candidates") {
             let mut state = session.state.as_object().cloned().unwrap_or_default();
             state.insert("mdns_candidates".into(), found.clone());

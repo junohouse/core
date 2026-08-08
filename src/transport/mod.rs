@@ -316,13 +316,13 @@ const MAX_ROUNDS: u32 = 4;
 /// 3. **Deliver** — under the runtime lock again, to feed the answers back in.
 ///
 /// Anything the answers ask for lands on the outbox and is taken by the next round.
-pub fn pump(rt: &std::sync::Mutex<Runtime>, io: &std::sync::Mutex<Io>) -> Vec<String> {
+pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Vec<String> {
     let mut problems = Vec::new();
 
     for _ in 0..MAX_ROUNDS {
         // -- take -------------------------------------------------------------------------
         let pending = {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             rt.take_outbox()
         };
         if pending.is_empty() {
@@ -346,8 +346,8 @@ pub fn pump(rt: &std::sync::Mutex<Runtime>, io: &std::sync::Mutex<Io>) -> Vec<St
         // Held connections need their address out of the project. Read it now, while the lock
         // is cheap to hold, so that opening the socket below does not need it.
         let specs: Vec<Result<Option<LineSpec>, String>> = {
-            let rt = rt.lock().unwrap();
-            let io = io.lock().unwrap();
+            let rt = rt.lock();
+            let io = io.lock();
             writes
                 .iter()
                 .map(|(device, _)| io.spec_for(&rt, *device))
@@ -378,7 +378,7 @@ pub fn pump(rt: &std::sync::Mutex<Runtime>, io: &std::sync::Mutex<Io>) -> Vec<St
             // serial — bounded by the 250 ms read after each. The runtime is free throughout,
             // which is the property that matters; give `Io` a lock per device if a rack full
             // of serial gear ever makes this show up.
-            let mut io = io.lock().unwrap();
+            let mut io = io.lock();
             for ((device, data), spec) in writes.into_iter().zip(specs) {
                 match spec.and_then(|spec| io.send_and_hear(device, spec, data)) {
                     Ok(Some(args)) => replies.push((device, "rx", args)),
@@ -390,7 +390,7 @@ pub fn pump(rt: &std::sync::Mutex<Runtime>, io: &std::sync::Mutex<Io>) -> Vec<St
 
         // -- deliver ----------------------------------------------------------------------
         if !replies.is_empty() {
-            let mut rt = rt.lock().unwrap();
+            let mut rt = rt.lock();
             for (device, note, args) in replies {
                 if let Err(e) = rt.deliver_and_fire(device, note, &args) {
                     problems.push(format!("device {device}: {e}"));
@@ -448,15 +448,15 @@ fn fetch_all(
 ///
 /// Same rule as [`pump`]: the reading happens with the runtime released, because a rack of
 /// serial devices at 50 ms each would otherwise hold it for a second at a time, every tick.
-pub fn listen(rt: &std::sync::Mutex<Runtime>, io: &std::sync::Mutex<Io>) {
+pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
     let heard = {
-        let mut io = io.lock().unwrap();
+        let mut io = io.lock();
         io.listen()
     };
     if heard.is_empty() {
         return;
     }
-    let mut rt = rt.lock().unwrap();
+    let mut rt = rt.lock();
     for (device, args) in heard {
         let _ = rt.deliver_and_fire(device, "rx", &args);
     }

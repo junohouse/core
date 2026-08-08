@@ -29,6 +29,7 @@
 
 use crate::api::ai;
 use crate::runtime::Runtime;
+use parking_lot::Mutex;
 use rmcp::ErrorData as McpError;
 use rmcp::RoleServer;
 use rmcp::handler::server::ServerHandler;
@@ -38,7 +39,7 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// What a `/mcp` request can reach.
 #[derive(Clone)]
@@ -163,8 +164,8 @@ impl ServerHandler for House {
                 arguments: arguments.clone(),
             };
             let outcome = {
-                let mut rt = house.rt.lock().unwrap();
-                let held = house.store.as_ref().map(|s| s.lock().unwrap());
+                let mut rt = house.rt.lock();
+                let held = house.store.as_ref().map(|s| s.lock());
                 let room = asked_room
                     .as_deref()
                     .and_then(|r| ai::resolve_room(&rt.project, r).ok());

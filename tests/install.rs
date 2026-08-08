@@ -15,9 +15,10 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::api;
+use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Accepts and then says nothing, the way a registry behind a stalled CDN does.

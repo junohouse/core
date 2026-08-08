@@ -19,9 +19,10 @@ fn reported(calls: &[HostCall]) -> Vec<(String, serde_json::Value)> {
     calls
         .iter()
         .filter_map(|c| match c {
-            HostCall::Notify { name, args, .. } => {
-                Some((name.clone(), args.values().next().cloned().unwrap_or(json!(null))))
-            }
+            HostCall::Notify { name, args, .. } => Some((
+                name.clone(),
+                args.values().next().cloned().unwrap_or(json!(null)),
+            )),
             _ => None,
         })
         .collect()
@@ -39,14 +40,12 @@ fn a_blind_moves_to_a_position_and_reports_where_it_is() {
         .module();
     let mut inst = instance();
 
-    for (cmd, args, expect) in [
-        ("close", Args::new(), 0.0),
-        ("open", Args::new(), 100.0),
-    ] {
+    for (cmd, args, expect) in [("close", Args::new(), 0.0), ("open", Args::new(), 100.0)] {
         let calls = blind.on_command(&mut inst, 1, cmd, &args);
         let said = reported(&calls);
         assert!(
-            said.iter().any(|(n, v)| n == "position_changed" && v == &json!(expect)),
+            said.iter()
+                .any(|(n, v)| n == "position_changed" && v == &json!(expect)),
             "`{cmd}` should report position {expect}, said {said:?}"
         );
     }
@@ -55,7 +54,9 @@ fn a_blind_moves_to_a_position_and_reports_where_it_is() {
     args.insert("position".into(), json!(40));
     let calls = blind.on_command(&mut inst, 1, "set_position", &args);
     assert!(
-        reported(&calls).iter().any(|(n, v)| n == "position_changed" && v == &json!(40.0)),
+        reported(&calls)
+            .iter()
+            .any(|(n, v)| n == "position_changed" && v == &json!(40.0)),
         "a blind must be able to sit at 40%"
     );
 }
@@ -100,7 +101,9 @@ fn a_lock_locks_and_unlocks() {
     for (cmd, expect) in [("lock", true), ("unlock", false)] {
         let calls = lock.on_command(&mut inst, 1, cmd, &Args::new());
         assert!(
-            reported(&calls).iter().any(|(n, v)| n == "lock_changed" && v == &json!(expect)),
+            reported(&calls)
+                .iter()
+                .any(|(n, v)| n == "lock_changed" && v == &json!(expect)),
             "`{cmd}` should report locked={expect}"
         );
     }

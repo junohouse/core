@@ -5,8 +5,8 @@
 //! nodes it reports become offers, adopting one produces an ordinary binding, and a command on
 //! that binding reaches the process — with nothing above dispatch knowing a pipe was involved.
 
-use junod::driver::Args;
 use driver_sdk::proxy::ProxyRegistry;
+use junod::driver::Args;
 use junod::runtime::Runtime;
 use serde_json::Value;
 
@@ -87,7 +87,12 @@ fn setup(dir: &std::path::Path) -> (Runtime, u32) {
     let room = rt.project.add_room("hall", "Hall");
     let coord = rt.add_device("test.fixture", "Coordinator").expect("adds");
     rt.set_property(coord, "Coordinator address", Value::from("127.0.0.1:1"));
-    for b in rt.project.bindings_of(coord).map(|b| b.id).collect::<Vec<_>>() {
+    for b in rt
+        .project
+        .bindings_of(coord)
+        .map(|b| b.id)
+        .collect::<Vec<_>>()
+    {
         rt.project.assign(room, b);
     }
     (rt, coord)
@@ -136,8 +141,12 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
     let porch = offered.iter().find(|n| n.node == "bb").unwrap().clone();
 
     let hall = rt.project.rooms[0].id;
-    let sofa_device = rt.adopt_node("test.fixture", coord, &sofa, hall).expect("adopts");
-    let porch_device = rt.adopt_node("test.fixture", coord, &porch, hall).expect("adopts");
+    let sofa_device = rt
+        .adopt_node("test.fixture", coord, &sofa, hall)
+        .expect("adopts");
+    let porch_device = rt
+        .adopt_node("test.fixture", coord, &porch, hall)
+        .expect("adopts");
 
     // The node named a room of its own, so it went there and the room was created. The one
     // that named none went where the caller said.
@@ -149,26 +158,44 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
         .expect("a node's own room is created at adopt time");
     let sofa_binding = rt.project.bindings_of(sofa_device).next().unwrap().id;
     let porch_binding = rt.project.bindings_of(porch_device).next().unwrap().id;
-    assert!(snug.bindings.contains(&sofa_binding), "Sofa Lamp belongs in the Snug");
     assert!(
-        rt.project.rooms.iter().find(|r| r.id == hall).unwrap().bindings.contains(&porch_binding),
+        snug.bindings.contains(&sofa_binding),
+        "Sofa Lamp belongs in the Snug"
+    );
+    assert!(
+        rt.project
+            .rooms
+            .iter()
+            .find(|r| r.id == hall)
+            .unwrap()
+            .bindings
+            .contains(&porch_binding),
         "Porch Light had no room of its own, so it lands where the caller said"
     );
 
     // The point of per-node capabilities: same kind, same driver, different contracts.
     assert!(
-        rt.contract_of(sofa_binding).unwrap().commands.iter().any(|c| c == "set_level"),
+        rt.contract_of(sofa_binding)
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c == "set_level"),
         "a dimmer must offer set_level"
     );
     assert!(
-        !rt.contract_of(porch_binding).unwrap().commands.iter().any(|c| c == "set_level"),
+        !rt.contract_of(porch_binding)
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c == "set_level"),
         "a light that does not dim must not offer set_level — that is the bug this prevents"
     );
 
     // And once adopted, it is an ordinary binding. Nothing here knows about a pipe.
     let mut args = Args::new();
     args.insert("level".into(), Value::from(40));
-    rt.command(sofa_binding, "set_level", &args).expect("dispatches");
+    rt.command(sofa_binding, "set_level", &args)
+        .expect("dispatches");
 
     assert!(
         settle(&mut rt, |rt| rt
@@ -178,7 +205,8 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
         "the level the adapter reported back should have become state"
     );
 
-    let seen = std::fs::read_to_string(tmp.join("plugins/test.fixture/seen.log")).unwrap_or_default();
+    let seen =
+        std::fs::read_to_string(tmp.join("plugins/test.fixture/seen.log")).unwrap_or_default();
     assert!(
         seen.contains("\"node\": \"aa\"") && seen.contains("set_level"),
         "the command should have reached the process, addressed to the right node: {seen}"
