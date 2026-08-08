@@ -560,9 +560,30 @@ impl Runtime {
                         problems.push(format!("{name}: {e}"));
                     }
                 }
-                Action::Room { room, .. } => {
-                    if self.project.room(*room).is_none() {
+                Action::Room { room, command, .. } => {
+                    let Some(known) = self.project.room(*room) else {
                         problems.push(format!("action refers to unknown room {room}"));
+                        continue;
+                    };
+                    // The same gate the device arm above applies, and it was missing here: a room
+                    // action was checked for the room existing and nothing else. That is how a
+                    // rule calling `activate_scene` — a command declared in the contract, drawn in
+                    // the editor, and answered by core with an error — saved cleanly and then did
+                    // nothing at eleven at night. A command that cannot run is not a rule.
+                    //
+                    // Checked against the contract rather than a list kept here, so the two cannot
+                    // drift apart again in the direction that matters.
+                    let title = known.title.clone();
+                    if let Some(proxy) = self.proxies.get("room")
+                        && !proxy.commands.contains_key(command)
+                    {
+                        let mut known: Vec<&str> =
+                            proxy.commands.keys().map(String::as_str).collect();
+                        known.sort_unstable();
+                        problems.push(format!(
+                            "{title}: no room command `{command}` — there is {}",
+                            known.join(", ")
+                        ));
                     }
                 }
             }

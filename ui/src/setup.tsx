@@ -24,10 +24,12 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   const [form, setForm] = useState<Record<string, string>>({});
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [room, setRoom] = useState(presetRoom);
-  const [added, setAdded] = useState<{ name: string; verified: string }[] | null>(null);
+  const [added, setAdded] = useState<{ name: string; verified: string; room?: string }[] | null>(null);
+  /** Automations brought over from the far side. All switched off — see `ImportedRule`. */
+  const [imported, setImported] = useState<string[]>([]);
 
   async function begin(driverId: string) {
-    setErr(null); setAdded(null); setBusy(true); setForm({}); setPicked(new Set());
+    setErr(null); setAdded(null); setImported([]); setBusy(true); setForm({}); setPicked(new Set());
     try {
       const r = browseDevice !== undefined
         ? await api.setupBrowse(browseDevice)
@@ -68,10 +70,13 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     setBusy(true); setErr(null);
     try {
       // "" is a decision, not a missing answer: adopt them unplaced and file them later.
-      const r = await api.setupAdopt(session.driver_id, session.step.devices, room);
+      const r = await api.setupAdopt(
+        session.driver_id, session.step.devices, room, undefined, session.step.rules,
+      );
       if (r.error) setErr(r.error);
       else {
         setAdded(r.added ?? []);
+        setImported(r.imported ?? []);
         if (r.problems?.length) setErr(r.problems.join("; "));
         setSession(null);
       }
@@ -87,8 +92,20 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
           <div className="card">
             <h3>Added<span className="tag on">done</span></h3>
             {added.map((a) => (
-              <p key={a.name}>{a.name} — <span style={{ color: "var(--dim)" }}>{a.verified}</span></p>
+              <p key={a.name}>
+                {a.name}
+                {a.room && <span className="tag">{a.room}</span>} —{" "}
+                <span style={{ color: "var(--dim)" }}>{a.verified}</span>
+              </p>
             ))}
+            {imported.length > 0 && (
+              // Said here because otherwise nobody finds them. They are switched off on purpose:
+              // this is what the old system was doing, not what this one has decided to do.
+              <p style={{ color: "var(--dim)", marginTop: 10 }}>
+                {imported.length} rule{imported.length === 1 ? "" : "s"} came over from it,
+                switched off. Look at them on the Automations page before turning any on.
+              </p>
+            )}
             <div className="row" style={{ marginTop: 12 }}>
               <button className="act primary" onClick={onDone}>Done</button>
             </div>

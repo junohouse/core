@@ -79,10 +79,20 @@ impl Runtime {
                     .unwrap_or(100);
                 Ok(self.lights(room, Some(level)))
             }
+            "dim_up" | "dim_down" => {
+                // A step, not a destination. Ten is the size of a notch on most keypads, and it
+                // takes a sensible number of presses to cross the range without any one of them
+                // being a jolt.
+                let step = args
+                    .get("step")
+                    .and_then(Value::as_u64)
+                    .map(|s| s.clamp(1, 100) as i16)
+                    .unwrap_or(10);
+                Ok(self.nudge(room, if command == "dim_up" { step } else { -step }))
+            }
             "set_volume" | "volume_up" | "volume_down" | "set_mute" => {
                 self.volume(room, command, args)
             }
-            "activate_scene" => Err("scenes are not implemented yet".into()),
             other => Err(format!("no room command `{other}`")),
         }
     }
@@ -384,6 +394,63 @@ impl Runtime {
 
     fn lights_off(&mut self, room: RoomId) -> Outcome {
         self.lights(room, None)
+    }
+
+    /// Every dimmable light in the room a step from where it already is.
+    ///
+    /// Per light, and read back from state rather than tracked here, because the whole point of a
+    /// brighter button is that it is relative to what somebody is looking at. Two lamps left at
+    /// 20% and 80% stay twenty apart after a press; setting them both to one number would flatten
+    /// a room somebody had arranged, and that is what a keypad user notices immediately.
+    ///
+    /// A light already at the top does not stop the others moving, and does not report a problem
+    /// either — pressing brighter in a bright room is not a failure, it is just nothing left to
+    /// give. It clamps into 1..=100 rather than reaching 0, because a dimmer's down button should
+    /// leave a room dim and not dark: `all_lights_off` is a different button, and a household that
+    /// cannot find its way back to the switch is the failure mode worth avoiding.
+    fn nudge(&mut self, room: RoomId, step: i16) -> Outcome {
+        let mut outcome = Outcome::default();
+        let bindings: Vec<BindingId> = self
+            .project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default();
+
+        for b in bindings {
+            let Some(binding) = self.project.binding(b) else {
+                continue;
+            };
+            if !matches!(binding.proxy_type.as_str(), "light" | "switch") {
+                continue;
+            }
+            // A switch has no level to step. Skipped rather than turned on or off, because
+            // "brighter" said about something with two positions means nothing.
+            if !self.contract_of(b).is_some_and(|c| c.supports("set_level")) {
+                continue;
+            }
+            let name = binding.name.clone();
+            let now = self
+                .state_of(b)
+                .and_then(|s| s.get("level").cloned())
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as i16;
+            let next = (now + step).clamp(1, 100) as u8;
+            if i16::from(next) == now {
+                continue;
+            }
+
+            let args: Args = [("level".to_string(), Value::from(next))]
+                .into_iter()
+                .collect();
+            match self.command(b, "set_level", &args) {
+                Ok(events) => {
+                    outcome.steps.push(format!("{name} {next}%"));
+                    outcome.events.extend(events);
+                }
+                Err(e) => outcome.problems.push(e.to_string()),
+            }
+        }
+        outcome
     }
 
     /// Put something on in a room without knowing which box plays it.

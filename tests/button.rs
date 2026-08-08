@@ -8,6 +8,7 @@
 //! contract exists to end.
 
 use driver_sdk::proxy::ProxyRegistry;
+use driver_sdk::host::{ImportedAction, ImportedRule};
 use junod::driver::Args;
 use junod::driver::dummy::SET;
 use junod::house::automation::{Automation, DraftAutomation, Trigger};
@@ -278,6 +279,237 @@ fn a_light_changing_is_recorded_once_as_state() {
             .iter()
             .all(|e| !matches!(e, Journalled::Notification { .. })),
         "and must not also be kept as an event: {events:?}"
+    );
+}
+
+/// Brighter is relative, and that is the whole of why it exists.
+///
+/// Two lamps left at 20% and 80% are a room somebody arranged. A step keeps them twenty apart;
+/// setting both to one number would flatten it, and flattening a room is exactly what a keypad
+/// user notices. Absolute levels cannot say "more than now", which is what a brighter button means.
+#[test]
+fn brighter_steps_each_light_from_where_it_already_is() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    junod::demo::load(&mut rt).expect("virtual drivers load");
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+
+    let mut lamp = |name: &str, level: u64| {
+        let device = rt.add_device("juno.virtual.light", name).expect("a lamp");
+        let binding = rt
+            .project
+            .bindings_of(device)
+            .map(|b| b.id)
+            .next()
+            .expect("one binding");
+        rt.project.assign(kitchen, binding);
+        let args = Args::from([("level".to_string(), json!(level))]);
+        rt.command(binding, "set_level", &args).expect("takes a level");
+        binding
+    };
+    let dim = lamp("Dim", 20);
+    let bright = lamp("Bright", 80);
+
+    let level = |rt: &Runtime, b: u32| {
+        rt.state_of(b)
+            .and_then(|s| s.get("level").cloned())
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    };
+
+    rt.room_command(kitchen, "dim_up", &Args::new())
+        .expect("the room brightens");
+    assert_eq!((level(&rt, dim), level(&rt, bright)), (30, 90));
+
+    rt.room_command(kitchen, "dim_down", &Args::from([("step".into(), json!(25))]))
+        .expect("and dims by a given step");
+    assert_eq!((level(&rt, dim), level(&rt, bright)), (5, 65));
+}
+
+/// Down leaves a room dim, not dark.
+///
+/// `all_lights_off` is a different button. A household that dimmed its way to black and could not
+/// find the way back is the failure worth designing out.
+#[test]
+fn dimming_all_the_way_down_stops_short_of_off() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    junod::demo::load(&mut rt).expect("virtual drivers load");
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let device = rt.add_device("juno.virtual.light", "Lamp").expect("a lamp");
+    let binding = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
+    rt.project.assign(kitchen, binding);
+
+    for _ in 0..20 {
+        rt.room_command(kitchen, "dim_down", &Args::new()).expect("dims");
+    }
+    let level = rt
+        .state_of(binding)
+        .and_then(|s| s.get("level").cloned())
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert_eq!(level, 1, "twenty presses of down should leave it on, at the bottom");
+}
+
+/// A room command the house cannot honour is refused when the rule is saved.
+///
+/// `activate_scene` was in the room contract, drawn in the editor's command list, and answered by
+/// core with an error. A rule using it saved cleanly and then did nothing at eleven at night,
+/// because room actions were checked for the room existing and nothing else.
+#[test]
+fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    rt.load_dummies();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let keypad = rt.add_device("dummy.button", "Keypad").expect("a keypad");
+    let keypad_b = binding_of(&rt, keypad);
+
+    let rule: Automation = serde_json::from_value(json!({
+        "name": "Recall a scene",
+        "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked" }],
+        "action": [{ "kind": "room", "room": kitchen, "command": "activate_scene",
+                     "args": { "name": "evening" } }],
+    }))
+    .expect("it parses");
+
+    let problems = rt
+        .add_automation(rule)
+        .expect_err("a command the house has no answer for is not a rule");
+    assert!(
+        problems.iter().any(|p| p.contains("activate_scene")),
+        "the refusal should name it: {problems:?}"
+    );
+}
+
+/// And the ones that do exist still save.
+#[test]
+fn a_rule_calling_a_real_room_command_is_accepted() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    rt.load_dummies();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let keypad = rt.add_device("dummy.button", "Keypad").expect("a keypad");
+    let keypad_b = binding_of(&rt, keypad);
+
+    for command in ["all_lights_on", "all_lights_off", "dim_up", "dim_down"] {
+        let rule: Automation = serde_json::from_value(json!({
+            "name": format!("Keypad {command}"),
+            "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked" }],
+            "action": [{ "kind": "room", "room": kitchen, "command": command }],
+        }))
+        .expect("it parses");
+        rt.add_automation(rule)
+            .unwrap_or_else(|e| panic!("`{command}` should be a real room command: {e:?}"));
+    }
+}
+
+/// A rule the bridge already had arrives switched off, with its origin on it.
+///
+/// The bargain that makes importing safe. A driver's reading of somebody else's automation is an
+/// interpretation, and the two systems never mean quite the same thing — so it lands as a proposal
+/// on the automations page, not as a house that started behaving differently overnight because a
+/// bridge was adopted.
+#[test]
+fn an_imported_rule_arrives_disabled_and_says_where_it_came_from() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    rt.load_dummies();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let keypad = rt.add_device("dummy.button", "Hall Dimmer").expect("a keypad");
+
+    let rule = ImportedRule {
+        label: "Hall dimmer — brighter".into(),
+        when_device: 0,
+        when_proxy: 1,
+        when_events: vec!["clicked".into(), "repeating".into()],
+        then: vec![ImportedAction::Room {
+            room: "Kitchen".into(),
+            command: "dim_up".into(),
+            args: Args::new(),
+        }],
+        ..Default::default()
+    };
+
+    let (made, problems) = rt.import_rules(&[rule], &[Some(keypad)], "signify.hue.bridge");
+    assert_eq!(made, vec!["Hall dimmer — brighter".to_string()]);
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let saved = rt.automations().first().cloned().expect("one rule");
+    assert!(!saved.enabled, "an imported rule must not start running");
+    assert_eq!(saved.created_by, "signify.hue.bridge");
+    assert_eq!(
+        saved.triggers.len(),
+        2,
+        "a click and a repeat are one rule, not two"
+    );
+    assert_eq!(
+        saved.actions,
+        vec![junod::house::automation::Action::Room {
+            room: kitchen,
+            command: "dim_up".into(),
+            args: Args::new(),
+        }]
+    );
+}
+
+/// A rule pointing at something nobody adopted is dropped, not half-built.
+#[test]
+fn an_imported_rule_for_an_unpicked_device_is_skipped_quietly() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    rt.load_dummies();
+    rt.project.add_room("kitchen", "Kitchen");
+
+    let rule = ImportedRule {
+        label: "A remote nobody wanted".into(),
+        when_device: 0,
+        when_proxy: 1,
+        when_events: vec!["clicked".into()],
+        then: vec![ImportedAction::Room {
+            room: "Kitchen".into(),
+            command: "all_lights_on".into(),
+            args: Args::new(),
+        }],
+        ..Default::default()
+    };
+
+    // Unticked in the wizard, so it never became a device.
+    let (made, problems) = rt.import_rules(&[rule], &[None], "test");
+    assert!(made.is_empty());
+    assert!(
+        problems.is_empty(),
+        "declining a device is an ordinary choice, not a problem to report: {problems:?}"
+    );
+    assert!(rt.automations().is_empty());
+}
+
+/// A room the import names but the house does not have is reported, not invented.
+///
+/// A rule is not a reason for a room to exist. If nothing in it was adopted, an empty room named
+/// after the rule would be worse than saying plainly that it could not be brought over.
+#[test]
+fn an_imported_rule_naming_an_unknown_room_is_refused() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    rt.load_dummies();
+    let keypad = rt.add_device("dummy.button", "Keypad").expect("a keypad");
+
+    let rule = ImportedRule {
+        label: "Conservatory lights".into(),
+        when_device: 0,
+        when_proxy: 1,
+        when_events: vec!["clicked".into()],
+        then: vec![ImportedAction::Room {
+            room: "Conservatory".into(),
+            command: "all_lights_on".into(),
+            args: Args::new(),
+        }],
+        ..Default::default()
+    };
+
+    let (made, problems) = rt.import_rules(&[rule], &[Some(keypad)], "test");
+    assert!(made.is_empty());
+    assert!(
+        problems.iter().any(|p| p.contains("Conservatory")),
+        "it should say which room it wanted: {problems:?}"
+    );
+    assert!(
+        !rt.project.rooms.iter().any(|r| r.title == "Conservatory"),
+        "and must not have made one",
     );
 }
 
