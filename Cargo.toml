@@ -51,7 +51,24 @@ hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 form_urlencoded = "1"
 ureq = "3"
-tiny_http = "0.12"
 sunrise = "3"
 chrono = { version = "0.4.45", default-features = false }
 strsim = "0.11"
+# Only the edge is async. `rt-multi-thread` because axum wants an executor; every route that
+# touches the house hands straight back to a blocking thread.
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+# The controller's HTTP edge. Async because the things at the edge want it — many idle
+# connections, held event streams, and an MCP server that ships as a tower service. The core
+# behind it stays synchronous; see `api::in_the_house`.
+axum = "0.8.9"
+# The Model Context Protocol, from its own SDK rather than hand-written. MCP is a moving
+# specification with a versioned handshake, and a controller speaking a revision it rolled
+# itself in some particular month drifts out from under its clients silently.
+rmcp = { version = "3.1.2", features = ["server", "transport-streamable-http-server", "macros", "schemars"] }
+tower-service = "0.3.3"
+async-stream = "0.3.6"
+
+# `juno-ui` only, which is a static file server and a proxy with no shared state at all — a
+# thread per request is exactly right for that, and it needs no executor. The controller's own
+# edge is axum, above: the two have different jobs and the smaller one should stay small.
+tiny_http = "0.12"

@@ -6,206 +6,227 @@
 //! it has `/tools` and `/calls`, which are cheaper, and the token budget is why. Everything
 //! that is *not* `ai` needs this, and the alternative is a shim per client.
 //!
-//! # What lives here and what does not
+//! # The protocol is the SDK's
 //!
-//! This module owns the protocol and the parts of its HTTP binding that are MCP's own rules —
-//! a notification answered with `202` and no body, a batch answered with an array, a `GET`
-//! refused because no stream is offered. Generic socket framing stays in [`crate::api`],
-//! which owns the listener.
+//! This was two hundred lines of hand-written JSON-RPC: envelopes, error codes, batch framing,
+//! a hard-coded revision string. All of it is `rmcp`'s now — the official Rust SDK — mounted
+//! as a tower service on the same router as everything else.
 //!
-//! # Stateless, on purpose
+//! Worth a dependency for a reason that has little to do with line count. MCP is a *moving*
+//! specification with a versioned handshake, and a controller speaking a revision it
+//! hand-rolled in some particular month drifts out from under its clients silently. The
+//! evidence was already in the old code: it framed JSON-RPC batches, and revision 2025-06-18 —
+//! the one it announced at `initialize` — had removed them.
 //!
-//! No session ids, no SSE stream, JSON in and JSON out. The spec allows it, and a controller
-//! whose whole job is to stay up should not be holding conversation state for a client that
-//! may never come back.
+//! # What is left here
+//!
+//! The house. Everything below translates between Juno's tool surface and MCP's shapes, and
+//! nothing below decides anything about the protocol.
+//!
+//! Tool calls run on a blocking thread. Dispatch, the rule engine and the drivers are ordinary
+//! synchronous code — the driver ABI is `extern "C"` and could not be awaited even if they were
+//! not — so the async edge stops here, exactly as it does for every other route.
 
 use crate::api::ai;
-use crate::api::{byte_response, header, json_response};
 use crate::runtime::Runtime;
+use rmcp::ErrorData as McpError;
+use rmcp::RoleServer;
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
+    PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerInfo, Tool,
+};
+use rmcp::service::RequestContext;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tiny_http::Request;
 
-/// The revision of MCP this speaks, stated at `initialize`.
-pub const VERSION: &str = "2025-06-18";
-
-// ---------------------------------------------------------------------------------------
-// The HTTP binding
-// ---------------------------------------------------------------------------------------
-
-/// Answer one request to `/mcp`.
-///
-/// Framed here rather than through `api::route` because MCP decides its own response shape:
-/// a notification gets no body at all, and a batch gets an array, neither of which is "one
-/// JSON object".
-pub fn serve(
-    request: Request,
-    method: &str,
-    rt: &Arc<Mutex<Runtime>>,
-    io: &Arc<Mutex<crate::transport::Io>>,
-    store: Option<&Arc<Mutex<crate::house::store::Store>>>,
-    param: &dyn Fn(&str) -> Option<String>,
-    body: &[u8],
-) -> std::io::Result<()> {
-    // Browser-hosted clients preflight before they will POST anything.
-    if method == "OPTIONS" {
-        return request.respond(
-            byte_response(204, Vec::new(), "text/plain")
-                .with_header(header("access-control-allow-methods", "POST, OPTIONS"))
-                .with_header(header(
-                    "access-control-allow-headers",
-                    "content-type, mcp-protocol-version",
-                )),
-        );
-    }
-
-    // A GET here means the client wants a server-opened SSE stream. We have nothing to push
-    // that it did not ask for, and saying so plainly is what the spec asks of a server that
-    // does not offer one — better than a client blocking on a stream that never opens.
-    if method != "POST" {
-        return request.respond(byte_response(405, Vec::new(), "text/plain"));
-    }
-
-    let Ok(incoming) = serde_json::from_slice::<Value>(body) else {
-        let e = rpc_error(Value::Null, -32700, "parse error");
-        return request.respond(json_response(200, &e.to_string()));
-    };
-
-    // The room the client speaks for, configured once in its URL: /mcp?room=kitchen.
-    let default_room = param("room");
-
-    // A JSON-RPC payload is one message or a batch of them; the reply mirrors the shape.
-    let batch = incoming.as_array().cloned();
-    let messages = batch.clone().unwrap_or_else(|| vec![incoming]);
-
-    let mut replies = Vec::new();
-    {
-        // Held across the whole batch rather than per message: the tools in one batch should
-        // all see the same history, and re-locking between them would let a write land in the
-        // middle of a round.
-        let held = store.map(|s| s.lock().unwrap());
-        for message in &messages {
-            if let Some(reply) = dispatch(rt, message, default_room.as_deref(), held.as_deref()) {
-                replies.push(reply);
-            }
-        }
-    }
-
-    // Carry out what the tools queued, and write down anything they changed. This handler
-    // frames its own response and so returns before `api::handle` would have done either —
-    // which is how a device paired over MCP ends up paired only until the next restart.
-    //
-    // Only `tools/call` can change the house; the handshake and `tools/list` cannot, and a
-    // client polling those should not be rewriting config.db. Asked of the *request* rather
-    // than the result: a call that changed nothing costs one redundant save, while a call
-    // wrongly judged harmless costs a pairing key.
-    let acted = messages
-        .iter()
-        .any(|m| m.get("method").and_then(Value::as_str) == Some("tools/call"));
-    crate::api::settle(rt, io, store, acted);
-
-    // Every message was a notification — there is genuinely nothing to say back, and an
-    // empty object is not "nothing" to a strict client.
-    if replies.is_empty() {
-        return request.respond(byte_response(202, Vec::new(), "text/plain"));
-    }
-
-    let payload = if batch.is_some() {
-        Value::Array(replies).to_string()
-    } else {
-        replies.remove(0).to_string()
-    };
-    request.respond(json_response(200, &payload))
+/// What a `/mcp` request can reach.
+#[derive(Clone)]
+pub struct House {
+    rt: Arc<Mutex<Runtime>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
 }
 
-// ---------------------------------------------------------------------------------------
-// The protocol
-// ---------------------------------------------------------------------------------------
-
-/// One JSON-RPC message in, one reply out — or `None` for a notification, which by
-/// definition gets no reply.
+/// Mount MCP on a router.
 ///
-/// Public because it is the whole protocol: everything around it is socket framing, and a
-/// test that has to open a socket to check `tools/list` is a test nobody keeps running.
-pub fn dispatch(
-    rt: &Arc<Mutex<Runtime>>,
-    message: &Value,
-    default_room: Option<&str>,
-    store: Option<&crate::house::store::Store>,
-) -> Option<Value> {
-    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-    // No `id` means a notification. `initialized` is the one that matters and it wants
-    // silence, not an ack — a stray reply gets read as the answer to the *next* request.
-    let id = message.get("id").cloned()?;
-    let params = message.get("params").cloned().unwrap_or(json!({}));
+/// Stateless: no session is kept between requests. A controller whose whole job is to stay up
+/// should not hold conversation state for a client that may never come back, and the spec
+/// agrees — revision `2026-07-28` removed sessions outright.
+pub fn service(
+    rt: Arc<Mutex<Runtime>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+) -> rmcp::transport::streamable_http_server::StreamableHttpService<
+    House,
+    rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+> {
+    let house = House { rt, io, store };
+    let mut config =
+        rmcp::transport::streamable_http_server::tower::StreamableHttpServerConfig::default();
 
-    let result = match method {
-        // The client states the revision it wants; we state the one we speak, and it decides
-        // whether to continue. Echoing its number back would be a lie about what this serves.
-        "initialize" => json!({
-            "protocolVersion": VERSION,
-            "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "juno-core", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "Control this house: rooms, devices, and rules. Only the \
-                             commands a device actually reports are valid — read a room \
-                             before acting in it.",
-        }),
+    // The SDK defaults to accepting `Host: localhost | 127.0.0.1 | ::1`, which is right for a
+    // desktop MCP server and wrong for this: a controller is reached at `192.168.1.50:7420` or
+    // `juno.local`, and every client on the LAN would have been told 403 by a check meant to
+    // stop something else entirely.
+    //
+    // That check exists to stop a web page tricking a *browser* into talking to a service on
+    // the victim's own machine. It is not what is protecting this endpoint, and it never was:
+    // the whole API answers any origin with no authentication at all, which is a deliberate
+    // choice for a service on a trusted network and is written down as such at the top of
+    // `crate::api`. Narrowing this one door would not have secured the building.
+    //
+    // So: whatever the controller is reached by. When the API grows authentication — the
+    // moment it fronts anything but a LAN — this becomes an allow-list from the same
+    // configuration, not a separate answer.
+    config.allowed_hosts = Vec::new();
 
-        "ping" => json!({}),
+    // No session kept between requests, and no SSE framing for a plain request-response tool
+    // call. A controller whose whole job is to stay up should not hold conversation state for a
+    // client that may never come back — and the spec agrees, having removed sessions outright
+    // in revision `2026-07-28`. The SDK still defaults them on for older clients, so this says
+    // otherwise explicitly rather than relying on which revision a client happens to ask for.
+    config.legacy_session_mode = false;
+    config.json_response = true;
 
-        "tools/list" => json!({ "tools": ai::mcp_tools() }),
+    rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        move || Ok(house.clone()),
+        Default::default(),
+        config,
+    )
+}
 
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            if ai::tool(name).is_none() {
-                return Some(rpc_error(id, -32602, &format!("no such tool `{name}`")));
-            }
-            let call = ai::ToolCall {
-                name: name.to_string(),
-                arguments: params.get("arguments").cloned().unwrap_or(json!({})),
-            };
+impl ServerHandler for House {
+    fn get_info(&self) -> ServerInfo {
+        // Built by mutation rather than as a literal: the type is `#[non_exhaustive]`, which
+        // is the SDK saying the handshake will grow fields. Taking its default and setting what
+        // we mean is what lets that happen without this file having to be edited.
+        let mut info = ServerInfo::default();
+        // The SDK's revision, not a string of ours. This is the whole point of the dependency:
+        // when the spec moves, this moves with it rather than going on announcing something it
+        // no longer speaks.
+        info.protocol_version = ProtocolVersion::LATEST;
+        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.server_info = Implementation::new("juno-core", env!("CARGO_PKG_VERSION"));
+        info.instructions = Some(
+            "Control this house: rooms, devices, and rules. Only the commands a device \
+             actually reports are valid — read a room before acting in it."
+                .into(),
+        );
+        info
+    }
 
-            let mut rt = rt.lock().unwrap();
-            let room = params
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        // Built from the same definitions the HTTP tool surface serves, so the two cannot come
+        // to describe different houses.
+        let tools = ai::mcp_tools()
+            .as_array()
+            .map(|list| list.iter().filter_map(as_tool).collect())
+            .unwrap_or_default();
+        let mut listed = ListToolsResult::default();
+        listed.tools = tools;
+        Ok(listed)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let name = request.name.to_string();
+        // A name nobody serves is a malformed request, and the only thing here that earns a
+        // protocol error. Everything else a tool has to say, it says in its result.
+        if ai::tool(&name).is_none() {
+            return Err(McpError::invalid_params(
+                format!("no such tool `{name}`"),
+                None,
+            ));
+        }
+
+        let house = self.clone();
+        let arguments = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| json!({}));
+
+        let outcome = crate::api::in_the_house(move || {
+            let asked_room = arguments
                 .get("room")
                 .and_then(Value::as_str)
-                .or(default_room)
-                .and_then(|r| ai::resolve_room(&rt.project, r).ok());
-            let outcome = ai::execute(&mut rt, &call, &ai::Ctx { room, store });
+                .map(str::to_string);
+            let call = ai::ToolCall {
+                name,
+                arguments: arguments.clone(),
+            };
+            let outcome = {
+                let mut rt = house.rt.lock().unwrap();
+                let held = house.store.as_ref().map(|s| s.lock().unwrap());
+                let room = asked_room
+                    .as_deref()
+                    .and_then(|r| ai::resolve_room(&rt.project, r).ok());
+                let outcome = ai::execute(
+                    &mut rt,
+                    &call,
+                    &ai::Ctx {
+                        room,
+                        store: held.as_deref(),
+                    },
+                );
 
-            // The same intent log the HTTP call path writes. Recorded here too because an MCP
-            // client is a person's assistant just as much as the built-in one is, and a request
-            // that failed is worth the same amount whichever door it came in by. `said` is empty:
-            // MCP carries the arguments, never the sentence.
-            if let Some(store) = store {
-                let intent = ai::intent_of(&call, &outcome, room, "", "voice");
-                if let Err(e) = store.record_intent(&intent) {
-                    eprintln!("history: intent: {e:#}");
+                // The same intent log the HTTP call path writes. Recorded here because an MCP
+                // client is a person's assistant just as much as the built-in one is, and a
+                // request that failed is worth the same whichever door it came in by. `said`
+                // is empty: MCP carries the arguments, never the sentence.
+                if let Some(store) = held.as_deref() {
+                    let intent = ai::intent_of(&call, &outcome, room, "", "voice");
+                    if let Err(e) = store.record_intent(&intent) {
+                        eprintln!("history: intent: {e:#}");
+                    }
                 }
-            }
+                outcome
+            };
 
-            // A tool that refused is a *result*, not a protocol error — the model is meant
-            // to read it and try again. Only a malformed request earns an RPC error, and
-            // collapsing the two turns a recoverable "no such device" into a dropped
-            // connection.
-            json!({
-                "content": [{ "type": "text", "text": outcome.to_string() }],
-                "structuredContent": outcome,
-                "isError": ai::failed(&outcome),
-            })
-        }
+            // Carry out what the tool queued and write down what it changed. Only a call can
+            // change the house, so only a call settles.
+            crate::api::settle(&house.rt, &house.io, house.store.as_ref(), true);
+            outcome
+        })
+        .await;
 
-        // Declared unsupported in `initialize`, but clients probe anyway; an empty list is a
-        // kinder answer than an error, which some of them treat as the server being broken.
-        "resources/list" => json!({ "resources": [] }),
-        "prompts/list" => json!({ "prompts": [] }),
-
-        other => return Some(rpc_error(id, -32601, &format!("no method `{other}`"))),
-    };
-
-    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        // A tool that refused is a *result*, not a protocol error — the model is meant to read
+        // it and try again. Collapsing the two turns a recoverable "no such device" into a
+        // dropped connection.
+        let answer = if ai::failed(&outcome) {
+            CallToolResult::structured_error(outcome)
+        } else {
+            CallToolResult::structured(outcome)
+        };
+        Ok(answer.into())
+    }
 }
 
-fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+/// One of `ai`'s tool definitions, as MCP describes a tool.
+///
+/// Close to a rename, which is not an accident: `mcp_tools` was written to be handed to a
+/// protocol, and this is where that pays off.
+fn as_tool(defined: &Value) -> Option<Tool> {
+    let name = defined.get("name")?.as_str()?.to_string();
+    let schema = defined
+        .get("inputSchema")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    Some(Tool::new(
+        name,
+        defined
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Arc::new(schema),
+    ))
 }

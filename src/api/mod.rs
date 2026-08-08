@@ -1,7 +1,14 @@
 //! A small HTTP API over the AI tool surface.
 //!
-//! `tiny_http` for the socket and the framing — blocking, no async runtime, which is the right
-//! size for a fanless box whose whole job is to be up.
+//! **Async shell, synchronous core.** `axum` answers the socket, and every route that touches
+//! the house hands off to a blocking thread — see [`in_the_house`]. Nothing behind that seam
+//! knows tokio exists: dispatch, the rule engine and the drivers are ordinary blocking code,
+//! and the driver ABI is `extern \"C\"` and could not be awaited even if they were not.
+//!
+//! The edge is async because the things at the edge want it — many idle connections, held
+//! event streams, and an MCP server that ships as a tower service. The core is synchronous
+//! because the work is microseconds of decision behind one lock, and because an `await` in the
+//! middle of a state transition is exactly the hazard §0 exists to prevent.
 //!
 //! **This serves data, not pages.** The configurator is served by the `juno-ui` binary and
 //! the resident-facing screen is `webui`, which is why every answer here carries
@@ -18,7 +25,7 @@
 //!        &scope=house           the whole-house prompt, for the frontier tier
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"...", "said":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
-//!   POST /mcp                   Model Context Protocol — see [`crate::api::mcp`]
+//!   POST /mcp                   Model Context Protocol, via the `rmcp` SDK
 //!
 //!   -- what the house has worked out, and the gate in front of it --
 //!   GET  /suggestions           mined routines; /refresh, /accept, /dismiss
@@ -41,7 +48,8 @@
 //! ```
 //!
 //! ponytail: no TLS, no auth. It is a LAN service on a trusted network, and the request rate
-//! is "a person talking". Revisit when it fronts the internet.
+//! is "a person talking". Revisit when it fronts the internet — and note that `api::mcp`
+//! turns off the SDK's own host check for the same reason, so the two move together.
 //! - [`ai`] the assistant's tool surface, and [`mcp`] the same surface as MCP.
 
 pub mod ai;
@@ -50,7 +58,6 @@ pub mod mcp;
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tiny_http::{Header, Request, Response, Server};
 
 /// Serve without writing anything down. The demo house is rebuilt from code each start, so
 /// there is nothing worth keeping; a real controller uses [`serve_with`].
@@ -77,72 +84,240 @@ pub fn serve_with(
     addr: &str,
     store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
-    let server = Server::http(addr)
-        .map_err(|e| std::io::Error::other(format!("cannot listen on {addr}: {e}")))?;
-    let io: Arc<Mutex<crate::transport::Io>> = Arc::new(Mutex::new(crate::transport::Io::new()));
-    // The last network scan. Shared rather than per-request so the configurator gets an answer
-    // the moment it asks, and one scan serves everyone looking at the same page.
-    let survey: Arc<Mutex<crate::discovery::survey::SurveyCache>> =
-        Arc::new(Mutex::new(Default::default()));
-    // Rendered once per change, handed out to everyone who asks — see `Renders`.
-    let renders: Arc<Mutex<Renders>> = Arc::new(Mutex::new(Renders::default()));
+    // The runtime is built here rather than by the caller, so `main` and every test call this
+    // exactly as they did when it was blocking. Async is an edge concern — see the note at the
+    // top of this module — and the fewer places that have to know about it, the better.
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    tokio.block_on(serve_async(rt, addr, store))
+}
+
+/// Shared by every request, cheaply cloned.
+#[derive(Clone)]
+pub(crate) struct App {
+    pub(crate) rt: Arc<Mutex<Runtime>>,
+    pub(crate) io: Arc<Mutex<crate::transport::Io>>,
+    pub(crate) survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    pub(crate) renders: Arc<Mutex<Renders>>,
+    pub(crate) store: Option<Arc<Mutex<crate::house::store::Store>>>,
+}
+
+async fn serve_async(
+    rt: Arc<Mutex<Runtime>>,
+    addr: &str,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+) -> std::io::Result<()> {
+    let app = App {
+        rt: Arc::clone(&rt),
+        io: Arc::new(Mutex::new(crate::transport::Io::new())),
+        // The last network scan. Shared rather than per-request so the configurator gets an
+        // answer the moment it asks, and one scan serves everyone looking at the same page.
+        survey: Arc::new(Mutex::new(Default::default())),
+        // Rendered once per change, handed out to everyone who asks — see `Renders`.
+        renders: Arc::new(Mutex::new(Renders::default())),
+        store: store.clone(),
+    };
 
     // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
     // something reading the open sockets, the house only ever learns what it did itself.
+    //
+    // A plain thread, not a task: everything it calls is synchronous, and the whole point of
+    // the split is that the core stays that way.
     {
-        let rt = Arc::clone(&rt);
-        let io = Arc::clone(&io);
-        let store = store.clone();
-        std::thread::spawn(move || {
-            let mut housekeeping = Housekeeping::default();
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                {
-                    // Deciding only: all of this is in-memory bookkeeping, so the lock is held
-                    // for microseconds. Anything that touches a network is below, with it
-                    // released — see `transport::pump`.
-                    let mut rt = rt.lock().unwrap();
-                    // Ask whatever is due where it stands. A thermostat behind a cloud API or
-                    // a HomeKit session has no other way to tell us someone changed it at the
-                    // wall.
-                    rt.poll_due();
-                    // A rule set for 07:00 has nothing to wait for but the clock.
-                    rt.tick_schedules();
-                    // And one waiting for a room to stay empty has nothing to wait for but
-                    // the room staying empty.
-                    rt.tick_timers();
-                    // Adapters: start what the project asks for, and turn whatever their
-                    // reader threads parked into ordinary state. Reader threads never take
-                    // this lock, so this is the only place their traffic lands.
-                    rt.tick_adapters();
-                }
-                // The blocking half, with nothing held. A device that has been unplugged costs
-                // its own timeout here and nobody else's.
-                for problem in crate::transport::pump(&rt, &io) {
-                    eprintln!("io: {problem}");
-                }
-                crate::transport::listen(&rt, &io);
-                // Locks released before touching the disk: writing history must never be the
-                // reason a light takes a moment to come on.
-                housekeeping.run(&rt, store.as_ref());
-            }
-        });
+        let (rt, io, store) = (Arc::clone(&rt), Arc::clone(&app.io), store.clone());
+        std::thread::spawn(move || housekeeping_loop(rt, io, store));
     }
 
-    for request in server.incoming_requests() {
-        let rt = Arc::clone(&rt);
-        let io = Arc::clone(&io);
-        let survey = Arc::clone(&survey);
-        let renders = Arc::clone(&renders);
-        let store = store.clone();
-        // A panic while handling one request must not take the house down with it.
-        std::thread::spawn(move || {
-            if let Err(e) = handle(request, rt, io, survey, renders, store) {
-                eprintln!("api: {e}");
-            }
-        });
+    let router = axum::Router::new()
+        .route("/events", axum::routing::get(events_route))
+        .route("/artwork", axum::routing::get(artwork_route))
+        .route("/export", axum::routing::get(export_route))
+        .route("/project", axum::routing::get(project_route))
+        .route("/snapshot", axum::routing::get(snapshot_route))
+        .nest_service(
+            "/mcp",
+            crate::api::mcp::service(Arc::clone(&rt), Arc::clone(&app.io), store.clone()),
+        )
+        // Everything else is `route`, which answers with one JSON object and has not had to
+        // change: the edge became async, the surface did not.
+        .fallback(json_route)
+        .with_state(app);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router).await
+}
+
+/// Everything that reads or writes the house happens on a blocking thread.
+///
+/// This is the seam between the async edge and the synchronous core. Nothing behind it knows
+/// tokio exists — dispatch, the rule engine and the drivers are all ordinary blocking code, and
+/// the driver ABI is `extern "C"` and could not be awaited even if they were not. Running it on
+/// an executor thread would stall every other connection the moment a device was slow.
+pub(crate) async fn in_the_house<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("the house panicked while answering a request")
+}
+
+fn cors(mut response: axum::response::Response) -> axum::response::Response {
+    response.headers_mut().insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        axum::http::HeaderValue::from_static("*"),
+    );
+    response
+}
+
+fn json_body(status: u16, body: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    cors(
+        (
+            axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::OK),
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
+    )
+}
+
+/// The catch-all: everything `route` answers.
+async fn json_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let method = request.method().as_str().to_string();
+    let uri = request.uri().clone();
+    let body = match axum::body::to_bytes(request.into_body(), MAX_BODY).await {
+        Ok(bytes) => bytes,
+        // A claimed length is not a promise. Allocating whatever a client says it is about to
+        // send is how a typo in a header becomes an out-of-memory kill.
+        Err(_) => {
+            return json_body(
+                413,
+                json!({ "error": format!("body exceeds the {MAX_BODY} byte limit") }).to_string(),
+            );
+        }
+    };
+
+    let value = in_the_house(move || {
+        let path = uri.path().to_string();
+        let query = uri.query().unwrap_or("").to_string();
+        let param = |key: &str| {
+            form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        let answer = route(
+            &app.rt,
+            &app.survey,
+            app.store.as_ref(),
+            &method,
+            &path,
+            &param,
+            &body,
+        );
+        // Only a non-GET can have changed anything, so a screen polling costs nothing.
+        settle(&app.rt, &app.io, app.store.as_ref(), method != "GET");
+        answer
+    })
+    .await;
+
+    json_body(200, value.to_string())
+}
+
+async fn project_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    let body =
+        in_the_house(move || rendered(&app.renders, &app.rt, Which::Project, project_json)).await;
+    json_body(200, body.to_string())
+}
+
+async fn snapshot_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    let body =
+        in_the_house(move || rendered(&app.renders, &app.rt, Which::Snapshot, snapshot)).await;
+    json_body(200, body.to_string())
+}
+
+/// A project archive is a zip, so it cannot go through `route`, which answers with JSON. The
+/// filename is set here rather than left to the browser: a download called `export` with no
+/// extension is one nobody can open six months later.
+async fn export_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let archive = in_the_house(move || app.rt.lock().unwrap().export_archive()).await;
+    match archive {
+        Ok(bytes) => {
+            let name = format!(
+                "juno-{}.junoproj",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+            cors(
+                (
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            "application/zip".to_string(),
+                        ),
+                        (
+                            axum::http::header::CONTENT_DISPOSITION,
+                            format!("attachment; filename=\"{name}\""),
+                        ),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+            )
+        }
+        Err(e) => json_body(500, json!({ "error": e.to_string() }).to_string()),
     }
-    Ok(())
+}
+
+/// The 200 ms tick: decide, then act with nothing held.
+///
+/// Synchronous on purpose and not a tokio task — see [`in_the_house`].
+fn housekeeping_loop(
+    rt: Arc<Mutex<Runtime>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+) {
+    let mut housekeeping = Housekeeping::default();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        {
+            // Deciding only: all of this is in-memory bookkeeping, so the lock is held for
+            // microseconds. Anything that touches a network is below, with it released.
+            let mut rt = rt.lock().unwrap();
+            // Ask whatever is due where it stands. A thermostat behind a cloud API or a
+            // HomeKit session has no other way to tell us someone changed it at the wall.
+            rt.poll_due();
+            // A rule set for 07:00 has nothing to wait for but the clock.
+            rt.tick_schedules();
+            // And one waiting for a room to stay empty has nothing to wait for but the room
+            // staying empty.
+            rt.tick_timers();
+            // Adapters: start what the project asks for, and turn whatever their reader
+            // threads parked into ordinary state. Reader threads never take this lock, so
+            // this is the only place their traffic lands.
+            rt.tick_adapters();
+        }
+        // The blocking half, with nothing held. A device that has been unplugged costs its
+        // own timeout here and nobody else's.
+        for problem in crate::transport::pump(&rt, &io) {
+            eprintln!("io: {problem}");
+        }
+        crate::transport::listen(&rt, &io);
+
+        // Locks released before touching the disk: writing history must never be the reason a
+        // light takes a moment to come on.
+        housekeeping.run(&rt, store.as_ref());
+    }
 }
 
 /// The background thread's slow half: writing history, pruning it, and looking for habits.
@@ -245,108 +420,6 @@ impl Housekeeping {
     }
 }
 
-fn handle(
-    mut request: Request,
-    rt: Arc<Mutex<Runtime>>,
-    io: Arc<Mutex<crate::transport::Io>>,
-    survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
-    renders: Arc<Mutex<Renders>>,
-    store: Option<Arc<Mutex<crate::house::store::Store>>>,
-) -> std::io::Result<()> {
-    let method = request.method().as_str().to_string();
-    let target = request.url().to_string();
-
-    // A claimed length is not a promise. Uploads made this reachable with a file on the other
-    // end, and allocating whatever a client says it is about to send is how a typo in a header
-    // becomes an out-of-memory kill.
-    let claimed = request.body_length().unwrap_or(0);
-    if claimed > MAX_BODY {
-        let msg = json!({
-            "error": format!("body of {claimed} bytes exceeds the {MAX_BODY} byte limit")
-        });
-        return request.respond(json_response(413, &msg.to_string()));
-    }
-    let mut body = Vec::with_capacity(claimed);
-    request.as_reader().read_to_end(&mut body)?;
-
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-    let param = |key: &str| {
-        form_urlencoded::parse(query.as_bytes())
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
-    };
-
-    // A held stream, so it never reaches `respond` and never returns. Routed before the body
-    // is read because there is no body to read.
-    if method == "GET" && path == "/events" {
-        return serve_events(request, rt);
-    }
-
-    // MCP frames its own responses — a notification gets no body at all, and a batch gets an
-    // array — so it cannot go through `route`, which always answers with one JSON object. It
-    // settles for itself too, which is why `store` goes with it.
-    if path == "/mcp" {
-        return crate::api::mcp::serve(request, &method, &rt, &io, store.as_ref(), &param, &body);
-    }
-
-    // Artwork answers with an image, not JSON, so it cannot go through `route` either.
-    if method == "GET" && path == "/artwork" {
-        return serve_artwork(request, &rt, &param);
-    }
-
-    // A project archive is a zip, so it cannot go through `route`, which answers with JSON.
-    // The filename is set here rather than left to the browser: a download called `export`
-    // with no extension is one nobody can open six months later.
-    if method == "GET" && path == "/export" {
-        let archive = { rt.lock().unwrap().export_archive() };
-        return match archive {
-            Ok(bytes) => {
-                let name = format!(
-                    "juno-{}.junoproj",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                );
-                request.respond(
-                    byte_response(200, bytes, "application/zip").with_header(header(
-                        "content-disposition",
-                        &format!("attachment; filename=\"{name}\""),
-                    )),
-                )
-            }
-            Err(e) => request.respond(json_response(
-                500,
-                &json!({ "error": e.to_string() }).to_string(),
-            )),
-        };
-    }
-
-    // The two big read-only views. They go around `route` because `route` answers with a
-    // `Value` and these are handed out as already-rendered text — parsing a cached answer back
-    // into JSON to re-serialise it would give back exactly what the cache saves.
-    if method == "GET" && matches!(path, "/project" | "/snapshot") {
-        let which = if path == "/project" {
-            Which::Project
-        } else {
-            Which::Snapshot
-        };
-        let body = rendered(&renders, &rt, which, |rt| match which {
-            Which::Project => project_json(rt),
-            Which::Snapshot => snapshot(rt),
-        });
-        return request.respond(json_response(200, &body));
-    }
-
-    let response = route(&rt, &survey, store.as_ref(), &method, path, &param, &body);
-
-    // Only a non-GET can have changed anything, so webui polling `/snapshot` four times
-    // a second costs nothing.
-    settle(&rt, &io, store.as_ref(), method != "GET");
-
-    request.respond(json_response(200, &response.to_string()))
-}
-
 // ---------------------------------------------------------------------------------------
 // Rendered answers
 // ---------------------------------------------------------------------------------------
@@ -369,7 +442,7 @@ const RENDER_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(200
 /// The point is not that a render is faster. It is that the cost stops scaling with the number
 /// of people looking: one panel and forty panels now cost the house the same.
 #[derive(Default)]
-struct Renders {
+pub(crate) struct Renders {
     project: Option<Rendered>,
     snapshot: Option<Rendered>,
 }
@@ -466,40 +539,42 @@ const EVENT_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(20);
 /// ponytail: a thread per held stream, and it polls a counter rather than being woken. That is
 /// twenty threads asleep for twenty panels, which is nothing, and it keeps the notification out
 /// of the dispatch path entirely. Wake it with a condvar if the thread count ever matters.
-fn serve_events(request: Request, rt: Arc<Mutex<Runtime>>) -> std::io::Result<()> {
-    let mut stream = request.into_writer();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-         Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\
-         Connection: close\r\n\r\n"
-    )?;
+async fn events_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let rt = Arc::clone(&app.rt);
     // Told immediately what the house is at, so a screen that has just connected does not have
     // to wait for something to happen before it knows it is current.
     let mut sent = rt.lock().unwrap().revision();
-    write!(stream, "retry: 2000\ndata: {{\"revision\":{sent}}}\n\n")?;
-    stream.flush()?;
 
-    let mut quiet_since = std::time::Instant::now();
-    loop {
-        std::thread::sleep(EVENT_POLL);
-        let now = rt.lock().unwrap().revision();
-
-        if now != sent {
-            sent = now;
-            quiet_since = std::time::Instant::now();
-            write!(stream, "data: {{\"revision\":{now}}}\n\n")?;
-        } else if quiet_since.elapsed() >= EVENT_HEARTBEAT {
-            quiet_since = std::time::Instant::now();
-            write!(stream, ": still here\n\n")?;
-        } else {
-            continue;
+    let stream = async_stream::stream! {
+        yield Ok::<_, std::convert::Infallible>(
+            axum::response::sse::Event::default().data(json!({ "revision": sent }).to_string()),
+        );
+        loop {
+            tokio::time::sleep(EVENT_POLL).await;
+            // Reading a `u64`, so this is microseconds and cannot be the thing that stalls
+            // anybody. It is a lock rather than a channel because being woken would mean the
+            // dispatch path knowing about subscribers, and it does not need to.
+            let now = rt.lock().unwrap().revision();
+            if now != sent {
+                sent = now;
+                yield Ok(axum::response::sse::Event::default()
+                    .data(json!({ "revision": now }).to_string()));
+            }
         }
+    };
 
-        // The only way this thread learns the screen has gone: the write fails, and the `?`
-        // ends it. There is no other signal — a closed browser tab sends nothing.
-        stream.flush()?;
-    }
+    cors(
+        axum::response::Sse::new(stream)
+            .keep_alive(
+                axum::response::sse::KeepAlive::new()
+                    .interval(EVENT_HEARTBEAT)
+                    .text("still here"),
+            )
+            .into_response(),
+    )
 }
 
 fn route(
@@ -2098,30 +2173,6 @@ fn record_intent(
 // handlers that cannot — today that is [`crate::api::mcp`], which has to answer a notification
 // with no body at all and a batch with an array.
 
-/// A header, or nothing. `Header::from_bytes` only fails on a name or value that is not ASCII,
-/// and every one built here is a literal — so a `None` is this module's own bug, not a
-/// client's, and dropping the header is a better answer than refusing the response.
-pub(crate) fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name, value).expect("a header this module wrote is valid ASCII")
-}
-
-pub(crate) fn json_response(status: u16, payload: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    byte_response(status, payload.as_bytes().to_vec(), "application/json")
-}
-
-/// Every answer this server gives carries the CORS header, which is what lets the UI run as
-/// its own process on its own port — see the note at the top of this module.
-pub(crate) fn byte_response(
-    status: u16,
-    body: Vec<u8>,
-    mime: &str,
-) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_data(body)
-        .with_status_code(status)
-        .with_header(header("content-type", mime))
-        .with_header(header("access-control-allow-origin", "*"))
-}
-
 /// Which picture `GET /artwork?binding=..&i=..` means, or `None` if that is not a picture.
 ///
 /// The index is into the binding's own `app_icons` — a `media_player` contract state, not
@@ -2149,40 +2200,61 @@ pub fn artwork_url(rt: &Runtime, binding: u32, index: usize) -> Option<String> {
 /// the device, and it should not need to be. Core can already reach everything it controls,
 /// so it fetches the picture and hands it on. Nothing about this is Roku-specific — any
 /// `media_player` that reports `app_icons` is served the same way.
-fn serve_artwork(
-    request: Request,
-    rt: &Arc<Mutex<Runtime>>,
-    param: &dyn Fn(&str) -> Option<String>,
-) -> std::io::Result<()> {
-    let binding = param("binding").and_then(|b| b.parse::<u32>().ok());
-    let index = param("i")
+async fn artwork_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let binding = q.get("binding").and_then(|b| b.parse::<u32>().ok());
+    let index = q
+        .get("i")
         .and_then(|i| i.parse::<usize>().ok())
         .unwrap_or(0);
 
-    // Resolve under the lock, fetch outside it. Holding the runtime across a network call
-    // would stop the whole house every time a slow device is asked for a picture.
-    let url = binding.and_then(|b| artwork_url(&rt.lock().unwrap(), b, index));
-    let Some(url) = url else {
-        return request.respond(byte_response(
-            404,
-            b"no artwork there".to_vec(),
-            "text/plain",
-        ));
+    let fetched = in_the_house(move || {
+        // Resolve under the lock, fetch outside it. Holding the runtime across a network call
+        // would stop the whole house every time a slow device is asked for a picture.
+        let url = binding.and_then(|b| artwork_url(&app.rt.lock().unwrap(), b, index))?;
+        Some(crate::transport::Http::fetch_binary(&url))
+    })
+    .await;
+
+    let Some(result) = fetched else {
+        return cors(
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                "no artwork there",
+            )
+                .into_response(),
+        );
     };
 
-    let response = match crate::transport::Http::fetch_binary(&url) {
-        Ok((200, mime, bytes)) => byte_response(200, bytes, &mime)
-            // A channel logo changes about as often as the channel is renamed. Let the browser
-            // keep it, so opening a remote is one request rather than twenty.
-            .with_header(header("cache-control", "public, max-age=86400")),
-        Ok((status, _, _)) => byte_response(
-            502,
-            format!("device answered {status}").into_bytes(),
-            "text/plain",
+    match result {
+        Ok((200, mime, bytes)) => cors(
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    // A channel logo changes about as often as the channel is renamed. Let the
+                    // browser keep it, so opening a remote is one request rather than twenty.
+                    (
+                        axum::http::header::CACHE_CONTROL,
+                        "public, max-age=86400".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response(),
         ),
-        Err(e) => byte_response(502, e.into_bytes(), "text/plain"),
-    };
-    request.respond(response)
+        Ok((status, _, _)) => cors(
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                format!("device answered {status}"),
+            )
+                .into_response(),
+        ),
+        Err(e) => cors((axum::http::StatusCode::BAD_GATEWAY, e).into_response()),
+    }
 }
 
 /// Start a scan on its own thread, unless one is already running.

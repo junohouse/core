@@ -107,17 +107,33 @@ Deliver, and stop. The next round takes it off the outbox once.
 
 ### What runs where
 
-| Thread | Holds | Does |
+**Async shell, synchronous core.** `axum` answers the socket; every route that touches the
+house hands straight off to a blocking thread through `api::in_the_house`. Nothing behind that
+seam knows tokio exists — dispatch, the rule engine and the drivers are ordinary blocking code,
+and the driver ABI is `extern "C"` and could not be awaited even if they were not.
+
+The edge is async because the things at the edge want it: many idle connections, held event
+streams, and an MCP server that ships as a tower service. The core is synchronous because the
+work is microseconds of decision behind one lock — and because an `.await` in the middle of a
+state transition is precisely the hazard invariant 1 exists to prevent. An async mutex held
+across an await stalls a house exactly as a blocking one does.
+
+| | Holds | Does |
 | --- | --- | --- |
-| Listener (`tiny_http`) | nothing | accepts; hands each request to a worker |
-| One per request | `rt` briefly, per route | decides, queues to the outbox, then calls `settle` |
+| tokio executor | nothing | accepts, routes, holds idle connections and event streams |
+| Blocking pool (`in_the_house`) | `rt` briefly, per route | decides, queues to the outbox, then `settle` |
 | Housekeeping, 200 ms | `rt` briefly | `poll_due`, `tick_schedules`, `tick_timers`, `tick_adapters` — all in-memory |
 | Housekeeping, then | nothing, then `rt` | `transport::pump` and `listen`, phases as above |
 | Adapter readers, one per coordinator | never `rt` | park frames; `tick_adapters` is the only place their traffic lands |
 | Scoped, one per in-flight HTTP | nothing | one request |
 
 Two locks exist. `rt` protects the house; `io` protects the map of held connections. **`io`
-may be held while `rt` is not. `rt` must never be held while a socket is open.**
+may be held while `rt` is not. `rt` must never be held while a socket is open** — and now also:
+**never across an `.await`.**
+
+`juno-ui` is deliberately *not* async. It serves static files and proxies, holds no shared
+state, and a thread per request is exactly right for that. Two HTTP stacks in the repo is a
+considered answer, not an oversight: the small one should stay small.
 
 ### Known ceilings
 
