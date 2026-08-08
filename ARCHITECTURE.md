@@ -34,6 +34,62 @@ slower than a house with five.
 This is what Crestron does by compiling SIMPL, and what Control4 does by resolving bindings at
 project-build time. Neither searches a graph when you press a button.
 
+### What the control plane precomputes
+
+Three things used to be worked out on every press. All three are now built when *programming*
+changes and looked up when something happens.
+
+**The compiled rule set** — `house::program`. Which rules a signal can wake is a function of
+the rule set, not of the press. It used to be a scan of every rule crossed with every trigger
+crossed with every pending event, repeated up to `MAX_CHAIN` rounds and again for the timer
+pass: the cost of pressing a keypad grew with how much of the house had been programmed. It is
+now two hash probes.
+
+The index only *narrows* — `matches` still decides, so `to`, `op` and the order rules fire in
+are untouched. Clock triggers are deliberately absent: nothing a device does can wake 07:00,
+and the scheduled pass still scans because it runs once a minute. The lookup is nested maps
+rather than a `(BindingId, String)` key, because a tuple key can only be probed by *building*
+one, and allocating a `String` per state change is the thing this was supposed to remove.
+
+**The wiring** — `house::path::Topology`. `route` rebuilt the whole AV graph per call: every
+device crossed with every connection it declares, three fresh `HashMap`s, then a linear scan of
+every endpoint to find where to start and another to find where to finish. Then again for the
+audio path, and again per room in `devices_in_use_elsewhere`. The module doc had claimed "then
+cached" since it was written; there was no cache.
+
+What deliberately did **not** move is the search. Path cost adds two for a device that is cold,
+so which path wins depends on what is currently switched on — precomputing routes wholesale
+would have frozen that and quietly started waking devices it used to avoid. Only the wiring is
+precomputed; the search still runs live. Routing behaviour is unchanged, which is why the AV
+tests pass untouched.
+
+**The rendered house** — `api::Renders`. `/project` is a pure function of the house, and twenty
+panels polling it were re-deriving the same answer twenty times a second while holding the
+runtime lock. See §0a.
+
+### What was measured
+
+Every number here came from a test that fails if it regresses, and each was reproduced by
+mutating the fix back out. They are in one place because the arguments in this document rest
+on them.
+
+| | Before | After |
+| --- | --- | --- |
+| One unplugged device on a live IP | **5.7 s** of frozen house | its own timeout, nobody else's |
+| Four devices at 400 ms each | 1.6 s, serial | ~400 ms, concurrent |
+| A driver's single follow-up request | **29 requests** on the wire | 1 |
+| `/project`, one poll | 3.8 ms | 193 µs |
+| `/project`, twenty panels at 1 Hz | 73 ms of every second | 0.12 ms |
+| Installing a driver | house stops answering entirely | answers in < 2 s, work continues |
+| Pairing a device | request blocks for the conversation | answers in < 600 ms |
+| Waking rules on an event | scan of every rule × trigger × event | two hash probes |
+| Working out an AV path | whole graph rebuilt per call | built when the wiring changes |
+| Hourly mining | ~33 ms holding the house | unchanged, and now bounded by a test |
+
+The last row is there deliberately. It was *assumed* to be a freeze on the strength of a
+comment, measured at 33 ms, and left alone — a bound in `tests/mine_timing.rs` rather than a
+fix nobody needed.
+
 ### Invariant 1 — the runtime lock is never held while a socket is open
 
 `Runtime` sits behind one lock, and everything needs it: every API request, every rule, every
@@ -158,7 +214,7 @@ likely to matter next.
   cannot be fully precomputed, only the wiring. Enumerate candidate paths on the control plane
   and score them on the data plane if the search ever matters.
 
-### 0a. Keeping a screen current
+## 0a. Keeping a screen current
 
 Two halves, and they only work together.
 
@@ -184,7 +240,7 @@ That combination is why the polling half had to come first — push is only chea
 re-read is. Latency is under the 50 ms the stream looks at the counter on; a thread per held
 stream, asleep, which is nothing for the number of screens a house has.
 
-### 0b. Work that takes longer than an answer should
+## 0b. Work that takes longer than an answer should
 
 `driver::adapter` states the rule and calls it load-bearing: **core never waits.** A command to
 a radio queues a frame and returns; the light's new level arrives later as an ordinary
@@ -238,7 +294,7 @@ so the isolation is about foreign code and unbounded memory. A download is our o
 I/O; a process would buy IPC to debug and nothing else. What the child was there for is the
 rule, not the mechanism.
 
-### Where a cluster would attach
+## 0c. Where a cluster would attach
 
 Not built, and worth knowing the shape before it is. The reason `Runtime` is moving toward
 being an actor — one owner, an ordered command stream — is that **an actor is a replicated

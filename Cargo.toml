@@ -21,9 +21,6 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
-# The driver contract. A separate public crate rather than a module here: drivers depend on
-# it too, and making them reach into this private repository for three structs was the reason
-# every driver build needed a token.
 driver-sdk = { git = "https://github.com/junohouse/driver-sdk", tag = "v0.5.0", features = ["pack"] }
 
 serde = { version = "1", features = ["derive"] }
@@ -54,24 +51,11 @@ ureq = "3"
 sunrise = "3"
 chrono = { version = "0.4.45", default-features = false }
 strsim = "0.11"
-# Only the edge is async. `rt-multi-thread` because axum wants an executor; every route that
-# touches the house hands straight back to a blocking thread.
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
-# The controller's HTTP edge. Async because the things at the edge want it — many idle
-# connections, held event streams, and an MCP server that ships as a tower service. The core
-# behind it stays synchronous; see `api::in_the_house`.
 axum = "0.8.9"
-# The Model Context Protocol, from its own SDK rather than hand-written. MCP is a moving
-# specification with a versioned handshake, and a controller speaking a revision it rolled
-# itself in some particular month drifts out from under its clients silently.
 rmcp = { version = "3.1.2", features = ["server", "transport-streamable-http-server", "macros", "schemars"] }
 tower-service = "0.3.3"
 async-stream = "0.3.6"
-# HomeKit's TLV8, from a crate rather than by hand. Not for the line count: the hand-written
-# encoder omitted the zero-length terminator after a value whose length is an exact multiple of
-# 255, which a peer reads as "more follows" and waits for. Our own decoder could not see it —
-# it merges consecutive items either way — so only a real accessory would have, one time in
-# 255, as flaky hardware.
 hap-tlv8 = "1"
 tower-http = { version = "0.7.0", features = ["fs"] }
 hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "http1", "tokio"] }
