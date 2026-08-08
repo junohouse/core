@@ -67,14 +67,15 @@ axum = "0.8.9"
 rmcp = { version = "3.1.2", features = ["server", "transport-streamable-http-server", "macros", "schemars"] }
 tower-service = "0.3.3"
 async-stream = "0.3.6"
-
-# `juno-ui` only, which is a static file server and a proxy with no shared state at all — a
-# thread per request is exactly right for that, and it needs no executor. The controller's own
-# edge is axum, above: the two have different jobs and the smaller one should stay small.
-tiny_http = "0.12"
 # HomeKit's TLV8, from a crate rather than by hand. Not for the line count: the hand-written
 # encoder omitted the zero-length terminator after a value whose length is an exact multiple of
 # 255, which a peer reads as "more follows" and waits for. Our own decoder could not see it —
 # it merges consecutive items either way — so only a real accessory would have, one time in
 # 255, as flaky hardware.
 hap-tlv8 = "1"
+tower-http = { version = "0.7.0", features = ["fs"] }
+hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "http1", "tokio"] }
+hyper = { version = "1.11.0", features = ["client", "http1"] }
+
+[dev-dependencies]
+tower = "0.5.3"

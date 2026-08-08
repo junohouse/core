@@ -131,9 +131,10 @@ Two locks exist. `rt` protects the house; `io` protects the map of held connecti
 may be held while `rt` is not. `rt` must never be held while a socket is open** — and now also:
 **never across an `.await`.**
 
-`juno-ui` is deliberately *not* async. It serves static files and proxies, holds no shared
-state, and a thread per request is exactly right for that. Two HTTP stacks in the repo is a
-considered answer, not an oversight: the small one should stay small.
+`juno-ui` is the same shape and the same stack — axum, `tower-http`'s `ServeDir` for the
+files, `hyper` for the forwarding. It holds no shared state at all, so it needs none of the
+lock discipline above; what it needs is to not have been written by hand, which is the whole
+of its story. See its module note.
 
 ### Known ceilings
 

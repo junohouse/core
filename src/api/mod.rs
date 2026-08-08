@@ -554,8 +554,13 @@ async fn events_route(
     let mut sent = rt.lock().unwrap().revision();
 
     let stream = async_stream::stream! {
+        // `retry` tells the browser how soon to come back if this drops. Two seconds because
+        // a controller restart should have a screen current again before somebody has walked
+        // to it, and the default is a guess made by whoever wrote the browser.
         yield Ok::<_, std::convert::Infallible>(
-            axum::response::sse::Event::default().data(json!({ "revision": sent }).to_string()),
+            axum::response::sse::Event::default()
+                .retry(std::time::Duration::from_secs(2))
+                .data(json!({ "revision": sent }).to_string()),
         );
         loop {
             tokio::time::sleep(EVENT_POLL).await;
