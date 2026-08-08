@@ -220,6 +220,27 @@ pub fn resolve_device(
     // someone names beats the room they are in; a name beats a kind; and a passing word in
     // another room's device name is not a name, which is why step 2 takes strong matches
     // only.
+    // 0. Is something called exactly that?
+    //
+    // Before the room-name split below, because a name can contain a room's. A house with a
+    // `Foyer` room and a bulb called `Foyer 1` splits that into the room plus the query `1` —
+    // and `1` is answered by every bulb in the room whose name ends in a digit, which is all of
+    // them when a bridge did the naming. Eight matches, a tie, and the assistant asking which
+    // `1` you meant about a device you named in full.
+    //
+    // Only when exactly one thing is called that. Two devices sharing a name is the ambiguity
+    // the rest of this function exists to resolve, and it is better at it than this is.
+    let exact: Vec<BindingId> = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|b| norm(&b.name) == norm(query))
+        .map(|b| b.id)
+        .collect();
+    if let [only] = exact[..] {
+        return Ok(only);
+    }
+
     let (scope, query) = match room_named_in(&rt.project, query) {
         Some((named, rest)) => (Some(named), rest),
         None => (room, query.to_string()),

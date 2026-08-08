@@ -312,7 +312,7 @@ impl Runtime {
         room: RoomId,
         call_it: Option<&str>,
     ) -> Result<Adopted, String> {
-        self.adopt_under(candidate, fallback_driver, room, call_it, None)
+        self.adopt_under(candidate, fallback_driver, Some(room), call_it, None)
     }
 
     /// Adopt, attaching to a named bridge.
@@ -320,11 +320,17 @@ impl Runtime {
     /// `parent` matters as soon as there is more than one bridge: guessing "the most recent
     /// one" quietly puts a bulb behind the wrong hub, and it still half-works, which is the
     /// worst kind of wrong.
+    /// `room` is optional because pairing a bridge and saying where its lights live are two
+    /// different decisions, often made by two different people on two different days. The
+    /// installer in the loft pairs the bridge; whoever knows which bulb is the landing one
+    /// files them afterwards. A device adopted with `None` is unplaced, not broken — the
+    /// configurator lists it, and `POST /device/room` finishes the job whenever someone gets
+    /// to it.
     pub fn adopt_under(
         &mut self,
         candidate: &Candidate,
         fallback_driver: &str,
-        room: RoomId,
+        room: Option<RoomId>,
         call_it: Option<&str>,
         parent: Option<DeviceId>,
     ) -> Result<Adopted, String> {
@@ -397,7 +403,9 @@ impl Runtime {
         // filing it under whichever room happened to be selected says something untrue about
         // where its devices are. Its children still go in the room that was chosen.
         let bindings: Vec<u32> = self.project.bindings_of(device).map(|b| b.id).collect();
-        if !self.is_infrastructure(device) {
+        if !self.is_infrastructure(device)
+            && let Some(room) = room
+        {
             for id in &bindings {
                 self.project.assign(room, *id);
             }
