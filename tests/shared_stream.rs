@@ -212,3 +212,34 @@ fn a_frame_carrying_several_changes_updates_each_of_them() {
     assert_eq!(level(&rt, one), json!(10));
     assert_eq!(level(&rt, two), json!(90));
 }
+
+/// A hub's answer is about everything behind it.
+///
+/// The alternative is what this replaced: twenty-four bulbs each asking the bridge for their own
+/// state at every start, simultaneously, which a real Hue bridge answers with 429. One
+/// collection read, handed to the children, and each finds its own line.
+#[test]
+fn a_bridges_answer_reaches_the_devices_it_asked_for() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    load(&mut rt, HUB, std::sync::Arc::new(Hub));
+    load(&mut rt, LISTENER, std::sync::Arc::new(Listener));
+
+    let hub = rt.add_device("test.listener.hub", "Bridge").expect("adds");
+    let one = rt.add_device("test.listener.light", "Landing").expect("adds");
+    let two = rt.add_device("test.listener.light", "Porch").expect("adds");
+    for (device, id) in [(one, "L1"), (two, "L2")] {
+        rt.project
+            .devices
+            .iter_mut()
+            .find(|d| d.id == device)
+            .expect("just added")
+            .parent = Some(hub);
+        rt.set_property(device, "Light id", json!(id));
+    }
+
+    // One answer, naming both — the shape of a collection read.
+    push(&mut rt, hub, "id=L1 level=20\nid=L2 level=80\n");
+
+    assert_eq!(level(&rt, one), json!(20));
+    assert_eq!(level(&rt, two), json!(80));
+}

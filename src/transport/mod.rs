@@ -537,10 +537,16 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
 /// keeps only what names it — which is what lets one socket serve twenty-four bulbs without any
 /// driver ever speaking for a device that is not its own.
 ///
-/// Only `rx`: an HTTP response belongs to whoever asked for it.
+/// An HTTP response normally belongs to whoever asked for it — except when a bridge asked on
+/// behalf of everything behind it. A hub's collection read ("every light you have") is one
+/// request whose answer is about all of them, and the alternative is what this replaced:
+/// twenty-four bulbs each asking for themselves at once, which a Hue bridge answers with 429.
+///
+/// Narrow on purpose. Only a bridge fans its answers out, and a child that finds nothing of its
+/// own in one returns nothing — the same filter it already applies to the event stream.
 fn also_behind(rt: &Runtime, device: DeviceId, note: &str) -> Vec<DeviceId> {
     let mut out = vec![device];
-    if note == "rx" {
+    if note == "rx" || (note == "http_response" && rt.is_infrastructure(device)) {
         out.extend(rt.project.children_of(device).map(|c| c.id));
     }
     out
