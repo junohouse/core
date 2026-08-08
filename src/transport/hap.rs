@@ -136,45 +136,33 @@ fn split_host_port(host_port: &str) -> (String, u16) {
 // TLV8
 // ---------------------------------------------------------------------------------------
 
-/// Encode type/value pairs. A value longer than 255 bytes is split across repeated entries of
-/// the same type — a 384-byte SRP public key is always two, so this is the normal path, not an
-/// edge case.
+/// Encode type/value pairs, fragmenting anything over 255 bytes.
+///
+/// `hap-tlv8`'s, not ours. The fragmentation rule has a corner that the hand-written version
+/// got wrong: a 255-byte item means *more of this type follows*, so a value whose length is a
+/// non-zero exact multiple of 255 has to be terminated by a zero-length item — and without it
+/// the accessory sits waiting for a continuation that never arrives. Our own decoder could not
+/// see the mistake, because it merges consecutive items of the same type and is happy either
+/// way; only a real accessory would have noticed, one time in 255, as flaky hardware.
+///
+/// That is the argument for the crate in one line: this is a published format with corners,
+/// and a corner we get wrong in private is a corner we find out about in somebody's house.
 pub fn tlv_encode(items: &[(u8, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
+    let mut writer = hap_tlv8::Tlv8Writer::new(&mut out);
     for (ty, value) in items {
-        if value.is_empty() {
-            out.push(*ty);
-            out.push(0);
-            continue;
-        }
-        for chunk in value.chunks(255) {
-            out.push(*ty);
-            out.push(chunk.len() as u8);
-            out.extend_from_slice(chunk);
-        }
+        writer.push(*ty, value);
     }
     out
 }
 
 /// Decode, rejoining the fragments of any value that was split.
+///
+/// A malformed frame comes back empty rather than as an error: this is fed by a socket, every
+/// caller already has to handle "the accessory said nothing useful", and the alternative is an
+/// error type threaded through the whole pairing flow to say the same thing.
 pub fn tlv_decode(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
-    let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        let ty = bytes[i];
-        let len = bytes[i + 1] as usize;
-        let start = i + 2;
-        let end = (start + len).min(bytes.len());
-        let value = bytes[start..end].to_vec();
-        // Only a *consecutive* repeat is a continuation. The same type appearing again after
-        // something else is a separate item, which is what the separator exists to express.
-        match out.last_mut() {
-            Some((last_ty, buf)) if *last_ty == ty => buf.extend_from_slice(&value),
-            _ => out.push((ty, value)),
-        }
-        i = end;
-    }
-    out
+    hap_tlv8::Tlv8Reader::parse(bytes).unwrap_or_default()
 }
 
 fn tlv_get(items: &[(u8, Vec<u8>)], ty: u8) -> Option<&[u8]> {
@@ -796,6 +784,31 @@ impl Wire {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// The case a round trip through our own decoder cannot see, because it merges consecutive
+    /// items of the same type and so is happy either way. What matters is the *wire*: a
+    /// 255-byte item means "more of this type follows", so a value whose length is an exact
+    /// multiple of 255 has to be terminated by a zero-length item of the same type — otherwise
+    /// the accessory is still waiting for a continuation that never comes.
+    ///
+    /// The same shape of bug as the `PAD` note above: wrong about one time in 256, and it
+    /// presents as flaky hardware.
+    #[test]
+    fn a_value_that_is_an_exact_multiple_of_255_is_terminated() {
+        let wire = tlv_encode(&[(T_PUBLIC_KEY, vec![7u8; 255])]);
+        assert_eq!(
+            wire.len(),
+            2 + 255 + 2,
+            "expected a 255-byte item and a zero-length terminator, got {} bytes",
+            wire.len()
+        );
+        assert_eq!(&wire[..2], &[T_PUBLIC_KEY, 255]);
+        assert_eq!(
+            &wire[257..],
+            &[T_PUBLIC_KEY, 0],
+            "a 255-byte item says more follows; without a terminator the peer waits forever"
+        );
+    }
 
     #[test]
     fn a_tlv_value_longer_than_255_bytes_survives_the_round_trip() {

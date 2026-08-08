@@ -823,6 +823,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hap-tlv8"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6bb22da40cf9b5d08d3f4b2c05021e412abb2b2ccf366dc7c237a9d7be8fcbc"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1106,6 +1115,7 @@ dependencies = [
  "clap",
  "driver-sdk",
  "form_urlencoded",
+ "hap-tlv8",
  "hex",
  "jiff",
  "libc",

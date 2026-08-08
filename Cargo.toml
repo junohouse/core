@@ -72,3 +72,9 @@ async-stream = "0.3.6"
 # thread per request is exactly right for that, and it needs no executor. The controller's own
 # edge is axum, above: the two have different jobs and the smaller one should stay small.
 tiny_http = "0.12"
+# HomeKit's TLV8, from a crate rather than by hand. Not for the line count: the hand-written
+# encoder omitted the zero-length terminator after a value whose length is an exact multiple of
+# 255, which a peer reads as "more follows" and waits for. Our own decoder could not see it —
+# it merges consecutive items either way — so only a real accessory would have, one time in
+# 255, as flaky hardware.
+hap-tlv8 = "1"
