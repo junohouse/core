@@ -12,6 +12,155 @@ differently, and you cannot hand an LLM a stable vocabulary that changes per ven
 
 ---
 
+## 0. Execution model — control plane and data plane
+
+**Read this first.** Everything below it is *what* the system models; this is *how it runs*,
+and it is the part that is easy to break by accident. Three invariants hold it together, and
+each one is enforced by structure rather than by remembering, because each one has already
+been broken by somebody who knew the rule.
+
+### The two speeds
+
+| | Control plane | Data plane |
+| --- | --- | --- |
+| What | Programming changes: a device added, a cable moved, a rule edited, a driver installed | A keypad press, a motion sensor, a remote asking for a source |
+| How often | Rarely, and a person is watching | Constantly, and it is the only latency anybody feels |
+| Allowed to | Walk every device, rebuild indexes, touch a disk, take a second | Look things up, decide, put bytes on a wire |
+
+The rule that follows from it: **anything whose cost grows with the size of the house belongs
+on the control plane.** A house with five hundred rules must not make pressing a light switch
+slower than a house with five.
+
+This is what Crestron does by compiling SIMPL, and what Control4 does by resolving bindings at
+project-build time. Neither searches a graph when you press a button.
+
+### Invariant 1 — the runtime lock is never held while a socket is open
+
+`Runtime` sits behind one lock, and everything needs it: every API request, every rule, every
+press. So anything held across a network call is a freeze of *the whole house*, not of the
+device involved.
+
+This was broken. `Io::pump` performed HTTP inline while holding the lock, on the 200 ms tick
+and again in `settle`, so one unplugged device on a live IP froze every room for the length of
+its timeout — **measured at 5.7 seconds**, against a 3 s connect and 6 s read budget.
+
+`transport::pump` is now three phases, and the middle one holds nothing:
+
+```
+take     lock, drain the outbox, unlock                    microseconds
+perform  no locks at all. HTTP concurrently, one per device seconds, and nobody waits
+deliver  lock, feed the answers back, unlock               microseconds
+```
+
+HTTP can do this because it needs nothing from `Io` — it never touches the connection map. A
+held connection does, so `LineSpec` reads the address and credentials out of the project while
+the lock is cheap, and opening the socket then needs no runtime at all.
+
+Anything a reply asks for lands back on the outbox and is taken by the next round: one level
+of chaining per round, `MAX_ROUNDS` of them. That bound is load-bearing — see invariant 3.
+
+*Guarded by* `tests/pump.rs`, which measures the wall clock rather than reading the code.
+Holding the lock across the perform phase reproduces the 5.7 seconds; making the requests
+serial turns four devices at 400 ms into 1.6 seconds instead of 400.
+
+### Invariant 2 — derived state cannot drift from what it is derived from
+
+Two things are computed from the project and cached. Both are on the press path, so both would
+be a freeze if rebuilt there, and both would be a *wrong house* if allowed to go stale.
+
+| Derived | From | Kept honest by |
+| --- | --- | --- |
+| `program.triggers` — which rules a signal can wake | the rule set | `Runtime::rules_mut()`, the only mutable door, which recompiles when it drops |
+| `topology` — the wiring, per signal | devices, their drivers, the cables | a fingerprint checked on **every read** |
+
+Two different mechanisms, because the surfaces differ. The rule set is touched in seven
+places, so making the field private and routing them through a guard is proportionate — and
+the compiler finds every site for you. The project is touched in about two hundred and fifty,
+so instead the topology validates itself on read: a fingerprint over exactly what the graph is
+built from costs about a microsecond against the tens a rebuild costs, and there is nothing to
+forget.
+
+**Why this is structural rather than documented:** three separate places in this codebase
+stated an invariant in a comment and broke it on the next line — I/O under the runtime lock, a
+"snapshot" that took the lock, and a route cache the doc described and nobody wrote. A rule
+that has been broken three times by people who knew it is not a rule, it is a wish.
+
+The exception is deliberate and marked: bumping a rule's run counter after it fires goes
+*around* the guard, because that happens on the data plane and recompiling there would be
+exactly the mistake this prevents.
+
+### Invariant 3 — a driver's intentions are executed exactly once
+
+`process` puts every `Http` and `Tx` a driver asks for onto the outbox **and** returns it in
+the event list. Both are needed — the outbox is the work queue, the returned list is what the
+caller reports — but only one of them may be executed.
+
+This was broken too, and it compounded: `flush` carried out the returned list while the same
+events sat on the outbox, so every follow-up went out twice, and each execution delivered a
+reply that queued another. A driver asking for one thing when its first reply arrived produced
+**twenty-nine requests**. That is the ordinary shape of a two-step protocol — a Roku app list,
+a receiver echoing status — so it was happening to real devices on every poll.
+
+Deliver, and stop. The next round takes it off the outbox once.
+
+*Guarded by* `tests/pump.rs`, counting what reaches a socket.
+
+### What runs where
+
+| Thread | Holds | Does |
+| --- | --- | --- |
+| Listener (`tiny_http`) | nothing | accepts; hands each request to a worker |
+| One per request | `rt` briefly, per route | decides, queues to the outbox, then calls `settle` |
+| Housekeeping, 200 ms | `rt` briefly | `poll_due`, `tick_schedules`, `tick_timers`, `tick_adapters` — all in-memory |
+| Housekeeping, then | nothing, then `rt` | `transport::pump` and `listen`, phases as above |
+| Adapter readers, one per coordinator | never `rt` | park frames; `tick_adapters` is the only place their traffic lands |
+| Scoped, one per in-flight HTTP | nothing | one request |
+
+Two locks exist. `rt` protects the house; `io` protects the map of held connections. **`io`
+may be held while `rt` is not. `rt` must never be held while a socket is open.**
+
+### Known ceilings
+
+Marked in the source with `ponytail:` and collected here because they are the things most
+likely to matter next.
+
+- **Writes to held connections are serial**, behind the one `io` lock, each bounded by a 250 ms
+  read. The runtime is free throughout. Give `Io` a lock per device if a rack of serial gear
+  makes it show up.
+- **Mining holds `rt`**, hourly, measured at ~33 ms over a month of history across fourteen
+  bindings — imperceptible, and bounded by `tests/mine_timing.rs`. Co-occurrence pairs
+  bindings, so an estate with two hundred may behave unlike a house with fourteen; if that
+  bound trips, mine against a detached copy rather than raising the number.
+- **One thread per request**, unbounded. Fine at "a person talking" rates.
+- **Path cost depends on live state** — `cost` prefers a device that is already on — so routes
+  cannot be fully precomputed, only the wiring. Enumerate candidate paths on the control plane
+  and score them on the data plane if the search ever matters.
+
+### Where a cluster would attach
+
+Not built, and worth knowing the shape before it is. The reason `Runtime` is moving toward
+being an actor — one owner, an ordered command stream — is that **an actor is a replicated
+state machine**: ordered commands in, deterministic transitions out. Swap the channel for a
+replicated log and the state logic does not change. A `Mutex<Runtime>` can never be clustered,
+because there is no command stream to replicate.
+
+Two things must be true before that is possible, and both are cheap now and expensive later:
+
+- **Transitions must be deterministic.** No wall clock or randomness *inside* a transition;
+  time arrives as part of the command. Half-done already — `Runtime::now()` reads an
+  injectable `clock`, and `at_time` pins it.
+- **Commands must be serialisable.** Effectively true.
+
+Clustering here is for **reach and resilience, not load**: radios have range, wings have their
+own switches, and a large install should not have one box whose failure is a dark house.
+Control4 runs thousands of devices through a single Director, so CPU is not the constraint.
+
+The decision to make before writing any of it: whether a keypad may act on a light in the same
+room *without* the leader. Saying yes means the log carries facts as well as requests, which is
+a different schema — retrofitting it later is a rewrite of the replication layer.
+
+---
+
 ## 1. Object model
 
 Five things exist. Nothing else does.
@@ -847,16 +996,33 @@ house and the person who *lives* in it want opposite things. Juno keeps that spl
 
 | | Who | Where | Shape |
 | --- | --- | --- | --- |
-| **Configurator** (`core/ui`) | Installer | Served by core, LAN | Project tree, wiring, drivers, automations |
-| **Dashboard** (`webui` repo) | Resident | Served by core, LAN | Rooms, favourites, chat, voice |
+| **Configurator** (`core/ui`) | Installer | `juno-ui`, a separate process, LAN | Project tree, wiring, drivers, automations |
+| **Dashboard** (`webui` repo) | Resident | Ships on its own | Rooms, favourites, chat, voice |
 | **Mobile** (`mobile-ios` repo) | Resident | iOS | The dashboard, plus a deterministic room signal |
 
-They share core's API and its websocket; nothing is duplicated except the layout. The
-configurator is never shown to a resident and the dashboard never exposes a binding id.
+They share core's API; nothing is duplicated except the layout. The configurator is never
+shown to a resident and the dashboard never exposes a binding id.
+
+**`junod` serves no HTML at all.** It answers data and nothing else — `GET /` is an honest
+"no route". A controller that has to be restarted to ship a CSS change is a controller that
+does not get CSS changes, and a bundler has no business in the address space holding the
+pairing keys.
+
+The configurator's source lives in this repo because it is versioned with the API it draws,
+but it is *served* by a second binary, `juno-ui`, built from `src/bin/juno-ui.rs`. Same repo,
+different process. That process forwards everything that is not a page to the controller,
+which is what lets the app keep relative paths: no build flag for an API base, no CORS, no
+second address to get wrong, and the same shape the Vite dev server already had. Every API
+answer carries `Access-Control-Allow-Origin` regardless, because the callers are all other
+origins now.
+
+There was once a third front end: a small dashboard held as a Rust string constant and served
+at `/`. It is gone — `webui` is the resident screen.
 
 ### Configurator
 
-React, served by core, live over websocket. VS Code layout — activity bar → tree → central
+React, served by `juno-ui`, polling today and destined for a push channel — see §0 on why the
+snapshot that would feed one falls out of the actor work rather than being bolted on. VS Code layout — activity bar → tree → central
 pane — because it is the right shape for this.
 
 ```
@@ -914,11 +1080,15 @@ The endpoint is the seam. Keeping `ai` OpenAI-shaped costs nothing today and mea
 
 ```
 core/
-  src/                one crate — model, bus, state, driver{wasm,py,decl}, path,
-                      automation, api, discovery
-  ui/                 react
-  drivers/            first-party .junodrv sources
+  src/                one crate — model, state, driver{plugin,decl,adapter}, path,
+                      program, automation, api, transport, discovery
+    bin/juno-ui.rs    the second binary: serves ui/dist, forwards the rest to junod
+  ui/                 react configurator
 ```
+
+Two binaries, one crate: `junod` is the controller, `juno-ui` serves the configurator. They
+are separate *processes* on purpose (§10) and the same repo on purpose — the UI is versioned
+with the API it draws.
 
 The device class contracts are not in this list. They are `proxies/*.toml` in **driver-sdk**,
 which is public and which core depends on — see §12.
@@ -955,6 +1125,8 @@ which is public and which core depends on — see §12.
 
 - Driver *signing*. The registry gives provenance (built by our CI from a known repo);
   cryptographic signing waits until sideloading is common enough to be worth attacking.
-- Multi-controller. Single node until someone hits its ceiling.
+- Multi-controller. Single node until someone hits its ceiling — but see §0 for the shape it
+  would take and the two things (deterministic transitions, serialisable commands) that are
+  cheap to keep true now and expensive to retrofit.
 - Accounts and permissions. One trusted LAN.
 - Cloud remote access. Offline-first; remote is a later tunnel, not an architectural constraint.
