@@ -25,6 +25,9 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [room, setRoom] = useState(presetRoom);
   const [added, setAdded] = useState<{ name: string; verified: string }[] | null>(null);
+  // Its own flag rather than `busy`: a `wait` step polls, and `busy` blinks with every poll —
+  // which would grey out Skip exactly on the screen somebody is trying to escape.
+  const [skipping, setSkipping] = useState(false);
 
   async function begin(driverId: string) {
     setErr(null); setAdded(null); setBusy(true); setForm({}); setPicked(new Set());
@@ -49,9 +52,37 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
+  /** Put the device in the project without finishing setup.
+   *
+   * Two cases, and they are the same case: a flow that is not going to answer — the hardware
+   * is still in a box, the account is not made yet — and a dummy, which has no hardware to
+   * find and nothing to ask. Either way the device belongs in the project now and its address
+   * can be typed in later; the tree marks it unfinished until it is, which is what makes
+   * skipping safe to offer rather than a way to lose track of a device.
+   */
+  async function addAnyway() {
+    const target = room || project.rooms[0]?.title;
+    if (!target) { setErr("Make a room first."); return; }
+    setSkipping(true); setErr(null);
+    try {
+      const r = await api.setupAdopt(driver.driver_id, [{
+        label: driver.name, kind: "", driver_id: driver.driver_id,
+        properties: {}, verified: "nothing was checked — setup was skipped",
+      }], target, browseDevice);
+      if (r.error) { setErr(r.error); setSkipping(false); }
+      else onDone();
+    } catch (e) { setErr(String(e)); setSkipping(false); }
+  }
+
   // Begin as soon as the wizard opens — the driver was already chosen by dropping it.
   useEffect(() => {
-    if (!started) { setStarted(true); begin(driver.driver_id); }
+    if (started) return;
+    setStarted(true);
+    // A dummy stands in for hardware that is not here, so there is nothing to discover and
+    // nothing to ask. Its flow exists only to reach a one-item list with no choice on it —
+    // a screen whose only purpose is to be clicked past.
+    if (driver.origin === "dummy") addAnyway(); else begin(driver.driver_id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, driver.driver_id]);
 
   // A `wait` step means the driver is expecting something to happen on the hardware — a link
@@ -82,7 +113,9 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   if (!session) {
     return (
       <>
-        <p className="lede">{err ?? "Looking…"}</p>
+        <p className="lede">
+          {err ?? (driver.origin === "dummy" ? "Adding…" : "Looking…")}
+        </p>
         {added && (
           <div className="card">
             <h3>Added<span className="tag on">done</span></h3>
@@ -255,6 +288,19 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
               <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>
+        )}
+
+        {/* Outside the step switch on purpose: every screen before the last one is a screen
+            somebody can be stuck on, and a Skip that only appears on some of them is missing
+            exactly when it is wanted. Cancel throws the device away; this keeps it. */}
+        {step.step !== "done" && (
+          <p className="hint" style={{ marginTop: 18 }}>
+            <button className="act" disabled={skipping} onClick={addAnyway}>
+              {skipping ? "Adding…" : "Skip setup"}
+            </button>{" "}
+            Adds {driver.name} to {room || project.rooms[0]?.title || "the project"} with its
+            settings blank. It is marked unfinished in the tree until they are filled in.
+          </p>
         )}
       </div>
     </>
