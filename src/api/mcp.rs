@@ -174,6 +174,10 @@ impl ServerHandler for House {
                     &call,
                     &ai::Ctx {
                         room,
+                        // An MCP client is somebody's assistant, and what reaches it was said
+                        // out loud to something. The same surface the intent log below records,
+                        // named once here so the two cannot drift.
+                        surface: crate::runtime::Surface::Voice,
                         store: held.as_deref(),
                     },
                 );
@@ -183,7 +187,13 @@ impl ServerHandler for House {
                 // request that failed is worth the same whichever door it came in by. `said`
                 // is empty: MCP carries the arguments, never the sentence.
                 if let Some(store) = held.as_deref() {
-                    let intent = ai::intent_of(&call, &outcome, room, "", "voice");
+                    let intent = ai::intent_of(
+                        &call,
+                        &outcome,
+                        room,
+                        "",
+                        crate::runtime::Surface::Voice.tag(),
+                    );
                     if let Err(e) = store.record_intent(&intent) {
                         eprintln!("history: intent: {e:#}");
                     }

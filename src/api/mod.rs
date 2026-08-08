@@ -42,6 +42,8 @@
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
 //!   GET  /snapshot              rooms, devices, automations — what webui polls
+//!        (no `sensors`: it existed for the deleted dashboard's Simulate button, nothing
+//!         read it, and it was bytes on the path a screen polls most)
 //!   GET  /events                server-sent events: one line whenever the house changes
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   POST /simulate              make a sensor report, for demonstrating a rule
@@ -728,6 +730,7 @@ fn route(
                 &call,
                 &ai::Ctx {
                     room,
+                    surface: surface_of(&req),
                     store: held.as_deref(),
                 },
             );
@@ -776,6 +779,7 @@ fn route(
                         &call,
                         &ai::Ctx {
                             room,
+                            surface: surface_of(&req),
                             store: held.as_deref(),
                         },
                     );
@@ -1257,9 +1261,19 @@ fn route(
             );
 
             let mut rt = rt.lock();
-            match rt.deliver_and_fire(device as u32, "http_response", &args) {
-                Ok((_, fired)) => json!({ "ok": true, "fired": fired }),
-                Err(e) => json!({ "error": e.to_string() }),
+            let at = rt.now();
+            let issued = crate::house::command::Issued::new(
+                crate::house::command::Command::Report {
+                    device: device as u32,
+                    note: "http_response".into(),
+                    args,
+                },
+                crate::runtime::Cause::Device,
+                at,
+            );
+            match issued.apply(&mut rt) {
+                Ok(outcome) => json!({ "ok": true, "fired": outcome.fired }),
+                Err(e) => json!({ "error": e }),
             }
         }
 
@@ -1597,9 +1611,19 @@ fn route(
             args.insert("proxy".into(), json!(local));
             args.insert("key".into(), json!(key));
             args.insert("value".into(), value);
-            match rt.deliver_and_fire(device, crate::driver::dummy::SET, &args) {
-                Ok((_, fired)) => json!({ "ok": true, "fired": fired.len() }),
-                Err(e) => json!({ "error": e.to_string() }),
+            let at = rt.now();
+            let issued = crate::house::command::Issued::new(
+                crate::house::command::Command::Report {
+                    device,
+                    note: crate::driver::dummy::SET.into(),
+                    args,
+                },
+                crate::runtime::Cause::Device,
+                at,
+            );
+            match issued.apply(&mut rt) {
+                Ok(outcome) => json!({ "ok": true, "fired": outcome.fired.len() }),
+                Err(e) => json!({ "error": e }),
             }
         }
 
@@ -2227,6 +2251,20 @@ pub(crate) fn settle(
 // What was asked for
 // ---------------------------------------------------------------------------------------
 
+/// Where a request said it came from.
+///
+/// Defaults to `Ui`, because that is what a caller that did not say is: something clicked a
+/// control. A voice turn knows it is voice and says so. Read once and used twice — as the cause
+/// the runtime journals and as the surface the intent log stores — because they are two records
+/// of the same act, and the miner weighs them against each other.
+fn surface_of(req: &Value) -> crate::runtime::Surface {
+    req.get("surface")
+        .and_then(Value::as_str)
+        .map(crate::runtime::Surface::from_tag)
+        .filter(|s| *s != crate::runtime::Surface::Unknown)
+        .unwrap_or(crate::runtime::Surface::Ui)
+}
+
 /// Write one tool call into the intent log.
 ///
 /// Called on both call paths, after the call ran, with whatever the call answered. It is the only
@@ -2248,14 +2286,7 @@ fn record_intent(
 ) {
     let Some(store) = store else { return };
     let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
-    // Defaults to `ui`, because that is what a caller that did not say is: something clicked a
-    // control. A voice turn knows it is voice and says so.
-    let surface = req
-        .get("surface")
-        .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "voice" | "ui" | "panel"))
-        .unwrap_or("ui");
-    let intent = ai::intent_of(call, result, room, said, surface);
+    let intent = ai::intent_of(call, result, room, said, surface_of(req).tag());
     if let Err(e) = store.record_intent(&intent) {
         eprintln!("history: intent: {e:#}");
     }
@@ -2741,37 +2772,10 @@ fn snapshot(rt: &Runtime) -> Value {
         })
         .collect();
 
-    // Occupancy sensors are listed apart so a client can offer a button for `/simulate`,
-    // which is how a rule gets shown firing without waiting for somebody to walk past one.
-    let sensors: Vec<Value> = rt
-        .project
-        .bindings
-        .iter()
-        .filter(|b| b.proxy_type == "sensor")
-        .filter(|b| {
-            rt.contract_of(b.id)
-                .is_some_and(|c| c.cap("kind") == "occupancy")
-        })
-        .filter_map(|b| {
-            let sensor_id = rt
-                .instance(b.device)?
-                .properties
-                .get("Sensor id")
-                .and_then(Value::as_str)
-                .unwrap_or("rs:100");
-            Some(json!({
-                "device": b.device,
-                "sensor_id": sensor_id,
-                "name": b.name,
-            }))
-        })
-        .collect();
-
     json!({
         "rooms": rooms,
         "device_count": rt.project.devices.len(),
         "automations": automations_json(rt),
-        "sensors": sensors,
     })
 }
 

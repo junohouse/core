@@ -69,6 +69,23 @@ pub enum Surface {
 }
 
 impl Surface {
+    /// Read one back off a request.
+    ///
+    /// The inverse of [`Surface::tag`], and paired with it deliberately: the intent log and the
+    /// journal are two records of the same act, and they disagreeing about where it came from is
+    /// how the miner ends up weighing a wall keypad as if somebody had spoken.
+    ///
+    /// Anything else is `Unknown` rather than an error. A caller that did not say is not a
+    /// malformed caller — it is a caller that did not say, and that is what `Unknown` means.
+    pub fn from_tag(tag: &str) -> Surface {
+        match tag {
+            "voice" => Surface::Voice,
+            "ui" => Surface::Ui,
+            "panel" => Surface::Panel,
+            _ => Surface::Unknown,
+        }
+    }
+
     pub fn tag(&self) -> &'static str {
         match self {
             Surface::Voice => "voice",

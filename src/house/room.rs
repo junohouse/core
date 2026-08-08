@@ -23,6 +23,10 @@ pub struct Outcome {
     pub volume: Option<BindingId>,
     /// Anything that could not be done — a route that does not exist, a device that refused.
     pub problems: Vec<String>,
+    /// Rules this woke. Only a device *report* fills this — a command changes state, and it is
+    /// the report of that change coming back that triggers rules. Empty for a room command,
+    /// which is why it is here rather than in a type of its own.
+    pub fired: Vec<crate::house::automation::Fired>,
 }
 
 impl Runtime {
@@ -567,7 +571,7 @@ impl Runtime {
             steps: vec![format!("{name}: {cmd}")],
             events,
             volume: Some(owner),
-            problems: Vec::new(),
+            ..Outcome::default()
         })
     }
 }

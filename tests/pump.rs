@@ -30,10 +30,11 @@ primary = true
 /// exotic: this is what a two-step device driver looks like.
 struct Chainer {
     port: u16,
-    /// Asks for the follow-up exactly once. A driver that chained forever would be bounded by
-    /// the engine's own round limit, and this test would be measuring that limit instead of
-    /// what it means to ask for one thing.
-    asked: std::sync::atomic::AtomicBool,
+    /// How many follow-ups it will ask for before going quiet. One, for the test about what it
+    /// means to ask for one thing — which would otherwise be measuring the engine's round limit
+    /// instead. `usize::MAX` is a driver stuck in a loop, which is the other test.
+    most: usize,
+    asked: std::sync::atomic::AtomicUsize,
 }
 
 impl DriverModule for Chainer {
@@ -62,7 +63,7 @@ impl DriverModule for Chainer {
         if note != "http_response" {
             return Vec::new();
         }
-        if self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= self.most {
             return Vec::new();
         }
         vec![HostCall::Http(junod::driver::host::HttpRequest {
@@ -116,7 +117,8 @@ fn a_reply_that_asks_for_more_asks_once() {
         Manifest::parse(CHAINER).unwrap(),
         Arc::new(Chainer {
             port,
-            asked: std::sync::atomic::AtomicBool::new(false),
+            most: 1,
+            asked: std::sync::atomic::AtomicUsize::new(0),
         }),
     )
     .unwrap();
@@ -200,7 +202,8 @@ mod freeze {
             Manifest::parse(CHAINER).unwrap(),
             Arc::new(Chainer {
                 port,
-                asked: std::sync::atomic::AtomicBool::new(true), // no follow-ups; one request each
+                most: 0, // no follow-ups; one request each
+                asked: std::sync::atomic::AtomicUsize::new(0),
             }),
         )
         .unwrap();
@@ -255,4 +258,42 @@ mod freeze {
              still paying for all of them"
         );
     }
+}
+
+/// A driver that answers its own answers forever gets cut off — and the cut has to be *said*.
+///
+/// The bound itself was never in doubt; `MAX_ROUNDS` has always been there. What was wrong is
+/// that reaching it looked, from every angle outside this function, exactly like finishing:
+/// `pump` returned an empty problem list and the requests still queued were simply dropped. A
+/// device that was never told anything, reported as success.
+#[test]
+fn a_driver_that_never_stops_is_cut_off_out_loud() {
+    let (port, _seen) = counting_server();
+
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(
+        Manifest::parse(CHAINER).unwrap(),
+        Arc::new(Chainer {
+            port,
+            most: usize::MAX,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        }),
+    )
+    .unwrap();
+    let device = rt.add_device("test.chainer", "Chainer").unwrap();
+    let binding = rt.project.binding_of(device, 1).unwrap();
+    rt.command(binding, "on", &Args::new()).expect("dispatched");
+
+    let rt = Mutex::new(rt);
+    let io = Mutex::new(junod::transport::Io::new());
+    let problems = junod::transport::pump(&rt, &io);
+
+    assert!(
+        problems.iter().any(|p| p.contains("gave up after")),
+        "the pump abandoned queued requests and said nothing about it: {problems:?}"
+    );
+    assert!(
+        rt.lock().outbox_len() > 0,
+        "this test is only meaningful if there was in fact work left over"
+    );
 }

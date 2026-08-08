@@ -35,7 +35,8 @@
 
 use crate::driver::{Args, DeviceId};
 use crate::house::project::{BindingId, RoomId};
-use crate::runtime::{Cause, Event, Runtime};
+use crate::house::room::Outcome;
+use crate::runtime::{Cause, Runtime};
 use serde::{Deserialize, Serialize};
 
 /// One thing that happened to the house.
@@ -89,9 +90,15 @@ impl Issued {
     /// Everything this does is in memory: it decides what should happen and puts the wire work
     /// on the outbox for [`crate::transport::pump`] to perform with nothing held. That is not a
     /// convention here, it is the shape — there is nowhere in a `Command` to put a socket.
-    pub fn apply(self, rt: &mut Runtime) -> Result<Vec<Event>, String> {
+    ///
+    /// The answer is a room's [`Outcome`] whatever the command was. A device command and a
+    /// report fill only `events`; a room command fans out to several devices and fills `steps`
+    /// and `problems` too. One type rather than a union because `Outcome` already *is* the
+    /// union — and because collapsing a room's per-device problems into a flat event list is
+    /// how a caller comes to report success for a room where two of six devices refused.
+    pub fn apply(self, rt: &mut Runtime) -> Result<Outcome, String> {
         let Issued { command, cause, at } = self;
-        rt.at_time_for_test(at, |rt| {
+        rt.at_time(at, |rt| {
             rt.as_caused_by(cause, |rt| match command {
                 Command::Device {
                     binding,
@@ -99,15 +106,28 @@ impl Issued {
                     args,
                 } => rt
                     .command(binding, &command, &args)
+                    .map(|events| Outcome {
+                        events,
+                        ..Outcome::default()
+                    })
                     .map_err(|e| e.to_string()),
                 Command::Room {
                     room,
                     command,
                     args,
-                } => rt.room_command(room, &command, &args).map(|_| Vec::new()),
+                } => rt.room_command(room, &command, &args),
+                // The rules this wakes are *not* separately part of the stream, and must not
+                // be: a replica replaying this report runs the same rules against the same
+                // state and issues the same commands itself. Recording them too would apply
+                // every automation twice. That is why `fire` stays inside the transition and
+                // why `Runtime::command` remains reachable directly from the rule engine.
                 Command::Report { device, note, args } => rt
                     .deliver_and_fire(device, &note, &args)
-                    .map(|(events, _)| events)
+                    .map(|(events, fired)| Outcome {
+                        events,
+                        fired,
+                        ..Outcome::default()
+                    })
                     .map_err(|e| e.to_string()),
             })
         })

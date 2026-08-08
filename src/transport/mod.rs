@@ -32,7 +32,8 @@ pub use line::Line;
 pub use tls::Tls;
 
 use crate::driver::{Args, DeviceId};
-use crate::runtime::{Event, Runtime};
+use crate::house::command::{Command, Issued};
+use crate::runtime::{Cause, Event, Runtime};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -220,8 +221,10 @@ mod tests {
     fn a_held_connection_hears_a_device_that_speaks_first() {
         crypto_provider();
         let (_cert_pem, key_pem, cert_der) = self_signed();
-        let key_der = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-            .unwrap()
+        let key_der =
+            <rustls_pki_types::PrivateKeyDer as rustls_pki_types::pem::PemObject>::from_pem_slice(
+                key_pem.as_bytes(),
+            )
             .unwrap();
         let (listener, port) = listen();
 
@@ -258,8 +261,10 @@ mod tests {
         crypto_provider();
         let (_server_cert_pem, server_key_pem, server_cert_der) = self_signed();
         let (client_cert_pem, client_key_pem, client_cert_der) = self_signed();
-        let server_key_der = rustls_pemfile::private_key(&mut server_key_pem.as_bytes())
-            .unwrap()
+        let server_key_der =
+            <rustls_pki_types::PrivateKeyDer as rustls_pki_types::pem::PemObject>::from_pem_slice(
+                server_key_pem.as_bytes(),
+            )
             .unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
@@ -319,6 +324,7 @@ const MAX_ROUNDS: u32 = 4;
 pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Vec<String> {
     let mut problems = Vec::new();
 
+    let mut rounds = 0;
     for _ in 0..MAX_ROUNDS {
         // -- take -------------------------------------------------------------------------
         let pending = {
@@ -328,6 +334,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         if pending.is_empty() {
             break;
         }
+        rounds += 1;
 
         let mut requests: Vec<(DeviceId, &crate::driver::host::HttpRequest)> = Vec::new();
         let mut writes: Vec<(DeviceId, &[u8])> = Vec::new();
@@ -391,12 +398,35 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // -- deliver ----------------------------------------------------------------------
         if !replies.is_empty() {
             let mut rt = rt.lock();
+            let at = rt.now();
             for (device, note, args) in replies {
-                if let Err(e) = rt.deliver_and_fire(device, note, &args) {
+                // Through `Issued` for the same reason a keypad press is: this is the data
+                // plane, and a report is the largest share of it. A replica is handed the same
+                // value and reaches the same house. See ARCHITECTURE.md §0d.
+                let issued = Issued::new(
+                    Command::Report {
+                        device,
+                        note: note.to_string(),
+                        args,
+                    },
+                    Cause::Device,
+                    at,
+                );
+                if let Err(e) = issued.apply(&mut rt) {
                     problems.push(format!("device {device}: {e}"));
                 }
             }
         }
+    }
+
+    // Anything still queued when the rounds run out is work that will not be done: a request
+    // never sent, a device never told. Silence here reads as a device that ignored a command.
+    let left = rt.lock().outbox_len();
+    if left > 0 && rounds == MAX_ROUNDS {
+        problems.push(format!(
+            "gave up after {rounds} rounds with {left} request(s) unsent — a driver is \
+             answering its own replies without finishing"
+        ));
     }
 
     problems
@@ -457,7 +487,17 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         return;
     }
     let mut rt = rt.lock();
+    let at = rt.now();
     for (device, args) in heard {
-        let _ = rt.deliver_and_fire(device, "rx", &args);
+        let issued = Issued::new(
+            Command::Report {
+                device,
+                note: "rx".into(),
+                args,
+            },
+            Cause::Device,
+            at,
+        );
+        let _ = issued.apply(&mut rt);
     }
 }

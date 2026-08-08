@@ -625,10 +625,12 @@ impl Runtime {
         let mut fired = Vec::new();
         let mut pending: Vec<Event> = events.to_vec();
 
+        let mut rounds = 0;
         for _ in 0..MAX_CHAIN {
             if pending.is_empty() {
                 break;
             }
+            rounds += 1;
             // Every round re-arms, because a rule's own actions can satisfy or break another
             // rule's waiting period — a light coming on is exactly what a "has been dark for
             // ten minutes" rule needs to hear about.
@@ -677,6 +679,19 @@ impl Runtime {
             }
 
             pending = next_round;
+        }
+
+        // Reaching the limit with work still queued means a chain was cut, and a rule that
+        // silently did not run is the worst kind of not running: the house looks like it
+        // ignored somebody. Said out loud rather than left to be inferred from a light that
+        // did not come on — the codebase's own rule about caps that truncate.
+        if !pending.is_empty() {
+            eprintln!(
+                "automation: stopped after {rounds} rounds with {} event(s) still to consider \
+                 — a rule's actions are re-triggering rules, which is a loop rather than a \
+                 workload. The rules involved will not have run.",
+                pending.len()
+            );
         }
         fired
     }

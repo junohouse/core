@@ -115,6 +115,12 @@ the lock is cheap, and opening the socket then needs no runtime at all.
 Anything a reply asks for lands back on the outbox and is taken by the next round: one level
 of chaining per round, `MAX_ROUNDS` of them. That bound is load-bearing — see invariant 3.
 
+Reaching it is reported rather than absorbed. A driver answering its own answers forever used
+to look, from outside `pump`, exactly like finishing: an empty problem list, and the requests
+still queued simply dropped — a device that was never told anything, reported as success. The
+same applies to `MAX_CHAIN` in the rule engine, where the truncated thing is a rule that
+silently did not run. Both now say what they abandoned.
+
 *Guarded by* `tests/pump.rs`, which measures the wall clock rather than reading the code.
 Holding the lock across the perform phase reproduces the 5.7 seconds; making the requests
 serial turns four devices at 400 ms into 1.6 seconds instead of 400.
@@ -411,9 +417,26 @@ Two things must be true before that is possible, and both are cheap now and expe
 
   `tests` in that module hold the property the whole design rests on: the same commands, in
   the same order, at the same instants, reach the same house — checked *through the serialised
-  form*, because that is what a replica would actually receive. It is not yet the dispatch
-  path; `Runtime::command` still is, and moving the API onto `Issued::apply` is the remaining
-  step.
+  form*, because that is what a replica would actually receive.
+
+  It **is** the dispatch path. Every runtime write enters through `Issued::apply`: the tool
+  surface's device and room commands, and every device report — which is the largest share of
+  the stream in a running house. `Runtime::deliver_and_fire` has exactly one caller left, which
+  is what makes that structural rather than a convention.
+
+  Two things a rule's own commands are deliberately *not* in the stream. A replica replaying a
+  report runs the same rules against the same state and issues the same commands itself;
+  recording them separately would apply every automation twice. So `fire` stays inside the
+  transition, and `Runtime::command` stays directly reachable from the rule engine.
+
+  Wiring it found a live bug rather than only preparing for a cluster. Nothing on the way in
+  had ever set a cause, so every command from every door landed in history as
+  `Person(Unknown)` — not by anyone's decision, but because that is what `Runtime` happens to
+  default to. The intent log knew which surface a request arrived on and the journal did not,
+  so the two records of the same act disagreed, and the miner reads both: a wall keypad weighed
+  as if somebody had spoken is a habit promoted to a deliberate instruction. `ai::Ctx` now
+  carries a `Surface`, which is a field rather than a default so the compiler asks every door.
+  *Guarded by* `tests/ai_tools.rs`.
 
 - **Transitions must be deterministic.** No wall clock or randomness *inside* a transition;
   time arrives as part of the command. `Runtime::now()` reads an injectable clock, `at_time`
