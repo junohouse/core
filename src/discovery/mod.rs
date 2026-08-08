@@ -307,6 +307,32 @@ fn drive(
                 input = next;
                 continue;
             }
+            // The third step core acts on itself, and the cheapest of the three: no socket,
+            // no deadline, just work the driver would otherwise have linked a crypto stack to
+            // do. See `SetupStep::MakeIdentity`.
+            SetupStep::MakeIdentity { common_name, note } => {
+                if !note.is_empty() {
+                    say(&note);
+                }
+                let mut next = Args::new();
+                match make_identity(&common_name) {
+                    Ok((key_pem, csr_pem)) => {
+                        next.insert("key_pem".into(), json!(key_pem));
+                        next.insert("csr_pem".into(), json!(csr_pem));
+                    }
+                    // Unlike a refused connection this is not something a driver waits out —
+                    // if key generation fails the flow cannot continue — but it is still
+                    // reported as data so the driver writes the message a person reads.
+                    Err(e) => {
+                        next.insert("error".into(), json!(e));
+                    }
+                }
+                if !note.is_empty() {
+                    next.insert("note".into(), json!(note));
+                }
+                input = next;
+                continue;
+            }
             other => {
                 session.step = other;
                 return Ok(session);
@@ -317,6 +343,35 @@ fn drive(
     Err(format!(
         "`{}` kept asking for requests without finishing",
         session.driver_id
+    ))
+}
+
+/// A fresh private key and a certificate signing request for it, both PEM.
+///
+/// Here rather than in the driver that wanted it because a driver is a separately linked
+/// library: `rcgen` and `ring` compiled into one are shared with nothing, while this copy is
+/// already in the binary for the controller's own TLS. See `SetupStep::MakeIdentity`.
+fn make_identity(common_name: &str) -> Result<(String, String), String> {
+    // Empty would produce a certificate with no subject at all, which some bridges sign and
+    // others reject — a default is friendlier than a failure and there is no wrong answer.
+    let name = if common_name.trim().is_empty() {
+        "juno"
+    } else {
+        common_name.trim()
+    };
+    let key = rcgen::KeyPair::generate().map_err(|e| format!("generating a key: {e}"))?;
+    let mut params = rcgen::CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    let csr = params
+        .serialize_request(&key)
+        .map_err(|e| format!("building a signing request: {e}"))?;
+    Ok((
+        key.serialize_pem(),
+        csr.pem()
+            .map_err(|e| format!("encoding the request: {e}"))?,
     ))
 }
 
