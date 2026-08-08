@@ -214,8 +214,16 @@ impl Housekeeping {
 
         if elapsed(self.last_mine) > std::time::Duration::from_secs(3600) {
             self.last_mine = Some(now);
-            // A snapshot rather than the live runtime: mining reads a month of history and the
-            // whole project, and holding the runtime lock for that would stall the house.
+            // This holds the runtime lock for the whole mine, and that is a considered
+            // choice rather than an oversight: measured at roughly 30 ms over a month of
+            // history at demo-house scale — see `tests/mine_timing.rs`, which bounds it.
+            //
+            // It is the one place control-plane work runs against live state, and it gets
+            // away with it because it is hourly and small. If that bound is ever tripped the
+            // answer is to mine against a detached copy of the project and rules rather than
+            // to raise the number, because every room feels this at the same moment.
+            //
+            // (An earlier comment here claimed it already took a snapshot. It never did.)
             let rt = rt.lock().unwrap();
             let store = store.lock().unwrap();
             match crate::house::insight::mine_and_save(
