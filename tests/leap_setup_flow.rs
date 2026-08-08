@@ -63,6 +63,72 @@ fn an_address_moves_to_a_button_press_prompt() {
     }
 }
 
+/// The driver stopped carrying a crypto stack and started asking core for one, so what used to
+/// be its own four lines is now a contract between two repositories — the kind of seam that
+/// looks fine because the flow still reaches the right screen while the thing being handed over
+/// is empty. `SetupStep::MakeIdentity` is `Fetch`'s shape: the driver never sees a step it did
+/// not ask for, and the installer never sees this one at all.
+///
+/// So this asserts the payload, not the screen: after the button-press prompt the flow is
+/// holding a real private key and a real signing request, both of which the bridge is about to
+/// be shown. Break `make_identity` and the two tests either side of this one fail too, but they
+/// fail on the step — this one names what actually went missing.
+#[test]
+fn the_controller_hands_the_driver_a_real_pairing_identity() {
+    let mut rt = rt_with_leap_driver();
+    let session = rt
+        .setup_start_with("lutron.caseta.leap_bridge", serde_json::Value::Null)
+        .unwrap();
+    let session = rt
+        .setup_advance(
+            session,
+            &common::args(&[("Bridge address", "10.0.0.5".into())]),
+        )
+        .unwrap();
+
+    let pem = |key: &str| {
+        session
+            .state
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("the flow is holding no `{key}`: {}", session.state))
+            .to_string()
+    };
+    let (key_pem, csr_pem) = (pem("key_pem"), pem("csr_pem"));
+
+    assert!(
+        key_pem.starts_with("-----BEGIN PRIVATE KEY-----")
+            && key_pem.trim_end().ends_with("-----END PRIVATE KEY-----"),
+        "not a PEM private key: {}",
+        &key_pem[..key_pem.len().min(60)]
+    );
+    assert!(
+        csr_pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----")
+            && csr_pem
+                .trim_end()
+                .ends_with("-----END CERTIFICATE REQUEST-----"),
+        "not a PEM signing request: {}",
+        &csr_pem[..csr_pem.len().min(60)]
+    );
+
+    // A constant baked into either side would satisfy everything above. Two flows must not
+    // hand out the same key — the certificate is this installation's identity to the bridge.
+    let second = rt
+        .setup_start_with("lutron.caseta.leap_bridge", serde_json::Value::Null)
+        .unwrap();
+    let second = rt
+        .setup_advance(
+            second,
+            &common::args(&[("Bridge address", "10.0.0.5".into())]),
+        )
+        .unwrap();
+    assert_ne!(
+        second.state.get("key_pem").and_then(|v| v.as_str()),
+        Some(key_pem.as_str()),
+        "two installations were given the same private key"
+    );
+}
+
 #[test]
 fn a_single_mdns_candidate_skips_the_form() {
     let mut rt = rt_with_leap_driver();

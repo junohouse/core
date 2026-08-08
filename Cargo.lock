@@ -581,8 +581,8 @@ dependencies = [
 
 [[package]]
 name = "driver-sdk"
-version = "0.5.0"
-source = "git+https://github.com/junohouse/driver-sdk?tag=v0.5.0#59d370f261d8cb3284ae423cbcfe82077288d374"
+version = "0.6.0"
+source = "git+https://github.com/junohouse/driver-sdk?tag=v0.6.0#d281fbd86e17f7603593bacf16b8b4a34e6d5a77"
 dependencies = [
  "anyhow",
  "semver",
