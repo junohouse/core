@@ -13,7 +13,7 @@ use crate::driver::manifest::{LocalId, Manifest};
 use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
 use crate::house::project::{BindingId, Project};
 use driver_sdk::proxy::{CallError, ProxyRegistry, Resolved};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -34,7 +34,7 @@ const MAX_JOURNAL: usize = 10_000;
 /// person's own doing from a rule's output. Without that distinction the first rule you accept
 /// starts producing the very pattern that suggested it, the miner reads its own work as fresh
 /// evidence, and proposes the same rule again forever.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cause {
     /// A person, and how they asked.
     ///
@@ -54,7 +54,7 @@ pub enum Cause {
 }
 
 /// How a person asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Surface {
     /// Spoken. Deliberate, situated, and the best evidence there is.
@@ -560,6 +560,26 @@ impl Runtime {
     /// Nested calls inherit, which is the whole point: an automation's `room_command` fans out
     /// to a dozen device commands through code that has never heard of automations, and every
     /// one of them has to land in history as the rule's doing rather than a person's.
+    /// Run `f` attributed to a cause that arrived with a command rather than being chosen
+    /// here. `as_person` and `as_rule` are the ordinary doors; this one exists because a
+    /// replayed command carries its own cause, and inventing a fresh one would rewrite whose
+    /// doing it was — which is exactly the distinction the miner reads history for.
+    pub fn as_caused_by<T>(&mut self, cause: Cause, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.attributed(cause, f)
+    }
+
+    /// Everything a person could observe about the house, as one value.
+    ///
+    /// For comparing one house with another — a replica against what it replayed. Only state
+    /// is included, not the machinery: two controllers agreeing means agreeing about whether a
+    /// light is on, not about how many sessions they have handed out.
+    pub fn observable(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bindings": self.state.iter().collect::<std::collections::BTreeMap<_, _>>(),
+            "rooms": self.rooms.iter().collect::<std::collections::BTreeMap<_, _>>(),
+        })
+    }
+
     fn attributed<T>(&mut self, cause: Cause, f: impl FnOnce(&mut Self) -> T) -> T {
         let previous = std::mem::replace(&mut self.cause, cause);
         let out = f(self);

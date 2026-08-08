@@ -21,6 +21,7 @@ pub mod automation;
 pub mod backtest;
 pub mod bundle;
 pub mod clock;
+pub mod command;
 pub mod insight;
 pub mod memory;
 pub mod moment;

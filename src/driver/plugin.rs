@@ -25,17 +25,6 @@ use libloading::{Library, Symbol};
 use serde_json::Value;
 use std::path::Path;
 
-/// FNV-1a. Only needs to distinguish one build of a driver from another, so a short
-/// non-cryptographic hash is the right size of tool.
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x1000_0000_01b3);
-    }
-    hash
-}
-
 /// Bumped when the request/response shape changes incompatibly. A driver built against an
 /// older ABI is refused rather than half-understood.
 pub const ABI_VERSION: u32 = 1;
@@ -124,16 +113,26 @@ impl Plugin {
     pub fn from_bytes(bytes: &[u8], name: &str, dir: &Path) -> Result<Plugin> {
         std::fs::create_dir_all(dir)?;
 
-        let digest = fnv(bytes);
+        // SHA-256, and it used to be a hand-written FNV-1a on the grounds that this only has
+        // to tell one build of a driver from another. That is true of *accidental* collisions
+        // and this is a content-addressed filename: the name decides which shared library gets
+        // loaded, and `if !path.exists()` means a name that already exists is trusted without
+        // looking. A hash somebody can aim is the wrong tool for choosing which native code to
+        // run, and `sha2` is already here verifying these same packages against the registry.
+        //
+        // Changing it renames every cached plugin, so the first start after this re-extracts
+        // them and leaves the old files behind. One-off, and they are rewritable from the
+        // packages they came from.
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
         let extension = Path::new(name)
             .extension()
             .map(|e| e.to_string_lossy().to_string())
             .unwrap_or_else(|| "dylib".into());
-        let path = dir.join(format!("{digest:016x}.{extension}"));
+        let path = dir.join(format!("{digest}.{extension}"));
 
         if !path.exists() {
             // Write elsewhere and rename, so a reader never sees a half-written library.
-            let staging = dir.join(format!("{digest:016x}.{}.partial", std::process::id()));
+            let staging = dir.join(format!("{digest}.{}.partial", std::process::id()));
             std::fs::write(&staging, bytes)?;
             // A concurrent writer may have won; its bytes are identical, so either is fine.
             let _ = std::fs::rename(&staging, &path);

@@ -248,6 +248,21 @@ because there is no command stream to replicate.
 
 Two things must be true before that is possible, and both are cheap now and expensive later:
 
+- **Commands must be data.** `house::command::Command` is that type: what a keypad, a rule,
+  the assistant or a device report does, expressed as something that crosses a wire. Data
+  rather than closures for two reasons, and the second is the one that decided it. A channel of
+  closures gives a single owner but enforces nothing — code can open a socket, and running it
+  on the owning thread blocks that thread exactly as holding the lock blocked every caller. A
+  command has no body to put a network call inside, so the thing invariant 1 forbids becomes
+  unsayable rather than discouraged. And a boxed closure does not cross a wire, so it could
+  never be replayed.
+
+  `tests` in that module hold the property the whole design rests on: the same commands, in
+  the same order, at the same instants, reach the same house — checked *through the serialised
+  form*, because that is what a replica would actually receive. It is not yet the dispatch
+  path; `Runtime::command` still is, and moving the API onto `Issued::apply` is the remaining
+  step.
+
 - **Transitions must be deterministic.** No wall clock or randomness *inside* a transition;
   time arrives as part of the command. `Runtime::now()` reads an injectable clock, `at_time`
   pins it, and the transition path honours it — `tick_schedules`, `tick_timers` and the solar

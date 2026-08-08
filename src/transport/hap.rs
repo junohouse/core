@@ -200,16 +200,32 @@ fn tlv_error(items: &[(u8, Vec<u8>)]) -> Option<String> {
 /// HKDF-SHA512 to 32 bytes. Every key HAP derives is one expand block, so the general form is
 /// more machinery than this needs.
 fn hkdf(salt: &[u8], info: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let prk = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA512, salt), ikm);
-    let mut block = info.to_vec();
-    block.push(0x01);
-    let okm = ring::hmac::sign(
-        &ring::hmac::Key::new(ring::hmac::HMAC_SHA512, prk.as_ref()),
-        &block,
-    );
+    // `ring`'s, not ours. This was extract-and-expand written out by hand — an HMAC for the
+    // pseudo-random key, then a second over `info || 0x01` for the one block HAP needs. It was
+    // correct, and it was still a cryptographic primitive implemented in this file when the
+    // crate already in use implements it: the counter, the block boundary and the truncation
+    // are all places to be quietly wrong, and being quietly wrong here means keys that look
+    // fine and decrypt nothing.
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA512, salt).extract(ikm);
+    let info = [info];
+    let okm = prk
+        .expand(&info, HkdfOut)
+        .expect("a 32-byte output is within HKDF-SHA-512's limit");
     let mut out = [0u8; 32];
-    out.copy_from_slice(&okm.as_ref()[..32]);
+    okm.fill(&mut out)
+        .expect("the buffer is exactly the length asked for");
     out
+}
+
+/// HAP wants 32 bytes out of HKDF-SHA-512, which `ring` expresses as the type of the key you
+/// are deriving rather than as a number.
+#[derive(Debug, Clone, Copy)]
+struct HkdfOut;
+
+impl ring::hkdf::KeyType for HkdfOut {
+    fn len(&self) -> usize {
+        32
+    }
 }
 
 fn sha512(parts: &[&[u8]]) -> Vec<u8> {
@@ -824,6 +840,28 @@ mod tests {
         assert_eq!(tlv_get(&back, T_STATE), Some([3u8].as_slice()));
         assert_eq!(tlv_get(&back, T_PUBLIC_KEY), Some(long.as_slice()));
         assert_eq!(tlv_get(&back, T_PROOF), Some([7u8; 64].as_slice()));
+    }
+
+    /// A fixed vector, and the reason it is fixed rather than a round trip.
+    ///
+    /// Both sides of the pairing test derive their keys with *this* function, so they would go
+    /// on agreeing with each other even if the derivation changed — a round trip cannot see a
+    /// mistake it makes twice. A real accessory does not use our code, so what has to hold is
+    /// the value itself. Captured from the implementation that shipped, and it is HAP's
+    /// arrangement of HKDF-SHA-512: extract with the salt, expand one block with the info.
+    #[test]
+    fn key_derivation_stays_bit_for_bit_what_it_was() {
+        let got = hkdf(
+            b"Pair-Setup-Encrypt-Salt",
+            b"Pair-Setup-Encrypt-Info",
+            b"secret",
+        );
+        assert_eq!(
+            hex::encode(got),
+            "9ba61fd9bf136fa77d322023e40aa03824f6d4d1b2524654e5342ef8ec94d468",
+            "the session keys changed — every accessory already paired with this controller \
+             would stop decrypting, and the only way back is a factory reset"
+        );
     }
 
     #[test]
