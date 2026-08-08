@@ -255,10 +255,11 @@ impl Topology {
                 base_cost.insert(node, cable_cost(&c.class));
                 carried.insert(node, signal.ok(&c.class));
                 if signal.ok(&c.class) {
+                    // Exhaustive on purpose: a third direction should stop the build here
+                    // rather than quietly route nothing.
                     match c.dir {
                         Direction::Provider => providers.entry(device.id).or_default().push(node),
                         Direction::Consumer => consumers.entry(device.id).or_default().push(node),
-                        _ => {}
                     }
                 }
             }

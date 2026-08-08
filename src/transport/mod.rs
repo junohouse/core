@@ -119,34 +119,14 @@ impl Io {
         }
 
         for (device, note, args) in replies {
-            match rt.deliver_and_fire(device, note, &args) {
-                Ok((caused, _)) => {
-                    // A reply can produce more requests — a Roku's app list, a Denon's status
-                    // echo. One extra pass is enough; deeper than that is a loop.
-                    if !caused.is_empty() {
-                        problems.extend(self.flush_once(rt, &caused));
-                    }
-                }
-                Err(e) => problems.push(format!("device {device}: {e}")),
-            }
-        }
-        problems
-    }
-
-    /// One pass with no follow-up, so `flush` cannot recurse forever.
-    fn flush_once(&mut self, rt: &mut Runtime, events: &[Event]) -> Vec<String> {
-        let mut problems = Vec::new();
-        for event in events {
-            if let Event::Http { device, request } = event {
-                match Http::request(request) {
-                    Ok(response) => {
-                        let mut args = Args::new();
-                        args.insert("body".into(), parse_body(&response.body));
-                        args.insert("status".into(), json!(response.status));
-                        let _ = rt.deliver_and_fire(*device, "http_response", &args);
-                    }
-                    Err(e) => problems.push(format!("{}: {e}", request.url)),
-                }
+            // A reply can produce more requests — a Roku's app list, a Denon's status echo.
+            // Those are *already queued*: `process` puts every `Http` and `Tx` a driver asks
+            // for into the outbox, and returns it as well. Carrying them out here too meant
+            // each one went on the wire twice, and the doubling compounded through the chain
+            // — a driver's single follow-up became twenty-nine requests. So this delivers and
+            // stops; `pump`'s next round takes them off the outbox exactly once.
+            if let Err(e) = rt.deliver_and_fire(device, note, &args) {
+                problems.push(format!("device {device}: {e}"));
             }
         }
         problems
@@ -154,6 +134,10 @@ impl Io {
 
     /// Drain everything dispatch queued and carry it out, including whatever the replies
     /// cause. This is the one call a server loop needs.
+    ///
+    /// Each round takes what is on the outbox and performs it; anything a reply asks for lands
+    /// back on the outbox and is picked up by the next round. One level of chaining per round,
+    /// bounded — which is what stops a driver that answers its own request forever.
     pub fn pump(&mut self, rt: &mut Runtime) -> Vec<String> {
         let mut problems = Vec::new();
         // A reply can queue more work — a Roku's app list, a Denon echoing its status. Bound
@@ -251,7 +235,7 @@ fn parse_body(body: &str) -> Value {
 mod tests {
     use super::tls::crypto_provider;
     use super::*;
-    
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
