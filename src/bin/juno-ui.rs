@@ -34,7 +34,7 @@
 //! ponytail: no TLS, no auth, no caching headers on the app itself. A LAN service in front of
 //! a LAN service. Put a real reverse proxy in front of it the day this faces the internet.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tiny_http::{Header, Request, Response, Server};
 
@@ -124,30 +124,70 @@ fn handle(
         return request.respond(page(413, b"body too large".to_vec(), "text/plain"));
     }
 
-    let response = match forward(core, &method, &target, &request, body) {
-        Ok((status, mime, bytes)) => page(status, bytes, &mime),
-        // The controller being down is the common case here — it restarts, this does not —
-        // so say which address failed rather than just "error".
-        Err(e) => page(
+    // A held stream — `/events` — has no end to buffer to. Reading it to a `Vec` the way an
+    // ordinary reply is read waits for a body that never finishes, so the page gets nothing at
+    // all: the whole point of the stream, silently swallowed by the thing in front of it.
+    // Recognised by what the controller says it is rather than by path, so anything else that
+    // streams later works without this having to be told about it.
+    match open(core, &method, &target, &request, body) {
+        Ok(mut answer) if answer.mime.starts_with("text/event-stream") => {
+            let mut out = request.into_writer();
+            write!(
+                out,
+                "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nCache-Control: no-cache\r\n\
+                 Connection: close\r\n\r\n",
+                answer.status, answer.mime
+            )?;
+            out.flush()?;
+            relay(&mut answer.body, &mut out);
+            Ok(())
+        }
+        Ok(mut answer) => {
+            let mut bytes = Vec::new();
+            let read = answer
+                .body
+                .by_ref()
+                .take(MAX_BODY as u64)
+                .read_to_end(&mut bytes);
+            let response = match read {
+                Ok(_) => page(answer.status, bytes, &answer.mime),
+                Err(e) => page(
+                    502,
+                    format!("the controller stopped mid-answer: {e}").into_bytes(),
+                    "text/plain; charset=utf-8",
+                ),
+            };
+            request.respond(response)
+        }
+        // The controller being down is the common case here — it restarts, this does not — so
+        // say which address failed rather than just "error".
+        Err(e) => request.respond(page(
             502,
             format!("cannot reach the controller at {core}: {e}").into_bytes(),
             "text/plain; charset=utf-8",
-        ),
-    };
-    request.respond(response)
+        )),
+    }
 }
 
-/// One request passed through to the controller, kept as bytes.
+/// A reply from the controller, headers read and body not yet touched.
+struct Answer {
+    status: u16,
+    mime: String,
+    body: ureq::BodyReader<'static>,
+}
+
+/// One request passed through to the controller, answered but not yet read.
 ///
 /// Bytes rather than text on purpose: `/artwork` answers with a JPEG, and a decode-and-reencode
-/// in the middle of a proxy turns a channel logo into rubble.
-fn forward(
+/// in the middle of a proxy turns a channel logo into rubble. A reader rather than a `Vec` so
+/// the caller can decide — some answers end and some do not.
+fn open(
     core: &str,
     method: &str,
     target: &str,
     request: &Request,
     body: Vec<u8>,
-) -> Result<(u16, String, Vec<u8>), String> {
+) -> Result<Answer, String> {
     let mut out = ureq::http::Request::builder()
         .method(method)
         .uri(format!("{core}{target}"));
@@ -166,7 +206,7 @@ fn forward(
         .body(body)
         .map_err(|e| format!("`{target}` is not a usable request: {e}"))?;
 
-    let mut response = agent().run(out).map_err(|e| e.to_string())?;
+    let response = agent().run(out).map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
     let mime = response
         .headers()
@@ -174,13 +214,11 @@ fn forward(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY as u64)
-        .read_to_vec()
-        .map_err(|e| e.to_string())?;
-    Ok((status, mime, bytes))
+    Ok(Answer {
+        status,
+        mime,
+        body: response.into_body().into_reader(),
+    })
 }
 
 /// Built once and shared, so the connection to the controller is pooled rather than
@@ -197,7 +235,10 @@ fn agent() -> &'static ureq::Agent {
                 .max_redirects_will_error(false)
                 // Long enough for a driver install or a network scan, which are the slow ones.
                 .timeout_recv_response(Some(std::time::Duration::from_secs(120)))
-                .timeout_recv_body(Some(std::time::Duration::from_secs(120)))
+                // No deadline on the body: `/events` is meant to stay open for as long as the
+                // screen is. A stalled ordinary reply costs one parked thread, which is the
+                // cheaper of the two mistakes.
+                .timeout_recv_body(None)
                 .user_agent("juno-ui")
                 .build(),
         )
@@ -241,6 +282,29 @@ fn static_file(root: &Path, path: &str) -> Option<(Vec<u8>, &'static str)> {
     std::fs::read(file).ok().map(|b| (b, mime))
 }
 
+/// Copy a stream through as it arrives, pushing each piece out before waiting for the next.
+///
+/// By hand rather than with `io::copy`, and the flush is the entire reason. `copy` writes
+/// without flushing and the writer underneath buffers, so every event sat in that buffer
+/// waiting for a stream that by definition never ends — the page received nothing at all,
+/// while everything looked correct from the outside. An event is only delivered once it is
+/// pushed.
+///
+/// Ends when either side goes away, which is the only signal there is: a closed browser tab
+/// announces nothing, it just stops accepting writes.
+fn relay(from: &mut impl Read, to: &mut impl Write) {
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = match from.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if to.write_all(&chunk[..read]).is_err() || to.flush().is_err() {
+            break;
+        }
+    }
+}
+
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).expect("a header this module wrote is valid ASCII")
 }
@@ -254,6 +318,62 @@ fn page(status: u16, body: Vec<u8>, mime: &str) -> Response<std::io::Cursor<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records what it was asked to do, in order, so a test can tell writing from delivering.
+    #[derive(Default)]
+    struct Spy {
+        log: Vec<String>,
+    }
+
+    impl Write for Spy {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.log
+                .push(format!("write {}", String::from_utf8_lossy(buf)));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.log.push("flush".into());
+            Ok(())
+        }
+    }
+
+    /// Hands over one piece at a time, the way a held stream does.
+    struct Dribble(Vec<&'static [u8]>);
+
+    impl Read for Dribble {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let piece = self.0.remove(0);
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    /// The bug this exists to prevent, and it is invisible to any test that only looks at the
+    /// bytes that eventually arrive: with `io::copy` every one of these was written and none
+    /// was flushed, so the whole lot sat in a buffer until a stream that never ends ended.
+    /// What matters is that each piece is pushed out *before* the next is waited for.
+    #[test]
+    fn each_piece_is_delivered_rather_than_buffered() {
+        let mut out = Spy::default();
+        relay(
+            &mut Dribble(vec![b"data: one\n\n", b"data: two\n\n"]),
+            &mut out,
+        );
+        assert_eq!(
+            out.log,
+            vec![
+                "write data: one\n\n".to_string(),
+                "flush".to_string(),
+                "write data: two\n\n".to_string(),
+                "flush".to_string(),
+            ],
+            "each event must be flushed as it arrives, not left for the end of a stream that \
+             has no end"
+        );
+    }
 
     /// The guard that stops a URL reading the rest of the disk. `/ui/../../etc/passwd` is the
     /// whole reason `static_file` canonicalises instead of just joining.

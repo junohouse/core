@@ -35,6 +35,7 @@
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
 //!   GET  /snapshot              rooms, devices, automations — what webui polls
+//!   GET  /events                server-sent events: one line whenever the house changes
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
@@ -275,6 +276,12 @@ fn handle(
             .map(|(_, v)| v.into_owned())
     };
 
+    // A held stream, so it never reaches `respond` and never returns. Routed before the body
+    // is read because there is no body to read.
+    if method == "GET" && path == "/events" {
+        return serve_events(request, rt);
+    }
+
     // MCP frames its own responses — a notification gets no body at all, and a batch gets an
     // array — so it cannot go through `route`, which always answers with one JSON object. It
     // settles for itself too, which is why `store` goes with it.
@@ -426,6 +433,73 @@ fn rendered(
 enum Which {
     Project,
     Snapshot,
+}
+
+// ---------------------------------------------------------------------------------------
+// Telling a screen that something happened
+// ---------------------------------------------------------------------------------------
+
+/// How often a held stream looks to see whether the house has moved.
+///
+/// Reading a `u64` under the runtime lock, so twenty panels cost about twenty microseconds a
+/// second between them. The number is a latency budget rather than a load one: a wall panel
+/// should show a light coming on faster than a person can look up at it.
+const EVENT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Nothing has happened for this long, so say so. Idle streams get closed by anything in the
+/// middle — a proxy, a phone's radio going to sleep — and a comment line is the cheapest way
+/// to find out before a person does.
+const EVENT_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `GET /events` — server-sent events, one line per change.
+///
+/// **What it deliberately does not send is the change itself.** It sends the revision, and the
+/// screen re-reads whatever view it draws. That costs almost nothing now that a view is
+/// rendered once per change rather than once per asker, and it means a client cannot drift:
+/// there is no incremental state to apply wrongly, no ordering to get wrong, and a client that
+/// misses an event catches up on the next one. Diffs can come later if a payload ever gets big
+/// enough to be worth the bugs.
+///
+/// SSE rather than a websocket because the traffic is one-directional — commands already have
+/// a perfectly good POST — and because it reconnects by itself.
+///
+/// ponytail: a thread per held stream, and it polls a counter rather than being woken. That is
+/// twenty threads asleep for twenty panels, which is nothing, and it keeps the notification out
+/// of the dispatch path entirely. Wake it with a condvar if the thread count ever matters.
+fn serve_events(request: Request, rt: Arc<Mutex<Runtime>>) -> std::io::Result<()> {
+    let mut stream = request.into_writer();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\
+         Connection: close\r\n\r\n"
+    )?;
+    // Told immediately what the house is at, so a screen that has just connected does not have
+    // to wait for something to happen before it knows it is current.
+    let mut sent = rt.lock().unwrap().revision();
+    write!(stream, "retry: 2000\ndata: {{\"revision\":{sent}}}\n\n")?;
+    stream.flush()?;
+
+    let mut quiet_since = std::time::Instant::now();
+    loop {
+        std::thread::sleep(EVENT_POLL);
+        let now = rt.lock().unwrap().revision();
+
+        if now != sent {
+            sent = now;
+            quiet_since = std::time::Instant::now();
+            write!(stream, "data: {{\"revision\":{now}}}\n\n")?;
+        } else if quiet_since.elapsed() >= EVENT_HEARTBEAT {
+            quiet_since = std::time::Instant::now();
+            write!(stream, ": still here\n\n")?;
+        } else {
+            continue;
+        }
+
+        // The only way this thread learns the screen has gone: the write fails, and the `?`
+        // ends it. There is no other signal — a closed browser tab sends nothing.
+        stream.flush()?;
+    }
 }
 
 fn route(

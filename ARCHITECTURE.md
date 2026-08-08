@@ -136,6 +136,32 @@ likely to matter next.
   cannot be fully precomputed, only the wiring. Enumerate candidate paths on the control plane
   and score them on the data plane if the search ever matters.
 
+### 0a. Keeping a screen current
+
+Two halves, and they only work together.
+
+**Rendering once per change.** `/project` is a pure function of the house, and twenty panels
+polling it were re-deriving the same answer twenty times a second while holding the runtime
+lock — 3.6 ms a render on a thirteen-device house, so 73 ms of every second. It is now rendered
+when the house changes and handed out as text: 193 µs a poll, which is what `/health` costs.
+The win is not that a render got faster, it is that **the cost stopped scaling with how many
+people are looking**.
+
+Keyed on `Runtime::revision`, bumped where changes already funnel — the two journal appends,
+the recompile behind a rule edit, and `settle` for project edits that change a view without
+changing any device's state. A render also expires after 200 ms, as a backstop rather than the
+mechanism: that surface is small but not zero, so a bump nobody adds costs a fraction of a
+second of staleness instead of a permanently wrong screen.
+
+**Telling the screen.** `GET /events` holds a server-sent-event stream and emits the revision
+whenever it moves. It deliberately does not send the change: the screen re-reads a view that
+now costs nothing, so there is no incremental state to apply wrongly, no ordering to get wrong,
+and a client that misses an event catches up on the next one.
+
+That combination is why the polling half had to come first — push is only cheap because a
+re-read is. Latency is under the 50 ms the stream looks at the counter on; a thread per held
+stream, asleep, which is nothing for the number of screens a house has.
+
 ### Where a cluster would attach
 
 Not built, and worth knowing the shape before it is. The reason `Runtime` is moving toward
@@ -1031,8 +1057,8 @@ at `/`. It is gone — `webui` is the resident screen.
 
 ### Configurator
 
-React, served by `juno-ui`, polling today and destined for a push channel — see §0 on why the
-snapshot that would feed one falls out of the actor work rather than being bolted on. VS Code layout — activity bar → tree → central
+React, served by `juno-ui`. It draws from `/project` and is told when to re-read it by
+`/events` — see §0a. VS Code layout — activity bar → tree → central
 pane — because it is the right shape for this.
 
 ```
