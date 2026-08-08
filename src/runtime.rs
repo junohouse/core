@@ -256,6 +256,12 @@ pub struct Runtime {
     automations: Vec<crate::house::automation::Automation>,
     /// What a press looks up. Derived state — see [`crate::house::program`].
     pub(crate) program: crate::house::program::Program,
+    /// The wiring, prebuilt per signal. Derived state too, but validated against the project
+    /// on read rather than rebuilt on write — see [`crate::house::path::TopologyCache`].
+    ///
+    /// Public for its `builds()` counter, which is how anybody — a test, or somebody watching
+    /// a live controller — checks that control-plane work has not leaked onto the data plane.
+    pub topology: crate::house::path::TopologyCache,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
     /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
@@ -373,6 +379,7 @@ impl Runtime {
             rooms: BTreeMap::new(),
             automations: Vec::new(),
             program: crate::house::program::Program::default(),
+            topology: crate::house::path::TopologyCache::default(),
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
             driver_dir: std::path::PathBuf::from("dist"),

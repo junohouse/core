@@ -87,3 +87,77 @@ fn rules_wake_in_the_order_they_were_written() {
         vec![first, second, third]
     );
 }
+
+/// The AV half of the same idea: the wiring is control plane, so working out a path must not
+/// re-walk every device and every cable on a press.
+///
+/// `builds()` counts how many times the wiring has actually been walked. What matters is that
+/// it moves when somebody re-patches and sits still when somebody uses the house — a count
+/// that climbed per press would mean control-plane work had leaked onto the data plane, which
+/// is the thing this whole shape exists to prevent. Whether any given route *succeeds* is
+/// `routing.rs`'s business; this only watches the rebuilds.
+mod topology {
+    use driver_sdk::proxy::ProxyRegistry;
+    use junod::house::path::{self, Signal};
+
+    #[test]
+    fn the_wiring_is_walked_when_it_changes_and_not_when_it_is_used() {
+        let mut rt = junod::demo::house(ProxyRegistry::bundled().unwrap()).expect("a demo house");
+
+        // A room that has somewhere for a picture to land, and something to send it.
+        let room = rt
+            .project
+            .rooms
+            .iter()
+            .find(|r| r.video_sink.is_some())
+            .map(|r| r.id)
+            .expect("the demo house has a screen");
+        let source = rt.project.devices.first().map(|d| d.id).expect("devices");
+
+        let _ = path::route(&rt, source, room, Signal::Video);
+        let after_first = rt.topology.builds();
+        assert!(after_first > 0, "the first route has to walk the wiring");
+
+        // Using the house repeatedly must not re-walk it.
+        for _ in 0..25 {
+            let _ = path::route(&rt, source, room, Signal::Video);
+        }
+        assert_eq!(
+            rt.topology.builds(),
+            after_first,
+            "routing again must not re-walk the wiring"
+        );
+
+        // Nor must a device changing state — which is precisely the difference between the
+        // wiring and the moment. The path chosen may differ; the topology may not be rebuilt.
+        let lamp = rt
+            .project
+            .bindings
+            .first()
+            .map(|b| b.id)
+            .expect("a binding");
+        let _ = rt.command(lamp, "on", &Default::default());
+        let _ = path::route(&rt, source, room, Signal::Video);
+        assert_eq!(
+            rt.topology.builds(),
+            after_first,
+            "turning something on is not a re-patch"
+        );
+
+        // Re-patching is. Anything the graph is built from changing has to be noticed, with
+        // nobody having had to remember to say so.
+        rt.project
+            .signal_links
+            .push(junod::house::project::SignalLink {
+                from_device: source,
+                from_connection: 1,
+                to_device: source,
+                to_connection: 2,
+            });
+        let _ = path::route(&rt, source, room, Signal::Video);
+        assert!(
+            rt.topology.builds() > after_first,
+            "a new cable must be noticed without anyone announcing it"
+        );
+    }
+}
