@@ -25,6 +25,7 @@ pub mod insight;
 pub mod memory;
 pub mod moment;
 pub mod path;
+pub mod program;
 pub mod project;
 pub mod room;
 pub mod store;

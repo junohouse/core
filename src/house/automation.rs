@@ -25,6 +25,7 @@
 //! when it is written, in front of the person who asked for it, not at 2am.
 
 use crate::driver::Args;
+use crate::house::program;
 use crate::house::project::{BindingId, RoomId};
 use crate::house::sun::SunEvent;
 use crate::runtime::{Event, Pending, Runtime, Timer};
@@ -341,12 +342,50 @@ pub struct Fired {
 }
 
 impl Runtime {
+    /// The only way to change the rule set.
+    ///
+    /// The trigger index is a pure function of these rules, and keeping it in step is the sort
+    /// of obligation that survives three call sites and is forgotten at the fourth. So this is
+    /// the single door: the rules cannot be reached mutably except through here, and the guard
+    /// recompiles when it goes out of scope. A new mutation site gets the rebuild whether its
+    /// author knew about the index or not.
+    ///
+    /// Deliberately not `pub` — the API layer edits rules through the checked methods, which
+    /// validate before they mutate.
+    pub(crate) fn rules_mut(&mut self) -> RulesMut<'_> {
+        RulesMut { rt: self }
+    }
+
+    /// Which rules a signal from this binding would wake, in the order they would run.
+    ///
+    /// A lookup, not a scan — this is the same index the engine dispatches on, so what it
+    /// reports is what would actually happen. The configurator wants it to show a device's
+    /// rules; it is also the honest way to check the index has not drifted from the rule set.
+    pub fn rules_watching(&self, binding: BindingId, key: &str) -> Vec<AutomationId> {
+        let index = &self.program.triggers;
+        let mut positions: Vec<usize> = index
+            .state(binding, key)
+            .iter()
+            .chain(index.state_for(binding, key))
+            .chain(index.event(binding, key))
+            .copied()
+            .collect();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+            .into_iter()
+            .filter_map(|p| self.automations().get(p))
+            .filter(|a| a.enabled)
+            .map(|a| a.id)
+            .collect()
+    }
+
     pub fn automations(&self) -> &[Automation] {
-        &self.automations
+        self.automations_raw()
     }
 
     pub fn automation(&self, id: AutomationId) -> Option<&Automation> {
-        self.automations.iter().find(|a| a.id == id)
+        self.automations().iter().find(|a| a.id == id)
     }
 
     /// Add an automation, checking every action against the proxy contracts first.
@@ -358,7 +397,7 @@ impl Runtime {
         self.next_automation += 1;
         a.id = self.next_automation;
         let id = a.id;
-        self.automations.push(a);
+        self.rules_mut().push(a);
         Ok(id)
     }
 
@@ -373,7 +412,8 @@ impl Runtime {
         if !problems.is_empty() {
             return Err(problems);
         }
-        let Some(slot) = self.automations.iter_mut().find(|x| x.id == id) else {
+        let mut rules = self.rules_mut();
+        let Some(slot) = rules.iter_mut().find(|x| x.id == id) else {
             return Err(vec![format!("no automation {id}")]);
         };
         a.id = id;
@@ -384,13 +424,14 @@ impl Runtime {
     }
 
     pub fn remove_automation(&mut self, id: AutomationId) -> bool {
-        let before = self.automations.len();
-        self.automations.retain(|a| a.id != id);
-        self.automations.len() != before
+        let mut rules = self.rules_mut();
+        let before = rules.len();
+        rules.retain(|a| a.id != id);
+        rules.len() != before
     }
 
     pub fn set_automation_enabled(&mut self, id: AutomationId, enabled: bool) -> bool {
-        match self.automations.iter_mut().find(|a| a.id == id) {
+        match self.rules_mut().iter_mut().find(|a| a.id == id) {
             Some(a) => {
                 a.enabled = enabled;
                 true
@@ -597,17 +638,33 @@ impl Runtime {
             self.track_presence(&pending);
             let mut next_round = Vec::new();
 
-            let candidates: Vec<AutomationId> = self
-                .automations
-                .iter()
-                .filter(|a| a.enabled)
-                .filter(|a| {
-                    a.triggers
-                        .iter()
-                        .any(|t| pending.iter().any(|e| self.matches(t, e)))
-                })
-                .map(|a| a.id)
-                .collect();
+            // Data plane. The index answers "which rules named this signal at all", turning
+            // what was a scan of every rule crossed with every event into a hash lookup per
+            // event. It only *narrows*: `matches` still decides, so `to`, `op` and the rest
+            // mean exactly what they did.
+            let signals = pending.iter().filter_map(|e| match e {
+                Event::State { binding, key, .. } => Some(program::Signal::State {
+                    binding: *binding,
+                    key,
+                }),
+                Event::Notification { binding, name, .. } => Some(program::Signal::Event {
+                    binding: *binding,
+                    name,
+                }),
+                _ => None,
+            });
+            let candidates: Vec<AutomationId> =
+                program::candidates(&self.program.triggers, signals)
+                    .into_iter()
+                    .filter_map(|position| self.automations().get(position))
+                    .filter(|a| a.enabled)
+                    .filter(|a| {
+                        a.triggers
+                            .iter()
+                            .any(|t| pending.iter().any(|e| self.matches(t, e)))
+                    })
+                    .map(|a| a.id)
+                    .collect();
 
             pending.clear();
 
@@ -687,7 +744,11 @@ impl Runtime {
             }
         }
 
-        if let Some(stored) = self.automations.iter_mut().find(|x| x.id == id) {
+        // Raw, deliberately, and not through `rules_mut`: this runs every time any rule
+        // fires, and a run counter changes nothing the trigger index is built from. Sending it
+        // through the guard would recompile the whole program on the data plane — control-plane
+        // work on the hot path, which is the thing this design exists to prevent.
+        if let Some(stored) = self.automations_raw_mut().iter_mut().find(|x| x.id == id) {
             stored.runs += 1;
             stored.last_run = Some(now_iso());
         }
@@ -720,8 +781,10 @@ impl Runtime {
         // Computed once for the minute, not once per rule: every sun trigger in the house is
         // asking about the same sunset.
         let sun = self.sun_today();
+        // Not indexed, and it does not need to be: this runs once when the wall-clock minute
+        // changes, not per event. A scan of the rule set once a minute is free.
         let due: Vec<AutomationId> = self
-            .automations
+            .automations()
             .iter()
             .filter(|a| a.enabled)
             .filter(|a| a.triggers.iter().any(|t| is_due(t, of_day, day, &sun)))
@@ -779,10 +842,16 @@ impl Runtime {
                 continue;
             };
 
-            // `StateFor` triggers on every enabled rule.
+            // Same narrowing for the waiting rules: only those that named this binding and
+            // key can have a timer to arm or disarm.
             let mut arm: Vec<(i64, Timer)> = Vec::new();
             let mut disarm: Vec<Timer> = Vec::new();
-            for a in self.automations.iter().filter(|a| a.enabled) {
+            let watching: Vec<usize> = self.program.triggers.state_for(*binding, key).to_vec();
+            for a in watching
+                .into_iter()
+                .filter_map(|position| self.automations().get(position))
+                .filter(|a| a.enabled)
+            {
                 for (index, t) in a.triggers.iter().enumerate() {
                     let Trigger::StateFor {
                         binding: b,
@@ -1342,5 +1411,35 @@ equals = true"#,
         // And a normal daytime window.
         assert!(in_range(12 * 60, "09:00", "17:00"));
         assert!(!in_range(20 * 60, "09:00", "17:00"));
+    }
+}
+
+/// Mutable access to the rule set, with the trigger index rebuilt on the way out.
+///
+/// The whole value is in what it makes impossible. Three separate places in this codebase have
+/// documented an invariant and then broken it a line later — I/O under the runtime lock, a
+/// "snapshot" that takes the lock, a route cache that was never written. Derived state kept in
+/// step by remembering is derived state that drifts, so this one is kept in step by the
+/// borrow checker instead.
+pub(crate) struct RulesMut<'a> {
+    rt: &'a mut Runtime,
+}
+
+impl std::ops::Deref for RulesMut<'_> {
+    type Target = Vec<Automation>;
+    fn deref(&self) -> &Vec<Automation> {
+        self.rt.automations_raw()
+    }
+}
+
+impl std::ops::DerefMut for RulesMut<'_> {
+    fn deref_mut(&mut self) -> &mut Vec<Automation> {
+        self.rt.automations_raw_mut()
+    }
+}
+
+impl Drop for RulesMut<'_> {
+    fn drop(&mut self) {
+        self.rt.recompile();
     }
 }

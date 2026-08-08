@@ -249,7 +249,13 @@ pub struct Runtime {
     /// Room-level state. Rooms have no driver, so this is core's own bookkeeping: which
     /// source is selected, which device owns the volume, whether the room is on.
     pub(crate) rooms: BTreeMap<crate::house::project::RoomId, Args>,
-    pub(crate) automations: Vec<crate::house::automation::Automation>,
+    /// Private, and it has to stay that way: the compiled program below is derived from this,
+    /// and the only thing keeping the two in step is that [`Runtime::rules_mut`] is the sole
+    /// way in. Make this `pub(crate)` again and the next mutation site will be the one that
+    /// forgets.
+    automations: Vec<crate::house::automation::Automation>,
+    /// What a press looks up. Derived state — see [`crate::house::program`].
+    pub(crate) program: crate::house::program::Program,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
     /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
@@ -366,6 +372,7 @@ impl Runtime {
             state: BTreeMap::new(),
             rooms: BTreeMap::new(),
             automations: Vec::new(),
+            program: crate::house::program::Program::default(),
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
             driver_dir: std::path::PathBuf::from("dist"),
@@ -1430,7 +1437,23 @@ impl Runtime {
     }
 
     pub(crate) fn put_automation(&mut self, a: crate::house::automation::Automation) {
-        self.automations.push(a);
+        self.rules_mut().push(a);
+    }
+
+    /// Raw access for [`crate::house::automation::RulesMut`], which is the only caller and
+    /// recompiles on drop. Everything else goes through `automations()` or `rules_mut()`.
+    pub(crate) fn automations_raw(&self) -> &Vec<crate::house::automation::Automation> {
+        &self.automations
+    }
+
+    pub(crate) fn automations_raw_mut(&mut self) -> &mut Vec<crate::house::automation::Automation> {
+        &mut self.automations
+    }
+
+    /// Rebuild the compiled program from the rules. Control plane: called when programming
+    /// changes, never on the path of a press.
+    pub(crate) fn recompile(&mut self) {
+        self.program = crate::house::program::Program::build(&self.automations);
     }
 
     pub(crate) fn bump_automation_counter(&mut self, seen: u32) {
