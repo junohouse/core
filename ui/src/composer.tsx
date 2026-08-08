@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, useCallback, useEffect } from "react";
 import {
   Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
-  Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
+  Plus, RadioTower, Router, Speaker, Thermometer, Trash2, TriangleAlert, Tv, Volume2, Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { RoomIcon } from "./roomicons";
@@ -12,6 +12,7 @@ import { dragPayload, draggedDevices } from "./dragsel";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
 import { SetupWizard } from "./setup";
+import { AdapterTab } from "./adapters";
 
 /** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
  *  is for; text alone makes every row look the same. */
@@ -651,6 +652,15 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
           {classIcon(device.bindings[0]?.kind ?? "")}
         </span>
         <span className="tw-label">{device.name}</span>
+        {/* Added, but not finished. The row is the only place this is visible — the device
+            otherwise looks like any other until something is asked of it and nothing
+            happens. The tooltip names the fields so the fix is one click into Properties. */}
+        {device.missing.length > 0 && (
+          <span style={{ color: "var(--warn)", display: "flex", marginLeft: 4 }}
+                title={`Setup unfinished — no ${device.missing.join(", ")}`}>
+            <TriangleAlert size={13} strokeWidth={2} />
+          </span>
+        )}
         <span className="tw-meta">
           {showRoom
             ? device.bindings.map((b) => b.room).find(Boolean) ?? "no room"
@@ -945,7 +955,7 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
   onBrowse: (device: number, driver: Driver) => void;
   onGone: () => void;
 }) {
-  const [tab, setTab] = useState<"properties" | "controls" | "info">("properties");
+  const [tab, setTab] = useState<"properties" | "controls" | "info" | "adapter">("properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
   const own = Object.keys(device.properties);
@@ -953,6 +963,13 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
   const isBridge = device.bindings.some((b) => b.kind === "bridge");
   // Every bridge this device could be behind. With more than one, which is which matters.
   const bridges = project.devices.filter((d) => d.driver_id === driver?.parent);
+  // The near side of a foreign system: an adapter's own top-level device, not one of the
+  // nodes behind it. Only this one has a process and a list of offers to show.
+  const isCoordinator = driver?.runtime === "adapter" && device.parent === null;
+
+  const tabs = isCoordinator
+    ? (["properties", "adapter", "controls", "info"] as const)
+    : (["properties", "controls", "info"] as const);
 
   return (
     <>
@@ -962,7 +979,7 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
         <b>{device.name}</b>
       </div>
       <div className="detail-tabs">
-        {(["properties", "controls", "info"] as const).map((t) => (
+        {tabs.map((t) => (
           <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
             {t[0].toUpperCase() + t.slice(1)}
           </button>
@@ -1067,6 +1084,10 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
               }}>Remove device</button>
             </div>
           </>
+        )}
+
+        {tab === "adapter" && (
+          <AdapterTab device={device} project={project} refresh={refresh} />
         )}
 
         {tab === "controls" && (
