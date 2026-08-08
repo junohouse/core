@@ -1,0 +1,278 @@
+//! Lights controlled together.
+//!
+//! The three things a group has to get right, and each of them is a way it could quietly be
+//! wrong instead: one command reaches every member, what the group *offers* is only what all of
+//! them can do, and a member is still an ordinary device you can name on its own.
+
+use driver_sdk::proxy::ProxyRegistry;
+use junod::driver::Args;
+use junod::runtime::Runtime;
+use serde_json::json;
+
+/// A light that cannot dim. Every virtual light is a dimmer, and a group is only interesting
+/// once its members disagree — this is the member that takes the slider away.
+const PLAIN_LIGHT: &str = r#"
+[driver]
+id = "test.plain.light"
+name = "Plain Light (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "light"
+primary = true
+capabilities = { dimmer = false }
+"#;
+
+fn rt() -> Runtime {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    junod::demo::load(&mut rt).expect("the virtual drivers load");
+    junod::group::load(&mut rt).expect("the group driver loads");
+
+    let manifest = junod::driver::manifest::Manifest::parse(PLAIN_LIGHT).expect("parses");
+    let contract = rt.proxies.get("light").expect("a light contract").clone();
+    rt.load_driver(
+        manifest,
+        std::sync::Arc::new(junod::driver::dummy::Dummy::new(
+            "Plain Light".into(),
+            contract,
+            1,
+        )),
+    )
+    .expect("the plain light loads");
+    rt
+}
+
+/// A device of `driver`, in `room`, called `name`. Returns its device id.
+fn add(rt: &mut Runtime, room: u32, driver: &str, name: &str) -> u32 {
+    let device = rt.add_device(driver, name).expect("adds");
+    let bindings: Vec<u32> = rt.project.bindings_of(device).map(|b| b.id).collect();
+    for b in bindings {
+        rt.project.assign(room, b);
+    }
+    device
+}
+
+fn light_binding(rt: &Runtime, device: u32) -> u32 {
+    rt.project
+        .bindings_of(device)
+        .find(|b| b.proxy_type == "light")
+        .expect("has a light binding")
+        .id
+}
+
+fn level(rt: &Runtime, device: u32) -> serde_json::Value {
+    rt.state_of(light_binding(rt, device))
+        .and_then(|s| s.get("level").cloned())
+        .unwrap_or(json!(null))
+}
+
+/// The point of the whole thing: one command, every member moves.
+#[test]
+fn a_command_on_the_group_reaches_every_member() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let one = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let two = add(&mut rt, kitchen, "juno.virtual.light", "Can 2");
+    let three = add(&mut rt, kitchen, "juno.virtual.light", "Can 3");
+
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for m in [one, two, three] {
+        rt.set_group(m, Some(group)).expect("joins the group");
+    }
+    rt.recompute_group_contract(group);
+
+    let mut args = Args::new();
+    args.insert("level".into(), json!(40));
+    rt.command(light_binding(&rt, group), "set_level", &args)
+        .expect("the group takes a level");
+
+    for m in [one, two, three] {
+        assert_eq!(level(&rt, m), json!(40), "member {m} did not move");
+    }
+}
+
+/// A group offers the intersection, not the union. One light that cannot dim means the group
+/// cannot dim — better no slider than a slider that works on two lights out of three.
+#[test]
+fn a_group_is_only_as_capable_as_its_least_capable_member() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let dimmer = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+
+    rt.set_group(dimmer, Some(group)).expect("joins");
+    rt.recompute_group_contract(group);
+    let binding = light_binding(&rt, group);
+    assert!(
+        rt.contract_of(binding).expect("a contract").supports("set_level"),
+        "a group of dimmers should dim",
+    );
+
+    // This one declares `dimmer = false`, and `set_level` requires the capability it hasn't got.
+    let plain = add(&mut rt, kitchen, "test.plain.light", "Undimmable");
+    rt.set_group(plain, Some(group)).expect("joins");
+    rt.recompute_group_contract(group);
+
+    let contract = rt.contract_of(binding).expect("a contract");
+    assert!(
+        !contract.supports("set_level"),
+        "a group holding a non-dimmer must not offer a level",
+    );
+    assert!(
+        contract.supports("on") && contract.supports("off"),
+        "what they agree on survives: both can be switched",
+    );
+}
+
+/// Grouping three lights does not take them away. The AI is asked for one by name every day —
+/// "turn off can 2" has to keep working after somebody tidies the tree.
+#[test]
+fn a_member_is_still_a_device_in_its_own_right() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let one = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let two = add(&mut rt, kitchen, "juno.virtual.light", "Can 2");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for m in [one, two] {
+        rt.set_group(m, Some(group)).expect("joins");
+    }
+    rt.recompute_group_contract(group);
+
+    let mut args = Args::new();
+    args.insert("level".into(), json!(70));
+    rt.command(light_binding(&rt, two), "set_level", &args)
+        .expect("a member still takes its own command");
+
+    assert_eq!(level(&rt, two), json!(70), "the one that was asked moved");
+    assert_ne!(level(&rt, one), json!(70), "its neighbour did not");
+}
+
+/// Leaving a group gives back what joining it took away.
+#[test]
+fn a_group_recovers_when_the_member_holding_it_back_leaves() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let dimmer = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let plain = add(&mut rt, kitchen, "test.plain.light", "Undimmable");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for m in [dimmer, plain] {
+        rt.set_group(m, Some(group)).expect("joins");
+    }
+    rt.recompute_group_contract(group);
+    let binding = light_binding(&rt, group);
+    assert!(!rt.contract_of(binding).expect("a contract").supports("set_level"));
+
+    rt.set_group(plain, None).expect("leaves");
+    assert!(
+        rt.contract_of(binding).expect("a contract").supports("set_level"),
+        "with the undimmable one gone the group is a dimmer again",
+    );
+}
+
+/// A group inside a group is refused. Not because the recursion is dangerous — `dispatch`
+/// guards its own depth — but because a member is something a person points at.
+#[test]
+fn a_group_cannot_be_put_inside_another_group() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let inner = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    let outer = add(&mut rt, kitchen, junod::group::DRIVER_ID, "All Kitchen");
+
+    assert!(rt.set_group(inner, Some(outer)).is_err(), "nesting is refused");
+    assert!(rt.set_group(outer, Some(outer)).is_err(), "and so is itself");
+}
+
+/// Removing a group must not take its members with it, and must not leave them pointing at a
+/// device that is gone. They were ordinary lights before the group existed and they are
+/// ordinary lights after — anything else and the tree, which draws a member under its group,
+/// stops drawing them at all.
+#[test]
+fn removing_a_group_releases_its_members_rather_than_hiding_them() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let one = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let two = add(&mut rt, kitchen, "juno.virtual.light", "Can 2");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for m in [one, two] {
+        rt.set_group(m, Some(group)).expect("joins");
+    }
+
+    rt.forget_device(group);
+
+    for m in [one, two] {
+        let device = rt.project.device(m).expect("the light is still here");
+        assert_eq!(device.group, None, "member {m} still points at the group that went");
+        assert!(
+            rt.project.bindings_of(m).next().is_some(),
+            "member {m} kept its bindings",
+        );
+    }
+}
+
+/// The other direction: a member removed on its own leaves the group able to do more, not
+/// stuck with the narrower contract the departed one forced.
+#[test]
+fn removing_the_narrowing_member_widens_the_group_again() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let dimmer = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let plain = add(&mut rt, kitchen, "test.plain.light", "Undimmable");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for m in [dimmer, plain] {
+        rt.set_group(m, Some(group)).expect("joins");
+    }
+    rt.recompute_group_contract(group);
+    let binding = light_binding(&rt, group);
+    assert!(!rt.contract_of(binding).expect("a contract").supports("set_level"));
+
+    rt.forget_device(plain);
+
+    assert!(
+        rt.contract_of(binding).expect("a contract").supports("set_level"),
+        "with the undimmable one deleted the group dims again",
+    );
+}
+
+/// A group has no hardware to report, so its state is worked out from its members. Without
+/// this the tile reads `—` while the three lights under it are plainly on.
+#[test]
+fn a_group_reports_the_state_of_what_is_under_it() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let one = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let two = add(&mut rt, kitchen, "juno.virtual.light", "Can 2");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for m in [one, two] {
+        rt.set_group(m, Some(group)).expect("joins");
+    }
+    rt.recompute_group_contract(group);
+    let group_binding = light_binding(&rt, group);
+
+    // One member on: the group is on, and reads that member's level. A group with one light
+    // lit is not off, and averaging in the dark one would describe a room nobody is in.
+    let mut args = Args::new();
+    args.insert("level".into(), json!(50));
+    rt.command(light_binding(&rt, one), "set_level", &args).expect("sets one");
+
+    let state = rt.state_of(group_binding).expect("the group has state");
+    assert_eq!(state.get("on"), Some(&json!(true)), "any member on means on");
+    assert_eq!(state.get("level"), Some(&json!(50)), "the lit one's level");
+
+    // Both on at different levels: the average of the lit ones.
+    let mut args = Args::new();
+    args.insert("level".into(), json!(70));
+    rt.command(light_binding(&rt, two), "set_level", &args).expect("sets the other");
+
+    let state = rt.state_of(group_binding).expect("the group has state");
+    assert_eq!(state.get("level"), Some(&json!(60)), "the mean of 50 and 70");
+
+    // All off: off.
+    for m in [one, two] {
+        rt.command(light_binding(&rt, m), "off", &Args::new()).expect("turns off");
+    }
+    let state = rt.state_of(group_binding).expect("the group has state");
+    assert_eq!(state.get("on"), Some(&json!(false)), "nothing on means off");
+}

@@ -331,6 +331,10 @@ pub struct Runtime {
     /// same contract, which is the difference between a colour picker that works and one that
     /// silently does nothing.
     node_contracts: BTreeMap<BindingId, Resolved>,
+    /// A group's contract, narrowed to what its members can all do. Computed rather than
+    /// declared, for the same reason `node_contracts` is: the manifest describes the kind of
+    /// thing, and only the project knows which devices ended up inside this one.
+    group_contracts: BTreeMap<BindingId, Resolved>,
 }
 
 /// A timer waiting for the clock, and what to do when it arrives.
@@ -385,6 +389,7 @@ impl Runtime {
             inbox: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             pending: BTreeMap::new(),
             node_contracts: BTreeMap::new(),
+            group_contracts: BTreeMap::new(),
         }
     }
 
@@ -1215,8 +1220,22 @@ impl Runtime {
         self.automations
             .retain(|a| !crate::house::automation::mentions(a, &bindings));
 
+        // Removing a group releases its members rather than taking them with it — they are
+        // ordinary lights that were being controlled together, and the grouping is the only
+        // thing being undone. Left set, they would point at a device that no longer exists and
+        // the tree would stop drawing them at all.
+        for d in self.project.devices.iter_mut() {
+            if d.group == Some(device) {
+                d.group = None;
+            }
+        }
+        // A member leaving changes what its group can do, so anything this device was in has
+        // to be worked out again — after it is gone, below.
+        let was_in = self.project.device(device).and_then(|d| d.group);
+
         for b in &bindings {
             self.state.remove(b);
+            self.group_contracts.remove(b);
             // Its dot on the plan too, or the next device to be issued this id inherits
             // where the old one stood.
             self.project.floorplan.forget_binding(*b);
@@ -1224,6 +1243,12 @@ impl Runtime {
         self.project.bindings.retain(|b| b.device != device);
         self.project.devices.retain(|d| d.id != device);
         self.instances.remove(&device);
+
+        // Losing a member can only widen what the group offers — three dimmers and a plain
+        // light become three dimmers, and the slider comes back.
+        if let Some(group) = was_in {
+            self.recompute_group_contract(group);
+        }
     }
 
     /// Every loaded driver's manifest. What the controller can already drive, as opposed to
@@ -1461,9 +1486,243 @@ impl Runtime {
         if let Some(resolved) = self.node_contracts.get(&binding) {
             return Some(resolved);
         }
+        // A group next, for the same reason: what it can do came from its members, not from the
+        // manifest, which describes groups in general.
+        if let Some(resolved) = self.group_contracts.get(&binding) {
+            return Some(resolved);
+        }
         let b = self.project.binding(binding)?;
         let driver_id = &self.project.device(b.device)?.driver_id;
         self.drivers.get(driver_id)?.contracts.get(&b.local)
+    }
+
+    // -- groups ----------------------------------------------------------------------------
+    //
+    // See `crate::group` for what a group is and why the fan-out lives here rather than in a
+    // driver module.
+
+    /// Is this device a group?
+    pub fn is_group(&self, device: DeviceId) -> bool {
+        self.project
+            .device(device)
+            .is_some_and(|d| d.driver_id == crate::group::DRIVER_ID)
+    }
+
+    /// The devices in a group, in project order so the tree does not reshuffle between reads.
+    pub fn members_of(&self, group: DeviceId) -> Vec<DeviceId> {
+        self.project
+            .devices
+            .iter()
+            .filter(|d| d.group == Some(group))
+            .map(|d| d.id)
+            .collect()
+    }
+
+    /// Put a device in a group, or take it out with `None`.
+    ///
+    /// Refuses to put a group inside a group. Nesting is not forbidden because it is hard —
+    /// `dispatch` already has a depth guard — but because a member is a device someone can
+    /// point at, and "the group of groups of lights" is not something anyone points at.
+    pub fn set_group(&mut self, member: DeviceId, group: Option<DeviceId>) -> Result<(), String> {
+        if let Some(g) = group {
+            if !self.is_group(g) {
+                return Err(format!("device {g} is not a group"));
+            }
+            if self.is_group(member) {
+                return Err("a group cannot be put inside another group".into());
+            }
+            if member == g {
+                return Err("a group cannot contain itself".into());
+            }
+        }
+        let was = self
+            .project
+            .devices
+            .iter()
+            .find(|d| d.id == member)
+            .ok_or_else(|| format!("no device {member}"))?
+            .group;
+
+        self.project
+            .devices
+            .iter_mut()
+            .find(|d| d.id == member)
+            .expect("just found it")
+            .group = group;
+
+        // Both ends move: the group it left can do more now, the one it joined possibly less.
+        for g in [was, group].into_iter().flatten() {
+            self.recompute_group_contract(g);
+        }
+        Ok(())
+    }
+
+    /// Work out what a group can do, from who is in it now.
+    ///
+    /// Called whenever membership changes and once on restore, because a contract computed from
+    /// the project cannot be stored with it — the members' own contracts come from drivers,
+    /// which are installed afresh at every start.
+    pub fn recompute_group_contract(&mut self, group: DeviceId) {
+        let bindings: Vec<BindingId> = self.project.bindings_of(group).map(|b| b.id).collect();
+        for binding in bindings {
+            let Some(proxy_type) = self
+                .project
+                .binding(binding)
+                .map(|b| b.proxy_type.clone())
+            else {
+                continue;
+            };
+
+            // A member contributes the binding that speaks the same contract the group does: a
+            // group of lights is the intersection of its members *as lights*, and a member that
+            // also happens to be a sensor has nothing to say about that.
+            let member_bindings: Vec<BindingId> = self
+                .members_of(group)
+                .into_iter()
+                .flat_map(|m| self.project.bindings_of(m).map(|b| b.id).collect::<Vec<_>>())
+                .filter(|b| {
+                    self.project
+                        .binding(*b)
+                        .is_some_and(|b| b.proxy_type == proxy_type)
+                })
+                .collect();
+
+            let contracts: Vec<&Resolved> = member_bindings
+                .iter()
+                .filter_map(|b| {
+                    self.node_contracts.get(b).or_else(|| {
+                        let bind = self.project.binding(*b)?;
+                        let driver_id = &self.project.device(bind.device)?.driver_id;
+                        self.drivers.get(driver_id)?.contracts.get(&bind.local)
+                    })
+                })
+                .collect();
+
+            let resolved = crate::group::intersect(&proxy_type, &contracts);
+            self.group_contracts.insert(binding, resolved);
+        }
+    }
+
+    /// The group binding that speaks for this one, if its device is in a group. In bindings
+    /// rather than devices, because that is what a control surface draws.
+    pub fn group_binding_of(&self, member: BindingId) -> Option<BindingId> {
+        self.group_binding_for(member)
+    }
+
+    /// The member bindings this one stands for, empty unless it is a group's.
+    pub fn member_bindings_of(&self, group_binding: BindingId) -> Vec<BindingId> {
+        let Some(b) = self.project.binding(group_binding) else {
+            return Vec::new();
+        };
+        if !self.is_group(b.device) {
+            return Vec::new();
+        }
+        let proxy_type = b.proxy_type.clone();
+        self.members_of(b.device)
+            .into_iter()
+            .flat_map(|m| self.project.bindings_of(m).map(|x| x.id).collect::<Vec<_>>())
+            .filter(|x| {
+                self.project
+                    .binding(*x)
+                    .is_some_and(|x| x.proxy_type == proxy_type)
+            })
+            .collect()
+    }
+
+    /// The group binding that speaks for this one, if its device is in a group.
+    fn group_binding_for(&self, member: BindingId) -> Option<BindingId> {
+        let b = self.project.binding(member)?;
+        let group = self.project.device(b.device)?.group?;
+        self.project
+            .bindings_of(group)
+            .find(|g| g.proxy_type == b.proxy_type)
+            .map(|g| g.id)
+    }
+
+    /// Work out a group's state from its members', and record it as the group's own.
+    ///
+    /// A group has no hardware to report, so without this its tile reads `—` while the three
+    /// lights under it are plainly on. The rules are the ones a person would use looking at the
+    /// room: it is **on** if any member is on, because a group with one light lit is not off;
+    /// its **level** is the average of the members that are on, because the average of a lit
+    /// bulb and a dark one is not what the room looks like. Anything the members disagree about
+    /// and that has no sensible middle — a colour — is left out rather than guessed at.
+    pub fn refresh_group_state(&mut self, group: DeviceId, events: &mut Vec<Event>) {
+        let group_bindings: Vec<(BindingId, String)> = self
+            .project
+            .bindings_of(group)
+            .map(|b| (b.id, b.proxy_type.clone()))
+            .collect();
+
+        for (binding, proxy_type) in group_bindings {
+            let members: Vec<BindingId> = self
+                .members_of(group)
+                .into_iter()
+                .flat_map(|m| self.project.bindings_of(m).map(|b| b.id).collect::<Vec<_>>())
+                .filter(|b| {
+                    self.project
+                        .binding(*b)
+                        .is_some_and(|b| b.proxy_type == proxy_type)
+                })
+                .collect();
+
+            let states: Vec<&Args> = members.iter().filter_map(|b| self.state.get(b)).collect();
+            if states.is_empty() {
+                continue;
+            }
+
+            let on = states
+                .iter()
+                .any(|s| s.get("on").and_then(Value::as_bool).unwrap_or(false));
+            let lit: Vec<u64> = states
+                .iter()
+                .filter(|s| s.get("on").and_then(Value::as_bool).unwrap_or(false))
+                .filter_map(|s| s.get("level").and_then(Value::as_u64))
+                .collect();
+
+            let mut next: Vec<(String, Value)> = vec![("on".into(), Value::Bool(on))];
+            if !lit.is_empty() {
+                let mean = lit.iter().sum::<u64>() / lit.len() as u64;
+                next.push(("level".into(), Value::from(mean)));
+            }
+            // Online if any member is: a group is reachable while any of it is.
+            if states.iter().any(|s| s.get("online").is_some()) {
+                let online = states
+                    .iter()
+                    .any(|s| s.get("online").and_then(Value::as_bool).unwrap_or(false));
+                next.push(("online".into(), Value::Bool(online)));
+            }
+
+            let entry = self.state.entry(binding).or_default();
+            let mut changed = Vec::new();
+            for (key, value) in next {
+                if entry.get(&key) != Some(&value) {
+                    entry.insert(key.clone(), value.clone());
+                    changed.push((key, value));
+                }
+            }
+            for (key, value) in changed {
+                events.push(Event::State {
+                    binding,
+                    key,
+                    value,
+                });
+            }
+        }
+    }
+
+    /// Recompute every group. For restore, where membership arrives before the drivers do.
+    pub fn recompute_all_group_contracts(&mut self) {
+        let groups: Vec<DeviceId> = self
+            .project
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == crate::group::DRIVER_ID)
+            .map(|d| d.id)
+            .collect();
+        for g in groups {
+            self.recompute_group_contract(g);
+        }
     }
 
     // -- adapters --------------------------------------------------------------------------
@@ -1806,6 +2065,45 @@ impl Runtime {
                 .map_err(|e| DispatchError::Rejected(binding, e))?;
         }
 
+        // A group is not driven, it is fanned out. The members go through this same function,
+        // so each one is validated against its own contract, journalled with its own cause, and
+        // counted in the same event list — a group command is the members' commands, not a
+        // separate kind of thing anything downstream has to learn.
+        if self.is_group(device) {
+            let proxy_type = self
+                .project
+                .binding(binding)
+                .map(|b| b.proxy_type.clone())
+                .unwrap_or_default();
+            let members: Vec<BindingId> = self
+                .members_of(device)
+                .into_iter()
+                .flat_map(|m| self.project.bindings_of(m).map(|b| b.id).collect::<Vec<_>>())
+                .filter(|b| {
+                    self.project
+                        .binding(*b)
+                        .is_some_and(|b| b.proxy_type == proxy_type)
+                })
+                .collect();
+
+            // Every member is tried even when one fails: a bulb that has been unplugged should
+            // not keep the other two off. The first failure is what the caller hears about,
+            // which is the same bargain `validate()` makes elsewhere — say everything you can
+            // do, then report what went wrong.
+            let mut first_err = None;
+            for member in members {
+                if let Err(e) = self.dispatch(member, cmd, args, depth + 1, events)
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+            return match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
+
         let (module, _) = self
             .driver_for(device)
             .ok_or(DispatchError::NoDriver(device))?;
@@ -1958,6 +2256,7 @@ impl Runtime {
                 changed.push((key.clone(), v.clone()));
             }
         }
+        let any_changed = !changed.is_empty();
         for (key, value) in changed {
             self.journal_state(binding, &key, &value);
             events.push(Event::State {
@@ -1966,6 +2265,19 @@ impl Runtime {
                 value,
             });
             self.derive_state(binding, &key, events);
+        }
+
+        // A member moving changes what its group looks like. Derived, not journalled: the
+        // history of the house is what its devices did, and a group did nothing — recording it
+        // would double every dimmer change and teach the suggestion miner a habit nobody has.
+        if any_changed
+            && let Some(group) = self
+                .project
+                .binding(binding)
+                .and_then(|b| self.project.device(b.device))
+                .and_then(|d| d.group)
+        {
+            self.refresh_group_state(group, events);
         }
 
         // Anything wired to this binding hears about it. This is the return path that lets a

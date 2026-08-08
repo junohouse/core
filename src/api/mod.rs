@@ -1386,6 +1386,82 @@ fn route(
             json!({ "ok": true })
         }
 
+        // Make a group and put devices in it. One call rather than create-then-add-each,
+        // because a group with nothing in it is not a thing anybody wants to have made — and a
+        // half-built one left behind by a failed second request is worse.
+        ("POST", "/group") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let name = req
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Group")
+                .to_string();
+            let members: Vec<u32> = req
+                .get("members")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).map(|d| d as u32).collect())
+                .unwrap_or_default();
+            if members.is_empty() {
+                return json!({ "error": "a group needs at least one device in it" });
+            }
+
+            let mut rt = rt.lock().unwrap();
+            // The group lands where its members already are, so it does not arrive unplaced in
+            // a house where everything else has a room.
+            let room = members.iter().find_map(|m| {
+                rt.project
+                    .bindings_of(*m)
+                    .find_map(|b| rt.project.room_of(b.id))
+            });
+
+            let group = match rt.add_device(crate::group::DRIVER_ID, &name) {
+                Ok(d) => d,
+                Err(e) => return json!({ "error": e }),
+            };
+
+            let mut problems = Vec::new();
+            for m in &members {
+                if let Err(e) = rt.set_group(*m, Some(group)) {
+                    problems.push(format!("{m}: {e}"));
+                }
+            }
+            // Every member refused means there is no group worth keeping — say so and leave
+            // nothing behind, rather than a named device controlling nothing.
+            if problems.len() == members.len() {
+                rt.forget_device(group);
+                return json!({ "error": problems.join("; ") });
+            }
+
+            if let Some(room) = room {
+                let bindings: Vec<u32> = rt.project.bindings_of(group).map(|b| b.id).collect();
+                for b in bindings {
+                    rt.project.assign(room, b);
+                }
+            }
+            rt.recompute_group_contract(group);
+            json!({ "ok": problems.is_empty(), "group": group, "problems": problems })
+        }
+
+        // Move one device in or out of a group. `group: null` takes it out.
+        ("POST", "/device/group") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            let group = req.get("group").and_then(Value::as_u64).map(|g| g as u32);
+            let mut rt = rt.lock().unwrap();
+            match rt.set_group(device as u32, group) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
         // Change one setting on a device. Editing a bridge changes everything behind it,
         // which is the entire reason a bridge is a device rather than a copied field.
         ("POST", "/device/property") => {
@@ -1647,9 +1723,15 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let Some(room_q) = req.get("room").and_then(Value::as_str) else {
-                return json!({ "error": "room is required" });
-            };
+            // No room is a legitimate answer: a bridge paired in a cupboard has no room, and
+            // its lights are filed later by whoever knows which one is the landing. A room
+            // that was *named* and does not exist is still an error — that is a typo, not a
+            // decision to leave them unplaced.
+            let room_q = req
+                .get("room")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let driver = req.get("driver_id").and_then(Value::as_str).unwrap_or("");
             let devices: Vec<crate::driver::host::Candidate> = req
                 .get("devices")
@@ -1657,8 +1739,12 @@ fn route(
                 .unwrap_or_default();
 
             let mut rt = rt.lock().unwrap();
-            let Ok(room) = ai::resolve_room(&rt.project, room_q) else {
-                return json!({ "error": format!("no room matching `{room_q}`") });
+            let room = match room_q {
+                Some(q) => match ai::resolve_room(&rt.project, q) {
+                    Ok(r) => Some(r),
+                    Err(_) => return json!({ "error": format!("no room matching `{q}`") }),
+                },
+                None => None,
             };
 
             // Which bridge these go behind. The flow says so when it just paired one; the
@@ -2375,6 +2461,13 @@ fn snapshot(rt: &Runtime) -> Value {
                         // offer a volume slider only where there is one.
                         "commands": rt.contract_of(*b).map(|c| c.commands.clone())
                             .unwrap_or_default(),
+                        // Grouping, in the terms this feed is already in: bindings, not
+                        // devices. A dashboard drawing a room needs to know that three of
+                        // these tiles belong under a fourth, or it draws four things where
+                        // the house has one.
+                        "is_group": rt.is_group(binding.device),
+                        "group": rt.group_binding_of(*b),
+                        "members": rt.member_bindings_of(*b),
                     }))
                 })
                 .collect();
@@ -2480,6 +2573,11 @@ fn project_json(rt: &Runtime) -> Value {
                 "inherited": rt.project.resolved_properties(d.id),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),
+                // Group membership is a second, independent tree: `parent` is how a device is
+                // reached, `group` is what it is controlled with. A Hue bulb has both.
+                "group": d.group,
+                "members": rt.members_of(d.id),
+                "is_group": rt.is_group(d.id),
                 "bindings": bindings,
             })
         })

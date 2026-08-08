@@ -33,6 +33,18 @@ pub struct Device {
     /// The bridge this device lives behind, if any. Its properties are inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<DeviceId>,
+    /// The group this device is controlled as part of, if any.
+    ///
+    /// Deliberately not `parent`. A Hue bulb's parent is already its bridge — that is how it is
+    /// reached — and being one of the three cans over the island is a different fact about the
+    /// same bulb. One field for each, so grouping never has to fight the transport.
+    ///
+    /// A device belongs to at most one group, which is what makes the tree a tree: three lights
+    /// nested under `Island Cans` is the shape the installer drew, and a bulb in two groups
+    /// could not be drawn at all. Members stay ordinary devices — individually named, commanded
+    /// and spoken to; the group is an addition, never a replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +237,7 @@ impl Project {
             driver_id: manifest.driver.id.clone(),
             name: device_name.clone(),
             parent: None,
+            group: None,
             properties: manifest
                 .property
                 .iter()
@@ -272,6 +285,7 @@ impl Project {
             driver_id: driver_id.to_string(),
             name: name.to_string(),
             parent: Some(parent),
+            group: None,
             properties: BTreeMap::new(),
         });
         let binding = self.next();

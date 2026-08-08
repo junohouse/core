@@ -49,6 +49,7 @@
 
 pub mod api;
 pub mod demo;
+pub mod group;
 pub mod discovery;
 pub mod driver;
 pub mod floorplan;

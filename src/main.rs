@@ -442,6 +442,12 @@ fn main() -> Result<()> {
                 bail!("could not load the virtual drivers: {e}");
             }
 
+            // Groups are core's own, so this is not behind `--demo`: a real house saves a group
+            // and `restore` refuses a project whose drivers are missing.
+            if let Err(e) = junod::group::load(&mut rt) {
+                bail!("could not load the group driver: {e}");
+            }
+
             // Drivers first — `restore` refuses a project whose drivers are missing, and it is
             // right to, so they have to be in place before the house is read back.
             if drivers.is_dir() {
@@ -473,6 +479,11 @@ fn main() -> Result<()> {
             for problem in rt.restore(&store)? {
                 eprintln!("restoring: {problem}");
             }
+
+            // A group's contract is the intersection of its members', so it can only be worked
+            // out once both the membership (from the project) and the members' own contracts
+            // (from the drivers) are in place. That is here, and nowhere earlier.
+            rt.recompute_all_group_contracts();
 
             // Only when there is nothing there. A dummy house is seeded once and then
             // belongs to whoever is using it — re-seeding on every start would throw away
