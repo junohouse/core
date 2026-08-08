@@ -21,6 +21,10 @@ type AskOpts = {
   placeholder?: string;
   initial?: string;
   confirmLabel?: string;
+  /** Turns the field into a combo box: type to filter, click or arrow-and-Enter to take one.
+   *  A name that matches nothing is still returned — the caller decides whether that means
+   *  "no" or "make it", because only the caller knows what the name is for. */
+  options?: string[];
 };
 
 type ConfirmOpts = {
@@ -52,6 +56,8 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
   const [ask, setAsk] = useState<AskState | null>(null);
   const [confirmState, setConfirm] = useState<ConfirmState | null>(null);
   const [value, setValue] = useState("");
+  // Which suggestion the arrow keys are on; -1 is the text field itself.
+  const [highlight, setHighlight] = useState(-1);
   // Held so the resolver still runs when Radix closes the dialog itself — Escape, the overlay,
   // or the close button. A promise nobody resolves leaves the caller waiting for ever.
   const pending = useRef<(() => void) | null>(null);
@@ -60,6 +66,7 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
     ask: (o) =>
       new Promise((resolve) => {
         setValue(o.initial ?? "");
+        setHighlight(-1);
         pending.current = () => resolve(null);
         setAsk({ ...o, resolve });
       }),
@@ -69,6 +76,14 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
         setConfirm({ ...o, resolve });
       }),
   }), []);
+
+  // Substring rather than prefix: "kitchen" should find "Upstairs Kitchen", which is how
+  // anyone who names rooms by floor would look for it.
+  const matches = useMemo(() => {
+    const all = ask?.options ?? [];
+    const q = value.trim().toLowerCase();
+    return q ? all.filter((o) => o.toLowerCase().includes(q)) : all;
+  }, [ask, value]);
 
   const closeAsk = useCallback((submit: boolean) => {
     setAsk((cur) => {
@@ -116,8 +131,41 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
                 className="dlg-input"
                 value={value}
                 placeholder={ask?.placeholder}
-                onChange={(e) => setValue(e.target.value)}
+                role={ask?.options ? "combobox" : undefined}
+                aria-expanded={ask?.options ? matches.length > 0 : undefined}
+                aria-autocomplete={ask?.options ? "list" : undefined}
+                onChange={(e) => { setValue(e.target.value); setHighlight(-1); }}
+                onKeyDown={(e) => {
+                  if (!ask?.options || matches.length === 0) return;
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setHighlight((h) => Math.min(h + 1, matches.length - 1));
+                  } else if (e.key === "ArrowUp") {
+                    // -1 is "back in the text field", so typing a new name is one key away.
+                    e.preventDefault();
+                    setHighlight((h) => Math.max(h - 1, -1));
+                  } else if (e.key === "Enter" && highlight >= 0) {
+                    // Enter takes the highlighted row rather than submitting what was typed,
+                    // which is half a room name at that point.
+                    e.preventDefault();
+                    setValue(matches[highlight]!);
+                    setHighlight(-1);
+                  }
+                }}
               />
+              {ask?.options && matches.length > 0 && (
+                <ul className="dlg-opts" role="listbox">
+                  {matches.map((o, i) => (
+                    <li key={o} role="option" aria-selected={i === highlight}
+                        className={i === highlight ? "on" : ""}
+                        // mousedown, not click: the input blurs first otherwise and the list
+                        // is gone before the click lands.
+                        onMouseDown={(e) => { e.preventDefault(); setValue(o); setHighlight(-1); }}>
+                      {o}
+                    </li>
+                  ))}
+                </ul>
+              )}
               <div className="dlg-row">
                 <button type="button" className="act" onClick={() => closeAsk(false)}>
                   Cancel

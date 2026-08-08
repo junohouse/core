@@ -67,9 +67,8 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     if (!session || session.step.step !== "done") return;
     setBusy(true); setErr(null);
     try {
-      const target = room || project.rooms[0]?.title;
-      if (!target) { setErr("Make a room first."); return; }
-      const r = await api.setupAdopt(session.driver_id, session.step.devices, target);
+      // "" is a decision, not a missing answer: adopt them unplaced and file them later.
+      const r = await api.setupAdopt(session.driver_id, session.step.devices, room);
       if (r.error) setErr(r.error);
       else {
         setAdded(r.added ?? []);
@@ -179,6 +178,22 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
           <>
             <h3>{step.title}</h3>
             <p style={{ marginBottom: 14 }}>{step.body}</p>
+            {/* A bridge's first import is the whole bulb list, and ticking twelve boxes to say
+                "yes, all of them" is the common case, not the exotic one. Hidden for a single
+                option, where it would only be a second way to click the one checkbox. */}
+            {step.options.length > 1 && (
+              <div className="row" style={{ marginBottom: 12 }}>
+                <button className="act" disabled={busy}
+                        onClick={() => setPicked(picked.size === step.options.length
+                          ? new Set()
+                          : new Set(step.options.map((_, i) => i)))}>
+                  {picked.size === step.options.length ? "Clear" : "Select all"}
+                </button>
+                <span style={{ color: "var(--dim)", fontSize: 12 }}>
+                  {picked.size} of {step.options.length}
+                </span>
+              </div>
+            )}
             {step.options.map((c, i) => (
               <div className="row" key={i} style={{ marginBottom: 7 }}>
                 <input type="checkbox" checked={picked.has(i)} onChange={(e) => {
@@ -212,15 +227,19 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             {!roomFixed && (
               <div className="field" style={{ marginTop: 14 }}>
                 <label>Room</label>
+                {/* "Assign later" is the honest default for a bridge full of bulbs: the person
+                    holding the phone in the loft knows a Hue bridge was found, not which of
+                    the nine lights is the landing one. Unplaced devices wait in the tree until
+                    somebody who knows files them. */}
                 <select value={room} onChange={(e) => setRoom(e.target.value)}>
-                  <option value="">{project.rooms[0]?.title ?? "make a room first"}</option>
+                  <option value="">Assign later</option>
                   {project.rooms.map((r) => <option key={r.id} value={r.title}>{r.title}</option>)}
                 </select>
               </div>
             )}
             <div className="row" style={{ marginTop: roomFixed ? 14 : 0 }}>
               <button className="act primary" disabled={busy} onClick={adopt}>
-                {roomFixed ? `Add to ${room}` : "Add to Juno"}
+                {roomFixed ? `Add to ${room}` : room ? `Add to ${room}` : "Add unplaced"}
               </button>
               <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>

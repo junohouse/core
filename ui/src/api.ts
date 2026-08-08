@@ -49,6 +49,12 @@ export type Device = {
   inherited: Record<string, unknown>;
   parent: number | null;
   children: number[];
+  /** The group this device is controlled as part of. Independent of `parent`, which is the
+   *  bridge it is reached through — a Hue bulb usually has both. */
+  group: number | null;
+  /** Devices controlled as part of this one. Empty unless this *is* a group. */
+  members: number[];
+  is_group: boolean;
   bindings: Binding[];
 };
 
@@ -326,6 +332,22 @@ export const api = {
         body: JSON.stringify({ driver_id, devices, room, parent }),
       },
     ),
+
+  /** Make a group out of devices that are already there. */
+  addGroup: (name: string, members: number[]) =>
+    json<{ ok?: boolean; group?: number; problems?: string[]; error?: string }>("/group", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, members }),
+    }),
+
+  /** Put one device in a group, or `null` to take it out. */
+  setDeviceGroup: (device: number, group: number | null) =>
+    json<{ ok?: boolean; error?: string }>("/device/group", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, group }),
+    }),
 
   setDeviceRoom: (device: number, room: string) =>
     json<{ ok?: boolean; error?: string }>("/device/room", {

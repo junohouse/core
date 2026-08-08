@@ -283,6 +283,15 @@ button.icon-btn > svg { display: block; }
   border: 1px solid var(--line); border-radius: 6px; font: inherit;
 }
 .dlg-input:focus { outline: none; border-color: var(--accent); }
+
+/* Suggestions under a combo-box field. Scrolls rather than growing: a house with thirty
+   rooms should not push the buttons off the bottom of the dialog. */
+.dlg-opts {
+  margin: 6px 0 0; padding: 4px; list-style: none; max-height: 168px; overflow-y: auto;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+}
+.dlg-opts li { padding: 5px 8px; border-radius: 4px; cursor: pointer; font-size: 13px; }
+.dlg-opts li:hover, .dlg-opts li.on { background: var(--accent); color: #fff; }
 .dlg-row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
 
 /* Present for screen readers, absent on screen. Radix requires a description; a fabricated

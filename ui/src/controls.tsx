@@ -401,20 +401,49 @@ function Slider({ param, busy, live, value, onCommit }: {
   const min = param.min ?? 0;
   const max = param.max ?? 100;
   const [draft, setDraft] = useState<number | null>(null);
+  // What is in the box while it is being typed into. Held apart from `draft` because "" and
+  // "4" on the way to "40" are not levels, and turning them into one as each key lands sends
+  // the light to 4% before anybody has finished asking for 40%.
+  const [typed, setTyped] = useState<string | null>(null);
   const shown = draft ?? value ?? live ?? min;
 
   // Follow the device while nobody is dragging, so a light changed elsewhere is reflected.
   useEffect(() => { setDraft(null); }, [live]);
 
+  /** Take what was typed, or put the box back the way it was if it was not a number. */
+  function commitTyped() {
+    const text = typed;
+    setTyped(null);
+    if (text === null || text.trim() === "") return;
+    const n = Number(text);
+    if (Number.isNaN(n)) return;
+    // 150 in a 0–100 box means "all the way", not an error worth a message.
+    const clamped = Math.min(max, Math.max(min, n));
+    setDraft(clamped);
+    onCommit(clamped);
+  }
+
   return (
     <div className="ctl-row">
       <input type="range" min={min} max={max} step={param.type === "f32" ? 0.1 : 1}
              value={shown} disabled={busy}
-             onChange={(e) => setDraft(Number(e.target.value))}
+             onChange={(e) => { setTyped(null); setDraft(Number(e.target.value)); }}
              onMouseUp={(e) => onCommit(Number((e.target as HTMLInputElement).value))}
              onKeyUp={(e) => onCommit(Number((e.target as HTMLInputElement).value))}
              onTouchEnd={(e) => onCommit(Number((e.target as HTMLInputElement).value))} />
-      <span className="ctl-val">{Math.round(shown * 10) / 10}</span>
+      {/* Typing 40 beats dragging for 40: a slider 170px wide cannot be aimed at a percent,
+          and "the same as last time" is the most common thing anyone wants from a dimmer. */}
+      <input className="ctl-val ctl-num" type="number" min={min} max={max}
+             step={param.type === "f32" ? 0.1 : 1} disabled={busy}
+             aria-label={param.name}
+             value={typed ?? String(Math.round(shown * 10) / 10)}
+             onChange={(e) => setTyped(e.target.value)}
+             onBlur={commitTyped}
+             onKeyDown={(e) => {
+               if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+               // Escape abandons the edit rather than committing half a number.
+               else if (e.key === "Escape") { setTyped(null); (e.target as HTMLInputElement).blur(); }
+             }} />
     </div>
   );
 }

@@ -8,6 +8,7 @@ import { RoomIcon } from "./roomicons";
 import { useDialog } from "./dialog";
 import { DiscoveryPanel } from "./discovery";
 import { api, type Device, type Driver, type Project, type Room, type CatalogDriver } from "./api";
+import { dragPayload, draggedDevices } from "./dragsel";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
 import { SetupWizard } from "./setup";
@@ -46,6 +47,19 @@ type Sel =
   | { kind: "room"; id: number }
   | { kind: "device"; id: number }
   | { kind: "binding"; id: number };
+
+/** Dragging several rows should look like several rows, or the drag says "one" while the
+ *  selection says "five" — which is the whole reason anyone doubted it moved them all. The
+ *  browser reads the element once, during `dragstart`, so it is attached, handed over, and
+ *  taken away on the next tick. */
+function dragGhost(count: number): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "tw-ghost";
+  el.textContent = `${count} devices`;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 0);
+  return el;
+}
 
 /** System Design: the tree of what exists, the properties of whatever is selected, and the
  *  catalogue of what can be added — Composer's three panes. */
@@ -90,8 +104,12 @@ export function SystemDesign({ project, refresh }: {
   // house, so filing it under one room says something untrue about where its lights are.
   const isBridge = (d: Device) => d.bindings.some((b) => b.kind === "bridge");
   const bridges = project.devices.filter(isBridge);
-  const inRooms = (d: Device) => !isBridge(d) && !!roomOf(d);
-  const unplaced = project.devices.filter((d) => !isBridge(d) && !roomOf(d));
+  // A grouped light is drawn under its group, not beside it — the group is where somebody
+  // reaches for it now. It keeps its room, so this hides it from the room's top level only.
+  const inRooms = (d: Device) => !isBridge(d) && !!roomOf(d) && d.group === null;
+  const unplaced = project.devices.filter(
+    (d) => !isBridge(d) && !roomOf(d) && d.group === null,
+  );
 
   function toggle(id: number) {
     const next = new Set(open);
@@ -142,9 +160,78 @@ export function SystemDesign({ project, refresh }: {
     setWizard({ driver, room: room.title, roomFixed: true });
   }
 
-  async function moveDevice(deviceId: number, room: Room) {
-    const r = await api.setDeviceRoom(deviceId, room.title);
+  /** Every device the drag named, not just the one under the cursor. Sequential because each
+   *  call is a write to the same project, and reporting every failure rather than stopping at
+   *  the first keeps a run of twelve from hiding eleven problems behind one. */
+  async function moveDevices(deviceIds: number[], roomTitle: string) {
+    setErr(null);
+    const failed: string[] = [];
+    for (const id of deviceIds) {
+      const r = await api.setDeviceRoom(id, roomTitle);
+      if (r.error) {
+        const name = project.devices.find((d) => d.id === id)?.name ?? String(id);
+        failed.push(`${name}: ${r.error}`);
+      }
+    }
+    if (failed.length) setErr(failed.join(" · "));
+    refresh();
+  }
+
+  /** Make a group out of the selection. The name is asked for up front because "Group" with a
+   *  number after it is not something anyone would say out loud, and the whole point of a
+   *  group is being able to ask for it by name. */
+  async function groupMarked() {
+    const ids = [...marked];
+    if (ids.length < 2) return;
+    const name = await dialog.ask({
+      title: `Group ${ids.length} devices`,
+      description: "They stay individually controllable — this adds one more thing that "
+        + "controls them together.",
+      placeholder: "Island Cans",
+      confirmLabel: "Group",
+    });
+    if (!name) return;
+
+    const r = await api.addGroup(name, ids);
+    if (r.error) { setErr(r.error); return; }
+    if (r.problems?.length) setErr(r.problems.join(" · "));
+    else toast.success(`Grouped ${ids.length} devices as ${name}`);
+    setMarked(new Set());
+    if (r.group !== undefined) setSel({ kind: "device", id: r.group });
+    refresh();
+  }
+
+  async function ungroup(device: Device) {
+    const r = await api.setDeviceGroup(device.id, null);
     if (r.error) setErr(r.error); else refresh();
+  }
+
+  /** "Move to…", for one device or a whole selection. Typing a room that does not exist is
+   *  treated as wanting it — the alternative is cancelling, going to make the room, finding
+   *  the devices again, and coming back, which is four steps to answer a question the name
+   *  already answered. It still asks first: a typo should not quietly add a room to the house. */
+  async function moveToPrompt(deviceIds: number[], what: string) {
+    const titles = project.rooms.map((r) => r.title);
+    const to = await dialog.ask({
+      title: `Move ${what}`,
+      placeholder: "Room name",
+      confirmLabel: "Move",
+      options: titles,
+    });
+    if (!to) return;
+
+    const existing = titles.find((t) => t.toLowerCase() === to.toLowerCase());
+    if (!existing) {
+      if (!await dialog.confirm({
+        title: `Create room “${to}”?`,
+        description: `There is no room by that name. It will be made, and ${what} moved there.`,
+        confirmLabel: "Create and move",
+      })) return;
+      const made = await api.addRoom(to);
+      if (made.error) { setErr(made.error); return; }
+    }
+    // The room's own spelling wins, so a house does not end up with "Den" and "den".
+    await moveDevices(deviceIds, existing ?? to);
   }
 
   /** Device rows in the order they appear, which is what a shift-range has to run over. */
@@ -153,7 +240,10 @@ export function SystemDesign({ project, refresh }: {
     const walk = (d: Device) => {
       out.push(d.id);
       if (expanded.has(d.id)) {
-        project.devices.filter((c) => d.children.includes(c.id)).forEach(walk);
+        // Same nesting the rows use, or a shift-range would select devices that are not
+        // between the two that were clicked — and then move or delete them.
+        const nested = d.is_group ? d.members : d.children;
+        project.devices.filter((c) => nested.includes(c.id)).forEach(walk);
       }
     };
     if (openBridges) bridges.forEach(walk);
@@ -257,6 +347,11 @@ export function SystemDesign({ project, refresh }: {
     // cursor. Offering "Rename…" for eight devices would be a lie.
     if (target.kind === "device" && marked.size > 1 && marked.has(target.device.id)) {
       return [
+        { label: `Group these ${marked.size} together…`, icon: <Link2 size={14} />,
+          onSelect: groupMarked },
+        { label: `Move ${marked.size} devices to…`, icon: <PanelsTopLeft size={14} />,
+          onSelect: () => moveToPrompt([...marked], `${marked.size} devices`) },
+        { divider: true, label: "" },
         { label: `Remove ${marked.size} devices`, icon: <Trash2 size={14} />, danger: true,
           onSelect: removeMarked },
       ];
@@ -279,24 +374,18 @@ export function SystemDesign({ project, refresh }: {
           onSelect: () => setSel({ kind: "device", id: device.id }) },
         ...(isBridge && driver
           ? [{ label: "Add devices from this bridge…", icon: <Plus size={14} />,
-               onSelect: () => setWizard({
-                 driver,
-                 room: roomOf(device)?.title ?? project.rooms[0]?.title ?? "",
-                 browse: device.id,
-               }) }]
+               // No room preselected: a bridge's devices are scattered across the house, so
+               // the first room in the list is a guess dressed up as an answer. They come in
+               // unplaced and get filed from the tree.
+               onSelect: () => setWizard({ driver, room: "", browse: device.id }) }]
           : []),
         // Moving a device between rooms without dragging, for anyone who would rather not.
-        ...(project.rooms.length > 1
-          ? [{ label: "Move to…", icon: <PanelsTopLeft size={14} />, onSelect: async () => {
-                const to = await dialog.ask({
-                  title: `Move ${device.name}`,
-                  description: `Rooms: ${project.rooms.map((r) => r.title).join(", ")}`,
-                  placeholder: "Room name", confirmLabel: "Move",
-                });
-                if (!to) return;
-                const r = await api.setDeviceRoom(device.id, to);
-                if (r.error) setErr(r.error); else refresh();
-              } }]
+        // Offered even with no rooms yet, since the prompt can make the first one.
+        { label: "Move to…", icon: <PanelsTopLeft size={14} />,
+          onSelect: () => moveToPrompt([device.id], device.name) },
+        ...(device.group !== null
+          ? [{ label: "Remove from group", icon: <Link2 size={14} />,
+               onSelect: () => ungroup(device) }]
           : []),
         { divider: true, label: "" },
         { label: "Remove device", icon: <Trash2 size={14} />, danger: true,
@@ -408,7 +497,8 @@ export function SystemDesign({ project, refresh }: {
                        onDrop={(e) => {
                          e.preventDefault(); setDropRoom(null);
                          const p = e.dataTransfer.getData("text/plain");
-                         if (p.startsWith("device:")) moveDevice(Number(p.slice(7)), room);
+                         const dragged = draggedDevices(p);
+                         if (dragged) moveDevices(dragged, room.title);
                          else addTo(p, room);
                        }}>
                     <span className="tw-tw" onClick={(e) => { e.stopPropagation(); toggle(room.id); }}>
@@ -461,8 +551,7 @@ export function SystemDesign({ project, refresh }: {
                                 project={project} refresh={refresh}
                                 room={selectedRoom}
                                 onBrowse={(d, driver) =>
-                                  setWizard({ driver, room: selectedRoom?.title
-                                    ?? project.rooms[0]?.title ?? "", browse: d })}
+                                  setWizard({ driver, room: "", browse: d })}
                                 onGone={() => setSel({ kind: "project" })} />
             : <ProjectProperties project={project} refresh={refresh} />}
       </div>
@@ -525,7 +614,10 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   const open = expanded.has(device.id);
   const live = device.bindings.some((b) => b.state !== "off" && b.state !== "—");
   const isBridge = device.children.length > 0;
-  const children = project.devices.filter((d) => device.children.includes(d.id));
+  // A group's members hang off it exactly the way a bridge's children do. Same twisty, same
+  // nesting — the tree already knew how to draw "these belong to that", and a group is that.
+  const nested = device.is_group ? device.members : device.children;
+  const children = project.devices.filter((d) => nested.includes(d.id));
 
   return (
     <>
@@ -536,7 +628,14 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
            draggable
            role="treeitem" tabIndex={0}
            aria-selected={sel.kind === "device" && sel.id === device.id}
-           onDragStart={(e) => e.dataTransfer.setData("text/plain", `device:${device.id}`)}
+           onDragStart={(e) => {
+             // Dragging inside the selection takes all of it; dragging outside acts on that
+             // row alone — the same rule the context menu below follows.
+             e.dataTransfer.setData("text/plain", dragPayload(device.id, marked));
+             if (marked.has(device.id) && marked.size > 1) {
+               e.dataTransfer.setDragImage(dragGhost(marked.size), 12, 12);
+             }
+           }}
            onKeyDown={(e) => activate(e, () => onPick(device.id, e))}
            onContextMenu={(e) => {
              // Right-clicking outside the selection acts on that row instead, the way a file
@@ -546,7 +645,7 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
            }}
            onClick={(e) => onPick(device.id, e)}>
         <span className="tw-tw" onClick={(e) => { e.stopPropagation(); onExpand(device.id); }}>
-          {device.bindings.length > 1 || isBridge ? (open ? "▾" : "▸") : ""}
+          {device.bindings.length > 1 || isBridge || children.length > 0 ? (open ? "▾" : "▸") : ""}
         </span>
         <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
           {classIcon(device.bindings[0]?.kind ?? "")}
