@@ -282,6 +282,20 @@ pub struct Runtime {
     pub(crate) last_schedule_minute: Option<i64>,
     /// State changes and rule firings waiting for the store. See [`Journalled`].
     journal: std::collections::VecDeque<Journalled>,
+    /// Bumped whenever something a person could see has changed.
+    ///
+    /// Rendering the house to JSON is a pure function of it, and twenty wall panels polling
+    /// were re-deriving the same answer twenty times a second while holding the runtime lock —
+    /// measured at 3.6 ms a render on a thirteen-device house, so 73 ms of every second on the
+    /// one lock the whole house needs. This is what lets that be rendered once and handed out
+    /// many times.
+    ///
+    /// It is bumped where changes already funnel — the two journal appends, and the recompile
+    /// that follows any rule edit — rather than at every call site that might mutate
+    /// something. That is a smaller surface than the project's, but it is not zero, so the
+    /// cache that reads this also carries a short expiry: a bump that somebody forgets to add
+    /// costs a fraction of a second of staleness, not a permanently wrong screen.
+    revision: u64,
     /// Why whatever is happening right now is happening. Set for the duration of a call by
     /// [`Runtime::attributed`]; nested calls inherit it, so an automation's room command tags
     /// every device command it fans out to.
@@ -388,6 +402,7 @@ impl Runtime {
             next_poll: BTreeMap::new(),
             last_schedule_minute: None,
             journal: std::collections::VecDeque::new(),
+            revision: 0,
             cause: Cause::PERSON,
             timers: Vec::new(),
             last_person_command: 0,
@@ -559,6 +574,7 @@ impl Runtime {
         if self.cause.is_person() {
             self.last_person_command = self.now();
         }
+        self.revision += 1;
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -593,6 +609,7 @@ impl Runtime {
         automation: crate::house::automation::AutomationId,
         name: &str,
     ) {
+        self.revision += 1;
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -1461,6 +1478,21 @@ impl Runtime {
     /// changes, never on the path of a press.
     pub(crate) fn recompile(&mut self) {
         self.program = crate::house::program::Program::build(&self.automations);
+        self.revision += 1;
+    }
+
+    /// How many observable changes the house has been through.
+    ///
+    /// Only ever compared for equality, never interpreted: what it answers is "is what I
+    /// rendered still current". See the field's own note for what it does and does not cover.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Say that something a person could see has changed, where that is not already implied by
+    /// a state change or a rule edit — a device renamed, a room created, a driver installed.
+    pub fn touched(&mut self) {
+        self.revision += 1;
     }
 
     pub(crate) fn bump_automation_counter(&mut self, seen: u32) {
@@ -1657,7 +1689,8 @@ impl Runtime {
                 // adapter takes what it needs and ignores the rest — which properties matter
                 // is the thing its own manifest declared.
                 let props = self.project.resolved_properties(*coord);
-                self.adapters.open(driver_id, *coord, &address, config, props);
+                self.adapters
+                    .open(driver_id, *coord, &address, config, props);
             }
         }
 
@@ -1733,10 +1766,7 @@ impl Runtime {
                 self.set_property(coord, "adapter config", config);
             }
             Up::Present { coord, nodes } => {
-                let Some(driver_id) = self
-                    .project
-                    .device(coord)
-                    .map(|d| d.driver_id.clone())
+                let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone())
                 else {
                     return;
                 };
@@ -1873,7 +1903,9 @@ impl Runtime {
         decl.validate_args(args)
             .map_err(|e| DispatchError::BadAction(name.to_string(), e))?;
 
-        let (module, _) = self.driver_for(device).ok_or(DispatchError::NoDriver(device))?;
+        let (module, _) = self
+            .driver_for(device)
+            .ok_or(DispatchError::NoDriver(device))?;
         let inst = self
             .instances
             .get_mut(&device)

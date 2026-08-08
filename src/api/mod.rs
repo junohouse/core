@@ -83,6 +83,8 @@ pub fn serve_with(
     // the moment it asks, and one scan serves everyone looking at the same page.
     let survey: Arc<Mutex<crate::discovery::survey::SurveyCache>> =
         Arc::new(Mutex::new(Default::default()));
+    // Rendered once per change, handed out to everyone who asks — see `Renders`.
+    let renders: Arc<Mutex<Renders>> = Arc::new(Mutex::new(Renders::default()));
 
     // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
     // something reading the open sockets, the house only ever learns what it did itself.
@@ -130,10 +132,11 @@ pub fn serve_with(
         let rt = Arc::clone(&rt);
         let io = Arc::clone(&io);
         let survey = Arc::clone(&survey);
+        let renders = Arc::clone(&renders);
         let store = store.clone();
         // A panic while handling one request must not take the house down with it.
         std::thread::spawn(move || {
-            if let Err(e) = handle(request, rt, io, survey, store) {
+            if let Err(e) = handle(request, rt, io, survey, renders, store) {
                 eprintln!("api: {e}");
             }
         });
@@ -246,6 +249,7 @@ fn handle(
     rt: Arc<Mutex<Runtime>>,
     io: Arc<Mutex<crate::transport::Io>>,
     survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    renders: Arc<Mutex<Renders>>,
     store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
     let method = request.method().as_str().to_string();
@@ -311,6 +315,22 @@ fn handle(
         };
     }
 
+    // The two big read-only views. They go around `route` because `route` answers with a
+    // `Value` and these are handed out as already-rendered text — parsing a cached answer back
+    // into JSON to re-serialise it would give back exactly what the cache saves.
+    if method == "GET" && matches!(path, "/project" | "/snapshot") {
+        let which = if path == "/project" {
+            Which::Project
+        } else {
+            Which::Snapshot
+        };
+        let body = rendered(&renders, &rt, which, |rt| match which {
+            Which::Project => project_json(rt),
+            Which::Snapshot => snapshot(rt),
+        });
+        return request.respond(json_response(200, &body));
+    }
+
     let response = route(&rt, &survey, store.as_ref(), &method, path, &param, &body);
 
     // Only a non-GET can have changed anything, so webui polling `/snapshot` four times
@@ -318,6 +338,94 @@ fn handle(
     settle(&rt, &io, store.as_ref(), method != "GET");
 
     request.respond(json_response(200, &response.to_string()))
+}
+
+// ---------------------------------------------------------------------------------------
+// Rendered answers
+// ---------------------------------------------------------------------------------------
+
+/// How stale a cached render may get before it is rebuilt regardless.
+///
+/// The backstop, not the mechanism: a render is normally dropped the moment the house changes.
+/// This exists because [`Runtime::revision`] is bumped where changes funnel rather than at
+/// every possible site, so a change nobody thought to announce shows up within a fraction of a
+/// second instead of never. Well inside "synchronised, but it need not be instant".
+const RENDER_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The big read-only answers, rendered once per change rather than once per asker.
+///
+/// `/project` is 3.6 ms of JSON on a thirteen-device house and grows with it. Twenty panels
+/// polling it once a second spent 73 ms of every second re-deriving an identical answer while
+/// holding the runtime lock. Rendering is a pure function of the house — control-plane work
+/// that had ended up on the data plane, which is the shape §0 exists to catch.
+///
+/// The point is not that a render is faster. It is that the cost stops scaling with the number
+/// of people looking: one panel and forty panels now cost the house the same.
+#[derive(Default)]
+struct Renders {
+    project: Option<Rendered>,
+    snapshot: Option<Rendered>,
+}
+
+struct Rendered {
+    body: Arc<str>,
+    revision: u64,
+    at: std::time::Instant,
+}
+
+impl Rendered {
+    fn still_good(&self, revision: u64) -> bool {
+        self.revision == revision && self.at.elapsed() < RENDER_MAX_AGE
+    }
+}
+
+/// Render `what` if the house has moved since last time, and hand out the answer either way.
+///
+/// The runtime lock is taken to read the revision and, only when it is stale, to render. It is
+/// never held while the answer is written to a socket.
+fn rendered(
+    cache: &Mutex<Renders>,
+    rt: &Arc<Mutex<Runtime>>,
+    which: Which,
+    build: impl FnOnce(&Runtime) -> Value,
+) -> Arc<str> {
+    let revision = rt.lock().unwrap().revision();
+    {
+        let cache = cache.lock().unwrap();
+        let slot = match which {
+            Which::Project => &cache.project,
+            Which::Snapshot => &cache.snapshot,
+        };
+        if let Some(hit) = slot
+            && hit.still_good(revision)
+        {
+            return Arc::clone(&hit.body);
+        }
+    }
+
+    // Rendered under the lock because it reads the whole house; the lock is released before
+    // this goes anywhere near a client.
+    let body: Arc<str> = {
+        let rt = rt.lock().unwrap();
+        Arc::from(build(&rt).to_string().as_str())
+    };
+    let fresh = Rendered {
+        body: Arc::clone(&body),
+        revision,
+        at: std::time::Instant::now(),
+    };
+    let mut cache = cache.lock().unwrap();
+    match which {
+        Which::Project => cache.project = Some(fresh),
+        Which::Snapshot => cache.snapshot = Some(fresh),
+    }
+    body
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Project,
+    Snapshot,
 }
 
 fn route(
@@ -466,11 +574,6 @@ fn route(
                 })
                 .collect();
             json!({ "results": results })
-        }
-
-        ("GET", "/snapshot") => {
-            let rt = rt.lock().unwrap();
-            snapshot(&rt)
         }
 
         ("GET", "/automations") => {
@@ -1220,12 +1323,6 @@ fn route(
             }
         }
 
-        // The configurator's view: everything it needs to draw the tree in one request.
-        ("GET", "/project") => {
-            let rt = rt.lock().unwrap();
-            project_json(&rt)
-        }
-
         // Put a dummy device where it would be if the hardware existed: trip a motion sensor,
         // open a door contact, set a temperature.
         //
@@ -1854,6 +1951,12 @@ pub(crate) fn settle(
         for problem in crate::transport::pump(rt, io) {
             eprintln!("io: {problem}");
         }
+    }
+
+    if persist {
+        // A device renamed or a room created changes what the views show without changing any
+        // device state, so it would not have bumped the revision by itself.
+        rt.lock().unwrap().touched();
     }
 
     if persist && let Some(store) = store {
