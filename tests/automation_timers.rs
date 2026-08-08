@@ -439,3 +439,4 @@ fn the_sun_event_names_are_the_ones_people_write() {
     let sunrise: SunEvent = serde_json::from_str("\"sunrise\"").unwrap();
     assert_eq!(sunrise, SunEvent::Sunrise);
 }
+

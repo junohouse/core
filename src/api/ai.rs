@@ -2287,7 +2287,20 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
                     spoken_duration(*for_seconds)
                 )
             }
-            Trigger::Event { binding, name } => format!("{} sends {name}", name_of(*binding)),
+            Trigger::Event { binding, name, params } => {
+                // Named, because "the keypad sends pressed" is true of every button on it and
+                // useless in a list somebody is scanning to find the rule they meant.
+                let which = params
+                    .iter()
+                    .map(|(k, v)| format!("{k} {}", v.to_string().trim_matches('"')))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if which.is_empty() {
+                    format!("{} sends {name}", name_of(*binding))
+                } else {
+                    format!("{} sends {name} ({which})", name_of(*binding))
+                }
+            }
             Trigger::Time { at, days } => {
                 let days = on_days(days);
                 if days.is_empty() {
