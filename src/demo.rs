@@ -781,6 +781,54 @@ primary = true
 capabilities = { kind = "temperature", unit = "°C" }
 "#,
     },
+    // A keypad, and the first virtual device that takes no commands at all — a button reports and
+    // does not obey, so there is nothing on its tile to press and `Virtual` has no `on_event` to
+    // press it through. It is here to be *shown*: a demo house with no keypad cannot demonstrate a
+    // rule that starts with somebody pressing something, which is most of what a keypad is for.
+    // Firing one by hand in dev is `POST /dev/set` against `dummy.button`, which every contract
+    // gets for free and which does have that door.
+    //
+    // Four bindings rather than one, because that is the shape the contract asks for and a demo
+    // showing a single "keypad" would not exercise the thing worth exercising: that each button is
+    // separately triggerable.
+    Kind {
+        id: "juno.virtual.keypad",
+        proxies: &[(1, "button"), (2, "button"), (3, "button"), (4, "button")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.keypad"
+name = "Keypad (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "button"
+name = "On"
+primary = true
+capabilities = { label = "On", has_hold = true, has_repeat = true, has_battery = true }
+
+[[proxy]]
+id = 2
+type = "button"
+name = "Brighter"
+capabilities = { label = "Brighter", has_hold = true, has_repeat = true }
+
+[[proxy]]
+id = 3
+type = "button"
+name = "Dimmer"
+capabilities = { label = "Dimmer", has_hold = true, has_repeat = true }
+
+[[proxy]]
+id = 4
+type = "button"
+name = "Off"
+capabilities = { label = "Off", has_hold = true, has_repeat = true }
+"#,
+    },
 ];
 
 /// Load every virtual driver into a runtime, so dummy devices can be added to it.

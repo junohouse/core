@@ -311,9 +311,14 @@ impl Runtime {
 
             // Lights are not part of "off" for an AV room — that is `all_lights_off`, and
             // conflating them is how a room goes dark when someone stops the music.
+            //
+            // A button is here for the same reason a sensor is: there is nothing to turn off. It
+            // would fall through harmlessly — it has no commands to find — but a keypad whose
+            // device happened to be in use would be reported as "left on", which is not a thing a
+            // keypad can be.
             if matches!(
                 kind.as_str(),
-                "light" | "switch" | "thermostat" | "sensor" | "lock"
+                "light" | "switch" | "thermostat" | "sensor" | "lock" | "button"
             ) {
                 continue;
             }
