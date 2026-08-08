@@ -147,6 +147,16 @@ likely to matter next.
   bindings — imperceptible, and bounded by `tests/mine_timing.rs`. Co-occurrence pairs
   bindings, so an estate with two hundred may behave unlike a house with fourteen; if that
   bound trips, mine against a detached copy rather than raising the number.
+- **The setup flows still hold `rt` across the network.** `POST /setup/start|advance|adopt`
+  run a driver's own pairing conversation — SRP with a HomeKit accessory, a certificate
+  exchange with a Caséta bridge — with the runtime held throughout, so pairing a device stops
+  every room until it finishes. The same class as the install path, which was measured at a
+  full stall and fixed by splitting fetch from apply (`tests/install.rs`); this one is harder
+  because the session state and the network calls interleave, and it is the strongest argument
+  left for the actor: a single owner makes "this arm blocks the house" impossible to write by
+  accident rather than merely visible in review.
+- **`POST /import` holds `rt` while unpacking an archive.** Disk, not network, and bounded by
+  the file — but a project with its drivers bundled is tens of megabytes.
 - **One thread per request**, unbounded. Fine at "a person talking" rates.
 - **Path cost depends on live state** — `cost` prefers a device that is already on — so routes
   cannot be fully precomputed, only the wiring. Enumerate candidate paths on the control plane

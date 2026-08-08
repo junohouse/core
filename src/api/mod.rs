@@ -1296,8 +1296,16 @@ fn route(
             } else {
                 crate::driver::catalog::Channel::Stable
             };
-            let mut rt = rt.lock().unwrap();
-            match rt.install_from_registry(driver_id, channel) {
+            // Take, perform, apply — the same shape as `transport::pump`, for the same
+            // reason: the middle step crosses the internet and must not be holding the house.
+            let dir = { rt.lock().unwrap().driver_dir() };
+            let fetched = crate::discovery::survey::fetch_for_install(
+                driver_id,
+                channel,
+                &dir,
+                env!("CARGO_PKG_VERSION"),
+            );
+            match fetched.and_then(|fetched| rt.lock().unwrap().install_fetched(fetched)) {
                 Ok(installed) => json!({ "ok": true, "installed": installed }),
                 Err(e) => json!({ "error": e }),
             }
