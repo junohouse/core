@@ -147,14 +147,13 @@ likely to matter next.
   bindings — imperceptible, and bounded by `tests/mine_timing.rs`. Co-occurrence pairs
   bindings, so an estate with two hundred may behave unlike a house with fourteen; if that
   bound trips, mine against a detached copy rather than raising the number.
-- **The setup flows still hold `rt` across the network.** `POST /setup/start|advance|adopt`
-  run a driver's own pairing conversation — SRP with a HomeKit accessory, a certificate
-  exchange with a Caséta bridge — with the runtime held throughout, so pairing a device stops
-  every room until it finishes. The same class as the install path, which was measured at a
-  full stall and fixed by splitting fetch from apply (`tests/install.rs`); this one is harder
-  because the session state and the network calls interleave, and it is the strongest argument
-  left for the actor: a single owner makes "this arm blocks the house" impossible to write by
-  accident rather than merely visible in review.
+- **The setup flows still hold `rt` across the network, and still answer late.** `POST
+  /setup/start|advance|adopt` run a driver's own pairing conversation — SRP with a HomeKit
+  accessory, a certificate exchange with a Caséta bridge — inside the request, with the runtime
+  held. Install was the same shape and is now a job (§0b); setup should be too, and it is
+  harder only because a pairing is a *sequence* of steps with a person in the middle of it, so
+  the job has to be resumable by the next request rather than run to completion. The session
+  type it already carries is most of what that needs.
 - **`POST /import` holds `rt` while unpacking an archive.** Disk, not network, and bounded by
   the file — but a project with its drivers bundled is tens of megabytes.
 - **One thread per request**, unbounded. Fine at "a person talking" rates.
@@ -187,6 +186,50 @@ and a client that misses an event catches up on the next one.
 That combination is why the polling half had to come first — push is only cheap because a
 re-read is. Latency is under the 50 ms the stream looks at the counter on; a thread per held
 stream, asleep, which is nothing for the number of screens a house has.
+
+### 0b. Work that takes longer than an answer should
+
+`driver::adapter` states the rule and calls it load-bearing: **core never waits.** A command to
+a radio queues a frame and returns; the light's new level arrives later as an ordinary
+notification. That is what makes a wedged Node process a line in a log rather than a frozen
+living room.
+
+Two things never got the rule. Installing a driver crosses the internet twice; pairing a device
+is a conversation with a bridge. Both ran inside a request, holding the house — measured at a
+total stall, `tests/install.rs`.
+
+Releasing the lock fixes the freeze and leaves four problems standing, which is why that alone
+was not the answer:
+
+- **The request still hangs.** Five minutes of held socket is a configurator showing a spinner
+  and a phone deciding the network is broken.
+- **Nothing can say how it is going.** "Fetching the index", "downloading", "installing" are
+  all the same blank wait.
+- **Nothing can be cancelled.** A download nobody wants finishes anyway.
+- **A retry starts a second one**, into the same directory. That is how a spinner becomes a
+  corrupted install.
+
+So slow work stops being request-scoped. A request *starts* a job (`api::job`) and answers
+immediately with its id; the job runs on its own thread, taking the house only for the fast
+steps; and progress is published by bumping the revision — so a screen hears about it over
+`/events`, the same way it hears about everything else. No second channel, no polling loop, no
+mechanism to keep in step with the first one.
+
+Two details that are the difference between this working and merely existing:
+
+- **Asking twice joins the job already running**, keyed on kind and subject. This is the
+  retry case, and without it the fix for the spinner *causes* the corrupted install.
+- **A running job is never forgotten**, however old, because something is still holding a
+  thread for it. Only finished ones age out.
+
+Not a queue, not a scheduler, and not persisted: a job lost to a restart should be started
+again rather than resumed, because half an install is not a thing to pick up in the middle.
+
+**Not a child process**, and the distinction is worth stating because adapters are. An adapter
+is a child because it runs *somebody else's* protocol stack — `zwave-js`, `zigbee-herdsman` —
+so the isolation is about foreign code and unbounded memory. A download is our own code doing
+I/O; a process would buy IPC to debug and nothing else. What the child was there for is the
+rule, not the mechanism.
 
 ### Where a cluster would attach
 

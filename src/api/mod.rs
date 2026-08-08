@@ -53,6 +53,7 @@
 //! - [`ai`] the assistant's tool surface, and [`mcp`] the same surface as MCP.
 
 pub mod ai;
+pub mod job;
 pub mod mcp;
 
 use crate::runtime::Runtime;
@@ -100,6 +101,8 @@ pub(crate) struct App {
     pub(crate) io: Arc<Mutex<crate::transport::Io>>,
     pub(crate) survey: Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     pub(crate) renders: Arc<Mutex<Renders>>,
+    /// Work too slow to answer inside a request — see [`job`].
+    pub(crate) jobs: Arc<job::Jobs>,
     pub(crate) store: Option<Arc<Mutex<crate::house::store::Store>>>,
 }
 
@@ -116,6 +119,7 @@ async fn serve_async(
         survey: Arc::new(Mutex::new(Default::default())),
         // Rendered once per change, handed out to everyone who asks — see `Renders`.
         renders: Arc::new(Mutex::new(Renders::default())),
+        jobs: Arc::new(job::Jobs::default()),
         store: store.clone(),
     };
 
@@ -210,6 +214,7 @@ async fn json_route(
         let answer = route(
             &app.rt,
             &app.survey,
+            &app.jobs,
             app.store.as_ref(),
             &method,
             &path,
@@ -580,6 +585,7 @@ async fn events_route(
 fn route(
     rt: &Arc<Mutex<Runtime>>,
     survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    jobs: &Arc<job::Jobs>,
     store: Option<&Arc<Mutex<crate::house::store::Store>>>,
     method: &str,
     path: &str,
@@ -588,6 +594,20 @@ fn route(
 ) -> Value {
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
+
+        // What is going on that could not be answered inside a request.
+        ("GET", "/jobs") => json!({ "jobs": jobs.list() }),
+        ("GET", "/job") => match param("id").and_then(|id| jobs.get(&id)) {
+            Some(job) => job,
+            None => json!({ "error": "no such job" }),
+        },
+        ("POST", "/job/cancel") => match param("id") {
+            // Stops between steps rather than mid-socket — see `job`. Saying so plainly beats
+            // a caller assuming the download died the instant they asked.
+            Some(id) if jobs.cancel(&id) => json!({ "ok": true, "stopping": id }),
+            Some(_) => json!({ "error": "no job of that id is running" }),
+            None => json!({ "error": "id is required" }),
+        },
 
         ("GET", "/tools") => ai::tools(),
 
@@ -1296,19 +1316,32 @@ fn route(
             } else {
                 crate::driver::catalog::Channel::Stable
             };
-            // Take, perform, apply — the same shape as `transport::pump`, for the same
-            // reason: the middle step crosses the internet and must not be holding the house.
-            let dir = { rt.lock().unwrap().driver_dir() };
-            let fetched = crate::discovery::survey::fetch_for_install(
-                driver_id,
-                channel,
-                &dir,
-                env!("CARGO_PKG_VERSION"),
-            );
-            match fetched.and_then(|fetched| rt.lock().unwrap().install_fetched(fetched)) {
-                Ok(installed) => json!({ "ok": true, "installed": installed }),
-                Err(e) => json!({ "error": e }),
-            }
+            // Core never waits. Fetching a package crosses the internet twice and can take
+            // minutes over a bad link, so this starts the work and answers with its id —
+            // whoever asked watches `/events` like they watch everything else.
+            let dir = rt.lock().unwrap().driver_dir();
+            let house = Arc::clone(rt);
+            let wanted = driver_id.to_string();
+            let started = jobs.start(&house, "install", driver_id, {
+                let house = Arc::clone(&house);
+                move |progress| {
+                    progress.note(format!("asking the catalog about {wanted}"));
+                    let fetched = crate::discovery::survey::fetch_for_install(
+                        &wanted,
+                        channel,
+                        &dir,
+                        env!("CARGO_PKG_VERSION"),
+                    )?;
+                    if progress.cancelled() {
+                        return Ok(json!({ "cancelled": true }));
+                    }
+                    // The one step that needs the house, and it is the fast one.
+                    progress.note("installing");
+                    let installed = house.lock().unwrap().install_fetched(fetched)?;
+                    Ok(json!({ "installed": installed }))
+                }
+            });
+            json!({ "ok": true, "job": started })
         }
 
         ("GET", "/drivers") => {
