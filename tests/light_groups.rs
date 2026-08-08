@@ -275,4 +275,52 @@ fn a_group_reports_the_state_of_what_is_under_it() {
     }
     let state = rt.state_of(group_binding).expect("the group has state");
     assert_eq!(state.get("on"), Some(&json!(false)), "nothing on means off");
+    // And the level goes with it. A stale 100 left behind here renders as "on 100%" over four
+    // dark bulbs, which is how this was found.
+    assert_eq!(state.get("level"), Some(&json!(0)), "an off group is not still at 100%");
+}
+
+/// A group's state is derived, so it must not be trusted across a restart.
+///
+/// It is saved with everything else, and what was saved describes the members as they were when
+/// they were last heard from. Four ceiling lights switched off while the controller was down
+/// came back to a group still claiming `on 100%`, and it stayed wrong until somebody touched
+/// one of them — the group only recomputes when a member moves, and none had.
+#[test]
+fn a_restored_group_is_recomputed_rather_than_believed() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let one = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let two = add(&mut rt, kitchen, "juno.virtual.light", "Can 2");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for m in [one, two] {
+        rt.set_group(m, Some(group)).expect("joins");
+    }
+    rt.recompute_group_contract(group);
+    let group_binding = light_binding(&rt, group);
+
+    // What a restore looks like from here: the members are off, and the group carries the
+    // stale value it was saved with.
+    let mut restored = rt.all_state().clone();
+    let mut stale = Args::new();
+    stale.insert("on".into(), json!(true));
+    stale.insert("level".into(), json!(100));
+    restored.insert(group_binding, stale);
+    for m in [one, two] {
+        let mut off = Args::new();
+        off.insert("on".into(), json!(false));
+        off.insert("level".into(), json!(0));
+        restored.insert(light_binding(&rt, m), off);
+    }
+    rt.set_state(restored);
+
+    rt.refresh_all_groups();
+
+    let state = rt.state_of(group_binding).expect("the group has state");
+    assert_eq!(
+        state.get("on"),
+        Some(&json!(false)),
+        "a group over two dark lights is not on, whatever it was saved as",
+    );
+    assert_eq!(state.get("level"), Some(&json!(0)), "and the saved 100% goes with it");
 }

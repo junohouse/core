@@ -1536,7 +1536,10 @@ impl Runtime {
         self.instances.insert(device, inst);
     }
 
-    pub(crate) fn set_state(&mut self, state: BTreeMap<BindingId, Args>) {
+    /// Public rather than `pub(crate)` so a test can stand a restored house up without a
+    /// store behind it — the state a group is recomputed *from* is exactly what has to be
+    /// arranged to test that it is recomputed at all.
+    pub fn set_state(&mut self, state: BTreeMap<BindingId, Args>) {
         self.state = state;
     }
 
@@ -1798,8 +1801,16 @@ impl Runtime {
                 .collect();
 
             let mut next: Vec<(String, Value)> = vec![("on".into(), Value::Bool(on))];
-            if !lit.is_empty() {
-                let mean = lit.iter().sum::<u64>() / lit.len() as u64;
+            // A level is always written when the members have one, including zero. Leaving the
+            // old value when nothing is lit is not "no opinion" — it is the last opinion, and a
+            // group of four dark bulbs went on reading `on 100%` because `on: false` was
+            // written over a `level: 100` that nobody cleared.
+            if states.iter().any(|s| s.get("level").is_some()) {
+                let mean = if lit.is_empty() {
+                    0
+                } else {
+                    lit.iter().sum::<u64>() / lit.len() as u64
+                };
                 next.push(("level".into(), Value::from(mean)));
             }
             // Online if any member is: a group is reachable while any of it is.
@@ -1825,6 +1836,29 @@ impl Runtime {
                     value,
                 });
             }
+        }
+    }
+
+    /// Bring every group back in line with its members: what it can do, and where it stands.
+    ///
+    /// Both have to happen after a restore, and for the same reason — they are derived from the
+    /// members rather than owned by the group, so neither survives being saved. A group's
+    /// *contract* cannot, because the members' contracts come from drivers installed afresh at
+    /// every start. Its *state* must not, because it was written when the members were last
+    /// heard from: a group saved while its lights were on came back claiming `on 100%` over
+    /// four bulbs that had since been switched off, and stayed wrong until somebody touched one.
+    pub fn refresh_all_groups(&mut self) {
+        let mut events = Vec::new();
+        let groups: Vec<DeviceId> = self
+            .project
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == crate::group::DRIVER_ID)
+            .map(|d| d.id)
+            .collect();
+        for g in groups {
+            self.recompute_group_contract(g);
+            self.refresh_group_state(g, &mut events);
         }
     }
 

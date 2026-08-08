@@ -39,6 +39,12 @@ pub const DEFAULT_WALL: f64 = 0.2;
 
 pub const MIN_PLAN: f64 = 3.0;
 pub const MAX_PLAN: f64 = 60.0;
+/// A half wall you can see over but not walk through. Below this it is a kerb; above it, a wall.
+pub const HALF_WALL_MIN: f64 = 0.4;
+pub const HALF_WALL_MAX: f64 = 1.6;
+/// Where an L's landing may sit along the run. Outside this it is not a turn.
+pub const LANDING_MIN: f64 = 0.2;
+pub const LANDING_MAX: f64 = 0.8;
 pub const WALL_MIN: f64 = 0.05;
 pub const WALL_MAX: f64 = 0.6;
 /// Smaller than this is not a room anyone walks into, and is almost always a drag that got
@@ -62,6 +68,27 @@ pub enum Shape {
 pub enum OpeningKind {
     Door,
     Window,
+    /// A doorway with no door in it — a cased opening, an archway, a wide gap between two
+    /// halves of one space. The thing an open plan is actually made of, and the reason this
+    /// enum needed more than two entries: drawing a kitchen that flows into a living room as
+    /// two rooms joined by a `Door` says something false about the house, and drawing it with
+    /// no opening at all says the wall is solid.
+    Archway,
+    /// A wall that stops at waist height: a pony wall, the back of a kitchen island, the rail
+    /// along a landing. Solid enough to stand behind, open enough to see and hear across.
+    HalfWall,
+}
+
+impl OpeningKind {
+    /// Whether sight and sound pass through this when nobody is touching it.
+    ///
+    /// A door is shut unless somebody opened it and a window between two rooms is glass in a
+    /// wall; an archway and a half wall are permanently open. This is the fact an open plan
+    /// turns on — two rooms joined by one of these are one space to whoever is standing in
+    /// them, whatever the plan calls them.
+    pub fn is_open(self) -> bool {
+        matches!(self, OpeningKind::Archway | OpeningKind::HalfWall)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +113,29 @@ pub enum Along {
 pub enum Going {
     Up,
     Down,
+}
+
+/// The plan of a flight, looked at from above.
+///
+/// A straight run is the easy case and the one every plan started with. Real houses turn:
+/// a flight runs to a landing, turns a quarter, and carries on — usually because the stairwell
+/// is against two walls and a straight run would not fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StairShape {
+    #[default]
+    Straight,
+    /// A quarter-turn: two runs meeting at a landing.
+    L,
+}
+
+/// Which way a flight turns at its landing, facing the way you are walking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Handed {
+    #[default]
+    Right,
+    Left,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -125,6 +175,25 @@ pub struct Opening {
     /// How wide, measured along the wall.
     pub width: f64,
     pub along: Along,
+    /// How high the sill stands, in metres. Only meaningful for a [`OpeningKind::HalfWall`] —
+    /// a pony wall is about 1.1 m and a kitchen island's back is a little lower.
+    ///
+    /// Zero means "whatever the drawing uses by default", which keeps every plan drawn before
+    /// half walls existed valid rather than silently a metre high.
+    #[serde(default, skip_serializing_if = "crate::floorplan::is_zero")]
+    pub height: f64,
+}
+
+pub(crate) fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_straight(v: &StairShape) -> bool {
+    *v == StairShape::Straight
+}
+
+fn is_right(v: &Handed) -> bool {
+    *v == Handed::Right
 }
 
 /// One drawn room: a shape in a bounding box, with a name, and optionally the id of the core
@@ -150,6 +219,27 @@ pub struct PlanRoom {
     pub room_id: Option<RoomId>,
 }
 
+impl PlanRoom {
+    /// Does this room's boundary run through the given point?
+    ///
+    /// Openings sit *on* a wall, and a wall is shared, so the same point lands on both rooms it
+    /// separates — which is exactly what makes it a join. Compared against the room's bounding
+    /// box rather than its outline: a cut corner is where a room is missing, and an opening in
+    /// a missing corner is a drawing mistake rather than a doorway.
+    pub fn touches(&self, x: f64, y: f64, wall: f64) -> bool {
+        let slack = wall.max(0.05);
+        let (l, r) = (self.x - slack, self.x + self.w + slack);
+        let (t, b) = (self.y - slack, self.y + self.h + slack);
+        if x < l || x > r || y < t || y > b {
+            return false;
+        }
+        // On the frame of the box, not somewhere out in the middle of the floor.
+        let near_v = (x - self.x).abs() <= slack || (x - (self.x + self.w)).abs() <= slack;
+        let near_h = (y - self.y).abs() <= slack || (y - (self.y + self.h)).abs() <= slack;
+        near_v || near_h
+    }
+}
+
 /// Something in a room that is not the room: a flight of stairs, or a hole in the floor.
 ///
 /// Both are the same object because both are a box drawn over a floor rather than a floor of
@@ -169,6 +259,23 @@ pub struct Item {
     pub steps: u32,
     /// Stairs only: where the flight goes.
     pub going: Going,
+    /// Stairs only: straight, or a quarter-turn at a landing.
+    ///
+    /// Defaulted so that every plan drawn before L-shaped flights existed is still a valid
+    /// plan describing a straight run, which is what it was — and left out when it is
+    /// straight, so those plans round-trip byte for byte instead of quietly growing a field.
+    #[serde(default, skip_serializing_if = "is_straight")]
+    pub stair: StairShape,
+    /// L-shaped stairs only: which way the flight turns at the landing.
+    #[serde(default, skip_serializing_if = "is_right")]
+    pub handed: Handed,
+    /// L-shaped stairs only: how far along the run the landing sits, as a fraction.
+    ///
+    /// A fraction rather than a count of treads, for the reason [`Cut`] is one: resizing a
+    /// stairwell should move the landing with it instead of leaving it where it was. Zero means
+    /// "halfway", so a flight that says nothing gets an even split.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub landing: f64,
 }
 
 /// Where core's own rooms and bindings sit on the plan.
@@ -224,6 +331,56 @@ impl Floorplan {
         self.rooms.is_empty() && self.openings.is_empty() && self.items.is_empty()
     }
 
+    /// Which drawn rooms are one space, worked out from the plan rather than declared.
+    ///
+    /// An open plan is not a kind of room, it is the absence of a wall — so the honest place to
+    /// read it off is the drawing, which core already owns. Two rooms joined by an archway or a
+    /// half wall are one space to whoever is standing in them; a door or a window does not join
+    /// anything, because a door is shut.
+    ///
+    /// Returned as connected sets, so a kitchen open to a dining room that is open to a living
+    /// room comes back as all three. A room with nothing open to it is not returned at all —
+    /// the answer is about spaces made of more than one room. Each set is in the order the plan
+    /// lists its rooms, so a space reads the way it is drawn rather than the way a hash landed.
+    ///
+    /// This is what "here" should mean for a voice command: somebody at the kitchen speaker
+    /// asking for the lights is standing in one room and looking at three.
+    pub fn open_spaces(&self) -> Vec<Vec<String>> {
+        // An opening joins the rooms whose outlines it sits on. Cheap and good enough at plan
+        // sizes: MAX_PLAN is 60 m, so this is tens of rooms, not thousands.
+        let mut parent: BTreeMap<&str, &str> = self.rooms.iter().map(|r| (r.id.as_str(), r.id.as_str())).collect();
+
+        fn find<'a>(parent: &BTreeMap<&'a str, &'a str>, mut id: &'a str) -> &'a str {
+            while parent[id] != id {
+                id = parent[id];
+            }
+            id
+        }
+
+        for opening in self.openings.iter().filter(|o| o.kind.is_open()) {
+            let touching: Vec<&str> = self
+                .rooms
+                .iter()
+                .filter(|r| r.touches(opening.x, opening.y, self.wall))
+                .map(|r| r.id.as_str())
+                .collect();
+            for pair in touching.windows(2) {
+                let (a, b) = (find(&parent, pair[0]), find(&parent, pair[1]));
+                if a != b {
+                    parent.insert(a, b);
+                }
+            }
+        }
+
+        let mut sets: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for room in &self.rooms {
+            sets.entry(find(&parent, room.id.as_str()))
+                .or_default()
+                .push(room.id.clone());
+        }
+        sets.into_values().filter(|s| s.len() > 1).collect()
+    }
+
     /// Everything wrong with this plan, in the order it was found. Empty means drawable.
     ///
     /// Reported as a list rather than one error because a plan arrives whole: an installer who
@@ -260,6 +417,19 @@ impl Floorplan {
             finite(&at, "x", opening.x, &mut problems);
             finite(&at, "y", opening.y, &mut problems);
             span(&format!("{at} width"), opening.width, 0.1, MAX_PLAN, &mut problems);
+            // A half wall's height is the one thing about it worth getting wrong: a pony wall
+            // is roughly a metre, and a "half wall" at 2.4 m is a wall.
+            if opening.kind == OpeningKind::HalfWall && opening.height != 0.0 {
+                span(
+                    &format!("{at} height"),
+                    opening.height,
+                    HALF_WALL_MIN,
+                    HALF_WALL_MAX,
+                    &mut problems,
+                );
+            } else if opening.kind != OpeningKind::HalfWall && opening.height != 0.0 {
+                problems.push(format!("{at}: only a half wall has a height"));
+            }
         }
 
         for item in &self.items {
@@ -272,6 +442,20 @@ impl Floorplan {
             span(&format!("{at} width"), item.w, MIN_ITEM, MAX_PLAN, &mut problems);
             span(&format!("{at} height"), item.h, MIN_ITEM, MAX_PLAN, &mut problems);
             turn(&at, item.turn, &mut problems);
+            // A landing at the very top or bottom is not a turn, it is a straight run with a
+            // step off the side — and it draws as a flight with nothing on one arm.
+            if item.stair == StairShape::L && item.landing != 0.0 {
+                span(
+                    &format!("{at} landing"),
+                    item.landing,
+                    LANDING_MIN,
+                    LANDING_MAX,
+                    &mut problems,
+                );
+            }
+            if item.kind != ItemKind::Stairs && item.stair != StairShape::Straight {
+                problems.push(format!("{at}: only stairs have a shape"));
+            }
             if item.kind == ItemKind::Stairs && !(STEPS_MIN..=STEPS_MAX).contains(&item.steps) {
                 problems.push(format!(
                     "{at}: {} treads is outside {STEPS_MIN}–{STEPS_MAX}",
@@ -415,6 +599,9 @@ mod tests {
                 turn: 0,
                 steps: 13,
                 going: Going::Up,
+                stair: StairShape::Straight,
+                handed: Handed::Right,
+                landing: 0.0,
             }],
             ..Default::default()
         };

@@ -108,6 +108,15 @@ pub struct Room {
     /// What people actually call this room out loud.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Free-form tags that cut across the room tree: `open-plan`, `upstairs`, `guest`.
+    ///
+    /// Not a second name and not a room. An alias is another word for *this* room and resolves
+    /// to it; a label says something *about* it that several rooms can share, and resolves to
+    /// nothing on its own. Kept apart so that naming a room out loud stays unambiguous — a
+    /// label that answered to speech would put two rooms behind one word, which is the failure
+    /// this house is most sensitive to.
+    #[serde(default)]
+    pub labels: Vec<String>,
     #[serde(default)]
     pub context: RoomContext,
     #[serde(default)]
@@ -345,6 +354,7 @@ impl Project {
             title: title.to_string(),
             floor: String::new(),
             aliases: Vec::new(),
+            labels: Vec::new(),
             context: RoomContext::default(),
             bindings: Vec::new(),
             video_sink: None,
