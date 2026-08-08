@@ -1886,6 +1886,19 @@ fn route(
                     .map(str::to_string)
                     .collect();
             }
+            if let Some(v) = req.get("labels").and_then(Value::as_array) {
+                // Lower-cased and de-duplicated: a label is a key, and `Open-Plan` and
+                // `open-plan` being two of them is the whole failure mode of free-form tags.
+                let mut labels: Vec<String> = v
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                labels.sort();
+                labels.dedup();
+                room.labels = labels;
+            }
             if let Some(v) = req.get("notes").and_then(Value::as_array) {
                 room.context.notes = v
                     .iter()
@@ -2696,6 +2709,7 @@ fn house_digest(rt: &Runtime) -> Value {
             "title": r.title,
             "floor": r.floor,
             "aliases": r.aliases,
+            "labels": r.labels,
             // The installer's own notes about the room. Exactly the kind of thing that tells a
             // reviewer the "hall" is a through-route and the sensor there will see people at
             // three in the morning on their way to the kitchen.
@@ -2960,6 +2974,7 @@ fn project_json(rt: &Runtime) -> Value {
                 "title": r.title,
                 "floor": r.floor,
                 "aliases": r.aliases,
+                "labels": r.labels,
                 "description": r.context.description,
                 "notes": r.context.notes,
                 "learned": r.context.learned,
