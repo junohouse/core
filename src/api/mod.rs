@@ -95,10 +95,13 @@ pub fn serve_with(
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 {
-                    let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
-                    // Ask whatever is due where it stands, then carry out the requests that
-                    // asking queued. A thermostat behind a cloud API or a HomeKit session has no
-                    // other way to tell us someone changed it at the wall.
+                    // Deciding only: all of this is in-memory bookkeeping, so the lock is held
+                    // for microseconds. Anything that touches a network is below, with it
+                    // released — see `transport::pump`.
+                    let mut rt = rt.lock().unwrap();
+                    // Ask whatever is due where it stands. A thermostat behind a cloud API or
+                    // a HomeKit session has no other way to tell us someone changed it at the
+                    // wall.
                     rt.poll_due();
                     // A rule set for 07:00 has nothing to wait for but the clock.
                     rt.tick_schedules();
@@ -109,9 +112,13 @@ pub fn serve_with(
                     // reader threads parked into ordinary state. Reader threads never take
                     // this lock, so this is the only place their traffic lands.
                     rt.tick_adapters();
-                    io.pump(&mut rt);
-                    io.poll_lines(&mut rt);
                 }
+                // The blocking half, with nothing held. A device that has been unplugged costs
+                // its own timeout here and nobody else's.
+                for problem in crate::transport::pump(&rt, &io) {
+                    eprintln!("io: {problem}");
+                }
+                crate::transport::listen(&rt, &io);
                 // Locks released before touching the disk: writing history must never be the
                 // reason a light takes a moment to come on.
                 housekeeping.run(&rt, store.as_ref());
@@ -260,15 +267,7 @@ fn handle(
     // array — so it cannot go through `route`, which always answers with one JSON object. It
     // settles for itself too, which is why `store` goes with it.
     if path == "/mcp" {
-        return crate::api::mcp::serve(
-            request,
-            &method,
-            &rt,
-            &io,
-            store.as_ref(),
-            &param,
-            &body,
-        );
+        return crate::api::mcp::serve(request, &method, &rt, &io, store.as_ref(), &param, &body);
     }
 
     // Artwork answers with an image, not JSON, so it cannot go through `route` either.
@@ -1742,7 +1741,10 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let Some(coord) = req.get("coordinator").and_then(Value::as_u64).map(|c| c as u32)
+            let Some(coord) = req
+                .get("coordinator")
+                .and_then(Value::as_u64)
+                .map(|c| c as u32)
             else {
                 return json!({ "error": "coordinator is required" });
             };
@@ -1837,12 +1839,12 @@ pub(crate) fn settle(
     store: Option<&Arc<Mutex<crate::house::store::Store>>>,
     persist: bool,
 ) {
-    {
-        let (mut rt, mut io) = (rt.lock().unwrap(), io.lock().unwrap());
-        if rt.outbox_len() > 0 {
-            for problem in io.pump(&mut rt) {
-                eprintln!("io: {problem}");
-            }
+    // The request has decided what should happen; this is where it happens. `pump` takes and
+    // releases the runtime lock itself, so a press waiting on a slow device does not stop the
+    // rest of the house from being served meanwhile.
+    if rt.lock().unwrap().outbox_len() > 0 {
+        for problem in crate::transport::pump(rt, io) {
+            eprintln!("io: {problem}");
         }
     }
 
@@ -1976,7 +1978,11 @@ fn serve_artwork(
     // would stop the whole house every time a slow device is asked for a picture.
     let url = binding.and_then(|b| artwork_url(&rt.lock().unwrap(), b, index));
     let Some(url) = url else {
-        return request.respond(byte_response(404, b"no artwork there".to_vec(), "text/plain"));
+        return request.respond(byte_response(
+            404,
+            b"no artwork there".to_vec(),
+            "text/plain",
+        ));
     };
 
     let response = match crate::transport::Http::fetch_binary(&url) {

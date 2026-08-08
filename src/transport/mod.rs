@@ -60,151 +60,106 @@ pub struct Io {
     lines: BTreeMap<DeviceId, Line>,
 }
 
+/// Where a held connection is and how to authenticate to it.
+///
+/// Exists so that opening one needs no runtime. Resolving it is a cheap read of the project;
+/// acting on it can take seconds, and those two must not happen under the same lock.
+struct LineSpec {
+    host: String,
+    port: u16,
+    /// Client certificate and key, for a bridge that issued us one.
+    tls: Option<(String, String)>,
+}
+
 impl Io {
     pub fn new() -> Io {
         Io::default()
     }
 
-    /// Execute one batch of events, then deliver every reply back into the runtime.
-    ///
-    /// Returns whatever those replies caused — a Hue poll reporting a light someone changed
-    /// at the wall becomes state changes, and those can fire automations.
-    pub fn flush(&mut self, rt: &mut Runtime, events: &[Event]) -> Vec<String> {
-        let mut problems = Vec::new();
-        let mut replies: Vec<(DeviceId, &'static str, Args)> = Vec::new();
-
-        for event in events {
-            match event {
-                Event::Http { device, request } => match Http::request(request) {
-                    Ok(response) => {
-                        if response.status >= 400 {
-                            problems.push(format!(
-                                "{} answered {} to {}",
-                                request.url, response.status, request.method
-                            ));
-                        }
-                        // A driver parses either JSON or XML; hand it whichever it got.
-                        let body = parse_body(&response.body);
-                        let mut args = Args::new();
-                        args.insert("body".into(), body);
-                        args.insert("status".into(), json!(response.status));
-                        replies.push((*device, "http_response", args));
-                    }
-                    Err(e) => problems.push(format!("{}: {e}", request.url)),
-                },
-
-                Event::Tx {
-                    device,
-                    control,
-                    data,
-                } if *control == 0 => match self.line_for(rt, *device) {
-                    Ok(line) => {
-                        if let Err(e) = line.send(data) {
-                            problems.push(format!("device {device}: {e}"));
-                            self.lines.remove(device); // force a reconnect next time
-                        } else {
-                            let heard = line.read_available(Duration::from_millis(250));
-                            if !heard.is_empty() {
-                                let mut args = Args::new();
-                                args.insert("data".into(), json!(heard));
-                                replies.push((*device, "rx", args));
-                            }
-                        }
-                    }
-                    Err(e) => problems.push(format!("device {device}: {e}")),
-                },
-
-                _ => {}
-            }
+    /// Everything a held connection needs in order to be opened, read out of the project
+    /// while the runtime lock is held — so that opening it does not need the runtime, and the
+    /// lock can be dropped before anything touches a socket.
+    fn spec_for(&self, rt: &Runtime, device: DeviceId) -> Result<Option<LineSpec>, String> {
+        if self.lines.contains_key(&device) {
+            return Ok(None);
         }
-
-        for (device, note, args) in replies {
-            // A reply can produce more requests — a Roku's app list, a Denon's status echo.
-            // Those are *already queued*: `process` puts every `Http` and `Tx` a driver asks
-            // for into the outbox, and returns it as well. Carrying them out here too meant
-            // each one went on the wire twice, and the doubling compounded through the chain
-            // — a driver's single follow-up became twenty-nine requests. So this delivers and
-            // stops; `pump`'s next round takes them off the outbox exactly once.
-            if let Err(e) = rt.deliver_and_fire(device, note, &args) {
-                problems.push(format!("device {device}: {e}"));
-            }
-        }
-        problems
-    }
-
-    /// Drain everything dispatch queued and carry it out, including whatever the replies
-    /// cause. This is the one call a server loop needs.
-    ///
-    /// Each round takes what is on the outbox and performs it; anything a reply asks for lands
-    /// back on the outbox and is picked up by the next round. One level of chaining per round,
-    /// bounded — which is what stops a driver that answers its own request forever.
-    pub fn pump(&mut self, rt: &mut Runtime) -> Vec<String> {
-        let mut problems = Vec::new();
-        // A reply can queue more work — a Roku's app list, a Denon echoing its status. Bound
-        // it: a driver that answers its own request forever is a bug, not a workload.
-        for _ in 0..4 {
-            let pending = rt.take_outbox();
-            if pending.is_empty() {
-                break;
-            }
-            problems.extend(self.flush(rt, &pending));
-        }
-        problems
-    }
-
-    /// Read anything the open sockets have pushed since last time — a wall dimmer press, a
-    /// front-panel volume change.
-    pub fn poll_lines(&mut self, rt: &mut Runtime) -> Vec<Event> {
-        let mut out = Vec::new();
-        let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
-        for device in devices {
-            let heard = match self.lines.get_mut(&device) {
-                Some(line) => line.read_available(Duration::from_millis(50)),
-                None => continue,
-            };
-            if heard.is_empty() {
-                continue;
-            }
-            let mut args = Args::new();
-            args.insert("data".into(), json!(heard));
-            if let Ok((events, _)) = rt.deliver_and_fire(device, "rx", &args) {
-                out.extend(events);
-            }
-        }
-        out
-    }
-
-    fn line_for(&mut self, rt: &Runtime, device: DeviceId) -> Result<&mut Line, String> {
-        if !self.lines.contains_key(&device) {
-            let inst = rt
-                .instance(device)
-                .ok_or_else(|| "device has no instance".to_string())?;
-            let host = inst
-                .property("Address")
+        let inst = rt
+            .instance(device)
+            .ok_or_else(|| "device has no instance".to_string())?;
+        let host = inst
+            .property("Address")
+            .as_str()
+            .or_else(|| inst.property("Bridge address").as_str())
+            .ok_or("no address set on this device")?
+            .to_string();
+        let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
+        let port = transport.and_then(|t| t.port).unwrap_or(23);
+        let tls = if transport.is_some_and(|t| t.tls) {
+            let cert = inst.property("Client certificate").as_str().ok_or(
+                "this device is not paired yet — run its setup flow to get a client certificate",
+            )?;
+            let key = inst
+                .property("Client key")
                 .as_str()
-                .or_else(|| inst.property("Bridge address").as_str())
-                .ok_or("no address set on this device")?
-                .to_string();
-            let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
-            let port = transport.and_then(|t| t.port).unwrap_or(23);
+                .ok_or("this device is not paired yet — no client key")?;
+            Some((cert.to_string(), key.to_string()))
+        } else {
+            None
+        };
+        Ok(Some(LineSpec { host, port, tls }))
+    }
 
-            let line = if transport.is_some_and(|t| t.tls) {
-                let cert = inst.property("Client certificate").as_str().ok_or(
-                    "this device is not paired yet — run its setup flow to get a client certificate",
-                )?;
-                let key = inst
-                    .property("Client key")
-                    .as_str()
-                    .ok_or("this device is not paired yet — no client key")?;
-                Line::connect_tls(&host, port, cert, key)?
-            } else {
-                Line::connect(&host, port)?
+    /// Send on a held connection and hear whatever comes straight back.
+    ///
+    /// No runtime: everything it needs was resolved into `spec` while the lock was held.
+    fn send_and_hear(
+        &mut self,
+        device: DeviceId,
+        spec: Option<LineSpec>,
+        data: &[u8],
+    ) -> Result<Option<Args>, String> {
+        if let Some(spec) = spec {
+            let line = match &spec.tls {
+                Some((cert, key)) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
+                None => Line::connect(&spec.host, spec.port)?,
             };
             self.lines.insert(device, line);
         }
-        self.lines
+        let line = self
+            .lines
             .get_mut(&device)
-            .ok_or_else(|| "connection lost".to_string())
+            .ok_or_else(|| "connection lost".to_string())?;
+        if let Err(e) = line.send(data) {
+            self.lines.remove(&device); // force a reconnect next time
+            return Err(e);
+        }
+        let heard = line.read_available(Duration::from_millis(250));
+        if heard.is_empty() {
+            return Ok(None);
+        }
+        let mut args = Args::new();
+        args.insert("data".into(), json!(heard));
+        Ok(Some(args))
+    }
+
+    /// Read anything the open sockets have pushed since last time — a wall dimmer press, a
+    /// front-panel volume change. No runtime, so nothing here can stall the house.
+    fn listen(&mut self) -> Vec<(DeviceId, Args)> {
+        let mut heard = Vec::new();
+        let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
+        for device in devices {
+            let Some(line) = self.lines.get_mut(&device) else {
+                continue;
+            };
+            let data = line.read_available(Duration::from_millis(50));
+            if data.is_empty() {
+                continue;
+            }
+            let mut args = Args::new();
+            args.insert("data".into(), json!(data));
+            heard.push((device, args));
+        }
+        heard
     }
 
     pub fn connected(&self) -> Vec<DeviceId> {
@@ -335,5 +290,174 @@ mod tests {
         let reply = line.read_available(Duration::from_millis(1500));
         assert!(reply.contains("ok"), "heard {reply:?}");
         server.join().unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The pump
+// ---------------------------------------------------------------------------------------
+
+/// One level of chaining per round. A driver that answers its own request forever is a bug,
+/// not a workload — see `tests/pump.rs`.
+const MAX_ROUNDS: u32 = 4;
+
+/// Carry out everything dispatch queued, **without holding the runtime while doing it**.
+///
+/// This is the whole point of the module. The runtime lock is what every request, every rule
+/// and every keypad press needs, so anything held across a socket is a freeze of the entire
+/// house: at a three-second connect timeout, one unplugged thermostat used to stall every
+/// other room until it gave up.
+///
+/// So each round is three phases with the lock released in the middle:
+///
+/// 1. **Take** — under the runtime lock, for microseconds: what did dispatch queue?
+/// 2. **Perform** — no runtime lock at all. HTTP runs concurrently, one request per device, so
+///    a slow device costs its own latency and nobody else's.
+/// 3. **Deliver** — under the runtime lock again, to feed the answers back in.
+///
+/// Anything the answers ask for lands on the outbox and is taken by the next round.
+pub fn pump(rt: &std::sync::Mutex<Runtime>, io: &std::sync::Mutex<Io>) -> Vec<String> {
+    let mut problems = Vec::new();
+
+    for _ in 0..MAX_ROUNDS {
+        // -- take -------------------------------------------------------------------------
+        let pending = {
+            let mut rt = rt.lock().unwrap();
+            rt.take_outbox()
+        };
+        if pending.is_empty() {
+            break;
+        }
+
+        let mut requests: Vec<(DeviceId, &crate::driver::host::HttpRequest)> = Vec::new();
+        let mut writes: Vec<(DeviceId, &[u8])> = Vec::new();
+        for event in &pending {
+            match event {
+                Event::Http { device, request } => requests.push((*device, request)),
+                Event::Tx {
+                    device,
+                    control,
+                    data,
+                } if *control == 0 => writes.push((*device, data)),
+                _ => {}
+            }
+        }
+
+        // Held connections need their address out of the project. Read it now, while the lock
+        // is cheap to hold, so that opening the socket below does not need it.
+        let specs: Vec<Result<Option<LineSpec>, String>> = {
+            let rt = rt.lock().unwrap();
+            let io = io.lock().unwrap();
+            writes
+                .iter()
+                .map(|(device, _)| io.spec_for(&rt, *device))
+                .collect()
+        };
+
+        // -- perform ----------------------------------------------------------------------
+        // No runtime lock is held from here until delivery.
+        let mut replies: Vec<(DeviceId, &'static str, Args)> = Vec::new();
+        for (device, result, url, method) in fetch_all(&requests) {
+            match result {
+                Ok(response) => {
+                    if response.status >= 400 {
+                        problems.push(format!("{url} answered {} to {method}", response.status));
+                    }
+                    // A driver parses either JSON or XML; hand it whichever it got.
+                    let mut args = Args::new();
+                    args.insert("body".into(), parse_body(&response.body));
+                    args.insert("status".into(), json!(response.status));
+                    replies.push((device, "http_response", args));
+                }
+                Err(e) => problems.push(format!("{url}: {e}")),
+            }
+        }
+
+        if !writes.is_empty() {
+            // ponytail: the connection map is one lock, so writes to different devices are
+            // serial — bounded by the 250 ms read after each. The runtime is free throughout,
+            // which is the property that matters; give `Io` a lock per device if a rack full
+            // of serial gear ever makes this show up.
+            let mut io = io.lock().unwrap();
+            for ((device, data), spec) in writes.into_iter().zip(specs) {
+                match spec.and_then(|spec| io.send_and_hear(device, spec, data)) {
+                    Ok(Some(args)) => replies.push((device, "rx", args)),
+                    Ok(None) => {}
+                    Err(e) => problems.push(format!("device {device}: {e}")),
+                }
+            }
+        }
+
+        // -- deliver ----------------------------------------------------------------------
+        if !replies.is_empty() {
+            let mut rt = rt.lock().unwrap();
+            for (device, note, args) in replies {
+                if let Err(e) = rt.deliver_and_fire(device, note, &args) {
+                    problems.push(format!("device {device}: {e}"));
+                }
+            }
+        }
+    }
+
+    problems
+}
+
+/// Every request at once, so the batch costs the slowest device rather than the sum of them.
+///
+/// This is the difference between one unreachable device delaying its own room and delaying
+/// the whole house: with N devices offline the old serial loop spent N × the connect timeout,
+/// and did it holding the runtime.
+fn fetch_all(
+    requests: &[(DeviceId, &crate::driver::host::HttpRequest)],
+) -> Vec<(DeviceId, Result<HttpResponse, String>, String, String)> {
+    // One request is the common case by far — a keypad turning on one light. Not worth a
+    // thread, a spawn and a join.
+    if requests.len() == 1 {
+        let (device, request) = requests[0];
+        return vec![(
+            device,
+            Http::request(request),
+            request.url.clone(),
+            request.method.clone(),
+        )];
+    }
+
+    std::thread::scope(|scope| {
+        let running: Vec<_> = requests
+            .iter()
+            .map(|(device, request)| {
+                let device = *device;
+                scope.spawn(move || {
+                    (
+                        device,
+                        Http::request(request),
+                        request.url.clone(),
+                        request.method.clone(),
+                    )
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    })
+}
+
+/// Hear whatever the open connections have pushed, and feed it in.
+///
+/// Same rule as [`pump`]: the reading happens with the runtime released, because a rack of
+/// serial devices at 50 ms each would otherwise hold it for a second at a time, every tick.
+pub fn listen(rt: &std::sync::Mutex<Runtime>, io: &std::sync::Mutex<Io>) {
+    let heard = {
+        let mut io = io.lock().unwrap();
+        io.listen()
+    };
+    if heard.is_empty() {
+        return;
+    }
+    let mut rt = rt.lock().unwrap();
+    for (device, args) in heard {
+        let _ = rt.deliver_and_fire(device, "rx", &args);
     }
 }
