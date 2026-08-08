@@ -269,6 +269,10 @@ impl Store {
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  at INTEGER NOT NULL,
                  binding INTEGER,
+                 -- `state` a value moved | `fired` a rule ran | `event` something happened that
+                 -- left nothing to read back. An `event` puts its name in `key` and its
+                 -- arguments, when it has any, in `value` — so a press and a level change are
+                 -- the same shape of row and the same shape of query.
                  kind TEXT NOT NULL,
                  key TEXT,
                  value TEXT,
@@ -529,8 +533,15 @@ impl Store {
 
     // -- history --------------------------------------------------------------------------
 
-    /// Append what the runtime journalled. Only state changes and rule firings are kept:
-    /// notifications repeat, and state changes are the ones you can answer a question with.
+    /// Append what the runtime journalled: state changes, rule firings, and the events that
+    /// leave no state behind.
+    ///
+    /// The third of those is the exception that proves the rule for the first two. Most
+    /// notifications repeat and say nothing a state row does not — a `level_changed` arriving
+    /// four times while somebody drags a slider is one fact, and the value is the fact. But a
+    /// button press is not recoverable from anything: there is no "was pressed" to read back an
+    /// hour later, so if it is not written down when it happens it never existed. The runtime
+    /// decides which is which from the contract, in [`crate::runtime::Runtime::emit`].
     pub fn record(&self, entries: &[Journalled]) -> Result<usize> {
         self.record_at(unix_now(), entries)
     }
@@ -576,6 +587,29 @@ impl Store {
                         )?;
                         written += 1;
                     }
+                    Journalled::Notification {
+                        binding,
+                        name,
+                        args,
+                        cause,
+                    } => {
+                        // The event's name goes in `key`, which is what `events_lookup` indexes
+                        // alongside the binding — so "how often is that button held" is the same
+                        // shape of query as "how often is that light on", and costs the same.
+                        //
+                        // Arguments are written only when there are any. Most of these carry
+                        // none at all: `clicked` and `held` are the whole message. Writing `{}`
+                        // for them would put an empty JSON object into an indexed column a few
+                        // hundred thousand times a year to say nothing.
+                        let payload = (!args.is_empty())
+                            .then(|| serde_json::to_string(args).unwrap_or_default());
+                        self.history.execute(
+                            "INSERT INTO events (at, binding, kind, key, value, cause, actor)
+                             VALUES (?1, ?2, 'event', ?3, ?4, ?5, ?6)",
+                            params![at, binding, name, payload, cause.tag(), cause.actor()],
+                        )?;
+                        written += 1;
+                    }
                 }
             }
             Ok(())
@@ -597,9 +631,14 @@ impl Store {
     }
 
     /// Recent changes for one binding, newest first.
+    ///
+    /// State only. Events live in the same table and are asked for separately by
+    /// [`Self::recent_events`] — a caller wanting "what is the history of this value" would
+    /// otherwise get `clicked` rows with a null value interleaved into it.
     pub fn recent(&self, binding: BindingId, limit: usize) -> Result<Vec<(i64, String, Value)>> {
         let mut stmt = self.history.prepare(
-            "SELECT at, key, value FROM events WHERE binding = ?1 ORDER BY at DESC, id DESC LIMIT ?2",
+            "SELECT at, key, value FROM events WHERE binding = ?1 AND kind = 'state' \
+             ORDER BY at DESC, id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![binding, limit as i64], |r| {
             Ok((
@@ -628,8 +667,54 @@ impl Store {
         let since = unix_now() - days * 86_400;
         Ok(self.history.query_row(
             "SELECT COUNT(*) FROM events
-             WHERE binding = ?1 AND key = ?2 AND value = ?3 AND at >= ?4",
+             WHERE binding = ?1 AND key = ?2 AND value = ?3 AND at >= ?4 AND kind = 'state'",
             params![binding, key, value.to_string(), since],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// What a binding *did*, newest first — presses, holds, jams, scene recalls.
+    ///
+    /// The counterpart to [`Self::recent`], and separate from it because the two answer
+    /// different questions. "What has this light been doing" wants values over time; "what has
+    /// this keypad been doing" has no values at all, only a list of things that happened.
+    pub fn recent_events(
+        &self,
+        binding: BindingId,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, Value)>> {
+        let mut stmt = self.history.prepare(
+            "SELECT at, key, value FROM events WHERE binding = ?1 AND kind = 'event' \
+             ORDER BY at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![binding, limit as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        Ok(rows
+            .filter_map(std::result::Result::ok)
+            .map(|(at, name, v)| {
+                let args = v
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(Value::Null);
+                (at, name, args)
+            })
+            .collect())
+    }
+
+    /// How often a binding sent an event, over a window of days.
+    ///
+    /// Aggregate for the same reason as [`Self::times_reached`]: this is what answers "is that
+    /// keypad button actually used, or has nobody touched it since it was installed".
+    pub fn times_sent(&self, binding: BindingId, name: &str, days: i64) -> Result<i64> {
+        let since = unix_now() - days * 86_400;
+        Ok(self.history.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE binding = ?1 AND key = ?2 AND at >= ?3 AND kind = 'event'",
+            params![binding, name, since],
             |r| r.get(0),
         )?)
     }

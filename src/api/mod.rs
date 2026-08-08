@@ -2161,6 +2161,9 @@ fn route(
                         }
                         added.push(json!({
                             "name": a.name, "verified": a.verified, "device": a.device,
+                            // Where it actually went, which is not always where the batch said:
+                            // a candidate that named its own room went there instead.
+                            "room": a.room,
                         }));
                     }
                     Err(e) => problems.push(format!("{}: {e}", candidate.label)),

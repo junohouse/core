@@ -178,6 +178,9 @@ export type Candidate = {
   properties: Record<string, unknown>;
   /** What the driver confirmed when it checked. Proof the device is really there. */
   verified: string;
+  /** Where the system being set up says this lives — a Hue bridge knows its own rooms. A
+   *  suggestion: core matches or creates it at adopt time, and it beats the batch dropdown. */
+  room?: string;
 };
 
 export type Session = { id: number; driver_id: string; state: unknown; step: SetupStep };

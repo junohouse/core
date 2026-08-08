@@ -11,7 +11,7 @@ use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::Args;
 use junod::driver::dummy::SET;
 use junod::house::automation::{Automation, DraftAutomation, Trigger};
-use junod::runtime::{Event, Runtime};
+use junod::runtime::{Event, Journalled, Runtime};
 use serde_json::json;
 
 /// A house with a keypad and a lamp in it.
@@ -224,6 +224,60 @@ fn drafting_a_keypad_rule_with_an_event_compiles_to_an_event_trigger() {
             binding: binding_of(&rt, keypad),
             name: "held".into(),
         }]
+    );
+}
+
+/// A press is written down, because nothing else would ever record it.
+///
+/// A state change can be reconstructed after the fact — the value is still there to read. An event
+/// cannot: there is no "was pressed" to come back to an hour later. Before this, a press reached
+/// the rules engine and then vanished, leaving no history row and not even a revision bump, so a
+/// dashboard was never told it had happened.
+#[test]
+fn a_press_is_kept_in_the_journal() {
+    let (mut rt, keypad, _) = house();
+    let before = rt.revision();
+    press(&mut rt, keypad, "held");
+
+    let events: Vec<String> = rt
+        .take_journal()
+        .into_iter()
+        .filter_map(|e| match e {
+            Journalled::Notification { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events, vec!["held".to_string()]);
+    assert!(
+        rt.revision() > before,
+        "a press has to tick the revision, or no screen watching the house learns of it"
+    );
+}
+
+/// And a light moving is *not* written down twice.
+///
+/// `level_changed` carries the level, the level is state, and the state row beside it already says
+/// everything the notification said. Recording both would double the history of every dimmer in
+/// the house — and on a Hue bridge, which repeats `level_changed` freely, it would be far worse
+/// than double.
+#[test]
+fn a_light_changing_is_recorded_once_as_state() {
+    let (mut rt, _keypad, lamp) = house();
+    let lamp_b = binding_of(&rt, lamp);
+    let _ = rt.take_journal();
+
+    rt.command(lamp_b, "on", &Args::new()).expect("the lamp obeys");
+
+    let (states, events): (Vec<_>, Vec<_>) = rt
+        .take_journal()
+        .into_iter()
+        .partition(|e| matches!(e, Journalled::State { .. }));
+    assert!(!states.is_empty(), "the level change is state, and must be kept");
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, Journalled::Notification { .. })),
+        "and must not also be kept as an event: {events:?}"
     );
 }
 

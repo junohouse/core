@@ -520,13 +520,22 @@ impl Runtime {
         // A bridge is infrastructure: it lives in a cupboard and serves the whole house, so
         // filing it under whichever room happened to be selected says something untrue about
         // where its devices are. Its children still go in the room that was chosen.
+        //
+        // A candidate that named its own room goes there instead, matched or created — see
+        // `Candidate::room`. That is what turns adopting a bridge with forty bulbs on it from an
+        // afternoon of filing into one press, because the hub already knows where they all are.
+        // The bridge itself is excluded from this too, and has to be: it would otherwise import
+        // whatever room somebody filed the *bridge* under in the Hue app and put a cupboard in
+        // the house.
         let bindings: Vec<u32> = self.project.bindings_of(device).map(|b| b.id).collect();
+        let mut placed = None;
         if !self.is_infrastructure(device)
-            && let Some(room) = room
+            && let Some(room) = self.room_named(&candidate.room, room)
         {
             for id in &bindings {
                 self.project.assign(room, *id);
             }
+            placed = self.project.room(room).map(|r| r.title.clone());
         }
 
         // A device with several proxies needs distinguishable controls: "Bedroom Sensor
@@ -559,6 +568,7 @@ impl Runtime {
                 .map(|b| b.name.clone())
                 .collect(),
             verified: candidate.verified.clone(),
+            room: placed,
         })
     }
 
@@ -585,6 +595,10 @@ pub struct Adopted {
     pub bindings: Vec<String>,
     /// What the driver confirmed when it checked. Proof the device is really there.
     pub verified: String,
+    /// Where it ended up, when it ended up anywhere. Reported back so the screen can say
+    /// "Kitchen" beside a bulb the installer never filed, rather than leaving them to wonder
+    /// whether the room they picked was used.
+    pub room: Option<String>,
 }
 
 fn parse(body: &str) -> Value {

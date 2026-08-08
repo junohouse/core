@@ -630,6 +630,15 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
     let mut rt = rt.lock();
     let at = rt.now();
     for (device, args) in heard {
+        // Whether anything behind this connection recognised the frame. A bridge fans one frame
+        // out to every device behind it and all but one of them say nothing, which is normal —
+        // so the interesting case is *none* of them saying anything, and until now that was
+        // indistinguishable from the ordinary case because the outcome was dropped on the floor.
+        //
+        // It is the failure that looks exactly like working. A light nobody adopted, a resource
+        // type the driver does not parse, a firmware that renamed a field: in every one of them
+        // the stream is connected, frames are arriving, and the house does not move.
+        let mut claimed = false;
         for target in also_behind(&rt, device, "rx") {
             let issued = Issued::new(
                 Command::Report {
@@ -640,7 +649,34 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
                 Cause::Device,
                 at,
             );
-            let _ = issued.apply(&mut rt);
+            match issued.apply(&mut rt) {
+                Ok(outcome) => claimed |= !outcome.events.is_empty(),
+                // `pump` already reports these; there was no reason for the streaming path to be
+                // quieter about the same failure.
+                Err(e) => eprintln!("device {target}: event stream frame: {e}"),
+            }
         }
+        if !claimed {
+            eprintln!(
+                "device {device}: nothing behind this stream recognised a frame: {}",
+                summarise(&args)
+            );
+        }
+    }
+}
+
+/// A frame, short enough to put on one line of a log.
+///
+/// Truncated because a Hue scene recall names every light in the house in one push, and a log
+/// line long enough to hold that is a log nobody reads.
+fn summarise(args: &crate::driver::Args) -> String {
+    let text = args
+        .get("data")
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .trim();
+    match text.char_indices().nth(300) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
     }
 }

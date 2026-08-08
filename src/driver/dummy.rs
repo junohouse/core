@@ -418,6 +418,8 @@ impl DriverModule for Dummy {
                     properties: BTreeMap::new(),
                     verified: "nothing was looked for — there is no hardware behind this one"
                         .into(),
+                    // No hardware, so nothing that could know where it lives.
+                    ..Default::default()
                 }],
             },
             Value::Null,

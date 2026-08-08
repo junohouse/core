@@ -203,6 +203,10 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 }} />
                 <span style={{ minWidth: 220 }}>{c.label}</span>
                 <span className="tag">{c.kind}</span>
+                {/* Where the hub says it lives. Worth its own chip rather than being buried in
+                    `verified`: on a bridge full of "Hue color lamp 3" this is the only column
+                    that tells one row from another. */}
+                {c.room && <span className="tag">{c.room}</span>}
                 <span style={{ color: "var(--dim)", fontSize: 12 }}>{c.verified}</span>
               </div>
             ))}
@@ -222,15 +226,21 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
           <>
             <h3>Ready to add<span className="tag on">{step.devices.length}</span></h3>
             {step.devices.map((d, i) => (
-              <p key={i}>{d.label} — <span style={{ color: "var(--dim)" }}>{d.verified}</span></p>
+              <p key={i}>
+                {d.label}
+                {d.room && <span className="tag">{d.room}</span>} —{" "}
+                <span style={{ color: "var(--dim)" }}>{d.verified}</span>
+              </p>
             ))}
             {!roomFixed && (
               <div className="field" style={{ marginTop: 14 }}>
-                <label>Room</label>
+                <label>{step.devices.some((d) => d.room) ? "Room for the rest" : "Room"}</label>
                 {/* "Assign later" is the honest default for a bridge full of bulbs: the person
                     holding the phone in the loft knows a Hue bridge was found, not which of
                     the nine lights is the landing one. Unplaced devices wait in the tree until
-                    somebody who knows files them. */}
+                    somebody who knows files them.
+                    Anything carrying a room of its own ignores this — a hub that has already
+                    been commissioned once knows better than a dropdown. */}
                 <select value={room} onChange={(e) => setRoom(e.target.value)}>
                   <option value="">Assign later</option>
                   {project.rooms.map((r) => <option key={r.id} value={r.title}>{r.title}</option>)}
