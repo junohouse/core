@@ -582,6 +582,44 @@ async fn events_route(
     )
 }
 
+/// Run a turn of a setup conversation as a job, and answer with what to watch.
+///
+/// The answer is `{ job }`, not `{ session }`: a turn takes as long as somebody takes to walk
+/// over and press a button, and a request that waited for that is a spinner. Whoever asked
+/// watches `/events` and reads the job, whose `detail` carries the session once the flow needs
+/// them again — which is the same feedback shape a Crestron module gives with Busy and
+/// Success, and the same one a Control4 authorise action gives.
+///
+/// Keyed on the driver and the session, so a second press of the button joins the turn already
+/// running instead of starting a rival conversation with the same bridge.
+fn setup_job(
+    rt: &Arc<Mutex<Runtime>>,
+    jobs: &Arc<job::Jobs>,
+    driver_id: &str,
+    session: Option<u32>,
+    turn: impl FnOnce(
+        &Arc<Mutex<Runtime>>,
+        &dyn Fn(&str),
+        &dyn Fn() -> bool,
+    ) -> Result<crate::discovery::Session, String>
+    + Send
+    + 'static,
+) -> Value {
+    let about = match session {
+        Some(id) => format!("{driver_id}#{id}"),
+        None => driver_id.to_string(),
+    };
+    let house = Arc::clone(rt);
+    let started = jobs.start(rt, "setup", &about, move |progress| {
+        progress.note("talking to the device");
+        let session = turn(&house, &|note| progress.note(note), &|| {
+            progress.cancelled()
+        })?;
+        serde_json::to_value(session).map_err(|e| e.to_string())
+    });
+    json!({ "ok": true, "job": started })
+}
+
 fn route(
     rt: &Arc<Mutex<Runtime>>,
     survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
@@ -1894,24 +1932,33 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let mut rt = rt.lock().unwrap();
-
             // Browsing an existing bridge rather than pairing a new one: a second bulb should
             // not mean pressing the link button again.
-            if let Some(bridge) = req.get("device").and_then(Value::as_u64) {
-                return match rt.setup_browse(bridge as u32) {
-                    Ok(session) => json!({ "ok": true, "session": session }),
-                    Err(e) => json!({ "error": e }),
+            let (driver_id, seed) = if let Some(bridge) = req.get("device").and_then(Value::as_u64)
+            {
+                match crate::discovery::browse_seed(&rt.lock().unwrap(), bridge as u32) {
+                    Ok(pair) => pair,
+                    Err(e) => return json!({ "error": e }),
+                }
+            } else {
+                let Some(driver) = req.get("driver_id").and_then(Value::as_str) else {
+                    return json!({ "error": "driver_id or device is required" });
                 };
-            }
-
-            let Some(driver) = req.get("driver_id").and_then(Value::as_str) else {
-                return json!({ "error": "driver_id or device is required" });
+                (driver.to_string(), Value::Null)
             };
-            match rt.setup_start(driver) {
-                Ok(session) => json!({ "ok": true, "session": session }),
-                Err(e) => json!({ "error": e }),
-            }
+
+            // A pairing is a conversation with hardware — "press the link button", then poll
+            // until it has been. Answering when it is *ready for a person* rather than when
+            // it is finished is the whole design; see `api::job`.
+            let wanted = driver_id.clone();
+            setup_job(rt, jobs, &driver_id, None, move |rt, say, stop| {
+                let seeded = if seed.is_null() {
+                    crate::discovery::start_seed(&rt.lock().unwrap(), &wanted)
+                } else {
+                    seed
+                };
+                crate::discovery::begin(rt, &wanted, seeded, say, stop)
+            })
         }
 
         ("POST", "/setup/advance") => {
@@ -1929,11 +1976,13 @@ fn route(
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
 
-            let mut rt = rt.lock().unwrap();
-            match rt.setup_advance(session, &input) {
-                Ok(session) => json!({ "ok": true, "session": session }),
-                Err(e) => json!({ "error": e }),
-            }
+            // Resumed rather than restarted: the session carries where the conversation had
+            // got to, so this is the next turn of it, run the same way.
+            let session: crate::discovery::Session = session;
+            let about = session.driver_id.clone();
+            setup_job(rt, jobs, &about, Some(session.id), move |rt, say, stop| {
+                crate::discovery::resume(rt, session, &input, say, stop)
+            })
         }
 
         // Adopt what a finished flow confirmed.

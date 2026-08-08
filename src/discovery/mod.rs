@@ -158,152 +158,215 @@ impl Runtime {
         self.run_flow(session, input, false)
     }
 
-    /// Drive the flow until it needs a person. Core performs every `Fetch` itself, so the
-    /// driver never opens a socket and every timeout is enforced in one place.
-    fn run_flow(
-        &mut self,
-        mut session: Session,
-        input: &Args,
-        first: bool,
-    ) -> Result<Session, String> {
-        let mut input = input.clone();
-        let mut discovering = first;
-        // Connections a driver asked to keep. Local to this loop on purpose: when the flow
-        // next needs a person, or ends, this drops and every socket closes. Nothing to leak
-        // and nothing to reap.
-        let mut lines: BTreeMap<u32, Line> = BTreeMap::new();
-
-        for _ in 0..MAX_STEPS {
-            let request = if discovering {
-                Request::Discover {
-                    driver_id: session.driver_id.clone(),
-                    state: session.state.clone(),
-                    input: input.clone(),
-                }
-            } else {
-                Request::Setup {
-                    driver_id: session.driver_id.clone(),
-                    state: session.state.clone(),
-                    input: input.clone(),
-                }
-            };
-            discovering = false;
-
-            let response = self.ask_driver(&session.driver_id, request)?;
-            session.state = response.state.unwrap_or(Value::Null);
-            let step = response
-                .step
-                .ok_or_else(|| format!("`{}` has no setup flow", session.driver_id))?;
-
-            match step {
-                // The one step core acts on itself. Everything else goes to the installer.
-                SetupStep::Fetch { request, note } => {
-                    let mut next = Args::new();
-                    match Http::request(&request) {
-                        Ok(r) => {
-                            next.insert("status".into(), json!(r.status));
-                            next.insert("response".into(), parse(&r.body));
-                        }
-                        Err(e) => {
-                            // A failed request is data, not a crash: a driver waiting for a
-                            // link button expects to be refused for a while.
-                            next.insert("status".into(), json!(0));
-                            next.insert("error".into(), json!(e));
-                        }
-                    }
-                    if !note.is_empty() {
-                        next.insert("note".into(), json!(note));
-                    }
-                    input = next;
-                    continue;
-                }
-                // The other step core acts on itself. Held open across iterations of this
-                // loop, which is what lets a driver read before it writes.
-                SetupStep::Session {
-                    session: id,
-                    open,
-                    send,
-                    read_ms,
-                    close,
-                    note,
-                } => {
-                    let mut next = Args::new();
-                    match Self::exchange(&mut lines, id, open, &send, read_ms, close) {
-                        Ok((id, received)) => {
-                            next.insert("session".into(), json!(id));
-                            next.insert("received".into(), json!(received));
-                        }
-                        // A refused connection is data, not a crash — the same reasoning as
-                        // Fetch. A driver waiting on a button press expects to be rebuffed.
-                        Err(e) => {
-                            next.insert("error".into(), json!(e));
-                        }
-                    }
-                    if !note.is_empty() {
-                        next.insert("note".into(), json!(note));
-                    }
-                    input = next;
-                    continue;
-                }
-                other => {
-                    session.step = other;
-                    return Ok(session);
-                }
-            }
-        }
-
-        Err(format!(
-            "`{}` kept asking for requests without finishing",
-            session.driver_id
-        ))
-    }
-
-    /// One turn on a held connection: open if asked, write if there is anything to write,
-    /// then listen for as long as the driver said.
+    /// Drive the flow until it needs a person, holding the runtime throughout.
     ///
-    /// Everything protocol-shaped is missing from this on purpose. Core does not know where a
-    /// message ends, which replies are acknowledgements, or what counts as an answer — that is
-    /// the knowledge that makes a driver a driver, and it stays there.
-    fn exchange(
-        lines: &mut BTreeMap<u32, Line>,
-        id: Option<u32>,
-        open: Option<Connect>,
-        send: &str,
-        read_ms: u32,
-        close: bool,
-    ) -> Result<(u32, String), String> {
-        let id = match id {
-            Some(id) => {
-                if !lines.contains_key(&id) {
-                    return Err(format!("session {id} is closed"));
-                }
-                id
+    /// For a caller that already owns a `&mut Runtime` and is not serving a request — the
+    /// tests, and anything running the flow to completion in one go. The API uses
+    /// [`drive_shared`] instead, which takes the house only for the driver's own turns.
+    fn run_flow(&mut self, session: Session, input: &Args, first: bool) -> Result<Session, String> {
+        let driver_id = session.driver_id.clone();
+        drive(
+            session,
+            input,
+            first,
+            &mut |request| self.ask_driver(&driver_id, request),
+            &|_| {},
+            &|| false,
+        )
+    }
+}
+
+/// Run a driver's setup flow without holding the house while it talks to a device.
+///
+/// A pairing is a conversation — "press the link button", then poll until it has been pressed —
+/// and the polling is what used to stop every room. The state machine below is unchanged; what
+/// differs is only when the lock is taken: for the driver's own turn, which is a JSON call and
+/// microseconds, and never for the network in between.
+///
+/// This is the shape Control4 and Crestron both settled on. A Crestron module raises Busy and
+/// then Success on a signal; a Control4 driver's authorise action returns at once and the
+/// driver polls the bridge. Neither makes the program wait for somebody to walk across a room.
+pub fn drive_shared(
+    rt: &std::sync::Arc<std::sync::Mutex<Runtime>>,
+    session: Session,
+    input: &Args,
+    first: bool,
+    say: &dyn Fn(&str),
+    stop: &dyn Fn() -> bool,
+) -> Result<Session, String> {
+    let driver_id = session.driver_id.clone();
+    drive(
+        session,
+        input,
+        first,
+        &mut |request| rt.lock().unwrap().ask_driver(&driver_id, request),
+        say,
+        stop,
+    )
+}
+
+/// The flow itself, with no opinion about locking.
+///
+/// `ask` is the driver's turn and is the only thing that needs the house; everything this does
+/// between calls to it — a request, an exchange on a held connection — needs nothing at all.
+/// Separating them is what lets the same state machine run under a held lock in a test and
+/// under a per-turn one in production, rather than there being two of it to disagree.
+fn drive(
+    mut session: Session,
+    input: &Args,
+    first: bool,
+    ask: &mut dyn FnMut(Request) -> Result<crate::driver::host::Response, String>,
+    say: &dyn Fn(&str),
+    stop: &dyn Fn() -> bool,
+) -> Result<Session, String> {
+    let mut input = input.clone();
+    let mut discovering = first;
+    // Connections a driver asked to keep. Local to this loop on purpose: when the flow
+    // next needs a person, or ends, this drops and every socket closes. Nothing to leak
+    // and nothing to reap.
+    let mut lines: BTreeMap<u32, Line> = BTreeMap::new();
+
+    for _ in 0..MAX_STEPS {
+        let request = if discovering {
+            Request::Discover {
+                driver_id: session.driver_id.clone(),
+                state: session.state.clone(),
+                input: input.clone(),
             }
-            None => {
-                let c = open.ok_or("a new session needs somewhere to connect")?;
-                let line = match (c.tls, c.client_cert.as_deref(), c.client_key.as_deref()) {
-                    (true, Some(cert), Some(key)) => Line::connect_tls(&c.host, c.port, cert, key)?,
-                    (true, _, _) => Line::connect_secure(&c.host, c.port)?,
-                    (false, _, _) => Line::connect(&c.host, c.port)?,
-                };
-                let id = lines.keys().last().copied().unwrap_or(0) + 1;
-                lines.insert(id, line);
-                id
+        } else {
+            Request::Setup {
+                driver_id: session.driver_id.clone(),
+                state: session.state.clone(),
+                input: input.clone(),
             }
         };
+        discovering = false;
 
-        let line = lines.get_mut(&id).expect("just inserted or checked");
-        if !send.is_empty() {
-            line.send(send.as_bytes())?;
+        if stop() {
+            return Err("cancelled".into());
         }
-        let received = line.read_available(Duration::from_millis(read_ms as u64));
+        let response = ask(request)?;
+        session.state = response.state.unwrap_or(Value::Null);
+        let step = response
+            .step
+            .ok_or_else(|| format!("`{}` has no setup flow", session.driver_id))?;
 
-        if close {
-            lines.remove(&id);
+        match step {
+            // The one step core acts on itself. Everything else goes to the installer.
+            SetupStep::Fetch { request, note } => {
+                if !note.is_empty() {
+                    say(&note);
+                }
+                let mut next = Args::new();
+                match Http::request(&request) {
+                    Ok(r) => {
+                        next.insert("status".into(), json!(r.status));
+                        next.insert("response".into(), parse(&r.body));
+                    }
+                    Err(e) => {
+                        // A failed request is data, not a crash: a driver waiting for a
+                        // link button expects to be refused for a while.
+                        next.insert("status".into(), json!(0));
+                        next.insert("error".into(), json!(e));
+                    }
+                }
+                if !note.is_empty() {
+                    next.insert("note".into(), json!(note));
+                }
+                input = next;
+                continue;
+            }
+            // The other step core acts on itself. Held open across iterations of this
+            // loop, which is what lets a driver read before it writes.
+            SetupStep::Session {
+                session: id,
+                open,
+                send,
+                read_ms,
+                close,
+                note,
+            } => {
+                if !note.is_empty() {
+                    say(&note);
+                }
+                let mut next = Args::new();
+                match exchange(&mut lines, id, open, &send, read_ms, close) {
+                    Ok((id, received)) => {
+                        next.insert("session".into(), json!(id));
+                        next.insert("received".into(), json!(received));
+                    }
+                    // A refused connection is data, not a crash — the same reasoning as
+                    // Fetch. A driver waiting on a button press expects to be rebuffed.
+                    Err(e) => {
+                        next.insert("error".into(), json!(e));
+                    }
+                }
+                if !note.is_empty() {
+                    next.insert("note".into(), json!(note));
+                }
+                input = next;
+                continue;
+            }
+            other => {
+                session.step = other;
+                return Ok(session);
+            }
         }
-        Ok((id, received))
     }
 
+    Err(format!(
+        "`{}` kept asking for requests without finishing",
+        session.driver_id
+    ))
+}
+
+/// One turn on a held connection: open if asked, write if there is anything to write,
+/// then listen for as long as the driver said.
+///
+/// Everything protocol-shaped is missing from this on purpose. Core does not know where a
+/// message ends, which replies are acknowledgements, or what counts as an answer — that is
+/// the knowledge that makes a driver a driver, and it stays there.
+fn exchange(
+    lines: &mut BTreeMap<u32, Line>,
+    id: Option<u32>,
+    open: Option<Connect>,
+    send: &str,
+    read_ms: u32,
+    close: bool,
+) -> Result<(u32, String), String> {
+    let id = match id {
+        Some(id) => {
+            if !lines.contains_key(&id) {
+                return Err(format!("session {id} is closed"));
+            }
+            id
+        }
+        None => {
+            let c = open.ok_or("a new session needs somewhere to connect")?;
+            let line = match (c.tls, c.client_cert.as_deref(), c.client_key.as_deref()) {
+                (true, Some(cert), Some(key)) => Line::connect_tls(&c.host, c.port, cert, key)?,
+                (true, _, _) => Line::connect_secure(&c.host, c.port)?,
+                (false, _, _) => Line::connect(&c.host, c.port)?,
+            };
+            let id = lines.keys().last().copied().unwrap_or(0) + 1;
+            lines.insert(id, line);
+            id
+        }
+    };
+
+    let line = lines.get_mut(&id).expect("just inserted or checked");
+    if !send.is_empty() {
+        line.send(send.as_bytes())?;
+    }
+    let received = line.read_available(Duration::from_millis(read_ms as u64));
+
+    if close {
+        lines.remove(&id);
+    }
+    Ok((id, received))
+}
+
+impl Runtime {
     /// Adopt one candidate a driver confirmed. Its properties came off the wire.
     pub fn adopt(
         &mut self,
@@ -468,4 +531,92 @@ fn parse(body: &str) -> Value {
     } else {
         json!(trimmed)
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Setup, without holding the house
+// ---------------------------------------------------------------------------------------
+//
+// The three entry points the API uses. Each takes the runtime only for the driver's own turns
+// — see [`drive_shared`] — so pairing a device no longer stops every room while somebody walks
+// over to press a button.
+
+/// What a fresh flow starts from: whatever mDNS is announcing for this driver right now.
+///
+/// Split out so the scan happens before the job does, with the answer carried in rather than
+/// fetched under a lock.
+pub fn start_seed(rt: &Runtime, driver_id: &str) -> Value {
+    rt.mdns_seed(driver_id)
+}
+
+/// What browsing an existing bridge starts from: the bridge's own settings, so the driver can
+/// skip pairing and go straight to listing.
+pub fn browse_seed(rt: &Runtime, bridge: DeviceId) -> Result<(String, Value), String> {
+    let device = rt
+        .project
+        .device(bridge)
+        .ok_or_else(|| format!("no device {bridge}"))?;
+    let driver_id = device.driver_id.clone();
+
+    let mut state = serde_json::Map::new();
+    state.insert("browse".into(), json!(true));
+    state.insert("parent".into(), json!(bridge));
+    for (k, v) in rt.project.resolved_properties(bridge) {
+        state.insert(k, v);
+    }
+    Ok((driver_id, Value::Object(state)))
+}
+
+/// Open a flow and run it until it needs a person.
+pub fn begin(
+    rt: &std::sync::Arc<std::sync::Mutex<Runtime>>,
+    driver_id: &str,
+    state: Value,
+    say: &dyn Fn(&str),
+    stop: &dyn Fn() -> bool,
+) -> Result<Session, String> {
+    let session = {
+        let mut held = rt.lock().unwrap();
+        if !held.driver_loaded(driver_id) {
+            return Err(format!("no driver `{driver_id}` is installed"));
+        }
+        held.next_session += 1;
+        Session {
+            id: held.next_session,
+            driver_id: driver_id.to_string(),
+            state,
+            step: SetupStep::Wait {
+                title: "Starting".into(),
+                body: String::new(),
+                retry_ms: 0,
+            },
+        }
+    };
+    drive_shared(rt, session, &Args::new(), true, say, stop)
+}
+
+/// Hand the installer's answers back and run the next turn.
+pub fn resume(
+    rt: &std::sync::Arc<std::sync::Mutex<Runtime>>,
+    mut session: Session,
+    input: &Args,
+    say: &dyn Fn(&str),
+    stop: &dyn Fn() -> bool,
+) -> Result<Session, String> {
+    // Look again before answering, while the flow is still on a screen a person is reading.
+    // Discovery is a moment in time and the moment `begin` picked is usually the wrong one:
+    // "press the button" exists precisely because the device was not announcing itself when
+    // the wizard opened. See the note on `Runtime::setup_advance`, which does the same.
+    if matches!(
+        session.step,
+        SetupStep::Instruct { .. } | SetupStep::Form { .. } | SetupStep::Wait { .. }
+    ) {
+        let found = { rt.lock().unwrap().mdns_seed(&session.driver_id) };
+        if let Some(found) = found.get("mdns_candidates") {
+            let mut state = session.state.as_object().cloned().unwrap_or_default();
+            state.insert("mdns_candidates".into(), found.clone());
+            session.state = Value::Object(state);
+        }
+    }
+    drive_shared(rt, session, input, false, say, stop)
 }

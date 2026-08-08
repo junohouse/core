@@ -147,13 +147,9 @@ likely to matter next.
   bindings — imperceptible, and bounded by `tests/mine_timing.rs`. Co-occurrence pairs
   bindings, so an estate with two hundred may behave unlike a house with fourteen; if that
   bound trips, mine against a detached copy rather than raising the number.
-- **The setup flows still hold `rt` across the network, and still answer late.** `POST
-  /setup/start|advance|adopt` run a driver's own pairing conversation — SRP with a HomeKit
-  accessory, a certificate exchange with a Caséta bridge — inside the request, with the runtime
-  held. Install was the same shape and is now a job (§0b); setup should be too, and it is
-  harder only because a pairing is a *sequence* of steps with a person in the middle of it, so
-  the job has to be resumable by the next request rather than run to completion. The session
-  type it already carries is most of what that needs.
+- **`POST /setup/adopt` and `POST /import` still hold `rt` while they work.** Adopt is short;
+  import unpacks an archive, which is disk rather than network and bounded by the file, but a
+  project with its drivers bundled is tens of megabytes.
 - **`POST /import` holds `rt` while unpacking an archive.** Disk, not network, and bounded by
   the file — but a project with its drivers bundled is tens of megabytes.
 - **One thread per request**, unbounded. Fine at "a person talking" rates.
@@ -224,6 +220,16 @@ Two details that are the difference between this working and merely existing:
 
 Not a queue, not a scheduler, and not persisted: a job lost to a restart should be started
 again rather than resumed, because half an install is not a thing to pick up in the middle.
+
+**Pairing is the case that shaped this.** A conversation with a bridge is *not* one long
+operation: it is turns — "press the link button", then poll until it has been — with a person
+in the middle. So a job here runs one turn and finishes, carrying the session in its result;
+the next request resumes from it. The flow already parked when it needed a person, which is
+why this fitted: what changed is that the *polling between* parks stopped happening inside the
+request, and stopped holding the house. `discovery::drive` is the state machine and has no
+opinion about locking; `drive_shared` gives it one lock per driver turn and none for the
+network in between, so the same machine runs under a held lock in a test and a per-turn one in
+production rather than there being two of it to disagree.
 
 **Not a child process**, and the distinction is worth stating because adapters are. An adapter
 is a child because it runs *somebody else's* protocol stack — `zwave-js`, `zigbee-herdsman` —
