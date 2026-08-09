@@ -157,7 +157,7 @@ fn a_dimmer_cannot_be_set_up_on_its_own() {
     // own flow directly must not pretend to find hardware that was never looked for.
     let session = rt.setup_start("lutron.caseta.leap_dimmer").unwrap();
     match session.step {
-        SetupStep::Done { devices } => assert!(devices.is_empty()),
+        SetupStep::Done { devices, .. } => assert!(devices.is_empty()),
         other => panic!("expected an empty Done, got {other:?}"),
     }
 }

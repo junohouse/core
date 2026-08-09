@@ -162,7 +162,9 @@ export type SetupStep =
       field: string; manual: SetupField | null }
   | { step: "choose"; title: string; body: string; options: Candidate[]; multiple: boolean }
   | { step: "wait"; title: string; body: string; retry_ms: number }
-  | { step: "done"; devices: Candidate[] }
+  /** `rules` are automations the driver found already set up on the far side. Passed back to
+   *  `/setup/adopt` untouched; core resolves them against what actually got adopted. */
+  | { step: "done"; devices: Candidate[]; rules?: unknown[] }
   | { step: "failed"; reason: string };
 
 export type SetupField = {
@@ -182,6 +184,9 @@ export type Candidate = {
   properties: Record<string, unknown>;
   /** What the driver confirmed when it checked. Proof the device is really there. */
   verified: string;
+  /** Where the system being set up says this lives — a Hue bridge knows its own rooms. A
+   *  suggestion: core matches or creates it at adopt time, and it beats the batch dropdown. */
+  room?: string;
 };
 
 export type Session = { id: number; driver_id: string; state: unknown; step: SetupStep };
@@ -434,14 +439,27 @@ export const api = {
     return awaitJob<Session>(started.job);
   },
 
-  setupAdopt: (driver_id: string, devices: Candidate[], room: string, parent?: number) =>
-    json<{ ok?: boolean; added?: { name: string; verified: string }[]; problems?: string[]; error?: string }>(
-      "/setup/adopt", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ driver_id, devices, room, parent }),
-      },
-    ),
+  /** `rules` are automations the far side already had. Core creates them disabled — see
+   *  `ImportedRule` — and names back the ones it managed, so the wizard can say how many
+   *  are waiting rather than leaving somebody to find them by accident. */
+  setupAdopt: (
+    driver_id: string,
+    devices: Candidate[],
+    room: string,
+    parent?: number,
+    rules?: unknown[],
+  ) =>
+    json<{
+      ok?: boolean;
+      added?: { name: string; verified: string; room?: string }[];
+      imported?: string[];
+      problems?: string[];
+      error?: string;
+    }>("/setup/adopt", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ driver_id, devices, room, parent, rules }),
+    }),
 
   /** Make a group out of devices that are already there. */
   addGroup: (name: string, members: number[]) =>

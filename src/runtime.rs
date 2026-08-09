@@ -156,6 +156,24 @@ pub enum Journalled {
         automation: crate::house::automation::AutomationId,
         name: String,
     },
+    /// Something happened that left nothing behind to read — a button was pressed, a lock
+    /// jammed, a scene was recalled.
+    ///
+    /// Kept because otherwise it is kept nowhere. A state change can be reconstructed from the
+    /// value afterwards; an event cannot, and until this existed a keypad press reached the
+    /// rules engine and then vanished — no history row, and not even a revision bump, so a
+    /// dashboard watching the house was never told the press had happened at all.
+    ///
+    /// Only for notifications that are *inherently* events: see [`Runtime::emit`], which decides
+    /// from the contract rather than from what changed. A `level_changed` is not one of these,
+    /// because the state row beside it already says everything it said, and recording both would
+    /// double the history of every dimmer in the house.
+    Notification {
+        binding: BindingId,
+        name: String,
+        args: Args,
+        cause: Cause,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -628,6 +646,61 @@ impl Runtime {
             binding,
             key: key.to_string(),
             value: value.clone(),
+            cause: self.cause,
+        });
+    }
+
+    /// The room a device being adopted says it lives in, matched or created.
+    ///
+    /// Shared by the two adoption paths — an adapter's [`crate::driver::Node`] and a setup flow's
+    /// [`crate::driver::host::Candidate`] — because a suggestion arriving through one door should
+    /// not mean something different from the same suggestion arriving through the other.
+    ///
+    /// Matched *exactly*, never fuzzily. A driver is not a person typing "kitchn" and hoping; it
+    /// is repeating a name somebody already filed the device under. Fuzzy matching here would
+    /// quietly merge a real "Study" into an existing "Studio", and the house would be wrong in a
+    /// way nobody would think to look for. A name that matches nothing is a room that does not
+    /// exist yet, and gets made.
+    ///
+    /// Called once per device, deliberately. Resolving a batch up front against a snapshot would
+    /// see forty bulbs all naming "Kitchen", find no Kitchen forty times, and make forty of them.
+    pub(crate) fn room_named(
+        &mut self,
+        named: &str,
+        fallback: Option<crate::house::project::RoomId>,
+    ) -> Option<crate::house::project::RoomId> {
+        let named = named.trim();
+        if named.is_empty() {
+            return fallback;
+        }
+        Some(
+            match crate::api::ai::resolve_room_exactly(&self.project, named) {
+                Ok(existing) => existing,
+                Err(_) => {
+                    let key = named.to_lowercase().replace(' ', "_");
+                    self.project.add_room(&key, named)
+                }
+            },
+        )
+    }
+
+    /// Note an event that leaves no state behind, so it is not lost.
+    ///
+    /// Bumps the revision like a state change does, and for the same reason: something happened
+    /// in the house and every screen watching it should re-read. A press that ticked nothing was
+    /// invisible to the dashboard even while it was busy firing rules.
+    fn journal_notification(&mut self, binding: BindingId, name: &str, args: &Args) {
+        if self.cause.is_person() {
+            self.last_person_command = self.now();
+        }
+        self.revision += 1;
+        if self.journal.len() >= MAX_JOURNAL {
+            self.journal.pop_front();
+        }
+        self.journal.push_back(Journalled::Notification {
+            binding,
+            name: name.to_string(),
+            args: args.clone(),
             cause: self.cause,
         });
     }
@@ -1965,16 +2038,7 @@ impl Runtime {
             .resolve(&node.capabilities)
             .map_err(|e| e.join("; "))?;
 
-        let target = match node.room.trim() {
-            "" => room,
-            named => match crate::api::ai::resolve_room_exactly(&self.project, named) {
-                Ok(existing) => existing,
-                Err(_) => {
-                    let key = named.to_lowercase().replace(' ', "_");
-                    self.project.add_room(&key, named)
-                }
-            },
-        };
+        let target = self.room_named(&node.room, Some(room)).unwrap_or(room);
 
         let (device, binding) = self
             .project
@@ -2381,7 +2445,7 @@ impl Runtime {
         events: &mut Vec<Event>,
     ) -> Result<(), DispatchError> {
         // Validate and collect what we need while borrowing immutably, then mutate.
-        let state_keys: Vec<(String, String)> = {
+        let (state_keys, is_event): (Vec<(String, String)>, bool) = {
             let contract = self
                 .contract_of(binding)
                 .ok_or(DispatchError::UnknownBinding(binding))?;
@@ -2392,11 +2456,30 @@ impl Runtime {
             proxy
                 .validate_notification(contract, name, args)
                 .map_err(|e| DispatchError::BadNotification(binding, e))?;
-            proxy
+            let state_keys: Vec<(String, String)> = proxy
                 .state
                 .iter()
                 .map(|(k, f)| (k.clone(), f.source(k).to_string()))
-                .collect()
+                .collect();
+
+            // Whether this notification is one that leaves nothing behind to read.
+            //
+            // Decided from the *contract* — does any parameter it declares feed a state key —
+            // and deliberately not from whether this particular one changed anything. Asking
+            // "did it change something" would call a repeated `level_changed` an event, and a
+            // Hue bridge repeats them constantly: every one would earn a history row saying a
+            // light stayed exactly where it was. Asking the contract instead gives a stable
+            // answer per notification, so `clicked` is always kept and `level_changed` never is.
+            let is_event = proxy
+                .notifications
+                .get(name)
+                .map(|sig| {
+                    !sig.params
+                        .keys()
+                        .any(|p| state_keys.iter().any(|(_, source)| source == p))
+                })
+                .unwrap_or(false);
+            (state_keys, is_event)
         };
 
         events.push(Event::Notification {
@@ -2404,6 +2487,9 @@ impl Runtime {
             name: name.to_string(),
             args: args.clone(),
         });
+        if is_event {
+            self.journal_notification(binding, name, args);
+        }
 
         // A notification parameter whose name matches a state key updates that state. The
         // proxies are written so these line up: `level_changed{level}` -> state `level`.

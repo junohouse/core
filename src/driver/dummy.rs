@@ -243,6 +243,27 @@ impl Dummy {
         }
         Some(HostCall::notify(self.proxy, name, args))
     }
+
+    /// Emit a notification named outright, for the contracts where the event *is* the point.
+    ///
+    /// [`Dummy::report`] works backwards from a state key to whatever notification feeds it, which
+    /// is the right move for a sensor and no move at all for a button: a press changes nothing that
+    /// can be read back, so there is no state key to work backwards from. Naming the event is then
+    /// the only honest handle on it, and it is also the more direct one — `{"key": "held"}` says
+    /// what happened rather than describing its residue.
+    ///
+    /// Required parameters are filled from the contract's own bounds, exactly as `report` does, so
+    /// what comes out crosses the same validation gate a real driver's would.
+    fn fire(&self, name: &str) -> Option<HostCall> {
+        let spec = self.contract.notifications.get(name)?;
+        let mut args = Args::new();
+        for (param, param_spec) in &spec.params {
+            if !param_spec.optional {
+                args.insert(param.clone(), coerce(&Value::Null, param_spec));
+            }
+        }
+        Some(HostCall::notify(self.proxy, name, args))
+    }
 }
 
 /// A value in whatever shape the parameter wants.
@@ -253,10 +274,14 @@ impl Dummy {
 fn coerce(value: &Value, param: &Param) -> Value {
     let number = || match value {
         Value::Bool(true) => param.max.unwrap_or(100.0),
-        Value::Bool(false) => 0.0,
+        Value::Bool(false) => param.min.unwrap_or(0.0),
         Value::Number(n) => n.as_f64().unwrap_or(0.0),
         Value::String(s) => s.parse().unwrap_or(0.0),
-        _ => 0.0,
+        // Nothing to go on, so the bottom of what the contract allows rather than zero. A
+        // keypad numbers its keys from 1, so a filled-in zero is refused by the very gate this
+        // is trying to satisfy — and the refusal names the parameter, not the fact that nobody
+        // supplied one, which is a confusing place to start looking.
+        _ => param.min.unwrap_or(0.0),
     };
     match param.ty {
         ValueType::Bool => Value::Bool(truthy(value)),
@@ -352,16 +377,21 @@ impl DriverModule for Dummy {
             return vec![HostCall::warn("dummy: no `key` to set")];
         };
         let value = args.get("value").cloned().unwrap_or(Value::Null);
-        match self.report(key, &value) {
-            Some(call) => {
-                inst.scratch.insert(key.to_string(), value);
-                vec![call]
-            }
-            None => vec![HostCall::warn(format!(
-                "dummy: `{key}` is not something a {} reports",
-                self.contract.name
-            ))],
+        if let Some(call) = self.report(key, &value) {
+            inst.scratch.insert(key.to_string(), value);
+            return vec![call];
         }
+        // Not a state key, so try it as the name of an event. This is the only handle there is on a
+        // contract whose whole point is that it leaves no state behind — a keypad's `held` changes
+        // nothing readable, so there is no state key to name and `report` can never find it.
+        // Without this a virtual button is a device that cannot be pressed.
+        if let Some(call) = self.fire(key) {
+            return vec![call];
+        }
+        vec![HostCall::warn(format!(
+            "dummy: `{key}` is not something a {} reports",
+            self.contract.name
+        ))]
     }
 
     /// A dummy is always reachable. Said out loud so a freshly added one reads as present
@@ -392,7 +422,11 @@ impl DriverModule for Dummy {
                     properties: BTreeMap::new(),
                     verified: "nothing was looked for — there is no hardware behind this one"
                         .into(),
+                    // No hardware, so nothing that could know where it lives.
+                    ..Default::default()
                 }],
+                // Nor anything already automating it.
+                rules: Vec::new(),
             },
             Value::Null,
         )

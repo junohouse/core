@@ -653,6 +653,17 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
                 parts.push(format!("{v}"));
             }
         }
+        // A keypad has no state in the way the others do — the only true answer to "what is the
+        // keypad doing" is "nothing, it is a keypad". What it last did is the useful thing, and
+        // saying it is also how somebody checks a remote is reaching the bridge at all.
+        "keypad" => {
+            if let Some(a) = get("last_action").and_then(Value::as_str) {
+                parts.push(a.into());
+            }
+            if let Some(b) = get("battery").and_then(Value::as_u64) {
+                parts.push(format!("battery {b}%"));
+            }
+        }
         "media_player" => {
             if let Some(app) = get("app").and_then(Value::as_str) {
                 parts.push(app.into());
@@ -740,7 +751,29 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
         );
         // Read-only devices (a sensor) have no commands; a trailing dash would imply they do.
         if commands.is_empty() {
-            let _ = writeln!(out, " — read only");
+            // A keypad is read-only and is still the most useful thing in the room, because a rule
+            // can start on it — but only if the model knows the words. Without this a keypad reads
+            // as "read only" with no state and no events, which is indistinguishable from a device
+            // there is no point mentioning, and `when_event` could never be filled in.
+            //
+            // Only for devices with nothing to command, so the cost is bounded to exactly the
+            // devices that would otherwise be unusable. A light's notifications are its commands
+            // read backwards and are not worth the tokens.
+            let events = rt
+                .contract_of(b)
+                .map(|c| {
+                    c.notifications
+                        .iter()
+                        .filter(|n| *n != "online_changed")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if events.is_empty() {
+                let _ = writeln!(out, " — read only");
+            } else {
+                let _ = writeln!(out, " — read only, sends {}", events.join(" "));
+            }
         } else {
             let _ = writeln!(out, " — {commands}");
         }
@@ -883,6 +916,7 @@ pub const TOOLS: &[Tool] = &[
                 "when_days": { "type": "array", "items": { "type": "integer" }, "description": "Days when_time applies to, 0 Sunday to 6 Saturday. Omit for every day." },
                 "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
                 "when_becomes": { "description": "Value it must become. Defaults to true." },
+                "when_event": { "type": "string", "description": "For a keypad, remote or dial, which reports events rather than state: the event to start on, e.g. `clicked` or `held`. The device listing says what each one sends. Use this instead of when_key and when_becomes, never as well." },
                 "only_between": { "type": "array", "items": { "type": "string" },
                                   "description": "Optional [\"22:00\", \"06:00\"] window" },
                 "then": { "type": "array", "description": "Actions to run",
@@ -939,6 +973,7 @@ pub const TOOLS: &[Tool] = &[
                 "when_days": { "type": "array", "items": { "type": "integer" } },
                 "when_key": { "type": "string" },
                 "when_becomes": {},
+                "when_event": { "type": "string", "description": "For a keypad or remote: the event to start on, e.g. `clicked` or `held`. Instead of when_key, not as well." },
                 "when_for_seconds": { "type": "integer", "description": "It must stay that way this long first — for \"once the room has been empty ten minutes\"" },
                 "only_between": { "type": "array", "items": { "type": "string" } },
                 "only_between_sun": { "type": "array", "items": { "type": "string", "enum": ["sunrise", "sunset"] } },
@@ -1499,7 +1534,7 @@ fn update_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
 
     // Anything naming a new trigger replaces the old one outright. Merging two triggers would
     // produce a rule that fires on both, which is never what "change it to" means.
-    let names_trigger = ["when_device", "when_time", "when_sun"]
+    let names_trigger = ["when_device", "when_time", "when_sun", "when_event"]
         .iter()
         .any(|k| a.get(k).is_some_and(|v| !v.is_null()));
     if names_trigger {

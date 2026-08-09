@@ -21,7 +21,9 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
-driver-sdk = { git = "https://github.com/junohouse/driver-sdk", tag = "v0.8.0", features = ["pack"] }
+# v0.9.0 carries the `keypad` contract. The stale note about tracking a branch is gone with it:
+# the branch was merged and tagged, so this is reproducible from the lockfile again.
+driver-sdk = { git = "https://github.com/junohouse/driver-sdk", tag = "v0.9.0", features = ["pack"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
