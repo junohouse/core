@@ -20,3 +20,7 @@ node_modules/
 /dist
 /data
 /drivers
+
+# Worktrees this repo makes for itself. Full second copies of the tree — committing one would
+# nest a repository inside its own history, and a tree-wide grep already hits every file twice.
+.claude/worktrees/

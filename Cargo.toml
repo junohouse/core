@@ -21,8 +21,14 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
-# v0.9.0 carries the `keypad` contract. The stale note about tracking a branch is gone with it:
-# the branch was merged and tagged, so this is reproducible from the lockfile again.
+# v0.12.0 is the superset the rev pin below was standing in for.
+#
+# It was pinned to a revision because neither line contained everything: v0.10.0 had the keypad
+# contract without the scene-import surface, and the branch had the surface without the tag.
+# v0.11.0 cherry-picked `ImportedScene` back — it was orphaned when the branch was deleted after
+# its PR squash-merged, since the commit landed afterwards — and v0.12.0 made a scene cover
+# several rooms, which core had already moved to. So the tag is pinnable again, and a tag says
+# what a revision cannot: that somebody cut it on purpose.
 driver-sdk = { git = "https://github.com/junohouse/driver-sdk", tag = "v0.12.0", features = ["pack"] }
 
 serde = { version = "1", features = ["derive"] }

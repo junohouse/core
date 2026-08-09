@@ -2390,17 +2390,18 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
                 name,
                 params,
             } => {
-                // "Hall Dimmer sends clicked" is not enough to tell two rules on one keypad
-                // apart, and telling them apart is the whole point of the parameters.
-                let narrowed: Vec<String> =
-                    params.iter().map(|(k, v)| format!("{k} {v}")).collect();
-                match narrowed.is_empty() {
-                    true => format!("{} sends {name}", name_of(*binding)),
-                    false => format!(
-                        "{} sends {name} on {}",
-                        name_of(*binding),
-                        narrowed.join(", ")
-                    ),
+                // Named, because "the keypad sends pressed" is true of every button on it and
+                // useless in a list somebody is scanning to find the rule they meant. The value
+                // is rendered without its JSON quotes: `sends clicked (key 2)`, not `key "2"`.
+                let which = params
+                    .iter()
+                    .map(|(k, v)| format!("{k} {}", v.to_string().trim_matches('"')))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if which.is_empty() {
+                    format!("{} sends {name}", name_of(*binding))
+                } else {
+                    format!("{} sends {name} ({which})", name_of(*binding))
                 }
             }
             Trigger::Time { at, days } => {
