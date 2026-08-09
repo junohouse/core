@@ -160,7 +160,7 @@ export type SetupStep =
   | { step: "wait"; title: string; body: string; retry_ms: number }
   /** `rules` are automations the driver found already set up on the far side. Passed back to
    *  `/setup/adopt` untouched; core resolves them against what actually got adopted. */
-  | { step: "done"; devices: Candidate[]; rules?: unknown[] }
+  | { step: "done"; devices: Candidate[]; rules?: unknown[]; scenes?: unknown[] }
   | { step: "failed"; reason: string };
 
 export type SetupField = {
@@ -349,17 +349,19 @@ export const api = {
     room: string,
     parent?: number,
     rules?: unknown[],
+    scenes?: unknown[],
   ) =>
     json<{
       ok?: boolean;
       added?: { name: string; verified: string; room?: string }[];
       imported?: string[];
+      scenes?: string[];
       problems?: string[];
       error?: string;
     }>("/setup/adopt", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ driver_id, devices, room, parent, rules }),
+      body: JSON.stringify({ driver_id, devices, room, parent, rules, scenes }),
     }),
 
   /** Make a group out of devices that are already there. */

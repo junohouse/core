@@ -2243,6 +2243,13 @@ fn route(
             let (imported, refused) = rt.import_rules(&rules, &became, driver);
             problems.extend(refused);
 
+            let scenes: Vec<crate::driver::host::ImportedScene> = req
+                .get("scenes")
+                .and_then(|s| serde_json::from_value(s.clone()).ok())
+                .unwrap_or_default();
+            let (kept, unkept) = rt.import_scenes(&scenes, &became);
+            problems.extend(unkept);
+
             json!({
                 "ok": problems.is_empty(),
                 "added": added,
@@ -2250,6 +2257,9 @@ fn route(
                 // the wizard can say how many are waiting rather than leaving somebody to find
                 // them on the automations page by accident.
                 "imported": imported,
+                // Named arrangements brought over. Live, unlike the rules — a scene does nothing
+                // until somebody asks for it.
+                "scenes": kept,
                 "problems": problems,
                 // What this driver declared that looks wrong for the kind of thing it is. Shown
                 // here because this is the one moment the person who can fix it is looking at the

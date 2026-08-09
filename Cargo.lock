@@ -582,7 +582,7 @@ dependencies = [
 [[package]]
 name = "driver-sdk"
 version = "0.7.0"
-source = "git+https://github.com/junohouse/driver-sdk?branch=add-button-proxy#fcc46f91d142ad24d12f034edd184cff40e7fbba"
+source = "git+https://github.com/junohouse/driver-sdk?branch=add-button-proxy#34b121fc9bdfd59c846edf5b45575a81351bbcba"
 dependencies = [
  "anyhow",
  "semver",

@@ -27,9 +27,12 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   const [added, setAdded] = useState<{ name: string; verified: string; room?: string }[] | null>(null);
   /** Automations brought over from the far side. All switched off — see `ImportedRule`. */
   const [imported, setImported] = useState<string[]>([]);
+  /** Named arrangements brought over. Live, unlike the rules: a scene waits to be asked for. */
+  const [scenes, setScenes] = useState<string[]>([]);
 
   async function begin(driverId: string) {
-    setErr(null); setAdded(null); setImported([]); setBusy(true); setForm({}); setPicked(new Set());
+    setErr(null); setAdded(null); setImported([]); setScenes([]);
+    setBusy(true); setForm({}); setPicked(new Set());
     try {
       const r = browseDevice !== undefined
         ? await api.setupBrowse(browseDevice)
@@ -71,12 +74,14 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     try {
       // "" is a decision, not a missing answer: adopt them unplaced and file them later.
       const r = await api.setupAdopt(
-        session.driver_id, session.step.devices, room, undefined, session.step.rules,
+        session.driver_id, session.step.devices, room, undefined,
+        session.step.rules, session.step.scenes,
       );
       if (r.error) setErr(r.error);
       else {
         setAdded(r.added ?? []);
         setImported(r.imported ?? []);
+        setScenes(r.scenes ?? []);
         if (r.problems?.length) setErr(r.problems.join("; "));
         setSession(null);
       }
@@ -98,6 +103,13 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 <span style={{ color: "var(--dim)" }}>{a.verified}</span>
               </p>
             ))}
+            {scenes.length > 0 && (
+              // Live, unlike the rules — a scene changes nothing until somebody asks for it, so
+              // there is nothing to warn about, only somewhere to find them.
+              <p style={{ color: "var(--dim)", marginTop: 10 }}>
+                Scenes: {scenes.join(", ")}.
+              </p>
+            )}
             {imported.length > 0 && (
               // Said here because otherwise nobody finds them. They are switched off on purpose:
               // this is what the old system was doing, not what this one has decided to do.
@@ -148,11 +160,14 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                             value={form[f.name] ?? String(f.default ?? f.options[0])}
                             onChange={(e) => setForm({ ...form, [f.name]: e.target.value })}>
                       {f.options.map((o) => <option key={o} value={o}>{o}</option>)}
-                      <option value="">Type an address…</option>
+                      {/* Only where the options are a shortlist of something typeable. A
+                          `choice` is the whole set of answers there are — offering to type a
+                          fifth one under a yes/no is how a form asks a question nobody meant. */}
+                      {f.kind !== "choice" && <option value="">Type an address…</option>}
                     </select>
                     {/* Multicast is blocked on plenty of networks, so typing one by hand has
                         to keep working. */}
-                    {form[f.name] === "" && (
+                    {f.kind !== "choice" && form[f.name] === "" && (
                       <input autoFocus style={{ width: 200 }} placeholder="192.168.1.42"
                              onChange={(e) => setForm({ ...form, [f.name]: e.target.value })} />
                     )}
