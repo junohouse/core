@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, type Driver, type PickRow, type Project, type Session } from "./api";
+import { api, type Candidate, type Driver, type PickRow, type Project,
+         type Session } from "./api";
 
 // Runs whatever a driver's setup flow returns.
 ///
@@ -10,7 +11,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   driver: Driver; room: string; project: Project;
   /** The room was chosen deliberately — dropped onto it, or added to the selected one — so
    *  asking again at the end is a question that has already been answered. Browsing a bridge
-   *  is the other case: its lights are scattered across the house and nothing has been said
+   *  is the other case: its devices are scattered across the house and nothing has been said
    *  about where these ones go, so there the picker stays. */
   roomFixed?: boolean;
   /** Set when browsing a bridge that already exists rather than pairing a new one. */
@@ -210,9 +211,9 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
           <>
             <h3>{step.title}</h3>
             <p style={{ marginBottom: 14 }}>{step.body}</p>
-            {/* A bridge's first import is the whole bulb list, and ticking twelve boxes to say
-                "yes, all of them" is the common case, not the exotic one. Hidden for a single
-                option, where it would only be a second way to click the one checkbox. */}
+            {/* A bridge's first import is its whole device list, and ticking twelve boxes to
+                say "yes, all of them" is the common case, not the exotic one. Hidden for a
+                single option, where it would only be a second way to click the one checkbox. */}
             {step.options.length > 1 && (
               <div className="row" style={{ marginBottom: 12 }}>
                 <button className="act" disabled={busy}
@@ -226,20 +227,50 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 </span>
               </div>
             )}
-            {step.options.map((c, i) => (
-              <div className="row" key={i} style={{ marginBottom: 7 }}>
-                <input type="checkbox" checked={picked.has(i)} onChange={(e) => {
-                  const next = new Set(picked);
-                  if (e.target.checked) next.add(i); else next.delete(i);
-                  setPicked(next);
-                }} />
-                <span style={{ minWidth: 220 }}>{c.label}</span>
-                <span className="tag">{c.kind}</span>
-                {/* Where the hub says it lives. Worth its own chip rather than being buried in
-                    `verified`: on a bridge full of "Hue color lamp 3" this is the only column
-                    that tells one row from another. */}
-                {c.room && <span className="tag">{c.room}</span>}
-                <span style={{ color: "var(--dim)", fontSize: 12 }}>{c.verified}</span>
+            {/* A bridge is not a box of bulbs. Nine lights, two dimmers and a motion sensor
+                arrive as one list, and in a flat run of checkboxes the three rows somebody
+                came for are indistinguishable from the twenty they already have. Split by
+                kind — only when there is more than one, so a lights-only bridge is untouched. */}
+            {byKind(step.options).map((g, gi, all) => (
+              <div key={g.kind} style={{ marginBottom: all.length > 1 ? 14 : 0 }}>
+                {all.length > 1 && (
+                  <div className="row" style={{ marginBottom: 7, marginTop: gi ? 0 : 4 }}>
+                    <span className="tag accent">{g.kind}</span>
+                    <span style={{ color: "var(--dim)", fontSize: 12 }}>{g.rows.length}</span>
+                    {/* Whole kinds are how these get answered — "the lights, yes; the sensors,
+                        not yet" — and that is a worse click than "all" when it means ticking
+                        nine boxes to leave two. */}
+                    {g.rows.length > 1 && (
+                      <button className="act" disabled={busy} onClick={() => {
+                        const next = new Set(picked);
+                        const on = !g.rows.every((r) => picked.has(r.index));
+                        for (const r of g.rows) {
+                          if (on) next.add(r.index); else next.delete(r.index);
+                        }
+                        setPicked(next);
+                      }}>
+                        {g.rows.every((r) => picked.has(r.index)) ? "Clear" : "All"}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {g.rows.map(({ candidate: c, index: i }) => (
+                  <div className="row" key={i} style={{ marginBottom: 7 }}>
+                    <input type="checkbox" checked={picked.has(i)} onChange={(e) => {
+                      const next = new Set(picked);
+                      if (e.target.checked) next.add(i); else next.delete(i);
+                      setPicked(next);
+                    }} />
+                    <span style={{ minWidth: 220 }}>{c.label}</span>
+                    {/* Already said by the heading when there is one. */}
+                    {all.length === 1 && <span className="tag">{c.kind}</span>}
+                    {/* Where the hub says it lives. Worth its own chip rather than being buried
+                        in `verified`: on a bridge full of "Hue color lamp 3" this is the only
+                        column that tells one row from another. */}
+                    {c.room && <span className="tag">{c.room}</span>}
+                    <span style={{ color: "var(--dim)", fontSize: 12 }}>{c.verified}</span>
+                  </div>
+                ))}
               </div>
             ))}
             <div className="row" style={{ marginTop: 14 }}>
@@ -267,10 +298,11 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             {!roomFixed && (
               <div className="field" style={{ marginTop: 14 }}>
                 <label>{step.devices.some((d) => d.room) ? "Room for the rest" : "Room"}</label>
-                {/* "Assign later" is the honest default for a bridge full of bulbs: the person
-                    holding the phone in the loft knows a Hue bridge was found, not which of
-                    the nine lights is the landing one. Unplaced devices wait in the tree until
-                    somebody who knows files them.
+                {/* "Assign later" is the honest default for a bridge full of devices: the
+                    person holding the phone in the loft knows a Hue bridge was found, not
+                    which of the nine lights is the landing one, nor which dimmer is by the
+                    back door. Unplaced devices wait in the tree until somebody who knows
+                    files them.
                     Anything carrying a room of its own ignores this — a hub that has already
                     been commissioned once knows better than a dropdown. */}
                 <select value={room} onChange={(e) => setRoom(e.target.value)}>
@@ -304,6 +336,20 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
 }
 
 
+
+/** The offered devices bucketed by kind, in the order the driver listed them, each row keeping
+ *  the position it had. Both halves of that matter: `picked` indexes into the original array,
+ *  and the order a driver offers things in is a decision it made — a Hue bridge leads with its
+ *  lights — not something to re-sort alphabetically here. */
+function byKind(options: Candidate[]) {
+  const groups: { kind: string; rows: { candidate: Candidate; index: number }[] }[] = [];
+  options.forEach((candidate, index) => {
+    const group = groups.find((g) => g.kind === candidate.kind);
+    if (group) group.rows.push({ candidate, index });
+    else groups.push({ kind: candidate.kind, rows: [{ candidate, index }] });
+  });
+  return groups;
+}
 
 /** One row per thing found. A table because two bridges are told apart by their address and
  *  model, and a dropdown can only show one line. */
