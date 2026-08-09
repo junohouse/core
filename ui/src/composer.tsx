@@ -1094,13 +1094,14 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
               <>
                 <div className="section">Devices behind it</div>
                 <p className="hint">
-                  Read straight off the bridge. Adding another does not need pairing again.
+                  Lights, remotes and sensors — read straight off the bridge. Adding another
+                  does not need pairing again.
                 </p>
                 <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
                   <button className="act primary"
                           disabled={!room && project.rooms.length === 0}
                           onClick={() => driver && onBrowse(device.id, driver)}>
-                    Add lights from this bridge
+                    Add devices from this bridge
                   </button>
                 </div>
               </>

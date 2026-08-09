@@ -445,8 +445,9 @@ impl DriverModule for Dummy {
                     // No hardware, so nothing that could know where it lives.
                     ..Default::default()
                 }],
-                // Nor anything already automating it.
+                // Nor anything already automating it, nor any arrangement of it worth a name.
                 rules: Vec::new(),
+                scenes: Vec::new(),
             },
             Value::Null,
         )

@@ -79,7 +79,7 @@ fn a_scene_remembers_each_light_separately() {
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(40))]));
     set(&mut rt, downlight, "on", Args::new());
 
-    let scene = rt.capture_scene(Some(lounge), "Relax").expect("captures");
+    let scene = rt.capture_scene(&[lounge], "Relax").expect("captures");
 
     // Somebody wrecks it.
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(100))]));
@@ -101,7 +101,7 @@ fn capture_asks_each_light_only_for_what_it_can_do() {
     let (mut rt, lounge, lamp, _downlight) = house();
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(55))]));
 
-    let scene = rt.capture_scene(Some(lounge), "Evening").expect("captures");
+    let scene = rt.capture_scene(&[lounge], "Evening").expect("captures");
     let steps = &rt.project.scene(scene).expect("saved").steps;
 
     let for_lamp: Vec<&str> = steps
@@ -136,7 +136,7 @@ fn capture_skips_state_core_derives_for_itself() {
         "the fixture has to actually have a derived key or this proves nothing",
     );
 
-    let scene = rt.capture_scene(Some(lounge), "Low").expect("captures");
+    let scene = rt.capture_scene(&[lounge], "Low").expect("captures");
     let steps = &rt.project.scene(scene).expect("saved").steps;
     assert!(
         steps.iter().all(|s| !s.args.contains_key("on")),
@@ -149,7 +149,7 @@ fn capture_skips_state_core_derives_for_itself() {
 fn a_room_activates_a_scene_by_name() {
     let (mut rt, lounge, lamp, _) = house();
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(25))]));
-    rt.capture_scene(Some(lounge), "Relax").expect("captures");
+    rt.capture_scene(&[lounge], "Relax").expect("captures");
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(90))]));
 
     let args = Args::from([("name".to_string(), json!("relax"))]);
@@ -165,7 +165,7 @@ fn a_room_activates_a_scene_by_name() {
 fn a_room_asked_for_a_scene_it_does_not_have_says_which_it_has() {
     let (mut rt, lounge, lamp, _) = house();
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(25))]));
-    rt.capture_scene(Some(lounge), "Relax").expect("captures");
+    rt.capture_scene(&[lounge], "Relax").expect("captures");
 
     let args = Args::from([("name".to_string(), json!("Bedtime"))]);
     let e = rt
@@ -179,9 +179,9 @@ fn a_room_asked_for_a_scene_it_does_not_have_says_which_it_has() {
 fn saving_the_same_name_twice_replaces_it() {
     let (mut rt, lounge, lamp, _) = house();
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(20))]));
-    let first = rt.capture_scene(Some(lounge), "Relax").expect("captures");
+    let first = rt.capture_scene(&[lounge], "Relax").expect("captures");
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(60))]));
-    let second = rt.capture_scene(Some(lounge), "Relax").expect("captures again");
+    let second = rt.capture_scene(&[lounge], "Relax").expect("captures again");
 
     assert_eq!(first, second, "the same scene, brought up to date");
     assert_eq!(rt.project.scenes.len(), 1);
@@ -198,7 +198,7 @@ fn a_house_wide_scene_is_reachable_from_any_room() {
     let (mut rt, lounge, lamp, _) = house();
     let study = rt.project.add_room("study", "Study");
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(15))]));
-    rt.capture_scene(None, "Bedtime").expect("captures the house");
+    rt.capture_scene(&[], "Bedtime").expect("captures the house");
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(80))]));
 
     let args = Args::from([("name".to_string(), json!("Bedtime"))]);
@@ -208,12 +208,97 @@ fn a_house_wide_scene_is_reachable_from_any_room() {
     let _ = lounge;
 }
 
+/// A kitchen open to a dining room is one space, and a scene of it covers both.
+///
+/// The case the room tree gets wrong. Somebody standing where the two meet and saying "save this"
+/// is looking at every light in front of them, and a scene that kept only the ones filed under the
+/// room they happened to be standing in would be wrong in a way they would find out about later.
+/// The plan already knows which rooms have no wall between them; this is the first thing to ask it.
+#[test]
+fn capturing_one_room_of_an_open_plan_captures_the_space() {
+    use junod::floorplan::{Along, Cut, Opening, OpeningKind, PlanRoom, Shape};
+
+    let (mut rt, lounge, lamp, _) = house();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let device = rt.add_device("juno.virtual.light", "Kitchen Lamp").expect("adds");
+    let kitchen_lamp = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
+    rt.project.assign(kitchen, kitchen_lamp);
+
+    // Two rooms meeting at x = 4, joined by an archway rather than a door.
+    let drawn = |id: &str, x: f64, room_id: u32| PlanRoom {
+        id: id.into(),
+        name: id.into(),
+        shape: Shape::Rect,
+        x,
+        y: 0.0,
+        w: 4.0,
+        h: 4.0,
+        cut: Cut { w: 0.5, h: 0.5 },
+        turn: 0,
+        room_id: Some(room_id),
+    };
+    rt.project.floorplan.rooms = vec![drawn("lounge", 0.0, lounge), drawn("kitchen", 4.0, kitchen)];
+    rt.project.floorplan.openings = vec![Opening {
+        id: "arch".into(),
+        // Not a door. A door is shut, and a shut door is a wall as far as one space goes.
+        kind: OpeningKind::Archway,
+        x: 4.0,
+        y: 2.0,
+        width: 2.4,
+        along: Along::V,
+        height: 0.0,
+    }];
+    assert_eq!(
+        rt.project.floorplan.open_spaces().len(),
+        1,
+        "the fixture has to actually draw one space or this proves nothing",
+    );
+
+    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(30))]));
+    set(&mut rt, kitchen_lamp, "set_level", Args::from([("level".into(), json!(70))]));
+
+    // Saved from the lounge alone.
+    let scene = rt.capture_scene(&[lounge], "Evening").expect("captures");
+    let saved = rt.project.scene(scene).expect("saved");
+    assert_eq!(saved.rooms.len(), 2, "it covers the space, not the room: {:?}", saved.rooms);
+    assert!(saved.steps.iter().any(|s| s.binding == kitchen_lamp),
+            "the kitchen lamp is part of what somebody was looking at");
+
+    // And it is offered from either side of the archway.
+    set(&mut rt, kitchen_lamp, "set_level", Args::from([("level".into(), json!(5))]));
+    let args = Args::from([("name".to_string(), json!("Evening"))]);
+    rt.room_command(kitchen, "activate_scene", &args)
+        .expect("the kitchen knows a scene of its own space");
+    assert_eq!(level(&rt, kitchen_lamp), 70);
+}
+
+/// A scene can be told which rooms outright, for a grouping no wall agrees with.
+#[test]
+fn a_scene_can_be_given_several_rooms() {
+    let (mut rt, lounge, lamp, _) = house();
+    let study = rt.project.add_room("study", "Study");
+    let device = rt.add_device("juno.virtual.light", "Desk Lamp").expect("adds");
+    let desk = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
+    rt.project.assign(study, desk);
+
+    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(20))]));
+    set(&mut rt, desk, "set_level", Args::from([("level".into(), json!(80))]));
+
+    let scene = rt.capture_scene(&[lounge, study], "Working").expect("captures");
+    assert_eq!(rt.project.scene(scene).expect("saved").rooms, vec![lounge, study]);
+
+    set(&mut rt, desk, "set_level", Args::from([("level".into(), json!(1))]));
+    let args = Args::from([("name".to_string(), json!("Working"))]);
+    rt.room_command(lounge, "activate_scene", &args).expect("offered here");
+    assert_eq!(level(&rt, desk), 80, "and it reaches the other room");
+}
+
 /// A scene survives a save and a reload, because it lives in the project.
 #[test]
 fn a_scene_is_kept_across_a_restart() {
     let (mut rt, lounge, lamp, _) = house();
     set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(35))]));
-    rt.capture_scene(Some(lounge), "Relax").expect("captures");
+    rt.capture_scene(&[lounge], "Relax").expect("captures");
 
     let doc = serde_json::to_string(&rt.project).expect("the project serialises");
     let back: junod::house::project::Project =
@@ -238,5 +323,5 @@ fn capturing_a_silent_room_is_refused() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     junod::demo::load(&mut rt).expect("virtual drivers load");
     let empty = rt.project.add_room("spare", "Spare Room");
-    assert!(rt.capture_scene(Some(empty), "Nothing").is_err());
+    assert!(rt.capture_scene(&[empty], "Nothing").is_err());
 }
