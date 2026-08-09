@@ -31,6 +31,13 @@ runtime = "builtin"
 id = 1
 type = "bridge"
 primary = true
+
+# Declared with no default, so it is only ever answered by finishing setup. That is what makes
+# it the test for whether one was.
+[[property]]
+name = "Bridge address"
+type = "string"
+tooltip = "IP or hostname of the bridge"
 "#;
 
 /// A bridge that has to be asked several times before it admits the button was pressed. Three
@@ -233,4 +240,58 @@ fn the_conversation_still_reaches_the_person() {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("the pairing never reached a person");
+}
+
+/// Skipping setup adds the device, and the project says out loud that it is not finished.
+///
+/// The two halves are one feature. Adding a device whose address nobody typed is only safe
+/// because the project admits it afterwards — without the second half, skipping is a quiet way
+/// to end up with a device that looks installed and answers nothing.
+#[test]
+fn a_skipped_device_is_added_and_marked_unfinished() {
+    let (port, _rt) = serve();
+    post(port, "/room", r#"{"title":"Study"}"#);
+
+    // What Skip sends: the driver, the room, and a candidate with nothing on it, because
+    // nothing was looked for.
+    let adopted = post(
+        port,
+        "/setup/adopt",
+        r#"{"driver_id":"test.slowbridge","room":"Study",
+            "devices":[{"label":"Slow Bridge","driver_id":"test.slowbridge"}]}"#,
+    );
+    assert!(
+        adopted.contains("\"ok\":true"),
+        "skipping setup should still add the device: {adopted}"
+    );
+
+    let project: Value = serde_json::from_str(&get(port, "/project")).unwrap();
+    let device = project["devices"]
+        .as_array()
+        .and_then(|d| d.first())
+        .unwrap_or_else(|| panic!("the skipped device is not in the project: {project}"));
+    assert_eq!(
+        device["missing"],
+        serde_json::json!(["Bridge address"]),
+        "a device added without its address should name the field that is blank: {device}"
+    );
+
+    // And answering it clears the mark — otherwise the warning is permanent, and a warning
+    // every device carries forever is one nobody reads.
+    let filled = post(
+        port,
+        "/device/property",
+        &format!(
+            r#"{{"device":{},"name":"Bridge address","value":"10.0.0.7"}}"#,
+            device["id"]
+        ),
+    );
+    assert!(!filled.contains("\"error\""), "setting the property failed: {filled}");
+
+    let project: Value = serde_json::from_str(&get(port, "/project")).unwrap();
+    assert_eq!(
+        project["devices"][0]["missing"],
+        serde_json::json!([]),
+        "filling the property in should finish the device: {project}"
+    );
 }

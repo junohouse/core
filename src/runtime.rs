@@ -1166,6 +1166,23 @@ impl Runtime {
         loaded
     }
 
+    /// The settings page a driver ships, if it ships one.
+    ///
+    /// An adapter package is unpacked whole (see [`Self::install_package`]), so a
+    /// `ui/index.html` inside the `.junodrv` is already sitting on disk next to the binary it
+    /// belongs to. It is handed back as *text* rather than served as a page: the controller
+    /// serves no HTML, and the configurator is what renders a driver's screen.
+    ///
+    /// The lookup is the guard. `driver_id` arrives from a caller, and joining it into a path
+    /// unchecked would be a traversal; refusing anything that is not an installed driver means
+    /// the only paths ever built are ones this controller wrote itself.
+    pub fn driver_ui(&self, driver_id: &str) -> Option<String> {
+        if !self.drivers.contains_key(driver_id) {
+            return None;
+        }
+        std::fs::read_to_string(self.plugin_dir.join(driver_id).join("ui").join("index.html")).ok()
+    }
+
     /// Every driver this controller can use — the list the configurator adds devices from.
     pub fn available_drivers(&self) -> Vec<crate::driver::Available> {
         self.drivers

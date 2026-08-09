@@ -69,16 +69,24 @@ pub struct RawScan {
     pub mdns: Vec<super::mdns::Found>,
     pub sddp: Vec<super::sddp::Found>,
     pub ssdp: Vec<super::ssdp::Found>,
+    pub probed: Vec<super::probe::Found>,
 }
 
-/// Listen. Holds no lock and touches no shared state, which is the point.
-pub fn scan(mdns_types: &[String], ssdp_targets: &[String]) -> RawScan {
+/// Listen, and knock. Holds no lock and touches no shared state, which is the point.
+pub fn scan(
+    mdns_types: &[String],
+    ssdp_targets: &[String],
+    probes: &[super::probe::Want],
+) -> RawScan {
     RawScan {
         mdns: super::mdns::scan(mdns_types, WINDOW),
         // SDDP takes no targets: devices announce themselves and we listen to everything,
         // then let each driver's rules decide what it claims.
         sddp: super::sddp::scan(WINDOW),
         ssdp: super::ssdp::scan(ssdp_targets, WINDOW),
+        // Last, and only for drivers that are installed — see `probe`. Everything above is
+        // listening to what was already being said; this one talks.
+        probed: super::probe::scan(probes),
     }
 }
 
@@ -116,21 +124,39 @@ impl Runtime {
     /// is seconds of listening and must not hold the lock while it does — a survey used to
     /// stall every other request in the house for the length of a scan, including the ones
     /// the configurator makes to draw the page you started it from.
-    pub fn survey_targets(&self, index: &Index) -> (Vec<String>, Vec<String>) {
+    pub fn survey_targets(
+        &self,
+        index: &Index,
+    ) -> (Vec<String>, Vec<String>, Vec<super::probe::Want>) {
         let (mut mdns_types, mut ssdp_targets) = (Vec::new(), Vec::new());
         for entry in &index.drivers {
             mdns_types.extend(entry.discovery.mdns.iter().cloned());
             ssdp_targets.extend(entry.discovery.ssdp.iter().cloned());
         }
+        // Probes are the exception to the rule above: the index is not consulted, only what is
+        // installed. Listening on behalf of a driver nobody has is free and helpful; knocking
+        // on every door in the house on behalf of one is not. Installing is the consent.
+        let mut probes = Vec::new();
         for m in self.manifests() {
             mdns_types.extend(m.discovery.mdns.iter().cloned());
             ssdp_targets.extend(m.discovery.ssdp.iter().cloned());
+            for t in &m.transport {
+                let (Some(port), Some(probe)) = (t.port, t.probe.as_ref()) else {
+                    continue;
+                };
+                probes.push(super::probe::Want {
+                    driver_id: m.driver.id.clone(),
+                    port,
+                    send: probe.send.clone(),
+                    expect: probe.expect.clone(),
+                });
+            }
         }
         mdns_types.sort();
         mdns_types.dedup();
         ssdp_targets.sort();
         ssdp_targets.dedup();
-        (mdns_types, ssdp_targets)
+        (mdns_types, ssdp_targets, probes)
     }
 
     /// Work out who could drive what, given a scan somebody else performed.
@@ -138,7 +164,12 @@ impl Runtime {
     /// Fast: it only reads the catalog and what is loaded. The listening already happened.
     pub fn describe_scan(&self, index: &Index, raw: RawScan) -> Vec<Sighting> {
         let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
-        let RawScan { mdns, sddp, ssdp } = raw;
+        let RawScan {
+            mdns,
+            sddp,
+            ssdp,
+            probed,
+        } = raw;
         let mut out = Vec::new();
 
         for f in mdns {
@@ -238,6 +269,30 @@ impl Runtime {
                     announced: BTreeMap::new(),
                 },
             ));
+        }
+
+        // A probe answered. There is no matching to do: only an installed driver's ports are
+        // ever swept, so the driver that asked the question owns the answer.
+        for f in probed {
+            let name = self
+                .manifest_of_driver(&f.driver_id)
+                .map(|m| m.driver.name.clone())
+                .unwrap_or_else(|| f.driver_id.clone());
+            out.push(Sighting {
+                name: format!("{name} at {}", f.address),
+                address: f.address,
+                via: "probe".into(),
+                service: format!("tcp/{}", f.port),
+                installed: Some(f.driver_id),
+                candidates: Vec::new(),
+                // Whether it identified itself or merely had the port open. Shown rather than
+                // hidden: "something is listening on the right port" and "this is definitely
+                // the thing" are different claims and must not be offered as one.
+                announced: BTreeMap::from([(
+                    "confirmed".to_string(),
+                    f.confirmed.to_string(),
+                )]),
+            });
         }
 
         // One physical device can answer twice — a Roku speaks SSDP and mDNS both. Collapsing
