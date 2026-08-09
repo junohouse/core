@@ -29,5 +29,6 @@ pub mod path;
 pub mod program;
 pub mod project;
 pub mod room;
+pub mod scene;
 pub mod store;
 pub mod sun;

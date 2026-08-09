@@ -653,10 +653,10 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
                 parts.push(format!("{v}"));
             }
         }
-        // A button has no state in the way the others do — the only true answer to "what is the
+        // A keypad has no state in the way the others do — the only true answer to "what is the
         // keypad doing" is "nothing, it is a keypad". What it last did is the useful thing, and
         // saying it is also how somebody checks a remote is reaching the bridge at all.
-        "button" => {
+        "keypad" => {
             if let Some(a) = get("last_action").and_then(Value::as_str) {
                 parts.push(a.into());
             }
@@ -769,10 +769,25 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            // A keypad's keys, so the model can name one. Without this it knows the remote sends
+            // `clicked` and has no idea there are four of them or what is printed on them, and
+            // `when_params` could never be filled in.
+            let keys = rt
+                .contract_of(b)
+                .filter(|c| c.proxy_type == "keypad")
+                .map(|c| {
+                    let labels = c.cap("key_labels").as_str().unwrap_or_default().to_string();
+                    let count = c.cap("key_count").as_u64().unwrap_or(1);
+                    match labels.is_empty() {
+                        false => format!(", keys {labels}"),
+                        true => format!(", {count} keys"),
+                    }
+                })
+                .unwrap_or_default();
             if events.is_empty() {
                 let _ = writeln!(out, " — read only");
             } else {
-                let _ = writeln!(out, " — read only, sends {}", events.join(" "));
+                let _ = writeln!(out, " — read only, sends {}{keys}", events.join(" "));
             }
         } else {
             let _ = writeln!(out, " — {commands}");
@@ -917,6 +932,7 @@ pub const TOOLS: &[Tool] = &[
                 "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
                 "when_becomes": { "description": "Value it must become. Defaults to true." },
                 "when_event": { "type": "string", "description": "For a keypad, remote or dial, which reports events rather than state: the event to start on, e.g. `clicked` or `held`. The device listing says what each one sends. Use this instead of when_key and when_becomes, never as well." },
+                "when_params": { "type": "object", "description": "Which one, when the device is several things: {\"key\": 2} for the second key of a keypad. A keypad is one device however many keys it has, so naming it says which remote and not which key. Omit for any key of it." },
                 "only_between": { "type": "array", "items": { "type": "string" },
                                   "description": "Optional [\"22:00\", \"06:00\"] window" },
                 "then": { "type": "array", "description": "Actions to run",
@@ -974,6 +990,7 @@ pub const TOOLS: &[Tool] = &[
                 "when_key": { "type": "string" },
                 "when_becomes": {},
                 "when_event": { "type": "string", "description": "For a keypad or remote: the event to start on, e.g. `clicked` or `held`. Instead of when_key, not as well." },
+                "when_params": { "type": "object", "description": "Which key, e.g. {\"key\": 2}" },
                 "when_for_seconds": { "type": "integer", "description": "It must stay that way this long first — for \"once the room has been empty ten minutes\"" },
                 "only_between": { "type": "array", "items": { "type": "string" } },
                 "only_between_sun": { "type": "array", "items": { "type": "string", "enum": ["sunrise", "sunset"] } },
@@ -2322,7 +2339,24 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
                     spoken_duration(*for_seconds)
                 )
             }
-            Trigger::Event { binding, name } => format!("{} sends {name}", name_of(*binding)),
+            Trigger::Event {
+                binding,
+                name,
+                params,
+            } => {
+                // "Hall Dimmer sends clicked" is not enough to tell two rules on one keypad
+                // apart, and telling them apart is the whole point of the parameters.
+                let narrowed: Vec<String> =
+                    params.iter().map(|(k, v)| format!("{k} {v}")).collect();
+                match narrowed.is_empty() {
+                    true => format!("{} sends {name}", name_of(*binding)),
+                    false => format!(
+                        "{} sends {name} on {}",
+                        name_of(*binding),
+                        narrowed.join(", ")
+                    ),
+                }
+            }
             Trigger::Time { at, days } => {
                 let days = on_days(days);
                 if days.is_empty() {

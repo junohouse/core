@@ -69,7 +69,11 @@ impl TriggerIndex {
                 let (map, binding, name) = match trigger {
                     Trigger::State { binding, key, .. } => (&mut index.state, *binding, key),
                     Trigger::StateFor { binding, key, .. } => (&mut index.state_for, *binding, key),
-                    Trigger::Event { binding, name } => (&mut index.event, *binding, name),
+                    // Keyed on the binding and the name only — `params` narrows further, and is
+                    // applied when the candidate is checked. Indexing it too would mean a lookup
+                    // key per distinct parameter set and a miss whenever a notification carried
+                    // one extra field, which is the opposite of what the subset match is for.
+                    Trigger::Event { binding, name, .. } => (&mut index.event, *binding, name),
                     // Time and sun triggers wait on the clock, not on the house. Nothing a
                     // device does can wake them, so they are not in here at all — that is
                     // `tick_schedules`' job.
@@ -213,6 +217,7 @@ mod tests {
                 vec![Trigger::Event {
                     binding: 7,
                     name: "button_1".into(),
+                    params: Default::default(),
                 }],
             ),
         ];

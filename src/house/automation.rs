@@ -70,7 +70,26 @@ pub enum Trigger {
         for_seconds: u32,
     },
     /// A notification, whether or not it changed state — a button press.
-    Event { binding: BindingId, name: String },
+    ///
+    /// `params` narrows it to notifications carrying particular values: `clicked { key: 2 }` is
+    /// the Up key of one keypad, where `clicked` alone is any key of it. Empty means any, which
+    /// is right for everything that has one of whatever it is.
+    ///
+    /// This is what lets a keypad be one device. Without it a four-key remote had to be four
+    /// bindings — four tiles, four things that go offline separately, four rows in a list where
+    /// somebody is looking for the remote in their hand — purely so that a rule could name one
+    /// key. The shape of that contract was a consequence of what a trigger could express, and
+    /// this is the expression it was missing.
+    ///
+    /// A subset match, not an equality one. A notification carrying `{key: 2, count: 1}` matches
+    /// a trigger asking for `{key: 2}`: the trigger says what it cares about, and a driver adding
+    /// a field later does not silently stop every rule in the house.
+    Event {
+        binding: BindingId,
+        name: String,
+        #[serde(default, skip_serializing_if = "Args::is_empty")]
+        params: Args,
+    },
     /// A time of day, `HH:MM`. Nothing in the house has to happen for this to fire, so it is
     /// driven by [`Runtime::tick_schedules`] rather than by an event.
     Time {
@@ -513,16 +532,50 @@ impl Runtime {
             // Only events. A state key is left alone deliberately: keys are derived and inherited
             // in ways a saved rule may legitimately predate, and refusing one here would make an
             // old rule unsavable rather than telling anybody anything useful.
-            if let Trigger::Event { name, .. } = t
+            if let Trigger::Event { name, params, .. } = t
                 && let Some(contract) = self.contract_of(binding)
-                && !contract.notifications.iter().any(|n| n == name)
             {
                 let what = self
                     .project
                     .binding(binding)
                     .map(|b| b.name.clone())
                     .unwrap_or_else(|| binding.to_string());
-                problems.push(format!("{what} does not send `{name}`"));
+
+                if !contract.notifications.iter().any(|n| n == name) {
+                    problems.push(format!("{what} does not send `{name}`"));
+                } else if let Some(signature) = self
+                    .proxies
+                    .get(&contract.proxy_type)
+                    .and_then(|p| p.notifications.get(name))
+                {
+                    // A parameter the notification does not carry can never match, so the rule
+                    // would sit there for ever looking correct. This is the same failure the
+                    // name check above catches, one level in — and it is easier to hit, because
+                    // a parameter is a thing somebody types rather than picks.
+                    for key in params.keys() {
+                        if !signature.params.contains_key(key) {
+                            let mut known: Vec<&str> =
+                                signature.params.keys().map(String::as_str).collect();
+                            known.sort_unstable();
+                            problems.push(match known.is_empty() {
+                                true => format!("{what}'s `{name}` carries nothing to match on"),
+                                false => format!(
+                                    "{what}'s `{name}` has no `{key}` — it carries {}",
+                                    known.join(", ")
+                                ),
+                            });
+                        }
+                    }
+                    // And a key the keypad does not have. Four-key remotes are the common case
+                    // and `key: 5` on one is a rule that is silent for ever.
+                    if let Some(key) = params.get("key").and_then(Value::as_u64)
+                        && let Some(count) = contract.cap("key_count").as_u64()
+                        && count > 0
+                        && (key < 1 || key > count)
+                    {
+                        problems.push(format!("{what} has {count} keys, so there is no key {key}"));
+                    }
+                }
             }
         }
 
@@ -607,13 +660,24 @@ impl Runtime {
                 },
             ) => binding == b && key == k && to.as_ref().is_none_or(|want| op.holds(value, want)),
             (
-                Trigger::Event { binding, name },
+                Trigger::Event {
+                    binding,
+                    name,
+                    params,
+                },
                 Event::Notification {
                     binding: b,
                     name: n,
-                    ..
+                    args,
                 },
-            ) => binding == b && name == n,
+            ) => {
+                // Subset, not equality. The trigger says what it cares about and ignores the
+                // rest, so a driver that starts carrying an extra field does not silently stop
+                // every rule written against it.
+                binding == b
+                    && name == n
+                    && params.iter().all(|(k, want)| args.get(k) == Some(want))
+            }
             _ => false,
         }
     }
@@ -1117,6 +1181,13 @@ pub struct DraftAutomation {
     /// nothing about the keypad is different afterwards. Mutually exclusive with `when_key`.
     #[serde(default)]
     pub when_event: Option<String>,
+    /// Which one, when the device is several things — `{"key": 2}` for the Up key of a keypad.
+    ///
+    /// A keypad is one binding with however many keys on it, so naming the binding says which
+    /// remote and nothing about which key. Omitted means any key of it, which is what somebody
+    /// asking for "when I touch the hall dimmer" meant.
+    #[serde(default)]
+    pub when_params: Args,
     /// Value it must become.
     #[serde(default)]
     pub when_becomes: Option<Value>,
@@ -1215,7 +1286,11 @@ impl DraftAutomation {
                             ),
                         });
                     }
-                    Trigger::Event { binding, name }
+                    Trigger::Event {
+                        binding,
+                        name,
+                        params: self.when_params.clone(),
+                    }
                 } else {
                     // "when the motion sensor is triggered" does not name a state key. Infer it
                     // from what the device actually reports rather than making the model guess.
@@ -1419,7 +1494,8 @@ mod time_tests {
         assert!(!is_due(
             &Trigger::Event {
                 binding: 1,
-                name: "x".into()
+                name: "x".into(),
+                params: Default::default(),
             },
             420,
             1,

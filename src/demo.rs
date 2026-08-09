@@ -785,15 +785,14 @@ capabilities = { kind = "temperature", unit = "°C" }
     // does not obey, so there is nothing on its tile to press and `Virtual` has no `on_event` to
     // press it through. It is here to be *shown*: a demo house with no keypad cannot demonstrate a
     // rule that starts with somebody pressing something, which is most of what a keypad is for.
-    // Firing one by hand in dev is `POST /dev/set` against `dummy.button`, which every contract
+    // Firing one by hand in dev is `POST /dev/set` against `dummy.keypad`, which every contract
     // gets for free and which does have that door.
     //
-    // Four bindings rather than one, because that is the shape the contract asks for and a demo
-    // showing a single "keypad" would not exercise the thing worth exercising: that each button is
-    // separately triggerable.
+    // One binding with four keys on it, which is what the contract asks for and what the thing on
+    // the wall is. Which key was touched travels as a parameter, and a rule names it there.
     Kind {
         id: "juno.virtual.keypad",
-        proxies: &[(1, "button"), (2, "button"), (3, "button"), (4, "button")],
+        proxies: &[(1, "keypad")],
         sensor: None,
         manifest: r#"
 [driver]
@@ -805,28 +804,9 @@ runtime = "builtin"
 
 [[proxy]]
 id = 1
-type = "button"
-name = "On"
+type = "keypad"
 primary = true
-capabilities = { label = "On", has_hold = true, has_repeat = true, has_battery = true }
-
-[[proxy]]
-id = 2
-type = "button"
-name = "Brighter"
-capabilities = { label = "Brighter", has_hold = true, has_repeat = true }
-
-[[proxy]]
-id = 3
-type = "button"
-name = "Dimmer"
-capabilities = { label = "Dimmer", has_hold = true, has_repeat = true }
-
-[[proxy]]
-id = 4
-type = "button"
-name = "Off"
-capabilities = { label = "Off", has_hold = true, has_repeat = true }
+capabilities = { key_count = 4, key_labels = "On,Brighter,Dimmer,Off", has_hold = true, has_repeat = true, has_battery = true }
 "#,
     },
 ];

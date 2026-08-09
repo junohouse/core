@@ -1900,7 +1900,18 @@ pub fn fingerprint(a: &Automation) -> String {
         parts.push(match t {
             Trigger::State { binding, key, .. } => format!("s{binding}.{key}"),
             Trigger::StateFor { binding, key, .. } => format!("f{binding}.{key}"),
-            Trigger::Event { binding, name } => format!("e{binding}.{name}"),
+            // The parameters are part of the identity. Without them "key 2 clicked" and "key 4
+            // clicked" are one fingerprint, and the miner would offer a rule for the second
+            // having already been told no about the first.
+            Trigger::Event {
+                binding,
+                name,
+                params,
+            } => {
+                let narrowed: Vec<String> =
+                    params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!("e{binding}.{name}.{}", narrowed.join(","))
+            }
             Trigger::Time { days, .. } => format!("t{days:?}"),
             Trigger::Sun { event, days, .. } => format!("u{event:?}{days:?}"),
         });
