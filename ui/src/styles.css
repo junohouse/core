@@ -56,7 +56,13 @@ body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; over
 .pane .lede { color: var(--dim); margin: 0 0 22px; max-width: 68ch; }
 .card { background: var(--side); border: 1px solid var(--line); border-radius: 10px;
         padding: 15px 17px; margin-bottom: 13px; }
-.card h3 { margin: 0 0 4px; font-size: 14px; display: flex; align-items: center; gap: 9px; }
+/* Wraps, because the name is a device's own and can be long — an mDNS instance name is the
+   whole `instance._service._tcp.local.`, which pushed the tags off the right edge of the
+   discovery pane and out of the panel entirely. `min-width: 0` lets the name shrink inside the
+   flex row instead of forcing it wider than its container. */
+.card h3 { margin: 0 0 4px; font-size: 14px; display: flex; align-items: center; gap: 9px;
+           flex-wrap: wrap; min-width: 0; }
+.card h3 > :first-child { min-width: 0; overflow-wrap: anywhere; }
 .card p { margin: 0; color: var(--dim); }
 .row { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
 .row.between { justify-content: space-between; }
