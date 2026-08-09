@@ -1,0 +1,116 @@
+/* Tokens, resets and the handful of elements every pane uses.
+   VS Code's shape, because it is the right one for a tree plus a detail pane. */
+:root {
+  color-scheme: dark;
+  --bg: #1e1f24; --bar: #16171b; --side: #202127; --line: #2c2f36;
+  --text: #e7e9ee; --dim: #8b91a0; --accent: #6ea8ff; --on: #5ad18e;
+  --warn: #ffb02e; --bad: #ff6b6b;
+  font: 13px/1.55 ui-sans-serif, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
+#root { height: 100vh; }
+
+/* The app shell: view tabs, work area, status bar. */
+.app { display:flex; flex-direction:column; height:100vh; overflow:hidden; }
+.work { flex:1; min-height:0; overflow:hidden; }
+.tabs { display:flex; gap:0; background:var(--bar); border-bottom:1px solid var(--line);
+        padding:0 10px; flex:none; }
+.tabs button { background:transparent; border:0; border-bottom:2px solid transparent;
+               color:var(--dim); font:inherit; font-size:13px; padding:10px 16px 8px;
+               cursor:pointer; }
+.tabs button:hover { color:var(--text); }
+.tabs button.on { color:var(--text); border-bottom-color:var(--accent); }
+.tabs .grow { flex:1; }
+/* One bar: wordmark, then the view tabs. The tabs stretch so their selected underline lands
+   on the bar's bottom edge; the logo would stretch with them, hence centring it on its own. */
+.brand-logo { height:18px; align-self:center; margin:0 14px 0 4px; display:block; }
+.status { flex:none; height:24px; background:var(--bar); border-top:1px solid var(--line);
+          display:flex; align-items:center; gap:14px; padding:0 14px; font-size:11.5px;
+          color:var(--dim); }
+
+/* A full-width page — the Automations view, and the two states App can be in before a project
+   has arrived. */
+.pane { overflow-y:auto; padding:26px 32px 60px; height:100%; }
+.pane h1 { font-size:20px; margin:0 0 4px; font-weight:600; }
+.pane .lede { color:var(--dim); margin:0 0 22px; max-width:68ch; }
+
+.card { background: var(--side); border: 1px solid var(--line); border-radius: 10px;
+        padding: 15px 17px; margin-bottom: 13px; }
+/* Wraps, because the name is a device's own and can be long — an mDNS instance name is the
+   whole `instance._service._tcp.local.`, which pushed the tags off the right edge of the
+   discovery pane and out of the panel entirely. `min-width: 0` lets the name shrink inside the
+   flex row instead of forcing it wider than its container. */
+.card h3 { margin: 0 0 4px; font-size: 14px; display: flex; align-items: center; gap: 9px;
+           flex-wrap: wrap; min-width: 0; }
+.card h3 > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.card p { margin: 0; color: var(--dim); }
+
+.row { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
+.row.between { justify-content: space-between; }
+.spread { margin-left: auto; }
+.group { padding: 6px 14px 2px 14px; color: var(--dim); font-size: 11px; font-weight: 600;
+         text-transform: uppercase; letter-spacing: .06em; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #4a505e; flex: none; }
+.dot.on { background: var(--on); box-shadow: 0 0 8px var(--on); }
+
+.tag { font-size: 10.5px; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--line);
+       color: var(--dim); text-transform: uppercase; letter-spacing: .05em; }
+.tag.accent { color: var(--accent); border-color: var(--accent); }
+.tag.on { color: var(--on); border-color: var(--on); }
+.tag.warn { color: var(--warn); border-color: var(--warn); }
+
+button.act { font: inherit; background: #262932; color: var(--text); border: 1px solid var(--line);
+             border-radius: 7px; padding: 6px 12px; cursor: pointer; }
+button.act:hover { border-color: var(--dim); }
+button.act.primary { background: var(--accent); color: #04060c; border-color: var(--accent); font-weight: 600; }
+button.act.danger:hover { border-color: var(--bad); color: var(--bad); }
+button.act:disabled { opacity: .45; cursor: not-allowed; }
+.act.quiet { background:transparent; border:1px solid transparent; color:var(--dim); }
+.act.quiet:hover:not(:disabled) { color:var(--text); border-color:var(--line); }
+
+/* An icon-only control in a panel header. No chrome at all — the glyph is the button.
+   `grid`/`place-items` rather than padding: an SVG sitting on the text baseline is what made
+   the plus look a pixel high and off to one side.
+   `.panel-head button` sets a border and 2px/7px padding, which both out-specifies a bare
+   `.icon-btn` and is what pushed the glyph off centre — 8px of padding on the left of a 22px
+   box. Matched on the element too, so this wins without !important. */
+.panel-head button.icon-btn,
+button.icon-btn {
+  display: grid; place-items: center; width: 22px; height: 22px;
+  padding: 0; border: 0; background: none;
+  color: var(--dim); cursor: pointer; line-height: 0;
+}
+.panel-head button.icon-btn:hover,
+button.icon-btn:hover { color: var(--fg); background: none; border: 0; }
+.panel-head button.icon-btn > svg,
+button.icon-btn > svg { display: block; }
+
+input, select, textarea { font: inherit; background: #16171b; color: var(--text);
+       border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; }
+input:focus, select:focus, textarea:focus { outline: 0; border-color: var(--accent); }
+label { display: block; color: var(--dim); font-size: 11.5px; margin-bottom: 4px;
+        text-transform: uppercase; letter-spacing: .05em; }
+.field { margin-bottom: 12px; }
+
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; color: var(--dim); font-weight: 600; font-size: 11px;
+     text-transform: uppercase; letter-spacing: .06em; padding: 6px 10px 6px 0; }
+td { padding: 7px 10px 7px 0; border-top: 1px solid var(--line); vertical-align: top; }
+code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+.empty { color: var(--dim); font-style: italic; }
+.err { color: var(--bad); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+/* A spinner for anything that is waiting on hardware. */
+.spin { width:9px; height:9px; border:1.5px solid #ffffff55; border-top-color:#fff;
+        border-radius:50%; display:inline-block; margin-right:6px; vertical-align:-1px;
+        animation:spin .7s linear infinite; }
+@keyframes spin { to { transform:rotate(360deg); } }
+
+/* Present for screen readers, absent on screen. Radix requires a description; a fabricated
+   sentence read aloud is worse than the title repeated. */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}

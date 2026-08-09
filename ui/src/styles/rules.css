@@ -1,0 +1,35 @@
+/* The Automations page: the rule editor's three zones, the rows inside them, and the tree you
+   drag devices out of. */
+
+.scaffold { display:grid; grid-template-columns:1fr 250px; gap:26px; align-items:start; }
+@media (max-width:1000px) { .scaffold { grid-template-columns:1fr; } }
+
+/* When, If, Then — each a drop target. */
+.room-drop { border:1px solid var(--line); border-radius:11px; padding:12px 14px;
+             margin-bottom:12px; background:var(--side);
+             transition:border-color .15s, background .15s; }
+.room-drop.over { border-color:var(--accent); background:#6ea8ff14; }
+.room-head { display:flex; align-items:center; gap:10px; margin-bottom:8px; }
+.room-title { font-weight:600; }
+
+/* One row of a rule: what it acts on, then the fields that shape it. */
+.rule-node { display:flex; align-items:center; gap:8px; padding:7px 9px;
+             border:1px solid var(--line); border-radius:8px; margin-bottom:6px;
+             background:var(--bg); }
+.rule-body { display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex:1; min-width:0; }
+.rule-node select, .rule-node input { padding:3px 7px; }
+.rule-node .grip { color:var(--dim); cursor:grab; user-select:none; font-size:11px;
+                   letter-spacing:-2px; }
+.rule-node:active { cursor:grabbing; }
+.tw-row[draggable="true"] { cursor:grab; }
+
+/* A logic block: a condition that holds other conditions. */
+.group-node { display:block; padding:8px 10px 10px; background:#ffffff08; }
+.group-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; }
+.group-node .zone-list { padding-left:14px; border-left:1px solid var(--line); }
+
+/* Where the thing you are dragging will land. Zero net height, so the rows beneath do not
+   shuffle under the pointer while the line moves between them. */
+.zone-list { min-height:6px; }
+.drop-line { height:2px; margin:-1px 0; border-radius:2px; background:var(--accent);
+             box-shadow:0 0 7px var(--accent); }

@@ -1503,9 +1503,8 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         }),
         Err(e) => json!({
             "error": e,
-            "available": ["watch", "listen", "off", "launch_app", "all_lights_on", "all_lights_off",
-                          "dim_up", "dim_down", "activate_scene",
-                          "set_volume", "volume_up", "volume_down", "set_mute"],
+            "available": crate::runtime::Runtime::COMMANDS.iter()
+                .map(|(name, _, _)| *name).collect::<Vec<_>>(),
         }),
     }
 }

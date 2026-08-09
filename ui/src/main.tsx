@@ -1,8 +1,15 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import "./styles.css";
-import "./composer.css";
+
+// Base first — everything else overrides it. Each of the rest belongs to one part of the app,
+// named the same way its components are.
+import "./styles/base.css";
+import "./styles/dialogs.css";
+import "./styles/design.css";
+import "./styles/graph.css";
+import "./styles/rules.css";
+import "./styles/controls.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

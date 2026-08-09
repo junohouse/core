@@ -1384,6 +1384,9 @@ impl Runtime {
         self.project
             .signal_links
             .retain(|l| l.from_device != device && l.to_device != device);
+        // Its box on the connections diagram too, or the next device to be issued this id
+        // opens on top of where the old one stood.
+        self.project.wiring_layout.remove(&device);
         // A rule pointing at a device that no longer exists would fail on every run.
         self.automations
             .retain(|a| !crate::house::automation::mentions(a, &bindings));

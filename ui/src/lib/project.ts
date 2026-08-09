@@ -1,0 +1,74 @@
+/** The questions every pane asks of a project.
+ *
+ *  "Which room is this device in", "which device owns this binding", "what can this binding
+ *  trigger on" — each of these was written out inline in four or five places, which is four or
+ *  five chances for them to stop agreeing. The tree deciding a bridge is one thing and the
+ *  canvas deciding it is another is exactly the bug this file exists to prevent.
+ */
+
+import type { Binding, Device, Project, Room } from "../api";
+
+/** The room a device is in — the one holding any of its bindings. A device is in one room; the
+ *  bindings are how the project records it. */
+export const roomOf = (project: Project, device: Device | undefined): Room | undefined =>
+  device && project.rooms.find((r) => device.bindings.some((b) => r.bindings.includes(b.id)));
+
+/** The room's own name, or the words the panes use when there is not one. */
+export const roomName = (project: Project, device: Device | undefined, blank = "no room") =>
+  roomOf(project, device)?.title ?? blank;
+
+/** The device a binding belongs to. */
+export const deviceOfBinding = (project: Project, binding: number): Device | undefined =>
+  project.devices.find((d) => d.bindings.some((b) => b.id === binding));
+
+/** Every binding in the house, for the panes that work in bindings rather than devices. */
+export const allBindings = (project: Project): Binding[] =>
+  project.devices.flatMap((d) => d.bindings);
+
+export const bindingOf = (project: Project, id: number): Binding | undefined =>
+  allBindings(project).find((b) => b.id === id);
+
+/** A bridge is infrastructure, not furniture. It lives in a cupboard and serves the whole
+ *  house, so filing it under one room says something untrue about where its lights are. */
+export const isBridge = (d: Device) => d.bindings.some((b) => b.kind === "bridge");
+
+/** A load's name, qualified by its device when the device has more than one. */
+export function loadName(project: Project, binding: number): string {
+  for (const d of project.devices) {
+    const b = d.bindings.find((b) => b.id === binding);
+    if (b) return d.bindings.length > 1 ? `${d.name} · ${b.name}` : d.name;
+  }
+  return `binding ${binding}`;
+}
+
+/** The proxies that *provide* a control connection, so a binding of one is a socket somebody
+ *  can wire to. Mirrors `ControlKind::provider_proxy` in the SDK. */
+export const CONTROL_PROXIES = new Set(["relay", "contact", "ir_out", "serial_port"]);
+
+/** The edges a binding can trigger on: a boolean state going each way.
+ *
+ *  A motion sensor's `detected → true` and `→ false` are two sockets rather than one with a
+ *  setting, because they are two different lines an installer draws — motion turns the lights
+ *  on, clear turns them off — and drawing them as one would mean the second could not exist.
+ *
+ *  Deliberately state rather than notification: `detected_changed` fires on both edges and
+ *  carries which in a parameter, so it cannot be a socket at all. */
+export function sourceEdges(b: Binding): {
+  key: string; to: boolean; label: string; binding: number;
+}[] {
+  if (b.kind === "keypad") return [];
+  return (b.states ?? [])
+    .filter((st) => st.type === "bool" && st.key !== "online")
+    .flatMap((st) => [
+      { key: st.key, to: true, label: st.title, binding: b.id },
+      { key: st.key, to: false, label: `Not ${st.title.toLowerCase()}`, binding: b.id },
+    ]);
+}
+
+/** Numbers should stay numbers: the contracts range-check them, and a string is refused. */
+export function coerce(v: string): unknown {
+  if (v === "true") return true;
+  if (v === "false") return false;
+  const n = Number(v);
+  return v !== "" && !Number.isNaN(n) ? n : v;
+}

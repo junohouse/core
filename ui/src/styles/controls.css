@@ -1,0 +1,112 @@
+/* Control surfaces: the generated ones, the two bespoke ones, and the fields that tell a
+   light what to become. Built from the proxy contract, so the styling has to hold for a light,
+   a thermostat and whatever proxy is written next — no per-class layout. */
+
+.ctl { padding:4px 14px 16px; display:flex; flex-direction:column; gap:14px; }
+.ctl-block + .ctl-block { border-top:1px solid var(--line); margin-top:6px; }
+.ctl-block .section { display:flex; align-items:center; gap:6px; }
+.ctl-row { display:flex; align-items:center; gap:8px; }
+.ctl-row.wrap { flex-wrap:wrap; }
+.ctl-cmd { display:flex; flex-direction:column; gap:6px; }
+.ctl-cmd > label { font-size:11px; text-transform:uppercase; letter-spacing:.06em;
+                   color:var(--dim); font-weight:600; }
+.ctl-arg { display:flex; flex-direction:column; gap:3px; }
+.ctl-argname { font-size:11px; color:var(--dim); }
+.ctl-argname i { opacity:.6; font-style:normal; }
+.ctl-val { min-width:44px; font-variant-numeric:tabular-nums; font-size:12px;
+           color:var(--dim); }
+/* The value beside a slider, typed into rather than only read. Styled as the label it used to
+   be until it is focused, so the row does not turn into a form. */
+.ctl-num { width:52px; padding:2px 4px; background:transparent; color:var(--dim);
+           border:1px solid transparent; border-radius:4px; font:inherit; font-size:12px; }
+.ctl-num:hover { border-color:var(--line); }
+.ctl-num:focus { outline:none; background:var(--bg); color:var(--fg);
+                 border-color:var(--accent); }
+.ctl input[type=range] { width:170px; accent-color:var(--accent); }
+
+/* The d-pad. A cross, because that is the shape of the thing on the coffee table. */
+.dpad { display:grid; grid-template-columns:repeat(3, 44px); grid-auto-rows:36px; gap:4px; }
+.dpad-key { background:var(--btn, #2a2f3a); color:inherit; border:1px solid var(--line);
+            border-radius:6px; cursor:pointer; font-size:12px; }
+.dpad-key:hover:not(:disabled) { background:#3a4150; }
+.dpad-key.mid { font-weight:600; background:#2a4d80; border-color:#3a6198; }
+.dpad-key:disabled { opacity:.5; cursor:default; }
+
+/* Channel tiles. People find Netflix by its logo, not by reading a list. */
+.tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(88px, 1fr));
+         gap:8px; max-width:560px; }
+.tile { display:flex; flex-direction:column; align-items:center; gap:4px; padding:6px;
+        background:#ffffff08; border:1px solid var(--line); border-radius:8px;
+        cursor:pointer; color:inherit; font-size:11px; text-align:center; }
+.tile:hover:not(:disabled) { background:#ffffff14; border-color:var(--accent); }
+.tile.on { border-color:var(--accent); background:#6ea8ff22; }
+.tile:disabled { opacity:.6; cursor:default; }
+.tile img { width:100%; height:46px; object-fit:contain; border-radius:4px; }
+.tile span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
+
+/* ---- thermostat -------------------------------------------------------------------------
+   A thermostat is a number you read from across a room, so the reading leads and the
+   controls sit under it. Same palette as everything else; no new colours. */
+.tstat { display: flex; flex-direction: column; gap: 14px; }
+.tstat-now { display: flex; flex-direction: column; gap: 2px; }
+.tstat-temp {
+  font-size: 44px; font-weight: 300; line-height: 1; letter-spacing: -1px;
+  display: flex; align-items: flex-start; gap: 3px;
+}
+.tstat-unit { font-size: 15px; font-weight: 500; opacity: 0.5; margin-top: 5px; }
+.tstat-sub { display: flex; gap: 12px; font-size: 12px; color: var(--dim); }
+.tstat-hvac { text-transform: capitalize; }
+.tstat-hvac.heating { color: #e8834a; }
+.tstat-hvac.cooling { color: #57a5e0; }
+.tstat-modes { display: flex; gap: 0; border: 1px solid var(--line); border-radius: 7px;
+               overflow: hidden; width: fit-content; }
+.tstat-modes button {
+  background: transparent; border: 0; border-right: 1px solid var(--line);
+  padding: 5px 15px; font: inherit; font-size: 13px; text-transform: capitalize;
+  color: var(--dim); cursor: pointer;
+}
+.tstat-modes button:last-child { border-right: 0; }
+.tstat-modes button:hover:not(:disabled) { background: var(--hover, rgba(127,127,127,0.10)); }
+.tstat-modes button.on { background: var(--accent, #3d6ea8); color: #fff; }
+.tstat-modes button:disabled { opacity: 0.5; cursor: default; }
+.tstat-set { display: flex; align-items: center; gap: 10px; }
+.tstat-set-label { font-size: 13px; color: var(--dim); min-width: 56px; }
+.tstat-set-value { font-size: 19px; font-variant-numeric: tabular-nums; min-width: 58px;
+                   text-align: center; }
+.tstat-set button {
+  width: 30px; height: 30px; border-radius: 50%;
+  border: 1px solid var(--line); background: transparent;
+  color: inherit; font-size: 16px; line-height: 1; cursor: pointer;
+}
+.tstat-set button:hover:not(:disabled) { background: var(--hover, rgba(127,127,127,0.10)); }
+.tstat-set button:disabled { opacity: 0.4; cursor: default; }
+
+/* ---- the fields -------------------------------------------------------------------------
+   Shared: anything that tells a light what to do uses these, so there is one behaviour to
+   learn and one to fix. See components/fields.tsx. */
+
+/* A row of choices with one on — what a dropdown was doing, without hiding the options. */
+.segmented { display:inline-flex; border:1px solid var(--line); border-radius:8px;
+             overflow:hidden; flex-wrap:wrap; }
+.segmented button { font:inherit; background:transparent; color:var(--dim); border:0;
+                    border-right:1px solid var(--line); font-size:12px; padding:5px 11px;
+                    cursor:pointer; display:flex; align-items:center; gap:5px; }
+.segmented button + button { border-left:1px solid var(--line); }
+.segmented button:last-child { border-right:0; }
+.segmented button:hover { color:var(--text); background:#ffffff0a; }
+.segmented button.on { color:#04060c; background:var(--accent); font-weight:600; }
+
+.colourfield { display:flex; flex-direction:column; gap:10px; }
+.colourfield-body { display:flex; align-items:center; gap:14px; }
+.colourfield-side { display:flex; flex-direction:column; gap:4px; }
+.cctrow { display:flex; align-items:center; gap:8px; flex:1; }
+.cctrow input[type="range"] { flex:1; }
+.swatch { width:22px; height:22px; border-radius:6px; border:1px solid #ffffff20;
+          padding:0; cursor:pointer; }
+.swatch.big { width:30px; height:30px; cursor:default; }
+.swatch:hover { border-color:var(--text); }
+.swatch.on { outline:2px solid var(--accent); outline-offset:1px; }
+
+.levelfield { display:flex; align-items:center; gap:8px; flex:1; }
+.levelfield input[type="range"] { flex:1; min-width:90px; }
+.levelfield-n { width:56px; }
