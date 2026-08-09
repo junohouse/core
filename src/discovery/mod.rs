@@ -521,13 +521,22 @@ impl Runtime {
         // A bridge is infrastructure: it lives in a cupboard and serves the whole house, so
         // filing it under whichever room happened to be selected says something untrue about
         // where its devices are. Its children still go in the room that was chosen.
+        //
+        // A candidate that named its own room goes there instead, matched or created — see
+        // `Candidate::room`. That is what turns adopting a bridge with forty bulbs on it from an
+        // afternoon of filing into one press, because the hub already knows where they all are.
+        // The bridge itself is excluded from this too, and has to be: it would otherwise import
+        // whatever room somebody filed the *bridge* under in the Hue app and put a cupboard in
+        // the house.
         let bindings: Vec<u32> = self.project.bindings_of(device).map(|b| b.id).collect();
+        let mut placed = None;
         if !self.is_infrastructure(device)
-            && let Some(room) = room
+            && let Some(room) = self.room_named(&candidate.room, room)
         {
             for id in &bindings {
                 self.project.assign(room, *id);
             }
+            placed = self.project.room(room).map(|r| r.title.clone());
         }
 
         // A device with several proxies needs distinguishable controls: "Bedroom Sensor
@@ -560,7 +569,138 @@ impl Runtime {
                 .map(|b| b.name.clone())
                 .collect(),
             verified: candidate.verified.clone(),
+            room: placed,
         })
+    }
+
+    /// Turn the rules a driver found on the far side into rules this house has, disabled.
+    ///
+    /// Run after a whole batch is adopted, and it has to be: a rule names bindings, and a binding
+    /// does not exist until its device does. So the driver pointed at its own offered devices by
+    /// position, and `adopted` is what each of those positions became — `None` where a candidate
+    /// was not adopted, either because it failed or because nobody picked it.
+    ///
+    /// Everything goes through `add_automation`, so an imported rule crosses exactly the gate a
+    /// hand-written one crosses: the trigger's event must be one the contract declares, the room
+    /// command must exist, device arguments are range-checked. A vendor's automation that does not
+    /// survive that is reported and dropped, not bent until it fits.
+    ///
+    /// Disabled, and tagged. The driver read somebody else's automation and interpreted it, and
+    /// the two systems never mean quite the same thing — so these land on the automations page as
+    /// proposals with their origin written on them. Nothing starts running in a house because a
+    /// bridge was adopted.
+    pub fn import_rules(
+        &mut self,
+        rules: &[crate::driver::host::ImportedRule],
+        adopted: &[Option<crate::driver::DeviceId>],
+        origin: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        use crate::driver::host::ImportedAction;
+        use crate::house::automation::{Action, Automation, Trigger};
+
+        let mut made = Vec::new();
+        let mut problems = Vec::new();
+
+        for rule in rules {
+            let named = |what: &str| format!("{}: {what}", rule.label);
+
+            let Some(Some(device)) = adopted.get(rule.when_device).copied() else {
+                // Ordinary rather than exceptional: somebody unticked the dimmer this rule is
+                // about. Not a problem worth reporting to them.
+                continue;
+            };
+            let Some(binding) = self.project.binding_of(device, rule.when_proxy) else {
+                problems.push(named("its trigger is not on this device"));
+                continue;
+            };
+
+            let triggers: Vec<Trigger> = if !rule.when_events.is_empty() {
+                rule.when_events
+                    .iter()
+                    .map(|name| Trigger::Event {
+                        binding,
+                        name: name.clone(),
+                        // Which key, for a keypad. A driver's suggested rule names a proxy, and
+                        // one binding now covers every key on a remote — so without this a
+                        // "brighter is held" suggestion would fire on all four.
+                        params: rule.when_params.clone(),
+                    })
+                    .collect()
+            } else if !rule.when_key.is_empty() {
+                vec![Trigger::State {
+                    binding,
+                    key: rule.when_key.clone(),
+                    to: Some(rule.when_becomes.clone().unwrap_or(json!(true))),
+                    op: Default::default(),
+                }]
+            } else {
+                problems.push(named("it says nothing about what starts it"));
+                continue;
+            };
+
+            let mut actions = Vec::new();
+            let mut lost = None;
+            for action in &rule.then {
+                match action {
+                    ImportedAction::Room {
+                        room,
+                        command,
+                        args,
+                    } => match crate::api::ai::resolve_room_exactly(&self.project, room) {
+                        Ok(id) => actions.push(Action::Room {
+                            room: id,
+                            command: command.clone(),
+                            args: args.clone(),
+                        }),
+                        // The room is not created here. A rule is not a reason for a room to
+                        // exist — if nothing in it was adopted, the rule has nothing to act on
+                        // and an empty room named after it would be worse than saying so.
+                        Err(_) => lost = Some(format!("there is no room called `{room}`")),
+                    },
+                    ImportedAction::Device {
+                        device,
+                        proxy,
+                        command,
+                        args,
+                    } => match adopted.get(*device).copied().flatten() {
+                        Some(target) => match self.project.binding_of(target, *proxy) {
+                            Some(b) => actions.push(Action::Device {
+                                binding: b,
+                                command: command.clone(),
+                                args: args.clone(),
+                            }),
+                            None => lost = Some("one of its targets has no such control".into()),
+                        },
+                        None => lost = Some("one of the things it acts on was not added".into()),
+                    },
+                }
+            }
+            if let Some(why) = lost {
+                problems.push(named(&why));
+                continue;
+            }
+            if actions.is_empty() {
+                problems.push(named("it does nothing"));
+                continue;
+            }
+
+            let automation = Automation {
+                id: 0,
+                name: rule.label.clone(),
+                enabled: false,
+                triggers,
+                conditions: Vec::new(),
+                actions,
+                created_by: origin.to_string(),
+                runs: 0,
+                last_run: None,
+            };
+            match self.add_automation(automation) {
+                Ok(_) => made.push(rule.label.clone()),
+                Err(e) => problems.push(named(&e.join("; "))),
+            }
+        }
+        (made, problems)
     }
 
     /// Whether a device belongs outside the room tree — a bridge, a processor, a hub.
@@ -586,6 +726,10 @@ pub struct Adopted {
     pub bindings: Vec<String>,
     /// What the driver confirmed when it checked. Proof the device is really there.
     pub verified: String,
+    /// Where it ended up, when it ended up anywhere. Reported back so the screen can say
+    /// "Kitchen" beside a bulb the installer never filed, rather than leaving them to wonder
+    /// whether the room they picked was used.
+    pub room: Option<String>,
 }
 
 fn parse(body: &str) -> Value {

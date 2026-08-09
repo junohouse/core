@@ -189,7 +189,7 @@ fn a_room_sensor_cannot_be_set_up_on_its_own() {
         .setup_start_with("ecobee.hap.sensor", Value::Null)
         .unwrap();
     match session.step {
-        SetupStep::Done { devices } => assert!(devices.is_empty()),
+        SetupStep::Done { devices, .. } => assert!(devices.is_empty()),
         other => panic!("a sensor is found by browsing its thermostat, got {other:?}"),
     }
 }

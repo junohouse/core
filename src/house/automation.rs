@@ -522,6 +522,26 @@ impl Runtime {
             };
             if self.project.binding(binding).is_none() {
                 problems.push(format!("trigger refers to unknown device {binding}"));
+                continue;
+            }
+            // An event the device does not send is a rule that can never fire, and nothing
+            // downstream would ever say so: a rule that has not run looks exactly like a rule
+            // whose moment has not come. Actions are already checked against the contract this
+            // way — `validate_call` a few lines below — and a trigger deserves the same.
+            //
+            // Only events. A state key is left alone deliberately: keys are derived and inherited
+            // in ways a saved rule may legitimately predate, and refusing one here would make an
+            // old rule unsavable rather than telling anybody anything useful.
+            if let Trigger::Event { name, .. } = t
+                && let Some(contract) = self.contract_of(binding)
+                && !contract.notifications.iter().any(|n| n == name)
+            {
+                let what = self
+                    .project
+                    .binding(binding)
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| binding.to_string());
+                problems.push(format!("{what} does not send `{name}`"));
             }
         }
 
@@ -559,9 +579,30 @@ impl Runtime {
                         problems.push(format!("{name}: {e}"));
                     }
                 }
-                Action::Room { room, .. } => {
-                    if self.project.room(*room).is_none() {
+                Action::Room { room, command, .. } => {
+                    let Some(known) = self.project.room(*room) else {
                         problems.push(format!("action refers to unknown room {room}"));
+                        continue;
+                    };
+                    // The same gate the device arm above applies, and it was missing here: a room
+                    // action was checked for the room existing and nothing else. That is how a
+                    // rule calling `activate_scene` — a command declared in the contract, drawn in
+                    // the editor, and answered by core with an error — saved cleanly and then did
+                    // nothing at eleven at night. A command that cannot run is not a rule.
+                    //
+                    // Checked against the contract rather than a list kept here, so the two cannot
+                    // drift apart again in the direction that matters.
+                    let title = known.title.clone();
+                    if let Some(proxy) = self.proxies.get("room")
+                        && !proxy.commands.contains_key(command)
+                    {
+                        let mut known: Vec<&str> =
+                            proxy.commands.keys().map(String::as_str).collect();
+                        known.sort_unstable();
+                        problems.push(format!(
+                            "{title}: no room command `{command}` — there is {}",
+                            known.join(", ")
+                        ));
                     }
                 }
             }
@@ -1097,6 +1138,11 @@ pub struct DraftAutomation {
     /// State key — `detected`, `level`, `on`.
     #[serde(default)]
     pub when_key: Option<String>,
+    /// Notification that starts it, for a device that reports events rather than state —
+    /// `clicked`, `held`. A keypad has no `when_key` to give: a press happens and is over, and
+    /// nothing about the keypad is different afterwards. Mutually exclusive with `when_key`.
+    #[serde(default)]
+    pub when_event: Option<String>,
     /// Value it must become.
     #[serde(default)]
     pub when_becomes: Option<Value>,
@@ -1171,40 +1217,97 @@ impl DraftAutomation {
                 let binding =
                     crate::api::ai::resolve_device(rt, device, room).map_err(|e| e.to_string())?;
 
-                // "when the motion sensor is triggered" does not name a state key. Infer it
-                // from what the device actually reports rather than making the model guess.
-                let key = match &self.when_key {
-                    Some(k) => k.clone(),
-                    None => {
-                        let kind = rt
-                            .project
-                            .binding(binding)
-                            .map(|b| b.proxy_type.clone())
-                            .unwrap_or_default();
-                        match kind.as_str() {
-                            "sensor" => "detected",
-                            "light" | "switch" => "on",
-                            "lock" => "locked",
-                            "contact" => "closed",
-                            _ => "on",
-                        }
-                        .to_string()
+                // A press is not a state, so it is named outright instead of inferred. There is
+                // nothing about a keypad that is different after somebody uses it, and so nothing
+                // for a state trigger to watch: `clicked` happens and is over.
+                if let Some(name) = self.when_event.clone().filter(|n| !n.is_empty()) {
+                    if self.when_key.is_some() {
+                        return Err(
+                            "a rule starts on a state change or on an event, not both — give \
+                             when_key or when_event"
+                                .into(),
+                        );
                     }
-                };
-                let to = self.when_becomes.clone().unwrap_or(json!(true));
-                match self.when_for_seconds.filter(|s| *s > 0) {
-                    Some(for_seconds) => Trigger::StateFor {
-                        binding,
-                        key,
-                        to,
-                        for_seconds,
-                    },
-                    None => Trigger::State {
-                        binding,
-                        key,
-                        to: Some(to),
-                        op: Cmp::Eq,
-                    },
+                    let sends = rt
+                        .contract_of(binding)
+                        .map(|c| c.notifications.clone())
+                        .unwrap_or_default();
+                    if !sends.iter().any(|n| *n == name) {
+                        return Err(match sends.is_empty() {
+                            true => format!("{device} does not send anything to trigger on"),
+                            false => format!(
+                                "{device} does not send `{name}` — it sends {}",
+                                sends.join(", ")
+                            ),
+                        });
+                    }
+                    Trigger::Event { binding, name, params: Default::default() }
+                } else {
+                    // "when the motion sensor is triggered" does not name a state key. Infer it
+                    // from what the device actually reports rather than making the model guess.
+                    let key = match &self.when_key {
+                        Some(k) => k.clone(),
+                        None => {
+                            let kind = rt
+                                .project
+                                .binding(binding)
+                                .map(|b| b.proxy_type.clone())
+                                .unwrap_or_default();
+                            match kind.as_str() {
+                                "sensor" => "detected",
+                                "light" | "switch" => "on",
+                                "lock" => "locked",
+                                "contact" => "closed",
+                                _ => "on",
+                            }
+                            .to_string()
+                        }
+                    };
+
+                    // Refuse a state key the device does not have, rather than saving a rule that
+                    // can never fire. The inference above falls back to `on`, which was harmless
+                    // while every class had one and is not once a class reports only events: a
+                    // keypad would take `on`, pass every check, be reported back as created, and
+                    // then sit there for good. Naming what it *does* send is what lets the model
+                    // try again with `when_event` instead of the household finding out in a month.
+                    if let Some(states) = rt
+                        .contract_of(binding)
+                        .and_then(|c| rt.proxies.get(&c.proxy_type))
+                        .map(|p| p.state.keys().cloned().collect::<Vec<_>>())
+                        && !states.iter().any(|s| *s == key)
+                    {
+                        let sends = rt
+                            .contract_of(binding)
+                            .map(|c| c.notifications.clone())
+                            .unwrap_or_default();
+                        return Err(match (states.is_empty(), sends.is_empty()) {
+                            (_, false) => format!(
+                                "{device} has no `{key}` to watch — it reports events, so use \
+                                 when_event with one of: {}",
+                                sends.join(", ")
+                            ),
+                            (false, true) => {
+                                format!("{device} has no `{key}` — it reports {}", states.join(", "))
+                            }
+                            (true, true) => format!("{device} reports nothing to trigger on"),
+                        });
+                    }
+
+                    let to = self.when_becomes.clone().unwrap_or(json!(true));
+                    match self.when_for_seconds.filter(|s| *s > 0) {
+                        Some(for_seconds) => Trigger::StateFor {
+                            binding,
+                            key,
+                            to,
+                            for_seconds,
+                        },
+                        None => Trigger::State {
+                            binding,
+                            key,
+                            to: Some(to),
+                            op: Cmp::Eq,
+                        },
+                    }
                 }
             }
             (None, None, None) => {

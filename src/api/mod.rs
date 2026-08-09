@@ -2140,9 +2140,18 @@ fn route(
             // configurator says so when adding to an existing one.
             let parent = req.get("parent").and_then(Value::as_u64).map(|p| p as u32);
 
+            let rules: Vec<crate::driver::host::ImportedRule> = req
+                .get("rules")
+                .and_then(|r| serde_json::from_value(r.clone()).ok())
+                .unwrap_or_default();
+
             let mut added = Vec::new();
             let mut problems = Vec::new();
             let mut fresh_bridge: Option<u32> = None;
+            // What each offered device became, by position — the handle an imported rule needs.
+            // Kept separately from `added` because that skips failures, so its indices stop
+            // lining up with the list the driver was pointing into the moment anything goes wrong.
+            let mut became: Vec<Option<u32>> = Vec::with_capacity(devices.len());
 
             for candidate in &devices {
                 // A bridge in the same batch is the parent of everything after it.
@@ -2161,14 +2170,31 @@ fn route(
                         }
                         added.push(json!({
                             "name": a.name, "verified": a.verified, "device": a.device,
+                            // Where it actually went, which is not always where the batch said:
+                            // a candidate that named its own room went there instead.
+                            "room": a.room,
                         }));
+                        became.push(Some(a.device));
                     }
-                    Err(e) => problems.push(format!("{}: {e}", candidate.label)),
+                    Err(e) => {
+                        problems.push(format!("{}: {e}", candidate.label));
+                        became.push(None);
+                    }
                 }
             }
+
+            // Only now, with every device in the project and filed into its room, can a rule that
+            // names them be resolved. They arrive disabled, tagged with the driver that read them.
+            let (imported, refused) = rt.import_rules(&rules, &became, driver);
+            problems.extend(refused);
+
             json!({
                 "ok": problems.is_empty(),
                 "added": added,
+                // Rules brought over from the far side, all of them switched off. Named back so
+                // the wizard can say how many are waiting rather than leaving somebody to find
+                // them on the automations page by accident.
+                "imported": imported,
                 "problems": problems,
                 // What this driver declared that looks wrong for the kind of thing it is. Shown
                 // here because this is the one moment the person who can fix it is looking at the
