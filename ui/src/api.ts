@@ -262,6 +262,35 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
   return r.json() as Promise<T>;
 }
 
+/**
+ * Wait for a job the controller started, and hand back what it produced.
+ *
+ * `POST /setup/start` and `/setup/advance` do not answer with a session any more — they answer
+ * with a job id and get on with it, because a setup step talks to hardware and holding an HTTP
+ * request open for a bridge that is thinking about it is how a page ends up looking frozen.
+ * The session arrives as the job's `detail` once it is `done`.
+ *
+ * This lives here rather than in the wizard so there is one place that knows the job protocol,
+ * and the wizard keeps asking for a session and getting one.
+ */
+async function awaitJob<T>(job: string): Promise<{ ok?: boolean; session?: T; error?: string }> {
+  // Setup steps are seconds, not minutes: a bridge probe, a pairing wait, a light list. The
+  // ceiling is generous enough for a slow bridge and short enough that a wedged job surfaces
+  // as an error rather than a spinner nobody ever stops watching.
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    const r = await json<{ state?: string; detail?: unknown; error?: string }>(
+      `/job?id=${encodeURIComponent(job)}`,
+    );
+    if (r.error) return { error: r.error };
+    if (r.state === "done") return { ok: true, session: r.detail as T };
+    if (r.state === "failed") return { error: String(r.detail ?? "the setup step failed") };
+    if (r.state === "cancelled") return { error: "cancelled" };
+    await new Promise((done) => setTimeout(done, 400));
+  }
+  return { error: "the controller is taking too long to answer" };
+}
+
 export const api = {
   project: () => json<Project>("/project"),
 
@@ -302,27 +331,49 @@ export const api = {
       body: JSON.stringify({ title }),
     }),
 
-  setupStart: (driver_id: string) =>
-    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/start", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ driver_id }),
-    }),
+  setupStart: async (driver_id: string) => {
+    const started = await json<{ job?: string; session?: Session; error?: string }>(
+      "/setup/start",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ driver_id }),
+      },
+    );
+    if (started.error) return started;
+    // A controller that answered directly is still answered directly.
+    if (!started.job) return started;
+    return awaitJob<Session>(started.job);
+  },
 
   /** Browse what is behind a bridge that is already set up — no pairing needed. */
-  setupBrowse: (device: number) =>
-    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/start", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ device }),
-    }),
+  setupBrowse: async (device: number) => {
+    const started = await json<{ job?: string; session?: Session; error?: string }>(
+      "/setup/start",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device }),
+      },
+    );
+    if (started.error) return started;
+    if (!started.job) return started;
+    return awaitJob<Session>(started.job);
+  },
 
-  setupAdvance: (session: Session, input: Record<string, unknown>) =>
-    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/advance", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session, input }),
-    }),
+  setupAdvance: async (session: Session, input: Record<string, unknown>) => {
+    const started = await json<{ job?: string; session?: Session; error?: string }>(
+      "/setup/advance",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session, input }),
+      },
+    );
+    if (started.error) return started;
+    if (!started.job) return started;
+    return awaitJob<Session>(started.job);
+  },
 
   setupAdopt: (driver_id: string, devices: Candidate[], room: string, parent?: number) =>
     json<{ ok?: boolean; added?: { name: string; verified: string }[]; problems?: string[]; error?: string }>(
