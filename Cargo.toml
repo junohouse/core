@@ -21,17 +21,18 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
-# A revision, not a tag, and deliberately so for now.
+# A revision, not a tag, and for the third time in a row the same reason.
 #
-# v0.10.0 was cut from a line that does not contain the scene-import surface this depends on —
-# `ImportedScene`, `Done { scenes }`, the keypad contract — and `add-button-proxy` does not contain
-# v0.10.0. Neither is a superset of the other, so neither is pinnable on its own. This rev is the
-# merge of the two, on `add-button-proxy`.
+# v0.10.0, v0.11.0 and v0.12.0 were each cut from a line that was missing something already
+# released from another. v0.12.0 has the scene-across-spaces work and does *not* have the
+# Cargo.toml parse fix, without which `junodrv pack --from-target` refuses every driver in the
+# tree — so neither the tag nor the branch is a superset and neither builds a working toolchain
+# on its own. This rev is the merge of the two, on `add-button-proxy`.
 #
-# A rev is reproducible in a way `branch = "..."` is not: a branch pin resolves to whatever that
-# branch is on the day somebody builds. Cutting v0.11.0 from this commit and pinning the tag is the
-# ending; it is a release act and wants somebody to make it deliberately.
-driver-sdk = { git = "https://github.com/junohouse/driver-sdk", rev = "f3d6c072f7821a26b76f93df074d0485e5d400b9", features = ["pack"] }
+# A rev is at least reproducible, which `branch = "..."` is not. The ending is one line of
+# development in driver-sdk and a tag cut from it; until then a pin that names an exact commit is
+# the honest way to say which mixture this was built against.
+driver-sdk = { git = "https://github.com/junohouse/driver-sdk", rev = "6a9e0238be88c045fc95725940ccc93c7bceedcf", features = ["pack"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
