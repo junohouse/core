@@ -21,18 +21,14 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
-# A revision, not a tag, and for the third time in a row the same reason.
+# Tracks `main`. No tags: this is alpha, nothing outside these repos depends on a version
+# number, and tagging cost far more than it bought — a contract change that missed a tag, a
+# consumer that would not compile because of it, and four versions cut in one afternoon chasing
+# types that were on `main` the whole time.
 #
-# v0.10.0, v0.11.0 and v0.12.0 were each cut from a line that was missing something already
-# released from another. v0.12.0 has the scene-across-spaces work and does *not* have the
-# Cargo.toml parse fix, without which `junodrv pack --from-target` refuses every driver in the
-# tree — so neither the tag nor the branch is a superset and neither builds a working toolchain
-# on its own. This rev is the merge of the two, on `add-button-proxy`.
-#
-# A rev is at least reproducible, which `branch = "..."` is not. The ending is one line of
-# development in driver-sdk and a tag cut from it; until then a pin that names an exact commit is
-# the honest way to say which mixture this was built against.
-driver-sdk = { git = "https://github.com/junohouse/driver-sdk", rev = "6a9e0238be88c045fc95725940ccc93c7bceedcf", features = ["pack"] }
+# The lockfile still records the exact commit, so a build is reproducible until somebody runs
+# `cargo update -p driver-sdk` on purpose.
+driver-sdk = { git = "https://github.com/junohouse/driver-sdk", branch = "main", features = ["pack"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
