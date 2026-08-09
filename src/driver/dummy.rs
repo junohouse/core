@@ -286,10 +286,14 @@ impl Dummy {
 fn coerce(value: &Value, param: &Param) -> Value {
     let number = || match value {
         Value::Bool(true) => param.max.unwrap_or(100.0),
-        Value::Bool(false) => 0.0,
+        Value::Bool(false) => param.min.unwrap_or(0.0),
         Value::Number(n) => n.as_f64().unwrap_or(0.0),
         Value::String(s) => s.parse().unwrap_or(0.0),
-        _ => 0.0,
+        // Nothing to go on, so the bottom of what the contract allows rather than zero. A
+        // keypad numbers its keys from 1, so a filled-in zero is refused by the very gate this
+        // is trying to satisfy — and the refusal names the parameter, not the fact that nobody
+        // supplied one, which is a confusing place to start looking.
+        _ => param.min.unwrap_or(0.0),
     };
     match param.ty {
         ValueType::Bool => Value::Bool(truthy(value)),

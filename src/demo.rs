@@ -781,15 +781,17 @@ primary = true
 capabilities = { kind = "temperature", unit = "°C" }
 "#,
     },
-    // A keypad, and the first virtual device that takes no commands at all — a button reports and
+    // A keypad, and the first virtual device that takes no commands at all — a keypad reports and
     // does not obey, so there is nothing on its tile to press and `Virtual` has no `on_event` to
     // press it through. It is here to be *shown*: a demo house with no keypad cannot demonstrate a
     // rule that starts with somebody pressing something, which is most of what a keypad is for.
     // Firing one by hand in dev is `POST /dev/set` against `dummy.keypad`, which every contract
     // gets for free and which does have that door.
     //
-    // One binding with four keys on it, which is what the contract asks for and what the thing on
-    // the wall is. Which key was touched travels as a parameter, and a rule names it there.
+    // One binding, because that is the shape the contract asks for now: a Pico is one object
+    // somebody picks up. What is worth exercising is that each key is separately triggerable
+    // anyway — a rule matches `pressed { key = 2 }` on this one binding, which is the whole
+    // reason the contract stopped being one binding per key.
     Kind {
         id: "juno.virtual.keypad",
         proxies: &[(1, "keypad")],
@@ -806,7 +808,10 @@ runtime = "builtin"
 id = 1
 type = "keypad"
 primary = true
-capabilities = { key_count = 4, key_labels = "On,Brighter,Dimmer,Off", has_hold = true, has_repeat = true, has_battery = true }
+# One binding, four keys. A Pico on the wall is one object somebody picks up; four bindings
+# would make it four tiles and four things that go offline separately.
+capabilities = { key_count = 4, key_labels = "On,Up,Down,Off", has_hold = true, has_repeat = true, has_battery = true }
+
 "#,
     },
 ];

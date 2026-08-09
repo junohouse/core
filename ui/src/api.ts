@@ -47,6 +47,10 @@ export type Device = {
   properties: Record<string, unknown>;
   /** Own properties plus anything inherited from a bridge. */
   inherited: Record<string, unknown>;
+  /** What this device still needs before it can work — the driver's own names for the
+   *  properties nobody has filled in. Empty means finished; anything here is a device that
+   *  was added without being set up. */
+  missing: string[];
   parent: number | null;
   children: number[];
   /** The group this device is controlled as part of. Independent of `parent`, which is the
@@ -273,10 +277,74 @@ export type InspectedPackage = {
   }[];
 };
 
+/** An adapter: a whole foreign system — a Zigbee mesh, a Control4 project — behind a child
+ *  process. Everything here is about the process and the systems it holds, because that is
+ *  what nothing else in this app could see. */
+export type Adapter = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  version: string;
+  devices: number;
+  coordinators: { id: number; name: string; children: number; offering: number }[];
+  /** False with no coordinator is the resting state, not a fault — nothing spawns until
+   *  there is a system to talk to. False *with* one is the fault. */
+  running: boolean;
+  /** The number that gives away a crash loop, which a snapshot otherwise hides. */
+  restarts: number;
+  dropped: number;
+  /** Nodes reported and not yet adopted, across every coordinator. */
+  offering: number;
+  has_ui: boolean;
+};
+
+/** One device an adapter has found and nobody has adopted. */
+export type AdapterNode = {
+  driver: string;
+  coordinator: number;
+  node: string;
+  name: string;
+  kind: string;
+  manufacturer: string;
+  model: string;
+  online: boolean;
+  /** Where the far side says it lives. A suggestion; the room picker still wins. */
+  room: string | null;
+};
+
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init);
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json() as Promise<T>;
+}
+
+/**
+ * Wait for a job the controller started, and hand back what it produced.
+ *
+ * `POST /setup/start` and `/setup/advance` do not answer with a session any more — they answer
+ * with a job id and get on with it, because a setup step talks to hardware and holding an HTTP
+ * request open for a bridge that is thinking about it is how a page ends up looking frozen.
+ * The session arrives as the job's `detail` once it is `done`.
+ *
+ * This lives here rather than in the wizard so there is one place that knows the job protocol,
+ * and the wizard keeps asking for a session and getting one.
+ */
+async function awaitJob<T>(job: string): Promise<{ ok?: boolean; session?: T; error?: string }> {
+  // Setup steps are seconds, not minutes: a bridge probe, a pairing wait, a light list. The
+  // ceiling is generous enough for a slow bridge and short enough that a wedged job surfaces
+  // as an error rather than a spinner nobody ever stops watching.
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    const r = await json<{ state?: string; detail?: unknown; error?: string }>(
+      `/job?id=${encodeURIComponent(job)}`,
+    );
+    if (r.error) return { error: r.error };
+    if (r.state === "done") return { ok: true, session: r.detail as T };
+    if (r.state === "failed") return { error: String(r.detail ?? "the setup step failed") };
+    if (r.state === "cancelled") return { error: "cancelled" };
+    await new Promise((done) => setTimeout(done, 400));
+  }
+  return { error: "the controller is taking too long to answer" };
 }
 
 export const api = {
@@ -296,6 +364,26 @@ export const api = {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(doc),
+    }),
+
+  adapters: () => json<{ adapters: Adapter[] }>("/adapters"),
+
+  adapterNodes: () => json<{ nodes: AdapterNode[] }>("/adapter/nodes"),
+
+  /** The driver's own settings page, as text. Fetched separately from the list because it is
+   *  large and only the open one is ever shown. */
+  adapterUi: (driver_id: string) =>
+    json<{ html?: string; error?: string }>(
+      `/adapter/ui?driver_id=${encodeURIComponent(driver_id)}`,
+    ),
+
+  /** Take offered nodes into the project. Omitting `nodes` takes everything that coordinator
+   *  has, which is what importing a system somebody already commissioned means. */
+  adapterAdopt: (coordinator: number, room?: string, nodes?: string[]) =>
+    json<{ ok?: boolean; adopted?: number; error?: string }>("/adapter/adopt", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ coordinator, room, nodes }),
     }),
 
   installDriver: (path: string) =>
@@ -319,27 +407,49 @@ export const api = {
       body: JSON.stringify({ title }),
     }),
 
-  setupStart: (driver_id: string) =>
-    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/start", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ driver_id }),
-    }),
+  setupStart: async (driver_id: string) => {
+    const started = await json<{ job?: string; session?: Session; error?: string }>(
+      "/setup/start",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ driver_id }),
+      },
+    );
+    if (started.error) return started;
+    // A controller that answered directly is still answered directly.
+    if (!started.job) return started;
+    return awaitJob<Session>(started.job);
+  },
 
   /** Browse what is behind a bridge that is already set up — no pairing needed. */
-  setupBrowse: (device: number) =>
-    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/start", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ device }),
-    }),
+  setupBrowse: async (device: number) => {
+    const started = await json<{ job?: string; session?: Session; error?: string }>(
+      "/setup/start",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device }),
+      },
+    );
+    if (started.error) return started;
+    if (!started.job) return started;
+    return awaitJob<Session>(started.job);
+  },
 
-  setupAdvance: (session: Session, input: Record<string, unknown>) =>
-    json<{ ok?: boolean; session?: Session; error?: string }>("/setup/advance", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session, input }),
-    }),
+  setupAdvance: async (session: Session, input: Record<string, unknown>) => {
+    const started = await json<{ job?: string; session?: Session; error?: string }>(
+      "/setup/advance",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session, input }),
+      },
+    );
+    if (started.error) return started;
+    if (!started.job) return started;
+    return awaitJob<Session>(started.job);
+  },
 
   /** `rules` are automations the far side already had. Core creates them disabled — see
    *  `ImportedRule` — and names back the ones it managed, so the wizard can say how many

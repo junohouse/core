@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, useCallback, useEffect } from "react";
 import {
   CircleDot, Cpu, Gauge, House, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, Pencil,
-  Plus, RadioTower, Router, Speaker, Thermometer, Trash2, Tv, Volume2, Wand2,
+  Plus, RadioTower, Router, Speaker, Thermometer, Trash2, TriangleAlert, Tv, Volume2, Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { RoomIcon } from "./roomicons";
@@ -12,6 +12,7 @@ import { dragPayload, draggedDevices } from "./dragsel";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
 import { SetupWizard } from "./setup";
+import { AdapterTab } from "./adapters";
 
 /** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
  *  is for; text alone makes every row look the same. */
@@ -561,7 +562,15 @@ export function SystemDesign({ project, refresh }: {
       <div className="panel items">
         <div className="panel-head"><span className="panel-title">Items</span></div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked} refresh={refresh}
-                      onMenu={menu.show} />
+                      onMenu={menu.show}
+                      onAdd={(driverId) => {
+                        const driver = project.drivers.find((d) => d.driver_id === driverId);
+                        // No room preselected: something just found on the network has not said
+                        // where it lives, and the first room in the list is a guess dressed up
+                        // as an answer.
+                        if (driver) setWizard({ driver, room: "" });
+                        else setErr(`${driverId} is not installed on this controller.`);
+                      }} />
         <div className="toolbar">
           <button className="act primary" style={{ width: "100%" }}
                   disabled={!pickedDriver || !selectedRoom}
@@ -652,6 +661,15 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
           {classIcon(device.bindings[0]?.kind ?? "")}
         </span>
         <span className="tw-label">{device.name}</span>
+        {/* Added, but not finished. The row is the only place this is visible — the device
+            otherwise looks like any other until something is asked of it and nothing
+            happens. The tooltip names the fields so the fix is one click into Properties. */}
+        {device.missing.length > 0 && (
+          <span style={{ color: "var(--warn)", display: "flex", marginLeft: 4 }}
+                title={`Setup unfinished — no ${device.missing.join(", ")}`}>
+            <TriangleAlert size={13} strokeWidth={2} />
+          </span>
+        )}
         <span className="tw-meta">
           {showRoom
             ? device.bindings.map((b) => b.room).find(Boolean) ?? "no room"
@@ -678,12 +696,28 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   );
 }
 
-function ItemsBrowser({ project, picked, setPicked, onMenu, refresh }: {
+function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
   refresh: () => void;
+  /** Start a driver's setup flow for something Discovery found. Owned by `SystemDesign`,
+   *  which is where the wizard lives. */
+  onAdd: (driverId: string) => void;
 }) {
   const [tab, setTab] = useState<"items" | "discovery">("items");
+
+  // Every address the project already reaches something at. A bridge that is already a device
+  // should not be offered again — adding it twice makes a second device pointed at the same
+  // hardware, which then fights the first one for it.
+  const known = new Set(
+    project.devices.flatMap((d) => {
+      const props = { ...d.inherited, ...d.properties } as Record<string, unknown>;
+      return Object.entries(props)
+        .filter(([k]) => /address/i.test(k))
+        .map(([, v]) => String(v ?? "").replace(/^tcp:\/\//, "").split(":")[0])
+        .filter(Boolean);
+    }),
+  );
   const [q, setQ] = useState("");
   const [catalog, setCatalog] = useState<CatalogDriver[] | null>(null);
 
@@ -721,7 +755,11 @@ function ItemsBrowser({ project, picked, setPicked, onMenu, refresh }: {
       </div>
 
       {tab === "discovery" ? (
-        <DiscoveryPanel refresh={() => { refresh(); load(); }} />
+        <DiscoveryPanel
+          refresh={() => { refresh(); load(); }}
+          onAdd={onAdd}
+          addresses={known}
+        />
       ) : (
         <>
           <div className="items-search">
@@ -946,7 +984,7 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
   onBrowse: (device: number, driver: Driver) => void;
   onGone: () => void;
 }) {
-  const [tab, setTab] = useState<"properties" | "controls" | "info">("properties");
+  const [tab, setTab] = useState<"properties" | "controls" | "info" | "adapter">("properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
   const own = Object.keys(device.properties);
@@ -954,6 +992,13 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
   const isBridge = device.bindings.some((b) => b.kind === "bridge");
   // Every bridge this device could be behind. With more than one, which is which matters.
   const bridges = project.devices.filter((d) => d.driver_id === driver?.parent);
+  // The near side of a foreign system: an adapter's own top-level device, not one of the
+  // nodes behind it. Only this one has a process and a list of offers to show.
+  const isCoordinator = driver?.runtime === "adapter" && device.parent === null;
+
+  const tabs = isCoordinator
+    ? (["properties", "adapter", "controls", "info"] as const)
+    : (["properties", "controls", "info"] as const);
 
   return (
     <>
@@ -963,7 +1008,7 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
         <b>{device.name}</b>
       </div>
       <div className="detail-tabs">
-        {(["properties", "controls", "info"] as const).map((t) => (
+        {tabs.map((t) => (
           <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
             {t[0].toUpperCase() + t.slice(1)}
           </button>
@@ -1069,6 +1114,10 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
               }}>Remove device</button>
             </div>
           </>
+        )}
+
+        {tab === "adapter" && (
+          <AdapterTab device={device} project={project} refresh={refresh} />
         )}
 
         {tab === "controls" && (

@@ -123,6 +123,7 @@ impl Adapter {
         exec: &std::path::Path,
         args: &[String],
         cwd: &std::path::Path,
+        state: &std::path::Path,
         on_up: impl Fn(Up) + Send + 'static,
     ) -> std::io::Result<Adapter> {
         use std::process::{Command, Stdio};
@@ -138,10 +139,30 @@ impl Adapter {
         // includes whatever systemd was given — tokens, paths, and anything the operator
         // exported. An adapter needs none of it.
         cmd.env_clear();
-        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        // A fixed PATH rather than the operator's, for the reason above — but it has to
+        // actually contain the interpreters adapters are written in. `node` and `python3` are
+        // not in `/usr/bin` on every machine: Homebrew on Apple Silicon puts them in
+        // `/opt/homebrew/bin` and on Intel in `/usr/local/bin`, and a controller developed on a
+        // Mac fails to start every interpreted adapter with `No such file or directory` —
+        // which reads as a missing adapter rather than a missing interpreter.
+        cmd.env(
+            "PATH",
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin",
+        );
         if let Ok(home) = std::env::var("HOME") {
             cmd.env("HOME", home);
         }
+
+        // Where the adapter keeps what must outlive its own package.
+        //
+        // The package tree is deleted and written again at every start, so anything an adapter
+        // saves beside its code is gone by the next boot. For core-zigbee that is the
+        // controller's TLS identity, the herdsman device database and the network key — losing
+        // them means the access point refuses a controller it no longer recognises, and a mesh
+        // whose key is gone orphans every device on it. The state belongs with the house, not
+        // with the code that reads it.
+        let _ = std::fs::create_dir_all(state);
+        cmd.env("JUNO_ADAPTER_STATE", state);
 
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped");
@@ -575,6 +596,7 @@ impl Adapters {
         driver_id: &str,
         decl: &crate::driver::manifest::AdapterDecl,
         cwd: &std::path::Path,
+        state: &std::path::Path,
         on_up: impl Fn(Up) + Send + 'static,
     ) -> Option<Arc<Mutex<Adapter>>> {
         {
@@ -630,7 +652,7 @@ impl Adapters {
             .find(|p| p.is_file())
             .unwrap_or_else(|| std::path::PathBuf::from(&decl.exec));
 
-        match Adapter::spawn(driver_id, &exec, &decl.args, cwd, on_up) {
+        match Adapter::spawn(driver_id, &exec, &decl.args, cwd, state, on_up) {
             Ok(mut adapter) => {
                 adapter.restarts = restarts;
                 adapter.send(&Down::Configure { protocol: PROTOCOL });

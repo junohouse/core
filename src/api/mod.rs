@@ -2282,6 +2282,93 @@ fn route(
             })
         }
 
+        // Every adapter this controller has installed, and how it is getting on.
+        //
+        // An adapter is a whole foreign system — a Zigbee mesh, a Control4 project — behind a
+        // child process, and until this existed none of that was visible: the configurator
+        // could see the driver in the list and nothing about whether it was running, what it
+        // was offering, or why it kept restarting. `restarts` is the useful number. An adapter
+        // that starts, dies, and starts again looks identical to a healthy one in a snapshot,
+        // and only the count gives it away.
+        ("GET", "/adapters") => {
+            let rt = rt.lock();
+            let health: std::collections::BTreeMap<String, (bool, u64, u32)> = rt
+                .adapters
+                .health()
+                .into_iter()
+                .map(|(id, running, dropped, restarts)| (id, (running, dropped, restarts)))
+                .collect();
+            let pending = rt.pending_nodes();
+
+            let out: Vec<Value> = rt
+                .available_drivers()
+                .into_iter()
+                .filter(|d| d.runtime == "adapter")
+                .map(|d| {
+                    let (running, dropped, restarts) =
+                        health.get(&d.driver_id).copied().unwrap_or((false, 0, 0));
+                    // The devices that *are* the far side — a coordinator each. Everything
+                    // else with this driver_id is a node behind one of them.
+                    let coordinators: Vec<Value> = rt
+                        .project
+                        .devices
+                        .iter()
+                        .filter(|x| x.driver_id == d.driver_id && x.parent.is_none())
+                        .map(|x| {
+                            json!({
+                                "id": x.id,
+                                "name": x.name,
+                                "children": rt
+                                    .project
+                                    .devices
+                                    .iter()
+                                    .filter(|c| c.parent == Some(x.id))
+                                    .count(),
+                                "offering": pending
+                                    .get(&d.driver_id)
+                                    .map(|ns| ns.iter().filter(|(c, _)| *c == x.id).count())
+                                    .unwrap_or(0),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "driver_id": d.driver_id,
+                        "name": d.name,
+                        "manufacturer": d.manufacturer,
+                        "version": d.version,
+                        "devices": d.devices,
+                        "coordinators": coordinators,
+                        // Nothing spawns until a coordinator exists — so "not running" with no
+                        // coordinator is the normal resting state, not a fault. The
+                        // configurator needs both numbers to tell those apart.
+                        "running": running,
+                        "restarts": restarts,
+                        "dropped": dropped,
+                        "offering": pending.get(&d.driver_id).map_or(0, Vec::len),
+                        // Whether there is a screen of its own to show. The page itself is a
+                        // second request, because it is large and most renders do not need it.
+                        "has_ui": rt.driver_ui(&d.driver_id).is_some(),
+                    })
+                })
+                .collect();
+            json!({ "adapters": out })
+        }
+
+        // The settings page a driver ships with, as text for the configurator to render.
+        //
+        // Returned as a string in JSON rather than served as a page on purpose: the controller
+        // serves no HTML, and a driver's screen belongs to the process that already draws
+        // screens. See `Runtime::driver_ui`.
+        ("GET", "/adapter/ui") => {
+            let Some(driver_id) = param("driver_id") else {
+                return json!({ "error": "driver_id is required" });
+            };
+            match rt.lock().driver_ui(&driver_id) {
+                Some(html) => json!({ "driver_id": driver_id, "html": html }),
+                None => json!({ "error": format!("`{driver_id}` ships no UI") }),
+            }
+        }
+
         // Nodes an adapter has reported that nothing in the project claims.
         //
         // The mesh equivalent of the discovery list, and offered for the same reason: a
@@ -2625,8 +2712,8 @@ fn start_scan(
             }
         });
 
-        let (mdns, ssdp) = { rt.lock().survey_targets(&index) };
-        let raw = crate::discovery::survey::scan(&mdns, &ssdp);
+        let (mdns, ssdp, probes) = { rt.lock().survey_targets(&index) };
+        let raw = crate::discovery::survey::scan(&mdns, &ssdp, &probes);
         let found = { rt.lock().describe_scan(&index, raw) };
 
         let mut cache = survey.lock();
@@ -2991,6 +3078,30 @@ fn snapshot(rt: &Runtime) -> Value {
     })
 }
 
+/// What a device still needs before it can work, in the driver's own words for each one.
+///
+/// Empty is the ordinary case and means finished. Anything in here is a device that was added
+/// without being set up — the wizard was skipped, or the flow never reached the end — and the
+/// name is the property's, because that is the label the person will be typing next to.
+fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<String> {
+    let Some(manifest) = rt.manifest_of(device.id) else {
+        return Vec::new();
+    };
+    let answered = rt.project.resolved_properties(device.id);
+    let mut missing: Vec<String> = manifest
+        .property
+        .iter()
+        .filter(|p| !answered.contains_key(&p.name))
+        .map(|p| p.name.clone())
+        .collect();
+    // The same kind of unfinished and the worse one: without a bridge there is nothing on the
+    // other end of any address it does have.
+    if device.parent.is_none() && manifest.needs_parent().is_some() {
+        missing.push("Bridge".into());
+    }
+    missing
+}
+
 /// Everything the configurator draws, in one request. It polls; one round trip beats five.
 fn project_json(rt: &Runtime) -> Value {
     let devices: Vec<Value> = rt
@@ -3053,6 +3164,14 @@ fn project_json(rt: &Runtime) -> Value {
                 // and are shown there, so nobody edits a copy that is not the real one.
                 "properties": d.properties,
                 "inherited": rt.project.resolved_properties(d.id),
+                // What the driver said it needs and nobody has answered. A device can reach the
+                // project before its setup does — skipped, or dropped in while the hardware is
+                // still in a box — and this is what the tree hangs its warning off.
+                //
+                // Declared with no default and no value is the whole test: a property worth
+                // declaring without one is a property the driver cannot work without. Resolved,
+                // so a bulb counts its bridge's address as answered rather than asking twice.
+                "missing": missing_setup(rt, d),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),
                 // Group membership is a second, independent tree: `parent` is how a device is

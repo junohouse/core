@@ -300,6 +300,8 @@ pub struct Runtime {
     pub topology: crate::house::path::TopologyCache,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
+    /// Where adapters keep state that must outlive their package. See `Adapter::spawn`.
+    adapter_state_dir: std::path::PathBuf,
     /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
     /// is still there on the next start.
     driver_dir: std::path::PathBuf,
@@ -436,6 +438,7 @@ impl Runtime {
             topology: crate::house::path::TopologyCache::default(),
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
+            adapter_state_dir: std::env::temp_dir().join("juno-adapter-state"),
             driver_dir: std::path::PathBuf::from("dist"),
             next_session: 0,
             outbox: Vec::new(),
@@ -1025,6 +1028,12 @@ impl Runtime {
         self.plugin_dir = dir;
     }
 
+    /// Where adapters keep what must outlive their package — identities, device databases,
+    /// network keys. Set beside the house so it is backed up and restored with it.
+    pub fn set_adapter_state_dir(&mut self, dir: std::path::PathBuf) {
+        self.adapter_state_dir = dir;
+    }
+
     /// Install every `.junodrv` in a directory. Returns what loaded and what did not.
     pub fn install_dir(
         &mut self,
@@ -1228,6 +1237,23 @@ impl Runtime {
             }
         }
         loaded
+    }
+
+    /// The settings page a driver ships, if it ships one.
+    ///
+    /// An adapter package is unpacked whole (see [`Self::install_package`]), so a
+    /// `ui/index.html` inside the `.junodrv` is already sitting on disk next to the binary it
+    /// belongs to. It is handed back as *text* rather than served as a page: the controller
+    /// serves no HTML, and the configurator is what renders a driver's screen.
+    ///
+    /// The lookup is the guard. `driver_id` arrives from a caller, and joining it into a path
+    /// unchecked would be a traversal; refusing anything that is not an installed driver means
+    /// the only paths ever built are ones this controller wrote itself.
+    pub fn driver_ui(&self, driver_id: &str) -> Option<String> {
+        if !self.drivers.contains_key(driver_id) {
+            return None;
+        }
+        std::fs::read_to_string(self.plugin_dir.join(driver_id).join("ui").join("index.html")).ok()
     }
 
     /// Every driver this controller can use — the list the configurator adds devices from.
@@ -2062,10 +2088,13 @@ impl Runtime {
                 continue;
             };
             let cwd = self.plugin_dir.join(driver_id);
+            // Beside the house, not inside the package: the package tree is replaced at every
+            // start, and an adapter's identity and device database have to survive that.
+            let state = self.adapter_state_dir.join(driver_id);
             let inbox = Arc::clone(&self.inbox);
             let started = self
                 .adapters
-                .ensure(driver_id, &decl, &cwd, move |frame| {
+                .ensure(driver_id, &decl, &cwd, &state, move |frame| {
                     let mut q = inbox.lock();
                     q.push_back(frame);
                 })
