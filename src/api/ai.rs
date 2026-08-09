@@ -489,6 +489,47 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
         .collect()
 }
 
+/// Every parameter of a *notification*, narrowed the way [`params`] narrows a command's.
+///
+/// Firing a press by hand needs the same schema pressing a button needs — which key, how far a
+/// dial turned — and until commissioning could do that, nothing outside the automation editor
+/// had any use for it, so it was never sent.
+///
+/// Simpler than [`params`] on purpose. `values_from` reads the *device's* state to discover a
+/// list, and a notification's parameter is a thing the device is about to say rather than a
+/// choice being offered to it; the Fahrenheit rewrite is a display concern belonging to setpoints
+/// somebody types. Ranges still resolve against capabilities, which is the one that matters here:
+/// it is what makes `key` stop at the number of keys this remote has.
+pub fn event_params(rt: &Runtime, binding: BindingId, event: &str) -> Vec<ResolvedParam> {
+    let Some(contract) = rt.contract_of(binding) else {
+        return Vec::new();
+    };
+    let Some(sig) = rt
+        .proxies
+        .get(&contract.proxy_type)
+        .and_then(|p| p.notifications.get(event))
+    else {
+        return Vec::new();
+    };
+    let caps = contract.caps.clone();
+
+    sig.params
+        .iter()
+        .map(|(name, p)| {
+            let (min, max) = p.range(&caps);
+            ResolvedParam {
+                name: name.clone(),
+                ty: p.ty,
+                optional: p.optional,
+                min,
+                max,
+                values: p.values.clone(),
+                doc: p.doc.clone(),
+            }
+        })
+        .collect()
+}
+
 /// A command as the model sees it: a name and its argument ranges. No prose.
 pub fn signature(rt: &Runtime, binding: BindingId, command: &str) -> String {
     let resolved = params(rt, binding, command);

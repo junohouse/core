@@ -35,8 +35,15 @@ export type Binding = {
   commands: Command[];
   /** State keys this device reports — what a rule can trigger on or test. */
   states: { key: string; type: string; title: string }[];
-  /** Notifications it emits — a button press, rather than a value that changed. */
-  events: { name: string; title: string }[];
+  /** Notifications it emits — a button press, rather than a value that changed.
+   *
+   *  `params` is the same shape a command's is, because a press fired by hand needs the same
+   *  schema pressing one does: which key, how far a dial turned. */
+  events: { name: string; title: string; params: Param[] }[];
+  /** What this particular unit declared — `key_count`, `key_labels`. The resolved command and
+   *  event lists are computed from these; the numbers themselves are needed to draw four keys
+   *  and print the right word on each. */
+  caps: Record<string, unknown>;
   room: string | null;
 };
 
@@ -521,6 +528,17 @@ export const api = {
     json<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ binding, key, value }),
+    }),
+
+  /** Say a device reported something, as though it had.
+   *
+   *  Unlike `setDummyState` this works on hardware somebody owns — it does not go through the
+   *  driver — so a rule that starts with a keypad press can be tried without walking to the
+   *  keypad. `fired` is how many rules ran, which is the answer worth showing. */
+  reportEvent: (binding: number, name: string, params: Record<string, unknown> = {}) =>
+    json<{ ok?: boolean; fired?: number; error?: string }>("/device/event", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ binding, name, params, surface: "ui" }),
     }),
 
   renameDevice: (device: number, name: string) =>

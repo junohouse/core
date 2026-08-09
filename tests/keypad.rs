@@ -12,7 +12,7 @@ use driver_sdk::host::{ImportedAction, ImportedRule};
 use junod::driver::Args;
 use junod::driver::dummy::SET;
 use junod::house::automation::{Automation, DraftAutomation, Trigger};
-use junod::runtime::{Event, Journalled, Runtime};
+use junod::runtime::{Cause, Event, Journalled, Runtime, Surface};
 use serde_json::json;
 
 /// A four-key remote, declared here rather than taken from `dummy.keypad`.
@@ -635,4 +635,85 @@ fn a_draft_cannot_name_both_a_state_and_an_event() {
     }))
     .expect("the draft parses");
     assert!(draft.compile(&rt, None).is_err());
+}
+
+/// A press fired from a screen runs the rule, on hardware nobody is standing next to.
+///
+/// The commissioning case, and the reason `report_as_device` exists rather than reusing
+/// `deliver`: that one hands a note to the driver, which works for a dummy and does nothing at
+/// all for a real remote — no bridge can be told one of its buttons was pushed. Going straight
+/// at the contract is what makes this testable on the keypad somebody owns.
+#[test]
+fn a_press_can_be_reported_from_a_screen_and_runs_the_rule() {
+    let (mut rt, keypad, lamp) = house();
+    let (keypad_b, lamp_b) = (binding_of(&rt, keypad), binding_of(&rt, lamp));
+
+    rt.add_automation(key_rule("Key 2 on", keypad_b, "clicked", 2, lamp_b, "on"))
+        .expect("the rule is valid");
+
+    let params = Args::from([("key".to_string(), json!(4))]);
+    let (_, fired) = rt
+        .report_and_fire(keypad_b, "clicked", &params, Surface::Ui)
+        .expect("reported");
+    assert!(fired.is_empty(), "the wrong key must not run it");
+    assert!(!is_on(&rt, lamp_b));
+
+    let params = Args::from([("key".to_string(), json!(2))]);
+    let (_, fired) = rt
+        .report_and_fire(keypad_b, "clicked", &params, Surface::Ui)
+        .expect("reported");
+    assert_eq!(fired.len(), 1, "its own key runs it");
+    assert!(is_on(&rt, lamp_b), "and the lamp actually moved");
+}
+
+/// It is recorded as a person at a screen, never as the device.
+///
+/// The habit miner reads the journal. If a fortnight of commissioning wrote `Cause::Device`, the
+/// house would learn a routine out of rehearsals and start doing it on its own — so the one
+/// thing this must never do is claim the wall was touched.
+#[test]
+fn a_reported_press_is_attributed_to_the_person_who_asked_for_it() {
+    let (mut rt, keypad, _) = house();
+    let keypad_b = binding_of(&rt, keypad);
+
+    // `key` is required by the contract, and the gate here is the driver's own — so a press
+    // fired by hand has to name a key exactly as a remote's would.
+    let params = Args::from([("key".to_string(), json!(1))]);
+    rt.report_and_fire(keypad_b, "clicked", &params, Surface::Ui)
+        .expect("reported");
+
+    let pressed = rt
+        .take_journal()
+        .into_iter()
+        .find_map(|j| match j {
+            Journalled::Notification { name, cause, .. } if name == "clicked" => Some(cause),
+            _ => None,
+        })
+        .expect("the press reached the journal");
+    assert_eq!(pressed, Cause::Person(Surface::Ui));
+    assert!(pressed.is_person(), "and reads as a person downstream");
+}
+
+/// An event the device does not send is refused, the same as a command it cannot take.
+#[test]
+fn a_reported_event_the_contract_does_not_declare_is_refused() {
+    let (mut rt, keypad, _) = house();
+    let keypad_b = binding_of(&rt, keypad);
+
+    // `has_double` is off on this remote, so `double_clicked` is not in its resolved contract
+    // even though the keypad class declares one.
+    let params = Args::from([("key".to_string(), json!(1))]);
+    rt.report_and_fire(keypad_b, "double_clicked", &params, Surface::Ui)
+        .expect_err("a remote without double-click cannot double-click");
+}
+
+/// And a key beyond the ones it has, which is the refusal a rule naming key 9 already gets.
+#[test]
+fn a_reported_press_on_a_key_the_keypad_lacks_is_refused() {
+    let (mut rt, keypad, _) = house();
+    let keypad_b = binding_of(&rt, keypad);
+
+    let params = Args::from([("key".to_string(), json!(9))]);
+    rt.report_and_fire(keypad_b, "clicked", &params, Surface::Ui)
+        .expect_err("there is no key 9 on a four-key remote");
 }

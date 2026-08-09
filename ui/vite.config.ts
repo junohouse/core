@@ -12,8 +12,11 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: Object.fromEntries(
+      // `juno-ui` forwards anything it does not serve itself, so this list only has to keep up
+      // in development. `/device` covers `/device/event` — reporting a press by hand — along
+      // with rename, remove and the property writes the tree has always made.
       ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/automation",
-       "/simulate", "/dev", "/health"]
+       "/device", "/simulate", "/dev", "/health"]
         // JUNO_CORE points the dev UI at a controller somewhere else — another port while
         // one is already running, or a real box on the LAN.
         .map((p) => [p, {

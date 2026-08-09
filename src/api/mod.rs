@@ -1611,6 +1611,12 @@ fn route(
             args.insert("proxy".into(), json!(local));
             args.insert("key".into(), json!(key));
             args.insert("value".into(), value);
+            // The rest of the event, when `key` names one rather than a state key — which key of
+            // a keypad was touched. The dummy has read this since it learned to be pressed; this
+            // route never sent it, so every hand-fired press landed on key 1.
+            if let Some(params) = req.get("params") {
+                args.insert("params".into(), params.clone());
+            }
             let at = rt.now();
             let issued = crate::house::command::Issued::new(
                 crate::house::command::Command::Report {
@@ -1624,6 +1630,77 @@ fn route(
             match issued.apply(&mut rt) {
                 Ok(outcome) => json!({ "ok": true, "fired": outcome.fired.len() }),
                 Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // Press a button that nobody is standing next to.
+        //
+        // Unlike `/dev/set` this works on hardware somebody owns, because it does not go through
+        // the driver at all — see `Runtime::report_as_device`. Commissioning is the case: a rule
+        // that starts with "the hall dimmer's Off key is held" cannot be tried without going to
+        // the hall and holding it.
+        //
+        // Not gated. Firing an event a device already declares is strictly less than `/calls`
+        // can do — that one commands the hardware — and gating it to dev mode would put it on
+        // every controller except the one being commissioned, which is the only one that needs
+        // it. What keeps it honest is attribution, not a lock: it is recorded as a person at a
+        // screen, so the history never claims the wall was touched.
+        //
+        // What this cannot do, and no controller can: reach the far side. A Hue bridge runs its
+        // own behaviours from the radio, and its `button` resource refuses `last_event`, ignores
+        // a written `button_report`, and answers "the instance doesn't support triggers" to a
+        // behaviour. A rule living on a hub has to be tried by hand, or imported and tried here.
+        ("POST", "/device/event") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(binding), Some(name)) = (
+                req.get("binding").and_then(Value::as_u64),
+                req.get("name").and_then(Value::as_str),
+            ) else {
+                return json!({ "error": "binding and name are both required" });
+            };
+            // `ui` unless told otherwise: this arrived from a screen, and a caller that did not
+            // say which screen is still a person at one.
+            let surface = req
+                .get("surface")
+                .and_then(Value::as_str)
+                .map_or(crate::runtime::Surface::Ui, crate::runtime::Surface::parse);
+
+            let mut rt = rt.lock();
+            let binding = binding as u32;
+            if rt.project.binding(binding).is_none() {
+                return json!({ "error": format!("no binding {binding}") });
+            }
+            // Refuse at the boundary. `emit` would catch this too, but "a keypad does not send
+            // `opened`" is a better answer than a dispatch error, and it is the same list the
+            // caller was offered.
+            match rt.contract_of(binding) {
+                Some(c) if c.emits(name) => {}
+                Some(c) => {
+                    return json!({
+                        "error": format!(
+                            "{} does not send `{name}` — it sends {}",
+                            rt.project.binding(binding).map_or("it", |b| b.name.as_str()),
+                            match c.notifications.is_empty() {
+                                true => "nothing".to_string(),
+                                false => c.notifications.join(", "),
+                            }
+                        )
+                    });
+                }
+                None => return json!({ "error": format!("binding {binding} has no contract") }),
+            }
+
+            let args: crate::driver::Args = req
+                .get("params")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+
+            match rt.report_and_fire(binding, name, &args, surface) {
+                Ok((_, fired)) => json!({ "ok": true, "fired": fired.len() }),
+                Err(e) => json!({ "error": e.to_string() }),
             }
         }
 
@@ -3057,6 +3134,14 @@ fn snapshot(rt: &Runtime) -> Value {
                         // offer a volume slider only where there is one.
                         "commands": rt.contract_of(*b).map(|c| c.commands.clone())
                             .unwrap_or_default(),
+                        // And what it will say. A keypad's command list is empty by contract, so
+                        // a dashboard reading only `commands` draws a tile that cannot do
+                        // anything and does not say why. These are what it *sends*, which is the
+                        // only interesting thing about a device that drives nothing.
+                        "events": rt.contract_of(*b).map(|c| c.notifications.clone())
+                            .unwrap_or_default(),
+                        // `key_count` and `key_labels`, so four keys can be drawn and named.
+                        "caps": rt.contract_of(*b).map(|c| c.caps.clone()).unwrap_or_default(),
                         // Grouping, in the terms this feed is already in: bindings, not
                         // devices. A dashboard drawing a room needs to know that three of
                         // these tiles belong under a fourth, or it draws four things where
@@ -3136,7 +3221,15 @@ fn project_json(rt: &Runtime) -> Value {
                             "title": proxy.and_then(|p| p.notifications.get(n))
                                 .map(|sig| sig.label(n))
                                 .unwrap_or_else(|| driver_sdk::proxy::schema::humanize(n)),
+                            // Same shape as a command's, and for the same reason: something has
+                            // to draw a control for it. `POST /device/event` fires one by hand.
+                            "params": ai::event_params(rt, b.id, n),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
+                        // What the driver said this particular unit can do — `key_count = 4`,
+                        // `key_labels = "On,Up,Down,Off"`. The resolved command and event lists
+                        // are computed *from* these, but the numbers themselves never left core,
+                        // so nothing could draw four keys and name them.
+                        "caps": contract.map(|c| c.caps.clone()).unwrap_or_default(),
                         // Name, a rendered signature, and the same parameters structured.
                         // The configurator builds its controls from `params` — a slider needs
                         // the range, and a channel list needs the values — so that a proxy
