@@ -2391,7 +2391,8 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
                 params,
             } => {
                 // Named, because "the keypad sends pressed" is true of every button on it and
-                // useless in a list somebody is scanning to find the rule they meant.
+                // useless in a list somebody is scanning to find the rule they meant. The value
+                // is rendered without its JSON quotes: `sends clicked (key 2)`, not `key "2"`.
                 let which = params
                     .iter()
                     .map(|(k, v)| format!("{k} {}", v.to_string().trim_matches('"')))
