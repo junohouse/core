@@ -423,6 +423,28 @@ impl Runtime {
     /// A step naming a binding that has since been removed is skipped rather than reported. A
     /// scene outliving one of its lights is ordinary — somebody replaced a lamp — and it is not
     /// something the person who just pressed the button can do anything about.
+    /// What a room can be asked to do, with the arguments each one takes.
+    ///
+    /// One list, here, because there were two: the assistant's error message carried one and
+    /// the configurator would have carried another, and a command added to the match above
+    /// would have quietly gone missing from both. Anything that drives a room — a voice turn,
+    /// a rule, a keypad button drawn on the connections canvas — reads this.
+    pub const COMMANDS: &'static [(&'static str, &'static str, &'static [&'static str])] = &[
+        ("off", "Everything off", &[]),
+        ("all_lights_on", "All lights on", &["level"]),
+        ("all_lights_off", "All lights off", &[]),
+        ("dim_up", "Dim up", &["step"]),
+        ("dim_down", "Dim down", &["step"]),
+        ("activate_scene", "Scene", &["name"]),
+        ("watch", "Watch", &["source"]),
+        ("listen", "Listen", &["source"]),
+        ("launch_app", "Channel", &["app"]),
+        ("set_volume", "Set volume", &["percent"]),
+        ("volume_up", "Volume up", &[]),
+        ("volume_down", "Volume down", &[]),
+        ("set_mute", "Mute", &["muted"]),
+    ];
+
     pub fn activate_scene(&mut self, scene: crate::house::scene::SceneId) -> Outcome {
         let mut outcome = Outcome::default();
         let Some(steps) = self.project.scene(scene).map(|s| s.steps.clone()) else {

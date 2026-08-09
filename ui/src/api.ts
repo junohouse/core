@@ -37,6 +37,9 @@ export type Binding = {
   states: { key: string; type: string; title: string }[];
   /** Notifications it emits — a button press, rather than a value that changed. */
   events: { name: string; title: string }[];
+  /** The contract as resolved for this device: how many keys a keypad has, what is printed
+   *  on them, whether a bulb does colour. What button links and controls are built from. */
+  capabilities?: Record<string, unknown>;
   room: string | null;
 };
 
@@ -62,10 +65,53 @@ export type Device = {
   bindings: Binding[];
 };
 
+/** A control connection a driver declares it needs — a relay, a contact, an IR emitter, a
+ *  serial port — and the provider bindings that could satisfy it. `to` is the binding it is
+ *  wired to now, null for a driver that cannot reach its hardware yet. */
+export type ControlConn = {
+  id: number;
+  /** The provider proxy that satisfies it: `relay`, `contact`, `ir_out`, `serial_port`. */
+  kind: string;
+  name: string;
+  required: boolean;
+  to: number | null;
+  options: { binding: number; name: string; device: number; device_name: string }[];
+};
+
+/** One AV endpoint on a device, and the cables into or out of it. A `provider` is an output,
+ *  a `consumer` an input; `class` is what the cable is — HDMI, SPEAKER, DIGITAL_OPTICAL. */
+export type SignalConn = {
+  id: number;
+  dir: "provider" | "consumer";
+  class: string;
+  name: string;
+  links: { device: number; connection: number; device_name: string; name: string }[];
+  options: { device: number; connection: number; device_name: string; name: string }[];
+};
+
+/** One cable, provider end first — the direction the signal travels. */
+export type SignalEnds = {
+  from_device: number; from_connection: number;
+  to_device: number; to_connection: number;
+};
+
+/** What one device declares it can be wired to, without the options and links `ControlConn`
+ *  and `SignalConn` carry — the graph works those out for itself from every device at once. */
+export type DeviceWiring = {
+  device: number;
+  control: { id: number; kind: string; name: string; required: boolean }[];
+  signal: { id: number; dir: "provider" | "consumer"; class: string; name: string }[];
+};
+
+/** A control connection joined to a provider binding somewhere else in the house. */
+export type ControlLink = { device: number; control: number; to: number };
+
 export type Room = {
   id: number;
   key: string;
   title: string;
+  /** A chosen icon. Empty or absent means the tree reads it off the name. */
+  icon?: string;
   floor: string;
   aliases: string[];
   description: string;
@@ -358,6 +404,14 @@ export const api = {
       body: JSON.stringify({ name, arguments: args, room }),
     }),
 
+  /** What a room can be asked to do, and the scenes it could activate. Served rather than
+   *  written down in the configurator — core owns the list. */
+  roomCommands: () =>
+    json<{
+      commands: { name: string; title: string; args: string[] }[];
+      scenes: { id: number; key: string; title: string; rooms: number[] }[];
+    }>("/room/commands"),
+
   /** Save a rule. A `doc` carrying an id replaces that rule; without one it is new. */
   saveAutomation: (doc: Doc) =>
     json<{ ok?: boolean; automation?: number; error?: string }>("/automation", {
@@ -400,11 +454,12 @@ export const api = {
       body: JSON.stringify({ driver_id }),
     }),
 
-  addRoom: (title: string) =>
+  /** `icon` only when somebody picked one — left out, the room follows its name. */
+  addRoom: (title: string, icon?: string) =>
     json<{ error?: string; id?: number }>("/room", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, icon }),
     }),
 
   setupStart: async (driver_id: string) => {
@@ -593,6 +648,44 @@ export const api = {
       "/drivers/upload", {
         method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
       }),
+
+  /** How one device is wired: the control connections its driver needs, its signal endpoints,
+   *  and for each what it is joined to and what it could be joined to. Assembled by the
+   *  controller because the manifests only exist there. */
+  connections: (device: number) =>
+    json<{ control: ControlConn[]; signal: SignalConn[]; error?: string }>(
+      `/device/connections?device=${device}`),
+
+  /** Every device's wiring in one answer — what the connections graph is drawn from. Names
+   *  and rooms are not repeated here; they come from `/project`. */
+  wiring: () =>
+    json<{
+      devices: DeviceWiring[]; control_links: ControlLink[]; signal_links: SignalEnds[];
+      /** Where each device's box was left, by device id. Empty for one never moved. */
+      layout: Record<string, { x: number; y: number }>;
+    }>("/connections"),
+
+  /** Save where the boxes sit. The arrangement of a wiring diagram is part of the drawing, so
+   *  it lives in the project rather than in this browser. */
+  saveLayout: (layout: Record<string, { x: number; y: number }>) =>
+    json<{ ok?: boolean; error?: string }>("/connections/layout", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ layout }),
+    }),
+
+  /** Join a control connection to a provider binding; `to: null` unplugs it. */
+  wire: (device: number, control: number, to: number | null) =>
+    json<{ ok?: boolean; error?: string }>("/device/wire", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, control, to }),
+    }),
+
+  /** Draw or erase one cable. Provider end first, the way the signal travels. */
+  signalLink: (link: SignalEnds, remove = false) =>
+    json<{ ok?: boolean; error?: string }>("/device/signal", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...link, remove }),
+    }),
 
   /** Every driver that exists, installed or not, with `where` saying which. The merge is the
    *  controller's, so "installed" means what it means to the thing doing the installing. */

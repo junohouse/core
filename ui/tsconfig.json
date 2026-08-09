@@ -13,5 +13,5 @@
   },
   "include": ["src"],
   // Run under node (`npm run check`), not in the browser build.
-  "exclude": ["src/doc.check.ts", "src/dragsel.check.ts"]
+  "exclude": ["src/doc.check.ts", "src/dragsel.check.ts", "src/color.check.ts", "src/layout.check.ts"]
 }

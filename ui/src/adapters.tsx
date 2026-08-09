@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, type Adapter, type AdapterNode, type Device, type Project } from "./api";
+import { Tip } from "./dialog";
 
 /** Everything an adapter coordinator has to say about itself.
  *
@@ -157,10 +158,10 @@ function Health({ adapter, coordinators }: { adapter: Adapter | null; coordinato
       <span className="sub">{adapter.name} {adapter.version}</span>
       <span className="grow" />
       {adapter.restarts > 0 && (
-        <span className="tag warn" title="A process that keeps dying and coming back looks
-                                          healthy in a snapshot. This is how you see it.">
-          {adapter.restarts} restarts
-        </span>
+        <Tip text="A process that keeps dying and coming back looks healthy in a snapshot.
+                   This is how you see it.">
+          <span className="tag warn">{adapter.restarts} restarts</span>
+        </Tip>
       )}
       {adapter.dropped > 0 && <span className="tag">{adapter.dropped} dropped</span>}
       <span className="sub">{adapter.devices} devices</span>

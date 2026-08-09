@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { api, type Candidate, type Driver, type PickRow, type Project,
          type Session } from "./api";
+import { Tip } from "./dialog";
 
 // Runs whatever a driver's setup flow returns.
 ///
 // Knows nothing about Hue, Lutron, or anything else — it renders steps and sends the answers
 // back. A driver that wants a link button pressed says so; this just draws it.
 export function SetupWizard({ driver, room: presetRoom, roomFixed, project, browseDevice,
-                              onDone, onCancel }: {
+                              applyTo, onDone, onCancel }: {
   driver: Driver; room: string; project: Project;
   /** The room was chosen deliberately — dropped onto it, or added to the selected one — so
    *  asking again at the end is a question that has already been answered. Browsing a bridge
@@ -16,6 +17,12 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   roomFixed?: boolean;
   /** Set when browsing a bridge that already exists rather than pairing a new one. */
   browseDevice?: number;
+  /** Finish onto a device that is already in the project rather than adding one.
+   *
+   *  This is the second half of Skip setup: a device put in with its settings blank waits in
+   *  the tree marked unfinished, and pairing it later has to fill *that* device in. Adopting
+   *  would leave the first one sitting there, unfinished, next to a working duplicate. */
+  applyTo?: number;
   onDone: () => void; onCancel: () => void;
 }) {
   const [session, setSession] = useState<Session | null>(null);
@@ -105,6 +112,22 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     if (!session || session.step.step !== "done") return;
     setBusy(true); setErr(null);
     try {
+      // Pairing an existing device: what the flow found is a set of answers, and they belong
+      // on the device already in the tree. Written through the ordinary property endpoint, so
+      // this is the same write as typing the address in by hand.
+      if (applyTo !== undefined) {
+        const found = session.step.devices;
+        if (found.length === 0) { setErr("Setup finished without finding it."); return; }
+        for (const [k, v] of Object.entries(found[0].properties ?? {})) {
+          const r = await api.setProperty(applyTo, k, v);
+          if (r.error) { setErr(r.error); return; }
+        }
+        if (found.length > 1) {
+          setErr(`Setup found ${found.length}; used ${found[0].label}.`);
+        }
+        onDone();
+        return;
+      }
       // "" is a decision, not a missing answer: adopt them unplaced and file them later.
       const r = await api.setupAdopt(
         session.driver_id, session.step.devices, room, undefined,
@@ -121,23 +144,42 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
+  /** Keeps the device, abandons the questions. In the footer of every screen before the last
+   *  one — including the search that runs before the first, which is exactly where somebody
+   *  whose hardware is still in its box gets stuck. */
+  const Skip = () => (
+    <Tip side="top" text={`Adds ${driver.name} to ${room || project.rooms[0]?.title
+      || "the project"} with its settings blank — marked unfinished in the tree until they
+      are filled in.`}>
+      <button className="act quiet skip" disabled={skipping} onClick={addAnyway}>
+        {skipping ? "Adding…" : "Skip setup"}
+      </button>
+    </Tip>
+  );
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   if (!session) {
     return (
-      <>
-        <p className="lede">
-          {err ?? (driver.origin === "dummy" ? "Adding…" : "Looking…")}
-        </p>
+      <div className="wiz">
+        {!added && (
+          err ? <p className="err" style={{ marginTop: 0 }}>{err}</p>
+              : <p className="wiz-wait">
+                  <i className="spin" />
+                  {driver.origin === "dummy" ? "Adding…" : "Looking for it on the network…"}
+                </p>
+        )}
         {added && (
-          <div className="card">
-            <h3>Added<span className="tag on">done</span></h3>
-            {added.map((a) => (
-              <p key={a.name}>
-                {a.name}
-                {a.room && <span className="tag">{a.room}</span>} —{" "}
-                <span style={{ color: "var(--dim)" }}>{a.verified}</span>
-              </p>
-            ))}
+          <>
+            <h3>Added {added.length}</h3>
+            <div className="wiz-list">
+              {added.map((a) => (
+                <div className="wiz-dev" key={a.name}>
+                  <span className="wiz-dev-name">{a.name}</span>
+                  {a.room && <span className="tag">{a.room}</span>}
+                  <span className="wiz-dev-note">{a.verified}</span>
+                </div>
+              ))}
+            </div>
             {scenes.length > 0 && (
               // Live, unlike the rules — a scene changes nothing until somebody asks for it, so
               // there is nothing to warn about, only somewhere to find them.
@@ -153,31 +195,36 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 switched off. Look at them on the Automations page before turning any on.
               </p>
             )}
-            <div className="row" style={{ marginTop: 12 }}>
-              <button className="act primary" onClick={onDone}>Done</button>
-            </div>
-          </div>
+          </>
         )}
-        {!added && <button className="act" onClick={onCancel}>Cancel</button>}
-      </>
+        <div className="wiz-foot">
+          {added
+            ? <button className="act primary" onClick={onDone}>Done</button>
+            : <>
+                <Skip />
+                <button className="act" onClick={onCancel}>Cancel</button>
+              </>}
+        </div>
+      </div>
     );
   }
 
   const step = session.step;
+
   return (
     <>
       {err && <p className="err" style={{ marginTop: 0 }}>{err}</p>}
-      <div className="card" style={{ marginBottom: 0, border: 0, padding: 0,
-                                     background: "transparent" }}>
+      <div className="wiz">
         {step.step === "instruct" && (
           <>
             <h3>{step.title}</h3>
             <p>{step.body}</p>
-            <div className="row" style={{ marginTop: 12 }}>
+            <div className="wiz-foot">
+              <Skip />
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy} onClick={() => advance({})}>
                 {step.continue_label || "Continue"}
               </button>
-              <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>
         )}
@@ -213,14 +260,18 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                          value={form[f.name] ?? ""} placeholder={f.help}
                          onChange={(e) => setForm({ ...form, [f.name]: e.target.value })} />
                 )}
-                {f.help && <p style={{ fontSize: 12, marginTop: 4 }}>{f.help}</p>}
+                {/* The text input already shows this as its placeholder — printing it again
+                    underneath was the same sentence twice. */}
+                {f.help && f.options.length > 0 &&
+                  <p style={{ fontSize: 12, marginTop: 4 }}>{f.help}</p>}
               </div>
             ))}
-            <div className="row">
+            <div className="wiz-foot">
+              <Skip />
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy} onClick={() => advance(form)}>
                 Continue
               </button>
-              <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>
         )}
@@ -234,8 +285,9 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
           <>
             <h3>{step.title}</h3>
             <p>{step.body}</p>
-            <p style={{ marginTop: 10, color: "var(--accent)" }}>Waiting…</p>
-            <div className="row" style={{ marginTop: 10 }}>
+            <p className="wiz-wait"><i className="spin" />Waiting for the hardware…</p>
+            <div className="wiz-foot">
+              <Skip />
               <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>
@@ -307,28 +359,40 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 ))}
               </div>
             ))}
-            <div className="row" style={{ marginTop: 14 }}>
+            <div className="wiz-foot">
+              <Skip />
+              <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy || picked.size === 0}
                       onClick={() => advance({
                         chosen: step.options.filter((_, i) => picked.has(i)),
                       })}>
-                Use {picked.size || ""} selected
+                Add {picked.size || ""} selected
               </button>
-              <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>
         )}
 
         {step.step === "done" && (
           <>
-            <h3>Ready to add<span className="tag on">{step.devices.length}</span></h3>
-            {step.devices.map((d, i) => (
-              <p key={i}>
-                {d.label}
-                {d.room && <span className="tag">{d.room}</span>} —{" "}
-                <span style={{ color: "var(--dim)" }}>{d.verified}</span>
-              </p>
-            ))}
+            <h3>
+              {step.devices.length === 0 ? "Nothing to add"
+                : `Ready to add ${step.devices.length}`}
+            </h3>
+            {/* A flow can finish having found nothing — the hardware answered and had no
+                devices behind it. That is an answer, not a blank screen with a button. */}
+            {step.devices.length === 0 && (
+              <p>The driver finished without offering anything to add. Skip setup to put
+                 {" "}{driver.name} in anyway and fill its settings in by hand.</p>
+            )}
+            <div className="wiz-list">
+              {step.devices.map((d, i) => (
+                <div className="wiz-dev" key={i}>
+                  <span className="wiz-dev-name">{d.label}</span>
+                  {d.room && <span className="tag">{d.room}</span>}
+                  <span className="wiz-dev-note">{d.verified}</span>
+                </div>
+              ))}
+            </div>
             {!roomFixed && (
               <div className="field" style={{ marginTop: 14 }}>
                 <label>{step.devices.some((d) => d.room) ? "Room for the rest" : "Room"}</label>
@@ -345,11 +409,13 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 </select>
               </div>
             )}
-            <div className="row" style={{ marginTop: roomFixed ? 14 : 0 }}>
-              <button className="act primary" disabled={busy} onClick={adopt}>
-                {roomFixed ? `Add to ${room}` : room ? `Add to ${room}` : "Add unplaced"}
-              </button>
+            <div className="wiz-foot">
+              {step.devices.length === 0 && <Skip />}
               <button className="act" onClick={() => onCancel()}>Cancel</button>
+              <button className="act primary" disabled={busy || step.devices.length === 0}
+                      onClick={adopt}>
+                {room ? `Add to ${room}` : "Add unplaced"}
+              </button>
             </div>
           </>
         )}
@@ -358,25 +424,16 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
           <>
             <h3>Could not continue</h3>
             <p className="err">{step.reason}</p>
-            <div className="row" style={{ marginTop: 12 }}>
-              <button className="act" onClick={() => begin(session.driver_id)}>Try again</button>
+            <div className="wiz-foot">
+              <Skip />
               <button className="act" onClick={() => onCancel()}>Cancel</button>
+              <button className="act primary" onClick={() => begin(session.driver_id)}>
+                Try again
+              </button>
             </div>
           </>
         )}
 
-        {/* Outside the step switch on purpose: every screen before the last one is a screen
-            somebody can be stuck on, and a Skip that only appears on some of them is missing
-            exactly when it is wanted. Cancel throws the device away; this keeps it. */}
-        {step.step !== "done" && (
-          <p className="hint" style={{ marginTop: 18 }}>
-            <button className="act" disabled={skipping} onClick={addAnyway}>
-              {skipping ? "Adding…" : "Skip setup"}
-            </button>{" "}
-            Adds {driver.name} to {room || project.rooms[0]?.title || "the project"} with its
-            settings blank. It is marked unfinished in the tree until they are filled in.
-          </p>
-        )}
       </div>
     </>
   );

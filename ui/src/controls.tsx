@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Binding, type Command, type Param } from "./api";
+import { Tip } from "./dialog";
 
 /** Controls are generated from the proxy contract, never written per device class.
  *
@@ -218,11 +219,13 @@ function MediaPlayer({ binding, busy, send }: {
           <div className="dpad">
             {DPAD.map((k, i) =>
               k && keys.includes(k) ? (
-                <button key={i} className={"dpad-key" + (k === "select" ? " mid" : "")}
-                        disabled={busy === "dpad"} title={k}
-                        onClick={() => send("dpad", { key: k })}>
-                  {k === "select" ? "OK" : ARROW[k] ?? k}
-                </button>
+                <Tip key={i} text={k}>
+                  <button className={"dpad-key" + (k === "select" ? " mid" : "")}
+                          disabled={busy === "dpad"}
+                          onClick={() => send("dpad", { key: k })}>
+                    {k === "select" ? "OK" : ARROW[k] ?? k}
+                  </button>
+                </Tip>
               ) : (
                 <span key={i} />
               ),
@@ -245,8 +248,9 @@ function MediaPlayer({ binding, busy, send }: {
           <label>Channels</label>
           <div className="tiles">
             {apps.map((app, i) => (
-              <button key={app} className={"tile" + (app === playing ? " on" : "")}
-                      disabled={busy === "launch_app"} title={app}
+              <Tip key={app} text={app}>
+              <button className={"tile" + (app === playing ? " on" : "")}
+                      disabled={busy === "launch_app"}
                       onClick={() => send("launch_app", { app })}>
                 {/* The artwork comes off the box itself, proxied by core because the device
                     is on the LAN and the browser may not be. A channel with none — an HDMI
@@ -258,6 +262,7 @@ function MediaPlayer({ binding, busy, send }: {
                 ) : null}
                 <span>{app}</span>
               </button>
+              </Tip>
             ))}
           </div>
         </div>
@@ -312,7 +317,7 @@ function CommandControl({ command, binding, busy, onSend }: {
 
   return (
     <div className="ctl-cmd">
-      <label title={command.signature}>{label(command.name)}</label>
+      <Tip text={command.signature}><label>{label(command.name)}</label></Tip>
       <div className="ctl-row wrap">
         {command.params.map((p) => (
           <div key={p.name} className="ctl-arg">

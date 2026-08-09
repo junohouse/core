@@ -103,6 +103,11 @@ pub struct Room {
     /// Stable slug used in automations and the API.
     pub key: String,
     pub title: String,
+    /// Which icon the tree draws. Empty means "work it out from the name", which is right for
+    /// every room anybody has ever named Kitchen, and wrong for the one called Zone 3 — so it
+    /// is a stored choice only when somebody makes one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
     #[serde(default)]
     pub floor: String,
     /// What people actually call this room out loud.
@@ -166,8 +171,27 @@ pub struct Project {
     /// light that comes on at the wrong hour is worse than one that says why it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<Position>,
+    /// Where each device's box sits on the connections diagram.
+    ///
+    /// Project state, not a browser preference: the arrangement of a rack diagram *is* part of
+    /// the drawing — which box is above which, what sits next to the matrix — and the next
+    /// person to open the project is usually not the person who drew it. Kept out of
+    /// [`Floorplan`] on purpose; where a device stands in a room and where its box reads best
+    /// in a wiring diagram are different facts about it.
+    ///
+    /// Empty for anything never dragged, which lays out on a grid — see the configurator.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wiring_layout: BTreeMap<DeviceId, Spot>,
     #[serde(default)]
     next_id: u32,
+}
+
+/// A point on the connections canvas, in its own coordinates. Not metres, not pixels: the
+/// canvas is zoomable and the numbers only ever mean something relative to each other.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Spot {
+    pub x: f64,
+    pub y: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -367,6 +391,7 @@ impl Project {
             id,
             key: key.to_string(),
             title: title.to_string(),
+            icon: String::new(),
             floor: String::new(),
             aliases: Vec::new(),
             labels: Vec::new(),

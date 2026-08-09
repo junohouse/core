@@ -6,12 +6,17 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "check": "node src/doc.check.ts && node src/dragsel.check.ts"
+    "check": "node src/doc.check.ts && node src/dragsel.check.ts && node --experimental-strip-types src/color.check.ts && node --experimental-strip-types src/layout.check.ts"
   },
   "dependencies": {
     "@radix-ui/react-alert-dialog": "^1.1.23",
     "@radix-ui/react-dialog": "^1.1.23",
+    "@radix-ui/react-tooltip": "^1.2.16",
+    "@uiw/react-color": "^2.10.3",
+    "@xyflow/react": "^12.11.2",
+    "dompurify": "^3.4.13",
     "lucide-react": "^1.27.0",
+    "marked": "^18.0.9",
     "monaco-editor": "^0.56.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
@@ -26,6 +31,6 @@
     "vite": "^6.3.0"
   },
   "overrides": {
-    "dompurify": "^3.4.13"
+    "dompurify": "$dompurify"
   }
 }

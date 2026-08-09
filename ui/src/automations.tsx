@@ -7,6 +7,7 @@ import {
   type Suggestion, type Unreviewed,
 } from "./api";
 import { CodeEditor } from "./code";
+import { Tip } from "./dialog";
 import { classIcon } from "./composer";
 import {
   emptyDoc, fromServer, fromYaml, isGroup, parseSignature, toYaml,
@@ -848,9 +849,9 @@ function Row({ depth, icon, label, meta, drag, open, onToggle, title, onPick }: 
   const release = () => window.clearTimeout(spring.current);
 
   return (
+    <Tip side="right" text={title ?? (drag ? "Drag into When, If or Then" : undefined)}>
     <div className="tw-row" style={{ paddingLeft: 4 + depth * 14 }}
          draggable={drag !== undefined}
-         title={title ?? (drag ? "Drag into When, If or Then" : undefined)}
          onDragStart={(e) => drag && e.dataTransfer.setData("text/plain", drag)}
          onDragEnter={hold} onDragLeave={release} onDrop={release} onDragEnd={release}
          onClick={onToggle ?? (drag && onPick ? () => onPick(drag) : undefined)}>
@@ -863,6 +864,7 @@ function Row({ depth, icon, label, meta, drag, open, onToggle, title, onPick }: 
         {meta}
       </span>
     </div>
+    </Tip>
   );
 }
 
@@ -902,7 +904,7 @@ function Node({ children, onRemove, drag }: {
   return (
     <div className="rule-node" draggable
          onDragStart={(e) => { e.stopPropagation(); e.dataTransfer.setData("text/plain", drag); }}>
-      <span className="grip" title="Drag to reorder">⠿</span>
+      <Tip text="Drag to reorder"><span className="grip">⠿</span></Tip>
       {/* The fields wrap; the grip and the remove button do not, so a long node still reads
           as one row with its handle at one end and its ✕ at the other. */}
       <div className="rule-body">{children}</div>
@@ -1005,9 +1007,9 @@ function DayPicker({ days, onChange }: {
       <span style={{ color: "var(--dim)" }}>{days.length === 0 ? "every day" : "on"}</span>
       <span className="row" style={{ gap: 4 }}>
         {DAYS.map((label, d) => (
-          <button key={d} className={"act" + (days.includes(d) ? " primary" : "")}
+          <Tip key={d} text={label}>
+          <button className={"act" + (days.includes(d) ? " primary" : "")}
                   style={{ padding: "2px 7px", opacity: days.length === 0 || days.includes(d) ? 1 : .45 }}
-                  title={label}
                   onClick={() => {
                     const next = days.includes(d)
                       ? days.filter((x) => x !== d)
@@ -1016,6 +1018,7 @@ function DayPicker({ days, onChange }: {
                   }}>
             {label[0]}
           </button>
+          </Tip>
         ))}
       </span>
     </>
@@ -1096,7 +1099,7 @@ function GroupNode({ group, children, onChange, onRemove, drag, dropProps }: {
          onDragStart={(e) => { e.stopPropagation(); e.dataTransfer.setData("text/plain", drag); }}
          {...dropProps}>
       <div className="group-head">
-        <span className="grip" title="Drag to reorder">⠿</span>
+        <Tip text="Drag to reorder"><span className="grip">⠿</span></Tip>
         {kind === "not" ? <b>Not</b> : (
           <select value={kind} style={{ padding: "2px 7px" }}
                   onChange={(e) => onChange({ ...group, kind: e.target.value as "all" | "any" } as Condition)}>

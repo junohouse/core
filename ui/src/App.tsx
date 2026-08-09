@@ -5,6 +5,7 @@ import { Toaster } from "sonner";
 import { DropZone } from "./dropzone";
 import { Dialogs } from "./dialog";
 import { SystemDesign } from "./composer";
+import logo from "./juno-logo.svg";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
@@ -52,6 +53,7 @@ export default function App() {
     <Dialogs>
     <div className="app">
       <div className="tabs">
+        <img className="brand-logo" src={logo} alt="Juno" />
         {VIEWS.map((v) => (
           <button key={v.id} className={view === v.id ? "on" : ""}
                   onClick={() => setView(v.id)}>
@@ -61,7 +63,6 @@ export default function App() {
           </button>
         ))}
         <span className="grow" />
-        <a className="ctl" href="/">Control →</a>
       </div>
 
       <div className="work">

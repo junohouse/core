@@ -12,8 +12,13 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: Object.fromEntries(
+      // Every prefix `api.ts` calls. A missing one is not a build error — it is a 404 in a
+      // panel that works in the container, which is how Discovery and the setup wizard came
+      // to be untestable in dev without anyone noticing.
       ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/automation",
-       "/simulate", "/dev", "/health"]
+       "/automations", "/simulate", "/dev", "/health", "/discover", "/catalog", "/setup",
+       "/adapter", "/adapters", "/device", "/group", "/scene", "/position", "/suggestions",
+       "/export", "/import", "/job", "/artwork", "/connections"]
         // JUNO_CORE points the dev UI at a controller somewhere else — another port while
         // one is already running, or a real box on the LAN.
         .map((p) => [p, {

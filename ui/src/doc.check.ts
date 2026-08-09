@@ -2,7 +2,10 @@
  *  person and, later, the assistant will read back — if it is malformed nobody notices until
  *  they try to use it. */
 import assert from "node:assert/strict";
-import { fromServer, fromYaml, parseSignature, toYaml, type Doc } from "./doc.ts";
+import {
+  conditionOf, fromServer, fromYaml, gateOf, parseSignature, toYaml,
+  type Condition, type Doc,
+} from "./doc.ts";
 
 const rule: Doc = {
   name: "Motion light",
@@ -138,5 +141,38 @@ assert.deepEqual(parseSignature("set_mode(mode=heat|cool|auto)"), [
 assert.deepEqual(parseSignature("set_target(celsius=-40-120)"), [
   { name: "celsius", optional: false, values: [], min: -40, max: 120 },
 ]);
+
+// Conditions the connections canvas draws as a gate. What matters is the round trip: a rule
+// saved from the canvas has to read back as the same picture, and a rule the canvas cannot
+// draw has to survive being saved from it.
+const motion: Condition = { kind: "state", binding: 18, key: "detected", value: true };
+const dark: Condition = { kind: "state", binding: 19, key: "bright", value: false };
+
+// A bare list is what the engine already treats as "all of these".
+assert.deepEqual(gateOf([motion, dark]).gate,
+  { op: "all", terms: [{ binding: 18, key: "detected", to: true },
+                       { binding: 19, key: "bright", to: false }] });
+assert.deepEqual(gateOf([{ kind: "any", of: [motion, dark] }]).gate?.op, "any");
+// `not` holds one condition, so two terms under it are wrapped and unwrapped again.
+assert.deepEqual(gateOf(conditionOf({ op: "not", terms: [{ binding: 18, key: "detected", to: true },
+                                                         { binding: 19, key: "bright", to: false }] })),
+  { gate: { op: "not", terms: [{ binding: 18, key: "detected", to: true },
+                               { binding: 19, key: "bright", to: false }] } });
+for (const op of ["all", "any", "not"] as const) {
+  const gate = { op, terms: [{ binding: 18, key: "detected", to: true }] };
+  assert.deepEqual(gateOf(conditionOf(gate)).gate, gate, `${op} did not round trip`);
+}
+
+// An empty gate is not a condition. `{kind:"any", of:[]}` is false, and a rule that stopped
+// firing because a box on a canvas was still empty would be a very quiet bug.
+assert.deepEqual(conditionOf({ op: "any", terms: [] }), []);
+
+// Anything richer is kept whole rather than mangled into terms — and written back untouched.
+const whileDark: Condition[] = [{ kind: "sun_range", after: "sunset", before: "sunrise" }];
+assert.deepEqual(gateOf(whileDark), { keep: whileDark });
+assert.deepEqual(conditionOf(undefined, whileDark), whileDark);
+// A group with one drawable term and one that is not: all of it is kept, none of it redrawn.
+const mixed: Condition[] = [{ kind: "all", of: [motion, whileDark[0]] }];
+assert.deepEqual(gateOf(mixed), { keep: mixed });
 
 console.log("doc.ts ok");

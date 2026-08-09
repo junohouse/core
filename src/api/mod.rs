@@ -1476,6 +1476,306 @@ fn route(
             }
         }
 
+        // The wiring of one device: the control connections its driver needs, the signal
+        // endpoints it has, what each is joined to, and what else it *could* be joined to.
+        //
+        // Assembled here rather than in the configurator because only core holds the manifests
+        // — the browser can see devices and bindings, but not that this driver declares two
+        // relays and eight HDMI inputs, nor which provider proxies satisfy them.
+        ("GET", "/device/connections") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            let rt = rt.lock();
+            let Some(manifest) = rt.manifest_of(device) else {
+                return json!({ "error": format!("no driver for device {device}") });
+            };
+            let name_of = |d: u32| {
+                rt.project
+                    .device(d)
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|| format!("device {d}"))
+            };
+
+            let control: Vec<Value> = manifest
+                .control
+                .iter()
+                .map(|c| {
+                    let want = c.kind.provider_proxy();
+                    // Every binding of the right provider proxy, anywhere in the house — an
+                    // iTach in the rack drives a projector in the cinema, and which box the
+                    // port is on is the installer's business, not a filter.
+                    let options: Vec<Value> = rt
+                        .project
+                        .bindings
+                        .iter()
+                        .filter(|b| b.proxy_type == want && b.device != device)
+                        .map(|b| json!({
+                            "binding": b.id,
+                            "name": b.name,
+                            "device": b.device,
+                            "device_name": name_of(b.device),
+                        }))
+                        .collect();
+                    json!({
+                        "id": c.id,
+                        "kind": want,
+                        "name": c.name,
+                        "required": c.required,
+                        "to": rt.project.control_target(device, c.id),
+                        "options": options,
+                    })
+                })
+                .collect();
+
+            // A cable joins a provider to a consumer of the same class. Both ends are listed
+            // from this device's point of view: `links` is what is already plugged in.
+            let signal: Vec<Value> = manifest
+                .connection
+                .iter()
+                .map(|c| {
+                    let is_provider = c.dir == driver_sdk::manifest::Direction::Provider;
+                    let links: Vec<Value> = rt
+                        .project
+                        .signal_links
+                        .iter()
+                        .filter(|l| if is_provider {
+                            l.from_device == device && l.from_connection == c.id
+                        } else {
+                            l.to_device == device && l.to_connection == c.id
+                        })
+                        .map(|l| {
+                            let (d, id) = if is_provider {
+                                (l.to_device, l.to_connection)
+                            } else {
+                                (l.from_device, l.from_connection)
+                            };
+                            json!({
+                                "device": d, "connection": id, "device_name": name_of(d),
+                                "name": rt.manifest_of(d)
+                                    .and_then(|m| m.connection.iter().find(|x| x.id == id))
+                                    .map(|x| x.name.clone())
+                                    .unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+
+                    let options: Vec<Value> = rt
+                        .project
+                        .devices
+                        .iter()
+                        .filter(|d| d.id != device)
+                        .flat_map(|d| {
+                            let far = rt.manifest_of(d.id);
+                            far.into_iter().flat_map(move |m| {
+                                m.connection.iter().filter(move |x| {
+                                    x.class == c.class && (x.dir
+                                        == driver_sdk::manifest::Direction::Provider)
+                                        != is_provider
+                                }).map(move |x| json!({
+                                    "device": d.id, "connection": x.id,
+                                    "device_name": d.name, "name": x.name,
+                                }))
+                            })
+                        })
+                        .collect();
+
+                    json!({
+                        "id": c.id,
+                        "dir": if is_provider { "provider" } else { "consumer" },
+                        "class": c.class,
+                        "name": c.name,
+                        "links": links,
+                        "options": options,
+                    })
+                })
+                .collect();
+
+            json!({ "control": control, "signal": signal })
+        }
+
+        // The whole house's wiring in one answer: every device's control needs and signal
+        // endpoints, and every line already drawn between them.
+        //
+        // The graph is the point — drawing it one device at a time would be a request per box
+        // and a picture that arrives in pieces. Names and rooms are left out deliberately: the
+        // configurator already holds those from `/project`, and repeating them here would be a
+        // second copy to disagree with the first.
+        ("GET", "/connections") => {
+            let rt = rt.lock();
+            let devices: Vec<Value> = rt
+                .project
+                .devices
+                .iter()
+                .filter_map(|d| {
+                    let m = rt.manifest_of(d.id)?;
+                    if m.control.is_empty() && m.connection.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
+                        "device": d.id,
+                        "control": m.control.iter().map(|c| json!({
+                            "id": c.id,
+                            "kind": c.kind.provider_proxy(),
+                            "name": c.name,
+                            "required": c.required,
+                        })).collect::<Vec<_>>(),
+                        "signal": m.connection.iter().map(|c| json!({
+                            "id": c.id,
+                            "dir": if c.dir == driver_sdk::manifest::Direction::Provider {
+                                "provider"
+                            } else {
+                                "consumer"
+                            },
+                            "class": c.class,
+                            "name": c.name,
+                        })).collect::<Vec<_>>(),
+                    }))
+                })
+                .collect();
+
+            json!({
+                "devices": devices,
+                "control_links": rt.project.control_links,
+                "signal_links": rt.project.signal_links,
+                "layout": rt.project.wiring_layout,
+            })
+        }
+
+        // What a room can be asked to do. Served rather than written down twice — see
+        // `Runtime::COMMANDS`.
+        ("GET", "/room/commands") => {
+            let rt = rt.lock();
+            json!({
+                "commands": crate::runtime::Runtime::COMMANDS.iter()
+                    .map(|(name, title, args)| json!({
+                        "name": name, "title": title, "args": args,
+                    }))
+                    .collect::<Vec<_>>(),
+                // Every scene, so "which one" is a list rather than a typed name.
+                "scenes": rt.project.scenes.iter().map(|s| json!({
+                    "id": s.id, "key": s.key, "title": s.title, "rooms": s.rooms,
+                })).collect::<Vec<_>>(),
+            })
+        }
+
+        // Where the boxes sit. Saved into the project because the arrangement is part of the
+        // drawing — see `Project::wiring_layout`.
+        ("POST", "/connections/layout") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(spots) = req.get("layout").and_then(Value::as_object) else {
+                return json!({ "error": "layout is required" });
+            };
+            let mut rt = rt.lock();
+            for (device, spot) in spots {
+                let (Ok(device), Some(x), Some(y)) = (
+                    device.parse::<u32>(),
+                    spot.get("x").and_then(Value::as_f64),
+                    spot.get("y").and_then(Value::as_f64),
+                ) else {
+                    return json!({ "error": "each entry is a device id and an {x, y}" });
+                };
+                // A position for a device that is gone would be saved for ever and restored
+                // onto nothing.
+                if rt.project.device(device).is_none() {
+                    continue;
+                }
+                if !x.is_finite() || !y.is_finite() {
+                    return json!({ "error": "x and y have to be numbers" });
+                }
+                rt.project
+                    .wiring_layout
+                    .insert(device, crate::house::project::Spot { x, y });
+            }
+            json!({ "ok": true })
+        }
+
+        // Join a control connection to a provider binding, or `to: null` to unplug it.
+        ("POST", "/device/wire") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (Some(device), Some(control)) = (
+                req.get("device").and_then(Value::as_u64),
+                req.get("control").and_then(Value::as_u64),
+            ) else {
+                return json!({ "error": "device and control are both required" });
+            };
+            let (device, control) = (device as u32, control as u32);
+            let mut rt = rt.lock();
+            // Unplugging first either way: rewiring a control that is already joined is one
+            // intention, and `link_control` refuses a second link rather than replacing one.
+            rt.project
+                .control_links
+                .retain(|l| !(l.device == device && l.control == control));
+            match req.get("to").and_then(Value::as_u64) {
+                None => json!({ "ok": true }),
+                Some(to) => match rt.wire(device, control, to as u32) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "error": e }),
+                },
+            }
+        }
+
+        // Draw or erase one cable. Provider end first, the way the signal travels.
+        ("POST", "/device/signal") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let field = |k: &str| req.get(k).and_then(Value::as_u64).map(|v| v as u32);
+            let (Some(from_device), Some(from_connection), Some(to_device), Some(to_connection)) = (
+                field("from_device"),
+                field("from_connection"),
+                field("to_device"),
+                field("to_connection"),
+            ) else {
+                return json!({
+                    "error": "from_device, from_connection, to_device and to_connection are \
+                              all required",
+                });
+            };
+            let link = crate::house::project::SignalLink {
+                from_device,
+                from_connection,
+                to_device,
+                to_connection,
+            };
+            let mut rt = rt.lock();
+
+            if req.get("remove").and_then(Value::as_bool) == Some(true) {
+                rt.project.signal_links.retain(|l| *l != link);
+                return json!({ "ok": true });
+            }
+
+            // The class check is the whole point of typing the endpoints: an HDMI output into
+            // a speaker terminal is a mistake the drawing should refuse, not one the room
+            // discovers on the evening it is used.
+            let end = |device: u32, id: u32| {
+                rt.manifest_of(device)
+                    .and_then(|m| m.connection.iter().find(|c| c.id == id).cloned())
+            };
+            let (Some(from), Some(to)) = (
+                end(from_device, from_connection),
+                end(to_device, to_connection),
+            ) else {
+                return json!({ "error": "one end of that cable does not exist" });
+            };
+            if from.dir != driver_sdk::manifest::Direction::Provider
+                || to.dir != driver_sdk::manifest::Direction::Consumer
+            {
+                return json!({ "error": "a cable runs from an output to an input" });
+            }
+            if from.class != to.class {
+                return json!({
+                    "error": format!("{} does not plug into {}", from.class, to.class),
+                });
+            }
+            rt.project.link_signal(link);
+            json!({ "ok": true })
+        }
+
         ("POST", "/drivers/upload") => {
             let proxies = { rt.lock().proxies.clone() };
             let pkg = match crate::driver::Package::read(std::io::Cursor::new(body), &proxies) {
@@ -1874,6 +2174,11 @@ fn route(
             if let Some(v) = req.get("floor").and_then(Value::as_str) {
                 room.floor = v.to_string();
             }
+            // "" puts it back to being read off the name, which is a real choice and not the
+            // same as leaving the field out.
+            if let Some(v) = req.get("icon").and_then(Value::as_str) {
+                room.icon = v.to_string();
+            }
             if let Some(v) = req.get("description").and_then(Value::as_str) {
                 room.context.description = v.to_string();
             }
@@ -2108,6 +2413,12 @@ fn route(
                 .unwrap_or_else(|| title.to_lowercase().replace(' ', "_"));
             let mut rt = rt.lock();
             let id = rt.project.add_room(&key, title);
+            // Only when one was chosen. Left out, the tree reads the name — see `Room::icon`.
+            if let Some(icon) = req.get("icon").and_then(Value::as_str)
+                && let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id)
+            {
+                room.icon = icon.to_string();
+            }
             json!({ "ok": true, "room": id })
         }
 
@@ -3128,6 +3439,11 @@ fn project_json(rt: &Runtime) -> Value {
                         // declares, and the notifications it actually emits. Each carries the
                         // name a person uses for it — nobody should have to read
                         // `level_changed` to build a rule.
+                        // What this one can do, as the contract resolved it: how many keys a
+                        // keypad has, what is printed on them, whether a bulb has colour. The
+                        // configurator builds button links and controls from these, and
+                        // without them it would have to guess at the shape of the hardware.
+                        "capabilities": contract.map(|c| c.caps.clone()).unwrap_or_default(),
                         "states": proxy.map(|p| p.state.iter().map(|(k, f)| json!({
                             "key": k, "type": f.ty, "title": f.label(k),
                         })).collect::<Vec<_>>()).unwrap_or_default(),

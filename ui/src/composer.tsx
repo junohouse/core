@@ -4,15 +4,22 @@ import {
   Plus, RadioTower, Router, Speaker, Thermometer, Trash2, TriangleAlert, Tv, Volume2, Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { RoomIcon } from "./roomicons";
-import { useDialog } from "./dialog";
+import { marked as markdown } from "marked";
+import DOMPurify from "dompurify";
+import { ROOM_ICONS, RoomIcon, roomIcon } from "./roomicons";
+import { Tip, useDialog } from "./dialog";
 import { DiscoveryPanel } from "./discovery";
-import { api, type Device, type Driver, type Project, type Room, type CatalogDriver } from "./api";
+import {
+  api, type CatalogDriver, type ControlConn, type Device, type Driver, type Project,
+  type Room, type SignalConn,
+} from "./api";
 import { dragPayload, draggedDevices } from "./dragsel";
 import { ContextMenu, useContextMenu, type MenuItem } from "./menu";
 import { Controls } from "./controls";
 import { SetupWizard } from "./setup";
 import { AdapterTab } from "./adapters";
+import { ConnectionsGraph } from "./connections";
+import { DRIVABLE, canSource } from "./buttonlink";
 
 /** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
  *  is for; text alone makes every row look the same. */
@@ -82,7 +89,9 @@ export function SystemDesign({ project, refresh }: {
   const [dropRoom, setDropRoom] = useState<number | null>(null);
   const [openBridges, setOpenBridges] = useState(true);
   const [wizard, setWizard] =
-    useState<{ driver: Driver; room: string; browse?: number; roomFixed?: boolean } | null>(null);
+    useState<{
+      driver: Driver; room: string; browse?: number; applyTo?: number; roomFixed?: boolean;
+    } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   // Multi-selection, for removing a run of devices in one go. Kept apart from `sel` — that
@@ -93,6 +102,7 @@ export function SystemDesign({ project, refresh }: {
   // can be computed. A shift-range that guessed at it would select devices that are not
   // between the two you clicked — and then delete them.
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const [newRoom, setNewRoom] = useState(false);
   const menu = useContextMenu<
     | { kind: "room"; room: Room }
     | { kind: "device"; device: Device }
@@ -423,18 +433,11 @@ export function SystemDesign({ project, refresh }: {
         <div className="panel-head">
           <span className="panel-title">System</span>
           <span style={{ marginLeft: "auto" }} />
-          <button className="icon-btn" title="Add room" aria-label="Add room"
-                  onClick={async () => {
-                    const title = await dialog.ask({
-                      title: "New room", placeholder: "Kitchen", confirmLabel: "Add",
-                    });
-                    if (!title) return;
-                    const r = await api.addRoom(title);
-                    if (r.error) toast.error(r.error);
-                    else refresh();
-                  }}>
-            <Plus size={15} strokeWidth={2} />
-          </button>
+          <Tip text="Add room">
+            <button className="icon-btn" aria-label="Add room" onClick={() => setNewRoom(true)}>
+              <Plus size={15} strokeWidth={2} />
+            </button>
+          </Tip>
         </div>
         <div className="panel-body">
           <div className="tw" role="tree" aria-label="System" tabIndex={-1}
@@ -507,7 +510,7 @@ export function SystemDesign({ project, refresh }: {
                       {devices.length ? (isOpen ? "▾" : "▸") : ""}
                     </span>
                     <span className="tw-ic">
-                      <RoomIcon title={room.title} />
+                      <RoomIcon title={room.title} icon={room.icon} />
                     </span>
                     <span className="tw-label">{room.title}</span>
                     <span className="tw-meta">{devices.length}</span>
@@ -547,13 +550,17 @@ export function SystemDesign({ project, refresh }: {
       <div className="panel">
         {err && <p className="err" style={{ padding: "10px 14px 0" }}>{err}</p>}
         {sel.kind === "room" && selectedRoom
-          ? <RoomProperties room={selectedRoom} project={project} refresh={refresh} />
+          ? <RoomProperties room={selectedRoom} project={project} refresh={refresh}
+                            onAddDriver={addTo} />
           : selectedDevice
             ? <DeviceProperties device={selectedDevice}
                                 project={project} refresh={refresh}
                                 room={selectedRoom}
                                 onBrowse={(d, driver) =>
                                   setWizard({ driver, room: "", browse: d })}
+                                onPair={(d, driver) =>
+                                  setWizard({ driver, room: "", applyTo: d })}
+                                onAddDriver={addTo}
                                 onGone={() => setSel({ kind: "project" })} />
             : <ProjectProperties project={project} refresh={refresh} />}
       </div>
@@ -572,18 +579,32 @@ export function SystemDesign({ project, refresh }: {
                         else setErr(`${driverId} is not installed on this controller.`);
                       }} />
         <div className="toolbar">
-          <button className="act primary" style={{ width: "100%" }}
-                  disabled={!pickedDriver || !selectedRoom}
-                  title={!selectedRoom ? "Select a room first" : "Add to the selected room"}
-                  onClick={() => addTo(pickedDriver!, selectedRoom)}>
-            {selectedRoom ? `Add to ${selectedRoom.title}` : "Select a room"}
-          </button>
+          <Tip text={!selectedRoom ? "Select a room first" : "Add to the selected room"}>
+            {/* A disabled button swallows pointer events and with them the tooltip, so the
+                span is what the pointer actually reaches. */}
+            <span style={{ width: "100%" }}>
+              <button className="act primary" style={{ width: "100%" }}
+                      disabled={!pickedDriver || !selectedRoom}
+                      onClick={() => addTo(pickedDriver!, selectedRoom)}>
+                {selectedRoom ? `Add to ${selectedRoom.title}` : "Select a room"}
+              </button>
+            </span>
+          </Tip>
         </div>
       </div>
 
       {menu.open && (
         <ContextMenu x={menu.open.x} y={menu.open.y} items={menuItems()}
                      onClose={menu.close} />
+      )}
+
+      {newRoom && (
+        <NewRoom onClose={() => setNewRoom(false)}
+                 onAdd={async (title, icon) => {
+                   const r = await api.addRoom(title, icon || undefined);
+                   if (r.error) toast.error(r.error);
+                   else { setNewRoom(false); refresh(); }
+                 }} />
       )}
 
       {/* Setting a device up is a dialog over the project, not a replacement for it —
@@ -602,6 +623,7 @@ export function SystemDesign({ project, refresh }: {
             <div className="modal-body">
               <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
                            roomFixed={wizard.roomFixed} browseDevice={wizard.browse}
+                           applyTo={wizard.applyTo}
                            onDone={() => { setWizard(null); refresh(); }}
                            onCancel={() => setWizard(null)} />
             </div>
@@ -665,10 +687,11 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
             otherwise looks like any other until something is asked of it and nothing
             happens. The tooltip names the fields so the fix is one click into Properties. */}
         {device.missing.length > 0 && (
-          <span style={{ color: "var(--warn)", display: "flex", marginLeft: 4 }}
-                title={`Setup unfinished — no ${device.missing.join(", ")}`}>
-            <TriangleAlert size={13} strokeWidth={2} />
-          </span>
+          <Tip text={`Setup unfinished — no ${device.missing.join(", ")}`}>
+            <span style={{ color: "var(--warn)", display: "flex", marginLeft: 4 }}>
+              <TriangleAlert size={13} strokeWidth={2} />
+            </span>
+          </Tip>
         )}
         <span className="tw-meta">
           {showRoom
@@ -694,6 +717,86 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
       ))}
     </>
   );
+}
+
+/** One driver in the catalogue: a top-level one, or a child that comes with its parent.
+ *
+ *  A child is not draggable and cannot be picked, because it is not something anybody adds —
+ *  adding the bridge is what brings it. It is listed so that searching for "bulb" finds the
+ *  bridge that has them. */
+function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids }: {
+  d: CatalogDriver;
+  picked: string | null;
+  setPicked: (id: string | null) => void;
+  project: Project;
+  onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
+  child?: boolean;
+  twisty?: { open: boolean; toggle: () => void };
+  kids?: number;
+}) {
+  const remote = d.where === "remote";
+  return (
+    <Tip side="left"
+         text={child ? `Comes with ${d.parent}`
+               : remote ? "Drag onto a room — it will be fetched and added"
+               : "Drag onto a room, or select and Add"}>
+      <div className={"item" + (picked === d.driver_id ? " sel" : "") + (child ? " child" : "")}
+           // Registry drivers drag too. Dropping one onto a room fetches it and then adds it —
+           // the drop is the decision, so there is nothing to press first.
+           draggable={!child}
+           onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
+           role="option" tabIndex={child ? -1 : 0}
+           aria-selected={picked === d.driver_id}
+           aria-disabled={!!child}
+           onKeyDown={(e) => !child && activate(e, () => setPicked(d.driver_id))}
+           onContextMenu={(e) => {
+             const installed = project.drivers.find((x) => x.driver_id === d.driver_id);
+             if (installed) onMenu(e, { kind: "driver", driver: installed });
+           }}
+           onClick={() => !child && setPicked(d.driver_id)}>
+        {twisty
+          ? <button className="item-tw" aria-label={twisty.open ? "Collapse" : "Expand"}
+                    aria-expanded={twisty.open}
+                    onClick={(e) => { e.stopPropagation(); twisty.toggle(); }}>
+              {twisty.open ? "▾" : "▸"}
+            </button>
+          : <span className="item-tw" />}
+        <div className="item-name">
+          {d.name}
+          {/* One dot, not a word. Whether this is already here is worth knowing at a glance
+              and not worth a label on every row. */}
+          {!child && <i className={"dot " + (remote ? "far" : "near")}
+                        aria-label={remote ? "in the registry" : "installed"} />}
+        </div>
+        <div className="item-meta">
+          {d.proxies.join(", ")}
+          {kids ? ` · ${kids} behind it` : ""}
+          {d.devices > 0 && ` · ${d.devices} in use`}
+        </div>
+      </div>
+    </Tip>
+  );
+}
+
+/** The chips over the driver list. Any number can be on at once — see `matches`. */
+type Filter = "used" | "real" | "dummy" | "registry";
+
+const FILTERS: { id: Filter; label: string }[] = [
+  { id: "used", label: "In project" },
+  { id: "real", label: "Real" },
+  { id: "dummy", label: "Dummy" },
+  { id: "registry", label: "Registry" },
+];
+
+/** True when a driver satisfies *any* chip that is on — union, not intersection.
+ *
+ *  Intersection reads better on paper and is wrong in the hand: Real and Dummy together would
+ *  be empty, and somebody who ticks both plainly means "show me both". */
+function matches(d: CatalogDriver, on: Set<Filter>): boolean {
+  return (on.has("used") && d.devices > 0)
+    || (on.has("dummy") && d.origin === "dummy")
+    || (on.has("real") && d.origin !== "dummy")
+    || (on.has("registry") && d.where === "remote");
 }
 
 function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd }: {
@@ -738,11 +841,62 @@ function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd }: {
 
   useEffect(() => { load(); }, [load]);
 
+  // In dev mode 29 of the 39 drivers are dummies, and a search for a light finds five of them
+  // before the real one.
+  //
+  // The filters combine rather than replace each other: "in the project" and "dummy" together
+  // is a real question — which of these fakes did I actually put in the house — and a chip row
+  // where picking one drops the last is a radio button wearing a chip's clothes.
+  const [filters, setFilters] = useState<Set<Filter>>(new Set());
+  const toggleFilter = (f: Filter) => setFilters((prev) => {
+    const next = new Set(prev);
+    next.has(f) ? next.delete(f) : next.add(f);
+    return next;
+  });
+
+  const counts = useMemo(() => {
+    const all = catalog ?? [];
+    return {
+      used: all.filter((d) => d.devices > 0).length,
+      dummy: all.filter((d) => d.origin === "dummy").length,
+      real: all.filter((d) => d.origin !== "dummy").length,
+      registry: all.filter((d) => d.where === "remote").length,
+    };
+  }, [catalog]);
+
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return (catalog ?? []).filter((d) =>
-      !needle || `${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`.toLowerCase().includes(needle));
-  }, [catalog, q]);
+    return (catalog ?? []).filter((d) => {
+      // Every chip is its own yes. Real and Dummy at once is everything, which is what
+      // ticking both should mean rather than nothing.
+      if (filters.size > 0 && !matches(d, filters)) return false;
+      return !needle
+        || `${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`.toLowerCase().includes(needle);
+    });
+  }, [catalog, q, filters]);
+
+  // A Hue bulb is not a thing you add — it arrives with the bridge. Flat, the list said that
+  // in grey text on nine rows; nested, the shape says it. A driver whose parent is not in the
+  // catalog stands on its own rather than disappearing under a heading that is not there.
+  const [openDrivers, setOpenDrivers] = useState<Set<string>>(new Set());
+  const expandAll = q.trim().length > 0;
+
+  const tree = useMemo(() => {
+    const byId = new Map((catalog ?? []).map((d) => [d.driver_id, d]));
+    const out = new Map<string, { driver: CatalogDriver; children: CatalogDriver[] }>();
+    const node = (d: CatalogDriver) => {
+      let n = out.get(d.driver_id);
+      if (!n) out.set(d.driver_id, (n = { driver: d, children: [] }));
+      return n;
+    };
+    for (const d of shown) {
+      const parent = d.parent ? byId.get(d.parent) : undefined;
+      // The parent is shown even when the search only matched the child — otherwise a hit
+      // appears under nothing, or not at all.
+      if (parent) node(parent).children.push(d); else node(d);
+    }
+    return [...out.values()];
+  }, [shown, catalog]);
 
 
   return (
@@ -764,42 +918,43 @@ function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd }: {
         <>
           <div className="items-search">
             <input placeholder="Search drivers" value={q} onChange={(e) => setQ(e.target.value)} />
+            {catalog && (
+              <div className="chips">
+                {FILTERS.filter((f) => counts[f.id] > 0).map((f) => (
+                  <button key={f.id} className={filters.has(f.id) ? "on" : ""}
+                          aria-pressed={filters.has(f.id)}
+                          onClick={() => toggleFilter(f.id)}>
+                    {f.label} <span className="n">{counts[f.id]}</span>
+                  </button>
+                ))}
+                {filters.size > 0 && (
+                  <button className="clear" onClick={() => setFilters(new Set())}>
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
           </div>
           <div className="panel-body">
-            {shown.map((d) => {
-              const remote = d.where === "remote";
+            {tree.map(({ driver: d, children }) => {
+              const open = expandAll || openDrivers.has(d.driver_id);
               return (
-                <div key={d.driver_id}
-                     className={"item" + (picked === d.driver_id ? " sel" : "")
-                                + (d.parent ? " child" : "")}
-                     // Registry drivers drag too. Dropping one onto a room fetches it and
-                     // then adds it — the drop is the decision, so there is nothing to press
-                     // first.
-                     draggable={!d.parent}
-                     onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
-                     role="option" tabIndex={d.parent ? -1 : 0}
-                     aria-selected={picked === d.driver_id}
-                     aria-disabled={!!d.parent}
-                     onKeyDown={(e) => !d.parent && activate(e, () => setPicked(d.driver_id))}
-                     onContextMenu={(e) => {
-                       const installed = project.drivers.find((x) => x.driver_id === d.driver_id);
-                       if (installed) onMenu(e, { kind: "driver", driver: installed });
-                     }}
-                     onClick={() => !d.parent && setPicked(d.driver_id)}
-                     title={d.parent ? `Comes with ${d.parent}`
-                            : remote ? "Drag onto a room — it will be fetched and added"
-                            : "Drag onto a room, or select and Add"}>
-                  <div className="item-name">
-                    {d.name}
-                    {/* One dot, not a word. Whether this is already here is worth knowing at
-                        a glance and not worth a label on every row. */}
-                    {!d.parent && <i className={"dot " + (remote ? "far" : "near")}
-                                     title={remote ? "in the registry" : "installed"} />}
-                  </div>
-                  <div className="item-meta">
-                    {d.parent ? `comes with ${d.parent.split(".").slice(-1)}` : d.proxies.join(", ")}
-                    {d.devices > 0 && ` · ${d.devices} in use`}
-                  </div>
+                <div key={d.driver_id}>
+                  <DriverRow d={d} picked={picked} setPicked={setPicked} project={project}
+                             onMenu={onMenu}
+                             twisty={children.length > 0
+                               ? { open, toggle: () => setOpenDrivers((prev) => {
+                                   const next = new Set(prev);
+                                   next.has(d.driver_id)
+                                     ? next.delete(d.driver_id) : next.add(d.driver_id);
+                                   return next;
+                                 }) }
+                               : undefined}
+                             kids={children.length} />
+                  {open && children.map((c) => (
+                    <DriverRow key={c.driver_id} d={c} picked={picked} setPicked={setPicked}
+                               project={project} onMenu={onMenu} child />
+                  ))}
                 </div>
               );
             })}
@@ -922,10 +1077,84 @@ function ProjectFile({ project, refresh }: { project: Project; refresh: () => vo
   );
 }
 
-function RoomProperties({ room, project, refresh }: {
+/** Naming a room, and choosing its icon if the name does not settle it.
+ *
+ *  Its own dialog rather than the plain text prompt, because the icon is worth choosing while
+ *  the name is being typed — the picker follows what you type until you disagree with it, and
+ *  most of the time you never will.
+ */
+function NewRoom({ onAdd, onClose }: {
+  onAdd: (title: string, icon: string) => void; onClose: () => void;
+}) {
+  const [title, setTitle] = useState("");
+  const [icon, setIcon] = useState("");
+
+  return (
+    <div className="scrim" onMouseDown={onClose}>
+      <div className="modal" style={{ width: "min(420px, 100%)" }}
+           onMouseDown={(e) => e.stopPropagation()}
+           role="dialog" aria-modal="true" aria-label="New room">
+        <div className="modal-head">
+          <h2>New room</h2>
+          <button aria-label="Close" onClick={onClose}>✕</button>
+        </div>
+        <form className="wiz" onSubmit={(e) => { e.preventDefault(); if (title.trim()) onAdd(title.trim(), icon); }}>
+          <div className="field">
+            <label htmlFor="room-name">Name</label>
+            <input id="room-name" autoFocus value={title} placeholder="Kitchen"
+                   style={{ width: "100%" }}
+                   onChange={(e) => setTitle(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>Icon</label>
+            <IconPicker title={title} icon={icon} onPick={setIcon} />
+          </div>
+          <div className="wiz-foot">
+            <button type="button" className="act" onClick={onClose}>Cancel</button>
+            <button type="submit" className="act primary" disabled={!title.trim()}>Add</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** The icons a room can be given, with the one its name implies marked.
+ *
+ *  Picking is the exception, not the rule: a room called Kitchen already draws a chef's hat,
+ *  and the picker exists for the one called Zone 3 — or the study somebody uses as a nursery.
+ */
+function IconPicker({ title, icon, onPick }: {
+  title: string; icon: string; onPick: (icon: string) => void;
+}) {
+  const inferred = roomIcon(title);
+  return (
+    <div className="iconpick">
+      {Object.entries(ROOM_ICONS).map(([name, Icon]) => {
+        const on = icon ? icon === name : ROOM_ICONS[name] === inferred;
+        return (
+          <Tip key={name} text={icon || name !== "plain" ? name : "no icon"}>
+            <button type="button" className={on ? "on" : ""} aria-pressed={on}
+                    aria-label={name}
+                    // Picking the one it already guessed clears the choice rather than
+                    // freezing it: the room should keep following its name unless somebody
+                    // means to override it.
+                    onClick={() => onPick(on && icon ? "" : name)}>
+              <Icon size={15} strokeWidth={1.8} />
+            </button>
+          </Tip>
+        );
+      })}
+    </div>
+  );
+}
+
+function RoomProperties({ room, project, refresh, onAddDriver }: {
   room: Room; project: Project; refresh: () => void;
+  onAddDriver: (driverId: string, room: Room | null) => void;
 }) {
   const dialog = useDialog();
+  const [tab, setTab] = useState<"properties" | "connections">("properties");
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -934,7 +1163,22 @@ function RoomProperties({ room, project, refresh }: {
   return (
     <>
       <div className="crumbs">Project <span>›</span> <b>{room.title}</b></div>
-      <div className="panel-body">
+      <div className="detail-tabs">
+        {(["properties", "connections"] as const).map((t) => (
+          <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
+            {t[0].toUpperCase() + t.slice(1)}
+          </button>
+        ))}
+      </div>
+      {/* A room is the other question the wiring answers: not "what can this reach" but
+          "what is in here, and how is it joined up". */}
+      {tab === "connections" && (
+        <div className="panel-body">
+          <ConnectionsGraph project={project} room={room}
+                            onAddDriver={(driverId) => onAddDriver(driverId, room)} />
+        </div>
+      )}
+      <div className="panel-body" hidden={tab !== "properties"}>
         <table className="pg">
           <thead><tr><th>Property</th><th>Value</th></tr></thead>
           <tbody>
@@ -943,6 +1187,13 @@ function RoomProperties({ room, project, refresh }: {
             <Row label="Also called" value={room.aliases.join(", ")}
                  onSave={(v) => save({ aliases: v.split(",") })} />
             <Row label="Devices" value={String(devices.length)} readOnly />
+            <tr>
+              <td className="k">Icon</td>
+              <td className="v">
+                <IconPicker title={room.title} icon={room.icon ?? ""}
+                            onPick={(icon) => save({ icon })} />
+              </td>
+            </tr>
           </tbody>
         </table>
 
@@ -979,12 +1230,19 @@ function RoomProperties({ room, project, refresh }: {
   );
 }
 
-function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: {
+function DeviceProperties({ device, project, refresh, room, onBrowse, onPair, onAddDriver,
+                            onGone }: {
   device: Device; project: Project; refresh: () => void; room: Room | null;
   onBrowse: (device: number, driver: Driver) => void;
+  /** Run the driver's own setup and write the answers onto this device. */
+  onPair: (device: number, driver: Driver) => void;
+  /** Add a driver dropped onto the connections canvas — into this device's room. */
+  onAddDriver: (driverId: string, room: Room | null) => void;
   onGone: () => void;
 }) {
-  const [tab, setTab] = useState<"properties" | "controls" | "info" | "adapter">("properties");
+  const [tab, setTab] =
+    useState<"properties" | "controls" | "info" | "adapter" | "connections" | "docs">(
+      "properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
   const own = Object.keys(device.properties);
@@ -996,9 +1254,41 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
   // nodes behind it. Only this one has a process and a list of offers to show.
   const isCoordinator = driver?.runtime === "adapter" && device.parent === null;
 
-  const tabs = isCoordinator
-    ? (["properties", "adapter", "controls", "info"] as const)
-    : (["properties", "controls", "info"] as const);
+  // Connections only where there is wiring to draw. A Hue bulb has no relays and no HDMI, and
+  // an empty tab on every device is a tab nobody learns to ignore.
+  const [wiring, setWiring] = useState<{ control: ControlConn[]; signal: SignalConn[] } | null>(null);
+  const loadWiring = useCallback(async () => {
+    try {
+      const r = await api.connections(device.id);
+      setWiring(r.error ? { control: [], signal: [] } : r);
+    } catch { setWiring({ control: [], signal: [] }); }
+  }, [device.id]);
+  useEffect(() => { loadWiring(); }, [loadWiring]);
+  // A keypad declares no connections, nor does a bulb or a motion sensor — and a button link
+  // runs between exactly those. So having something to draw is wider than the manifest: it is
+  // anything that can start a line or be driven by one.
+  const hasWiring = (!!wiring && (wiring.control.length > 0 || wiring.signal.length > 0))
+    || device.bindings.some((b) => canSource(b) || DRIVABLE.has(b.kind));
+
+  const tabs = [
+    "properties",
+    ...(isCoordinator ? ["adapter"] as const : []),
+    "controls",
+    ...(hasWiring ? ["connections"] as const : []),
+    "info",
+    // The driver's own documentation — how to pair it, what its properties mean, what it does
+    // not do. It was a wall of unrendered Markdown at the bottom of Info, which is where
+    // documentation goes to not be read.
+    ...(driver?.readme ? ["docs"] as const : []),
+  ] as const;
+
+  // Selecting a different device keeps whichever tab was open, which is right until that device
+  // does not have it — a receiver's Connections while an adapter is selected drew a pane with
+  // no tab above it lit.
+  const open = tabs.join();
+  useEffect(() => {
+    if (!open.split(",").includes(tab)) setTab("properties");
+  }, [open, tab]);
 
   return (
     <>
@@ -1031,6 +1321,22 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
                 ))}
               </tbody>
             </table>
+
+            {/* Added without being set up — Skip setup, or a driver whose flow was cancelled.
+                The tree marks it; this is where the marking is answerable, rather than
+                deleting the device and adding it again to get the questions back. */}
+            {device.missing.length > 0 && driver && (
+              <div className="unfinished">
+                <TriangleAlert size={14} strokeWidth={2} />
+                <span>
+                  Not set up: no {device.missing.join(", ")}. Type them in above, or let the
+                  driver find it.
+                </span>
+                <button className="act primary" onClick={() => onPair(device.id, driver)}>
+                  Run setup
+                </button>
+              </div>
+            )}
 
             {project.dev && driver?.origin === "dummy" && (
               <Simulate device={device} refresh={refresh} />
@@ -1120,6 +1426,11 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
           <AdapterTab device={device} project={project} refresh={refresh} />
         )}
 
+        {tab === "connections" && (
+          <ConnectionsGraph project={project} focus={device}
+                            onAddDriver={(driverId) => onAddDriver(driverId, room)} />
+        )}
+
         {tab === "controls" && (
           <>
             {device.bindings.map((b) => (
@@ -1151,12 +1462,27 @@ function DeviceProperties({ device, project, refresh, room, onBrowse, onGone }: 
                   <Row label="Devices behind it" value={String(device.children.length)} readOnly />}
               </tbody>
             </table>
-            {driver?.readme && <p className="hint" style={{ paddingTop: 14 }}>{driver.readme}</p>}
           </>
         )}
+
+        {tab === "docs" && driver?.readme && <Readme text={driver.readme} />}
       </div>
     </>
   );
+}
+
+/** A driver's own README, rendered.
+ *
+ *  Sanitised rather than trusted: a readme arrives inside a `.junodrv` somebody downloaded, and
+ *  a driver package is third-party code. Markdown allows raw HTML, so without this a driver
+ *  could put a script in its documentation and have the configurator run it.
+ */
+function Readme({ text }: { text: string }) {
+  const html = useMemo(
+    () => DOMPurify.sanitize(markdown.parse(text, { async: false }) as string),
+    [text],
+  );
+  return <div className="md" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 /** Set a dummy device's state by hand.

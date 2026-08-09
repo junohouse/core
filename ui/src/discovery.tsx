@@ -109,125 +109,112 @@ export function DiscoveryPanel({
 
   return (
     <>
-      <div className="card">
-        <div className="row">
+      {/* Same shape as the Items search above it — this is a second way to fill the same
+          list, and it read as a different application. */}
+      <div className="items-search">
+        <div className="disc-bar">
           <button className="act primary" onClick={scan} disabled={scanning}>
-            {scanning ? "Listening…" : found ? "Scan again" : "Scan the network"}
+            {scanning ? <><i className="spin" /> Listening…</>
+              : found ? "Scan again" : "Scan the network"}
           </button>
+          <span className="grow" />
           {age !== null && !scanning && (
-            <span style={{ opacity: 0.6 }}>
-              last looked {age < 60 ? `${age}s` : `${Math.round(age / 60)}m`} ago
-            </span>
+            <span className="sub">{age < 60 ? `${age}s` : `${Math.round(age / 60)}m`} ago</span>
           )}
-          <label className="row" style={{ gap: 6 }}>
-            <input type="checkbox" checked={beta} onChange={(e) => setBeta(e.target.checked)} />
-            Include beta builds
-          </label>
         </div>
-        {msg && <p style={{ marginTop: 8, color: "var(--on)" }}>{msg}</p>}
-        {err && <p className="err" style={{ marginTop: 8 }}>{err}</p>}
+        <div className="chips">
+          <button className={beta ? "on" : ""} aria-pressed={beta}
+                  onClick={() => setBeta(!beta)}>Beta builds</button>
+          {found && <span className="sub" style={{ alignSelf: "center" }}>
+            {found.length} found
+          </span>}
+        </div>
+        {msg && <p className="disc-msg">{msg}</p>}
+        {err && <p className="err" style={{ margin: "7px 0 0" }}>{err}</p>}
       </div>
 
+      <div className="panel-body">
+        {found?.length === 0 && !scanning && (
+          <p className="hint" style={{ padding: "14px 12px" }}>
+            Nothing answered. mDNS, SSDP and SDDP are multicast, which a bridged container
+            never hears — if the controller is in Docker, that is the first thing to check.
+          </p>
+        )}
 
-      {found?.map((s) => {
-        const key = `${s.address}/${s.via}`;
-        return (
-          <div className="card" key={key}>
-            <h3>
-              <span>{s.name}</span>
-              <span className="tag">{s.via}</span>
-              {s.installed && <span className="tag accent">driver installed</span>}
-            </h3>
-            <p className="mono">
-              {s.address}
-              {s.service && ` · ${s.service}`}
-            </p>
+        {found?.map((s) => {
+          const key = `${s.address}/${s.via}`;
+          const here = addresses?.has(s.address);
+          return (
+            <div className="found" key={key}>
+              <div className="found-head">
+                <span className={"dot " + (s.installed ? "near" : "far")} />
+                <span className="found-name">{s.name}</span>
+                <span className="tag">{s.via}</span>
+                {here && <span className="tag accent">added</span>}
+              </div>
+              <div className="found-addr">
+                {s.address}{s.service && ` · ${s.service}`}
+              </div>
 
-            {s.installed && (
-              <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: "wrap" }}>
-                <span style={{ flex: 1, minWidth: 180 }}>
-                  Driven by <code>{s.installed}</code>.
-                  {addresses?.has(s.address) && " Already added."}
-                </span>
-                {/* Finding a thing and adding it are one intention, so they are one click.
-                    Telling somebody who just found a bridge to go and look for it again in
-                    another pane is asking them to do the search twice. */}
-                {onAdd && !addresses?.has(s.address) ? (
-                  <button className="act primary" onClick={() => onAdd(s.installed!)}>
-                    Add it
+              {s.installed && !here && (
+                <div className="found-act">
+                  <span className="sub">Driven by {s.installed}</span>
+                  {/* Finding a thing and adding it are one intention, so they are one click.
+                      Telling somebody who just found a bridge to go and look for it again in
+                      another pane is asking them to do the search twice. */}
+                  {onAdd
+                    ? <button className="act primary" onClick={() => onAdd(s.installed!)}>Add</button>
+                    : <span className="sub">Add it from its room.</span>}
+                </div>
+              )}
+
+              {!s.installed && s.candidates.map((c) => (
+                <div className="found-act" key={c.driver_id}>
+                  <span className="sub">
+                    <b style={{ color: "var(--text)" }}>{c.name}</b><br />
+                    {/* The provenance behind the Certified badge, shown before the download
+                        rather than after it. */}
+                    v{c.version} · {size(c.size)} · {c.repo}
+                  </span>
+                  <button className="act primary" disabled={installing !== null}
+                          onClick={() => install(c)}>
+                    {installing === c.driver_id ? "Installing…" : "Install"}
                   </button>
-                ) : addresses?.has(s.address) ? null : (
-                  <span className="mono">Add it from its room, or from Drivers.</span>
-                )}
-              </div>
-            )}
+                </div>
+              ))}
 
-            {!s.installed && s.candidates.length > 0 && (
-              <div style={{ marginTop: 10 }}>
-                {s.candidates.map((c) => (
-                  <div className="row" key={c.driver_id} style={{ marginBottom: 6 }}>
-                    <span style={{ flex: 1, minWidth: 240 }}>
-                      <strong>{c.name}</strong>{" "}
-                      <span className="mono">
-                        {c.driver_id} · v{c.version} · {size(c.size)}
-                      </span>
-                      <br />
-                      {/* The provenance behind the Certified badge, shown before the download
-                          rather than after it. */}
-                      <span className="mono">{c.repo}</span>
-                    </span>
-                    <button
-                      className="act primary"
-                      disabled={installing !== null}
-                      onClick={() => install(c)}
-                    >
-                      {installing === c.driver_id ? "Installing…" : "Install driver"}
+              {!s.installed && s.candidates.length === 0 && (
+                <div className="found-act">
+                  <span className="sub">No certified driver claims this yet.</span>
+                  {s.announced && (
+                    <button className="act" onClick={() =>
+                      setShown((prev) => {
+                        const next = new Set(prev);
+                        next.has(key) ? next.delete(key) : next.add(key);
+                        return next;
+                      })
+                    }>
+                      {shown.has(key) ? "Hide" : "What it said"}
                     </button>
-                  </div>
-                ))}
-              </div>
-            )}
+                  )}
+                </div>
+              )}
 
-            {!s.installed && s.candidates.length === 0 && (
-              <p style={{ marginTop: 6 }}>
-                No certified driver claims this yet.
-                {s.announced && (
-                  <>
-                    {" "}
-                    <button
-                      className="act"
-                      onClick={() =>
-                        setShown((prev) => {
-                          const next = new Set(prev);
-                          next.has(key) ? next.delete(key) : next.add(key);
-                          return next;
-                        })
-                      }
-                    >
-                      {shown.has(key) ? "Hide" : "What it announced"}
-                    </button>
-                  </>
-                )}
-              </p>
-            )}
-
-            {/* The fields a `[[discovery.sddp]]` rule matches on. Here so writing one is
-                reading this table rather than running a packet capture. */}
-            {shown.has(key) && s.announced && (
-              <table style={{ marginTop: 8, fontSize: "0.9em" }}>
-                <tbody>
-                  {Object.entries(s.announced).map(([k, v]) => (
-                    <tr key={k}>
-                      <td className="mono" style={{ paddingRight: 12, opacity: 0.7 }}>{k}</td>
-                      <td className="mono">{v}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        );
-      })}
+              {/* The fields a `[[discovery.sddp]]` rule matches on. Here so writing one is
+                  reading this table rather than running a packet capture. */}
+              {shown.has(key) && s.announced && (
+                <table className="announced">
+                  <tbody>
+                    {Object.entries(s.announced).map(([k, v]) => (
+                      <tr key={k}><td>{k}</td><td>{v}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </>
   );
 }

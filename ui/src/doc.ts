@@ -41,6 +41,65 @@ export type Condition =
 export const isGroup = (c: Condition): c is { kind: "all" | "any"; of: Condition[] } =>
   c.kind === "all" || c.kind === "any";
 
+/** One thing that has to be true, as the connections canvas draws it: a line from a device's
+ *  state socket into a gate.
+ *
+ *  A boolean state and nothing else, because that is what a socket on that canvas *is* — the
+ *  same `detected → true` a sensor offers as a source reads as "there is motion" when it is a
+ *  condition. "Warmer than 21" is a real condition with a number to type, and belongs in the
+ *  rule editor. */
+export type Term = { binding: number; key: string; to: boolean };
+
+/** The gate a line passes through. One per rule, which is what a drawing can show: nested
+ *  groups are a tree, and a tree drawn as boxes is a worse rule editor than the rule editor.
+ *  Anything deeper is left alone — see `gateOf`. */
+export type Gate = { op: "all" | "any" | "not"; terms: Term[] };
+
+/** A condition as a term, or nothing if it is more than the canvas can draw. */
+const asTerm = (c: Condition): Term | null =>
+  c.kind === "state" && typeof c.value === "boolean" && (c.op ?? "eq") === "eq"
+    ? { binding: c.binding, key: c.key, to: c.value }
+    : null;
+
+const asTerms = (list: Condition[]): Term[] | null => {
+  const out = list.map(asTerm);
+  return out.every((t): t is Term => t !== null) ? out : null;
+};
+
+/** What a rule's conditions amount to as one gate, and whatever could not be read that way.
+ *
+ *  A bare list is already an "all" — that is what the engine does with the top level — so a
+ *  rule typed as three state conditions opens as an All box, which is what it means. Anything
+ *  the canvas cannot draw comes back in `keep` and is written out again untouched, so opening
+ *  a rule on the canvas and saving it never quietly deletes the half somebody wrote by hand. */
+export function gateOf(condition: Condition[]): { gate?: Gate; keep?: Condition[] } {
+  if (condition.length === 0) return {};
+  const only = condition.length === 1 ? condition[0] : null;
+  if (only && (only.kind === "all" || only.kind === "any")) {
+    const terms = asTerms(only.of);
+    return terms ? { gate: { op: only.kind, terms } } : { keep: condition };
+  }
+  if (only && only.kind === "not") {
+    // `not` holds one condition, so several terms under it are an `all` inside it.
+    const terms = only.of.kind === "all" ? asTerms(only.of.of) : asTerms([only.of]);
+    return terms ? { gate: { op: "not", terms } } : { keep: condition };
+  }
+  const terms = asTerms(condition);
+  return terms ? { gate: { op: "all", terms } } : { keep: condition };
+}
+
+/** The other direction. An empty gate is written as no condition at all: an `any` of nothing
+ *  is false, and a rule that silently stopped firing because a box on a canvas was still empty
+ *  is the worst thing this could do. */
+export function conditionOf(gate?: Gate, keep?: Condition[]): Condition[] {
+  if (!gate || gate.terms.length === 0) return keep ?? [];
+  const states: Condition[] = gate.terms.map((t) => ({
+    kind: "state", binding: t.binding, key: t.key, value: t.to,
+  }));
+  if (gate.op !== "not") return [{ kind: gate.op, of: states }];
+  return [{ kind: "not", of: states.length === 1 ? states[0] : { kind: "all", of: states } }];
+}
+
 export type Action =
   | { kind: "device"; binding: number; command: string; args?: Record<string, unknown> }
   | { kind: "room"; room: number; command: string; args?: Record<string, unknown> };

@@ -28,12 +28,26 @@ const RULES: [RegExp, LucideIcon][] = [
   [/\b(hall|entry|foyer|landing|stair|corridor)\b/i, Armchair],
 ];
 
-export function roomIcon(title: string): LucideIcon {
-  return RULES.find(([re]) => re.test(title))?.[1] ?? PanelsTopLeft;
+/** The pickable ones, by the name stored on the room. Same set the rules above choose from,
+ *  so a picked icon and an inferred one are the same kind of thing. */
+export const ROOM_ICONS: Record<string, LucideIcon> = {
+  kitchen: ChefHat, dining: UtensilsCrossed, living: Sofa, bedroom: BedDouble, bath: Bath,
+  office: Briefcase, media: Tv, games: Gamepad2, gym: Dumbbell, laundry: WashingMachine,
+  garage: Car, storage: Warehouse, outside: Trees, hall: Armchair, plain: PanelsTopLeft,
+};
+
+export function roomIcon(title: string, icon?: string): LucideIcon {
+  // A stored choice wins; an unrecognised one falls through to the name rather than to a
+  // blank, because a project edited by hand should not be able to break the tree.
+  return (icon ? ROOM_ICONS[icon] : undefined)
+    ?? RULES.find(([re]) => re.test(title))?.[1]
+    ?? PanelsTopLeft;
 }
 
 /** The icon for a room, at the tree's size. */
-export function RoomIcon({ title, size = 14 }: { title: string; size?: number }) {
-  const Icon = roomIcon(title);
+export function RoomIcon({ title, icon, size = 14 }: {
+  title: string; icon?: string; size?: number;
+}) {
+  const Icon = roomIcon(title, icon);
   return <Icon size={size} strokeWidth={1.8} />;
 }

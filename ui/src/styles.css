@@ -170,6 +170,10 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .app { display:flex; flex-direction:column; height:100vh; overflow:hidden; }
 .work { flex:1; min-height:0; overflow:hidden; }
 .app .status { position:static; left:auto; right:auto; flex:none; }
+/* One bar: wordmark, then the view tabs, then Control. The tabs stretch so their selected
+   underline lands on the bar's bottom edge; the logo would stretch with them, hence centring
+   it on its own. */
+.brand-logo { height:18px; align-self:center; margin:0 14px 0 4px; display:block; }
 .app .pane { height:100%; overflow-y:auto; }
 
 /* --- thermostat -------------------------------------------------------------------------
@@ -281,6 +285,13 @@ button.icon-btn > svg { display: block; }
   background: var(--card); border: 1px solid var(--line); border-radius: 10px;
   padding: 18px 20px; box-shadow: 0 14px 44px rgb(0 0 0 / 0.55);
 }
+/* Wider than a word and narrower than the pane: these say what a drag does, not what a thing
+   is called. z-index above the dialog, because a hint inside one still has to be readable. */
+.tip { z-index: 99; max-width: 260px; background: #0d0e11; color: var(--text);
+       border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font-size: 11.5px;
+       line-height: 1.45; box-shadow: 0 6px 20px rgb(0 0 0 / .45); }
+.tip-arrow { fill: #0d0e11; }
+
 .dlg-title { font-size: 1.05em; font-weight: 600; margin: 0; }
 .dlg-desc { color: var(--dim); font-size: 0.9em; margin: 6px 0 0; line-height: 1.5; }
 .dlg-input {

@@ -1,6 +1,35 @@
 import * as AlertDialog from "@radix-ui/react-alert-dialog";
 import * as Dialog from "@radix-ui/react-dialog";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
+
+/** A hint that appears while you are still moving.
+ *
+ *  The browser's own `title` takes about a second of holding still before it shows anything,
+ *  which is longer than anyone waits over a row they are dragging — so the explanation of what
+ *  a drag does was, in practice, invisible. This shows in 120ms, is styled like the rest of
+ *  this UI rather than like the OS, and keeps the keyboard and screen-reader wiring that
+ *  `title` gives away when you replace it with a div.
+ *
+ *      <Tip text="Drag onto a room"><div className="item">…</div></Tip>
+ */
+export function Tip({ text, children, side = "top" }: {
+  text: React.ReactNode; children: React.ReactNode;
+  side?: "top" | "right" | "bottom" | "left";
+}) {
+  if (!text) return <>{children}</>;
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger asChild>{children}</Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content className="tip" side={side} sideOffset={6} collisionPadding={8}>
+          {text}
+          <Tooltip.Arrow className="tip-arrow" width={9} height={5} />
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+}
 
 /** `prompt()` and `confirm()`, as dialogs that belong to this application.
  *
@@ -98,7 +127,11 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
 
   return (
     <Ctx.Provider value={api}>
-      {children}
+      {/* One provider for every `Tip` below it: 120ms to the first, then instant while the
+          pointer keeps moving between them, which is what makes a toolbar readable. */}
+      <Tooltip.Provider delayDuration={120} skipDelayDuration={400}>
+        {children}
+      </Tooltip.Provider>
 
       <Dialog.Root
         open={!!ask}
