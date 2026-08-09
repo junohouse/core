@@ -220,6 +220,16 @@ fn main() -> Result<()> {
             out,
             from_target,
         } => {
+            // A payload `--from-target` copied in, to be removed once it is inside the archive.
+            //
+            // Leaving it behind changes what a *later* command means: a plain `pack` packs
+            // whatever `driver-<os>-<arch>.<ext>` is sitting in the directory, so the sequence
+            // "pack --from-target, rebuild, pack" ships the binary from before the rebuild, with
+            // nothing to see. That sequence is not hypothetical here — copying the dylib in by
+            // hand and packing without the flag is the documented workaround for the bug that
+            // made `--from-target` fail in the first place.
+            let mut staged: Option<PathBuf> = None;
+
             if from_target {
                 // Cargo puts the artefact in the crate's own `target/` when it is standalone,
                 // and in the workspace's when it is a member. Look in both rather than making
@@ -262,11 +272,23 @@ fn main() -> Result<()> {
                 })?;
                 // Named for the machine that built it, which is this one. CI stages each
                 // platform's build under its own name so one package can carry them all.
-                std::fs::copy(&found, dir.join(junod::driver::package::platform_payload()))?;
+                let payload = dir.join(junod::driver::package::platform_payload());
+                // Only clean up a payload this command put there. One that was already in the
+                // directory is somebody's deliberate act — staged by CI, or copied in by hand —
+                // and deleting it because a `--from-target` run happened to overwrite it would
+                // be destroying an input.
+                staged = (!payload.exists()).then(|| payload.clone());
+                std::fs::copy(&found, &payload)?;
             }
 
             let reg = registry(proxies.as_deref())?;
-            let path = junod::driver::Package::build(&dir, &out)?;
+            let built = junod::driver::Package::build(&dir, &out);
+            // Removed whether the build worked or not — a failed pack that leaves a payload
+            // behind arms the same trap as a successful one.
+            if let Some(payload) = &staged {
+                let _ = std::fs::remove_file(payload);
+            }
+            let path = built?;
             // Building is not enough: read it back the way core will, so a broken package
             // fails here rather than on someone's controller.
             let pkg = junod::driver::Package::open(&path, &reg)?;
