@@ -1,0 +1,257 @@
+import { useState } from "react";
+import { House, Plus, Router, TriangleAlert, Wand2 } from "lucide-react";
+import type { Device, Project, Room } from "../../api";
+import { dragPayload, draggedDevices } from "../../lib/dragsel";
+import { activate, cx } from "../../lib/ui";
+import { classIcon, RoomIcon } from "../../components/icons";
+import { Tip } from "../../components/Dialogs";
+import { bridgesOf, devicesIn, unplacedOf } from "./tree";
+import type { MenuTarget, Sel } from "./SystemDesign";
+
+/** Dragging several rows should look like several rows, or the drag says "one" while the
+ *  selection says "five" — which is the whole reason anyone doubted it moved them all. The
+ *  browser reads the element once, during `dragstart`, so it is attached, handed over, and
+ *  taken away on the next tick. */
+function dragGhost(count: number): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "tw-ghost";
+  el.textContent = `${count} devices`;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 0);
+  return el;
+}
+
+/** The house as it is: bridges, then rooms and what is in them, then anything nobody has
+ *  filed yet. Selection, expansion and what a drag carries live above this — see
+ *  `SystemDesign` — because a shift-range and the context menu both need them. */
+export function SystemTree({
+  project, sel, marked, expanded, open, openBridges,
+  onSelect, onPick, onExpand, onToggleRoom, onToggleBridges, onMenu,
+  onDropDevices, onDropDriver, onDeleteMarked, onAddRoom,
+}: {
+  project: Project;
+  sel: Sel;
+  /** Rows in a multi-selection — what Delete and the context menu act on. */
+  marked: Set<number>;
+  /** Devices whose own children or group members are showing. */
+  expanded: Set<number>;
+  /** Rooms that are open. */
+  open: Set<number>;
+  openBridges: boolean;
+  onSelect: (s: Sel) => void;
+  onPick: (id: number, e: React.MouseEvent | React.KeyboardEvent) => void;
+  onExpand: (id: number) => void;
+  onToggleRoom: (id: number) => void;
+  onToggleBridges: () => void;
+  onMenu: (e: React.MouseEvent, t: MenuTarget) => void;
+  onDropDevices: (ids: number[], roomTitle: string) => void;
+  onDropDriver: (driverId: string, room: Room) => void;
+  onDeleteMarked: () => void;
+  onAddRoom: () => void;
+}) {
+  const [dropRoom, setDropRoom] = useState<number | null>(null);
+  const bridges = bridgesOf(project);
+  const unplaced = unplacedOf(project);
+
+  return (
+  <div className="panel">
+    <div className="panel-head">
+      <span className="panel-title">System</span>
+      <span style={{ marginLeft: "auto" }} />
+      <Tip text="Add room">
+        <button className="icon-btn" aria-label="Add room" onClick={onAddRoom}>
+          <Plus size={15} strokeWidth={2} />
+        </button>
+      </Tip>
+    </div>
+    <div className="panel-body">
+      <div className="tw" role="tree" aria-label="System" tabIndex={-1}
+           onKeyDown={(e) => {
+             if (e.key !== "Delete" && e.key !== "Backspace") return;
+             if (marked.size === 0) return;
+             e.preventDefault();
+             onDeleteMarked();
+           }}>
+        <div className={cx("tw-row", sel.kind === "project" && "sel")}
+             role="treeitem" tabIndex={0} aria-selected={sel.kind === "project"}
+             onKeyDown={(e) => activate(e, () => onSelect({ kind: "project" }))}
+             onClick={() => onSelect({ kind: "project" })}>
+          <span className="tw-tw">▾</span>
+          <span className="tw-ic"><House size={14} strokeWidth={1.8} /></span>
+          <span className="tw-label">Project</span>
+          <span className="tw-meta">{project.devices.length}</span>
+        </div>
+
+        {bridges.length > 0 && (
+          <>
+            <div className="tw-row" style={{ paddingLeft: 14 }}
+                 role="treeitem" tabIndex={0} aria-expanded={openBridges}
+                 onKeyDown={(e) => activate(e, () => onToggleBridges())}
+                 onClick={() => onToggleBridges()}>
+              <span className="tw-tw">{openBridges ? "▾" : "▸"}</span>
+              <span className="tw-ic"><Router size={14} strokeWidth={1.8} /></span>
+              <span className="tw-label">Bridges</span>
+              <span className="tw-meta">{bridges.length}</span>
+            </div>
+            {openBridges && bridges.map((d) => (
+              <DeviceNode key={d.id} device={d} project={project} depth={1}
+                          sel={sel} marked={marked} expanded={expanded}
+                          onExpand={onExpand} onPick={onPick}
+                          onMenu={onMenu} />
+            ))}
+          </>
+        )}
+
+        {project.rooms.map((room) => {
+          const devices = devicesIn(project, room);
+          const isOpen = open.has(room.id);
+          return (
+            <div key={room.id}>
+              <div className={cx("tw-row",
+                                 sel.kind === "room" && sel.id === room.id && "sel",
+                                 dropRoom === room.id && "drop")}
+                   style={{ paddingLeft: 14 }}
+                   role="treeitem" tabIndex={0}
+                   aria-selected={sel.kind === "room" && sel.id === room.id}
+                   aria-expanded={isOpen}
+                   onKeyDown={(e) => activate(e, () => onSelect({ kind: "room", id: room.id }))}
+                   onContextMenu={(e) => {
+                     onSelect({ kind: "room", id: room.id });
+                     onMenu(e, { kind: "room", room });
+                   }}
+                   onClick={() => onSelect({ kind: "room", id: room.id })}
+                   onDragOver={(e) => { e.preventDefault(); setDropRoom(room.id); }}
+                   onDragLeave={() => setDropRoom(null)}
+                   onDrop={(e) => {
+                     e.preventDefault(); setDropRoom(null);
+                     const p = e.dataTransfer.getData("text/plain");
+                     const dragged = draggedDevices(p);
+                     if (dragged) onDropDevices(dragged, room.title);
+                     else onDropDriver(p, room);
+                   }}>
+                <span className="tw-tw" onClick={(e) => { e.stopPropagation(); onToggleRoom(room.id); }}>
+                  {devices.length ? (isOpen ? "▾" : "▸") : ""}
+                </span>
+                <span className="tw-ic">
+                  <RoomIcon title={room.title} icon={room.icon} />
+                </span>
+                <span className="tw-label">{room.title}</span>
+                <span className="tw-meta">{devices.length}</span>
+              </div>
+
+              {isOpen && devices.map((d) => (
+                <DeviceNode key={d.id} device={d} project={project} depth={1}
+                            sel={sel} marked={marked} expanded={expanded}
+                            onExpand={onExpand} onPick={onPick}
+                            onMenu={onMenu} />
+              ))}
+            </div>
+          );
+        })}
+
+        {unplaced.length > 0 && (
+          <>
+            <div className="tw-row" style={{ paddingLeft: 14, color: "var(--dim)" }}>
+              <span className="tw-tw">▾</span>
+              <span className="tw-ic"><Wand2 size={14} strokeWidth={1.8} /></span>
+              <span className="tw-label">Not in a room</span>
+              <span className="tw-meta">{unplaced.length}</span>
+            </div>
+            {unplaced.map((d) => (
+              <DeviceNode key={d.id} device={d} project={project} depth={1}
+                          sel={sel} marked={marked} expanded={expanded}
+                          onExpand={onExpand} onPick={onPick}
+                          onMenu={onMenu} />
+            ))}
+          </>
+        )}
+      </div>
+    </div>
+  </div>
+  );
+}
+
+export function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, onPick,
+                      onMenu, showRoom }: {
+  device: Device; project: Project; depth: number;
+  sel: Sel; marked: Set<number>;
+  expanded: Set<number>; onExpand: (id: number) => void;
+  onPick: (id: number, e: React.MouseEvent | React.KeyboardEvent) => void;
+  onMenu: (e: React.MouseEvent, t: { kind: "device"; device: Device }) => void;
+  showRoom?: boolean;
+}) {
+  const open = expanded.has(device.id);
+  const live = device.bindings.some((b) => b.state !== "off" && b.state !== "—");
+  const isBridge = device.children.length > 0;
+  // A group's members hang off it exactly the way a bridge's children do. Same twisty, same
+  // nesting — the tree already knew how to draw "these belong to that", and a group is that.
+  const nested = device.is_group ? device.members : device.children;
+  const children = project.devices.filter((d) => nested.includes(d.id));
+
+  return (
+    <>
+      <div className={cx("tw-row",
+                         sel.kind === "device" && sel.id === device.id && "sel",
+                         marked.has(device.id) && "marked")}
+           style={{ paddingLeft: 14 + depth * 16 }}
+           draggable
+           role="treeitem" tabIndex={0}
+           aria-selected={sel.kind === "device" && sel.id === device.id}
+           onDragStart={(e) => {
+             // Dragging inside the selection takes all of it; dragging outside acts on that
+             // row alone — the same rule the context menu below follows.
+             e.dataTransfer.setData("text/plain", dragPayload(device.id, marked));
+             if (marked.has(device.id) && marked.size > 1) {
+               e.dataTransfer.setDragImage(dragGhost(marked.size), 12, 12);
+             }
+           }}
+           onKeyDown={(e) => activate(e, () => onPick(device.id, e))}
+           onContextMenu={(e) => {
+             // Right-clicking outside the selection acts on that row instead, the way a file
+             // manager does; inside it, the whole selection stands.
+             if (!marked.has(device.id)) onPick(device.id, e);
+             onMenu(e, { kind: "device", device });
+           }}
+           onClick={(e) => onPick(device.id, e)}>
+        <span className="tw-tw" onClick={(e) => { e.stopPropagation(); onExpand(device.id); }}>
+          {device.bindings.length > 1 || isBridge || children.length > 0 ? (open ? "▾" : "▸") : ""}
+        </span>
+        <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
+          {classIcon(device.bindings[0]?.kind ?? "")}
+        </span>
+        <span className="tw-label">{device.name}</span>
+        {/* Added, but not finished. The row is the only place this is visible — the device
+            otherwise looks like any other until something is asked of it and nothing
+            happens. The tooltip names the fields so the fix is one click into Properties. */}
+        {device.missing.length > 0 && (
+          <Tip text={`Setup unfinished — no ${device.missing.join(", ")}`}>
+            <span style={{ color: "var(--warn)", display: "flex", marginLeft: 4 }}>
+              <TriangleAlert size={13} strokeWidth={2} />
+            </span>
+          </Tip>
+        )}
+        <span className="tw-meta">
+          {showRoom
+            ? device.bindings.map((b) => b.room).find(Boolean) ?? "no room"
+            : device.bindings.map((b) => b.state).filter((s) => s !== "—")[0] ?? ""}
+        </span>
+      </div>
+
+      {open && device.bindings.length > 1 && device.bindings.map((b) => (
+        <div key={b.id} className="tw-row" style={{ paddingLeft: 14 + (depth + 1) * 16 }}>
+          <span className="tw-tw" />
+          <span className="tw-ic" style={{ opacity: .6 }}>{classIcon(b.kind, 12)}</span>
+          <span className="tw-label" style={{ color: "var(--dim)" }}>{b.name}</span>
+          <span className="tw-meta">{b.kind}</span>
+        </div>
+      ))}
+      {/* Under a bridge, show what is behind it — with the room each one ended up in, since
+          that is the question you ask while looking at a bridge. */}
+      {open && children.map((c) => (
+        <DeviceNode key={c.id} device={c} project={project} depth={depth + 1}
+                    sel={sel} marked={marked} expanded={expanded} onExpand={onExpand}
+                    onPick={onPick} onMenu={onMenu} showRoom />
+      ))}
+    </>
+  );
+}

@@ -1,0 +1,364 @@
+/** The shapes the controller answers with.
+ *
+ *  One file for every type the configurator reads off the wire, so a change to what core
+ *  serves is a change in one place rather than a hunt through the panes that read it. The
+ *  calls that fetch them are in `client.ts`.
+ */
+
+import type { Doc } from "../lib/doc";
+
+/** One argument, already narrowed to what this device accepts: a bulb's real kelvin range,
+ *  a Roku's actual channels. Controls are built from these, so they cannot offer something
+ *  the hardware will refuse. */
+export type Param = {
+  name: string;
+  type: "bool" | "u8" | "u32" | "i32" | "f32" | "string" | "string_list" | "bytes";
+  optional: boolean;
+  min: number | null;
+  max: number | null;
+  values: string[];
+  doc: string;
+};
+
+export type Command = {
+  name: string;
+  /** What a person calls it — "Set brightness" for `set_level`. From the proxy contract. */
+  title: string;
+  /** `set_level(level=0-100,ramp_ms?)` — empty parens mean it takes nothing. */
+  signature: string;
+  params: Param[];
+};
+
+export type Binding = {
+  id: number;
+  name: string;
+  kind: string;
+  /** Prose for a person: `on 70%`. */
+  state: string;
+  /** The values behind that prose, so a control can start where the device is. */
+  values: Record<string, unknown>;
+  commands: Command[];
+  /** State keys this device reports — what a rule can trigger on or test. */
+  states: { key: string; type: string; title: string }[];
+  /** Notifications it emits — a button press, rather than a value that changed. */
+  events: { name: string; title: string }[];
+  /** The contract as resolved for this device: how many keys a keypad has, what is printed
+   *  on them, whether a bulb does colour. What button links and controls are built from. */
+  capabilities?: Record<string, unknown>;
+  room: string | null;
+};
+
+export type Device = {
+  id: number;
+  name: string;
+  driver_id: string;
+  properties: Record<string, unknown>;
+  /** Own properties plus anything inherited from a bridge. */
+  inherited: Record<string, unknown>;
+  /** What this device still needs before it can work — the driver's own names for the
+   *  properties nobody has filled in. Empty means finished; anything here is a device that
+   *  was added without being set up. */
+  missing: string[];
+  parent: number | null;
+  children: number[];
+  /** The group this device is controlled as part of. Independent of `parent`, which is the
+   *  bridge it is reached through — a Hue bulb usually has both. */
+  group: number | null;
+  /** Devices controlled as part of this one. Empty unless this *is* a group. */
+  members: number[];
+  is_group: boolean;
+  bindings: Binding[];
+};
+
+/** A control connection a driver declares it needs — a relay, a contact, an IR emitter, a
+ *  serial port — and the provider bindings that could satisfy it. `to` is the binding it is
+ *  wired to now, null for a driver that cannot reach its hardware yet. */
+export type ControlConn = {
+  id: number;
+  /** The provider proxy that satisfies it: `relay`, `contact`, `ir_out`, `serial_port`. */
+  kind: string;
+  name: string;
+  required: boolean;
+  to: number | null;
+  options: { binding: number; name: string; device: number; device_name: string }[];
+};
+
+/** One AV endpoint on a device, and the cables into or out of it. A `provider` is an output,
+ *  a `consumer` an input; `class` is what the cable is — HDMI, SPEAKER, DIGITAL_OPTICAL. */
+export type SignalConn = {
+  id: number;
+  dir: "provider" | "consumer";
+  class: string;
+  name: string;
+  links: { device: number; connection: number; device_name: string; name: string }[];
+  options: { device: number; connection: number; device_name: string; name: string }[];
+};
+
+/** One cable, provider end first — the direction the signal travels. */
+export type SignalEnds = {
+  from_device: number; from_connection: number;
+  to_device: number; to_connection: number;
+};
+
+/** What one device declares it can be wired to, without the options and links `ControlConn`
+ *  and `SignalConn` carry — the graph works those out for itself from every device at once. */
+export type DeviceWiring = {
+  device: number;
+  control: { id: number; kind: string; name: string; required: boolean }[];
+  signal: { id: number; dir: "provider" | "consumer"; class: string; name: string }[];
+};
+
+/** A control connection joined to a provider binding somewhere else in the house. */
+export type ControlLink = { device: number; control: number; to: number };
+
+export type Room = {
+  id: number;
+  key: string;
+  title: string;
+  /** A chosen icon. Empty or absent means the tree reads it off the name. */
+  icon?: string;
+  floor: string;
+  aliases: string[];
+  description: string;
+  notes: string[];
+  bindings: number[];
+};
+
+export type Driver = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  version: string;
+  runtime: string;
+  proxies: string[];
+  origin: string;
+  /** Driver id of the bridge this driver's devices live behind, if any. */
+  parent: string | null;
+  devices: number;
+  readme: string | null;
+};
+
+export type Automation = {
+  id: number;
+  name: string;
+  enabled: boolean;
+  summary: string;
+  runs: number;
+  last_run: string | null;
+  created_by: string;
+  /** The rule as stored. Reopening one in the editor loads this, not a rendering of it. */
+  doc: Doc;
+};
+
+/** A rule the household already follows by hand, noticed in the history of the house.
+ *
+ *  `doc` is the compiled rule, and it is here for a reason: the point of one automation format
+ *  is that you can open what the miner wrote in the same editor as anything else and change it
+ *  before agreeing to it. A suggestion you can only accept or refuse is a black box. */
+export type Suggestion = {
+  id: number;
+  /** Which detector found it, so a surprising suggestion can be understood. */
+  kind: string;
+  /** The rule in words — what gets read out loud. */
+  summary: string;
+  /** Why it is being offered: "9 times out of 11". The sentence that makes it credible. */
+  evidence: string;
+  support: number;
+  days: number;
+  /** Precision as a percentage, already rounded. */
+  confidence: number;
+  doc: Doc;
+  /** `approved` or `amended` — nothing else reaches this list. */
+  review?: string;
+  /** Why the reviewer said so, and what about this house decided it. */
+  review_notes?: string;
+  /** The sentence the house will say when it raises this out loud. */
+  spoken?: string;
+};
+
+/** A routine the miner found that nothing has reviewed yet.
+ *
+ *  Not offered to anybody in this state. Shown in the configurator so an installer can see the
+ *  queue rather than wondering why a house that has been watched for a month is silent — and so a
+ *  controller with no reviewer configured is visibly stuck rather than invisibly idle. */
+export type Unreviewed = {
+  id: number;
+  kind: string;
+  rule: string;
+  evidence: string;
+  support: number;
+  days: number;
+  confidence: number;
+  doc: Doc;
+};
+
+/** A rule that keeps being reversed by hand. The honest answer to a suggestion that turned out
+ *  to be wrong: not better mining, but noticing and offering to stop. */
+export type Regret = {
+  automation: number;
+  name: string;
+  fired: number;
+  undone: number;
+  note: string;
+};
+
+/** One screen of a driver's setup flow. The configurator renders these without knowing
+ *  anything about the vendor — that is the whole point. */
+export type PickRow = { value: string; cells: string[]; note: string };
+
+export type SetupStep =
+  | { step: "instruct"; title: string; body: string; continue_label: string }
+  | { step: "form"; title: string; body: string; fields: SetupField[] }
+  | { step: "pick"; title: string; body: string; columns: string[]; rows: PickRow[];
+      field: string; manual: SetupField | null }
+  | { step: "choose"; title: string; body: string; options: Candidate[]; multiple: boolean }
+  | { step: "wait"; title: string; body: string; retry_ms: number }
+  /** `rules` are automations the driver found already set up on the far side. Passed back to
+   *  `/setup/adopt` untouched; core resolves them against what actually got adopted. */
+  | { step: "done"; devices: Candidate[]; rules?: unknown[]; scenes?: unknown[] }
+  | { step: "failed"; reason: string };
+
+export type SetupField = {
+  name: string;
+  label: string;
+  kind: string;
+  help: string;
+  default: unknown;
+  options: string[];
+  required: boolean;
+};
+
+export type Candidate = {
+  label: string;
+  kind: string;
+  driver_id: string;
+  properties: Record<string, unknown>;
+  /** What the driver confirmed when it checked. Proof the device is really there. */
+  verified: string;
+  /** Where the system being set up says this lives — a Hue bridge knows its own rooms. A
+   *  suggestion: core matches or creates it at adopt time, and it beats the batch dropdown. */
+  room?: string;
+};
+
+export type Session = { id: number; driver_id: string; state: unknown; step: SetupStep };
+
+export type Proxy = { name: string; title: string; category: string; commands: string[] };
+
+/** A named arrangement — "Relax". `rooms` is the set it covers: one for an ordinary room,
+ *  several for an open plan where the walls and the space disagree, empty for the whole house.
+ *  Flat, with ids, the same way a room carries its bindings; the client joins them. */
+export type Scene = {
+  id: number;
+  key: string;
+  title: string;
+  rooms: number[];
+  steps: { binding: number; command: string; args: Record<string, unknown> }[];
+};
+
+export type Project = {
+  rooms: Room[];
+  scenes: Scene[];
+  devices: Device[];
+  drivers: Driver[];
+  automations: Automation[];
+  discoverable: { driver_id: string; name: string }[];
+  proxies: Proxy[];
+  /** Dev mode: the dummy drivers exist and their state can be set by hand. On in the
+   *  container, off on a real controller. */
+  dev: boolean;
+};
+
+/** A driver the catalog says would claim a device found on the network.
+ *  Not [`Candidate`], which is a *device* a driver's setup flow offers. */
+export type DriverCandidate = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  /** The build *this* controller can run, which is not always the newest published. */
+  version: string;
+  /** `owner/name` — the provenance behind the Certified badge, shown before anything is
+   *  fetched rather than after. */
+  repo: string;
+  size: number;
+};
+
+/** Something on the network, and what could drive it. */
+export type Sighting = {
+  name: string;
+  address: string;
+  via: "mdns" | "ssdp" | "sddp";
+  service: string;
+  /** A driver already installed that claims this — nothing to fetch. */
+  installed: string | null;
+  candidates: DriverCandidate[];
+  /** What the device announced about itself. Only SDDP says much; it is here so an unclaimed
+   *  row is still useful, because these are the fields a match rule is written against. */
+  announced?: Record<string, string>;
+};
+
+/** A driver in the search list — one this controller has, or one it could fetch. */
+export type CatalogDriver = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  proxies: string[];
+  version: string;
+  parent: string | null;
+  devices: number;
+  /** `local` is installed and draggable; `remote` has to be fetched first. */
+  where: "local" | "remote";
+  origin?: string;
+  repo?: string;
+  size?: number;
+};
+
+/** What is inside a package someone dropped, so they can be told before it is installed. */
+export type InspectedPackage = {
+  ok?: boolean;
+  name: string;
+  version: string;
+  manufacturer: string;
+  size: number;
+  drivers: {
+    driver_id: string;
+    name: string;
+    proxies: string[];
+    /** Already installed — this would replace it. Worth saying out loud. */
+    replaces: boolean;
+  }[];
+};
+
+/** An adapter: a whole foreign system — a Zigbee mesh, a Control4 project — behind a child
+ *  process. Everything here is about the process and the systems it holds, because that is
+ *  what nothing else in this app could see. */
+export type Adapter = {
+  driver_id: string;
+  name: string;
+  manufacturer: string;
+  version: string;
+  devices: number;
+  coordinators: { id: number; name: string; children: number; offering: number }[];
+  /** False with no coordinator is the resting state, not a fault — nothing spawns until
+   *  there is a system to talk to. False *with* one is the fault. */
+  running: boolean;
+  /** The number that gives away a crash loop, which a snapshot otherwise hides. */
+  restarts: number;
+  dropped: number;
+  /** Nodes reported and not yet adopted, across every coordinator. */
+  offering: number;
+  has_ui: boolean;
+};
+
+/** One device an adapter has found and nobody has adopted. */
+export type AdapterNode = {
+  driver: string;
+  coordinator: number;
+  node: string;
+  name: string;
+  kind: string;
+  manufacturer: string;
+  model: string;
+  online: boolean;
+  /** Where the far side says it lives. A suggestion; the room picker still wins. */
+  room: string | null;
+};

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { api, type InspectedPackage } from "./api";
+import { api, type InspectedPackage } from "../api";
 
 /** Drop a `.junodrv` anywhere on the configurator to install it.
  *
@@ -13,7 +13,7 @@ import { api, type InspectedPackage } from "./api";
  * Listening on the window rather than a panel because a drop target you have to find is one
  * people miss. The overlay only appears once something is actually being dragged in.
  */
-export function DropZone({ refresh }: { refresh: () => void }) {
+export function PackageDropZone({ refresh }: { refresh: () => void }) {
   const [over, setOver] = useState(false);
   const [pending, setPending] = useState<{ file: File; found: InspectedPackage } | null>(null);
   const [busy, setBusy] = useState(false);

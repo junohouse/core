@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, type Project } from "./api";
-import { AutomationsPane } from "./automations";
+import { useCallback, useState } from "react";
 import { Toaster } from "sonner";
-import { DropZone } from "./dropzone";
-import { Dialogs } from "./dialog";
-import { SystemDesign } from "./composer";
+import { api, type Project } from "./api";
+import { usePoll } from "./lib/ui";
+import { Dialogs } from "./components/Dialogs";
+import { PackageDropZone } from "./components/PackageDropZone";
+import { SystemDesign } from "./pages/design/SystemDesign";
+import { AutomationsPage } from "./pages/automations/AutomationsPage";
 import logo from "./juno-logo.svg";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
@@ -31,12 +32,8 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    refresh();
-    // Other things change the house — a rule firing, a voice command, a wall switch.
-    const t = setInterval(refresh, 2000);
-    return () => clearInterval(t);
-  }, [refresh]);
+  // Other things change the house — a rule firing, a voice command, a wall switch.
+  usePoll(refresh, 2000);
 
   if (error && !project) {
     return (
@@ -68,7 +65,7 @@ export default function App() {
       <div className="work">
         {view === "design"
           ? <SystemDesign project={project} refresh={refresh} />
-          : <div className="pane"><AutomationsPane project={project} refresh={refresh} /></div>}
+          : <div className="pane"><AutomationsPage project={project} refresh={refresh} /></div>}
       </div>
 
       <footer className="status">
@@ -78,7 +75,7 @@ export default function App() {
         <span>{project.automations.length} automations</span>
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
-      <DropZone refresh={refresh} />
+      <PackageDropZone refresh={refresh} />
       {/* Dark to match the configurator; rich colours so a failure reads as one at a glance. */}
       <Toaster theme="dark" richColors position="bottom-right" closeButton />
     </div>

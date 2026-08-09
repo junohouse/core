@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Candidate, type Driver, type PickRow, type Project,
-         type Session } from "./api";
-import { Tip } from "./dialog";
+         type Session } from "../../api";
+import { Tip } from "../../components/Dialogs";
 
 // Runs whatever a driver's setup flow returns.
 ///

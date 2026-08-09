@@ -1,0 +1,435 @@
+import { useState } from "react";
+import { Cpu, Link2, PanelsTopLeft, Pencil, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import { api, type Device, type Driver, type Project, type Room } from "../../api";
+import { roomOf } from "../../lib/project";
+import { toggleIn } from "../../lib/ui";
+import { useDialog, Tip } from "../../components/Dialogs";
+import { ContextMenu, useContextMenu, type MenuItem } from "../../components/ContextMenu";
+import { ItemsBrowser } from "./ItemsBrowser";
+import { SetupWizard } from "./SetupWizard";
+import { SystemTree } from "./SystemTree";
+import { visibleDevices } from "./tree";
+import { DeviceProperties } from "./properties/DeviceProperties";
+import { NewRoom } from "./properties/NewRoom";
+import { ProjectProperties } from "./properties/ProjectProperties";
+import { RoomProperties } from "./properties/RoomProperties";
+
+/** What the properties pane is showing. */
+export type Sel =
+  | { kind: "project" }
+  | { kind: "room"; id: number }
+  | { kind: "device"; id: number }
+  | { kind: "binding"; id: number };
+
+/** What a right-click was on. */
+export type MenuTarget =
+  | { kind: "room"; room: Room }
+  | { kind: "device"; device: Device }
+  | { kind: "driver"; driver: Driver };
+
+/** System Design: the tree of what exists, the properties of whatever is selected, and the
+ *  catalogue of what can be added — Composer's three panes.
+ *
+ *  Drivers and Discovery both live here now: choosing a driver and finding the hardware it
+ *  drives are the same job, and were two tabs away from each other and from the room you were
+ *  putting it in. */
+export function SystemDesign({ project, refresh }: {
+  project: Project; refresh: () => void;
+}) {
+  const dialog = useDialog();
+  const [sel, setSel] = useState<Sel>({ kind: "project" });
+
+  // Whatever is selected can be deleted out from under this — from the context menu, from a
+  // bulk remove, or by another tab. Reading it back with a `!` was a lie that blanked the
+  // whole page on every delete. Resolve it, and fall back when it is gone.
+  const selectedDevice =
+    sel.kind === "device" ? project.devices.find((d) => d.id === sel.id) ?? null : null;
+  // Deliberately not calling setSel here. Everything below reads the resolved values, so a
+  // stale id harms nothing, and writing state during render is its own class of bug.
+  const [open, setOpen] = useState<Set<number>>(new Set(project.rooms.map((r) => r.id)));
+  const [openBridges, setOpenBridges] = useState(true);
+  const [wizard, setWizard] =
+    useState<{
+      driver: Driver; room: string; browse?: number; applyTo?: number; roomFixed?: boolean;
+    } | null>(null);
+  const [pickedDriver, setPicked] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  // Multi-selection, for removing a run of devices in one go. Kept apart from `sel` — that
+  // one drives the properties pane, which can only ever show one thing.
+  const [marked, setMarked] = useState<Set<number>>(new Set());
+  const [anchor, setAnchor] = useState<number | null>(null);
+  // Expansion lives up here rather than inside each row so the order of the rows on screen
+  // can be computed. A shift-range that guessed at it would select devices that are not
+  // between the two you clicked — and then delete them.
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const [newRoom, setNewRoom] = useState(false);
+  const menu = useContextMenu<MenuTarget>();
+
+  const selectedRoom =
+    sel.kind === "room" ? project.rooms.find((r) => r.id === sel.id) ?? null
+    : selectedDevice
+      ? roomOf(project, selectedDevice) ?? null
+      : null;
+
+  async function addTo(driverId: string, room: Room | null) {
+    setErr(null);
+    let driver = project.drivers.find((d) => d.driver_id === driverId);
+
+    // Dragged from the registry rather than from what is installed. Dropping it is the
+    // decision, so the download happens here rather than behind a button that has to be
+    // found and pressed first.
+    if (!driver) {
+      if (!room) { setErr("Pick a room first."); return; }
+      const t = toast.loading(`Fetching ${driverId}…`);
+      try {
+        const r = await api.installFromRegistry(driverId, "beta");
+        if (r.error) { toast.error(r.error, { id: t }); return; }
+        toast.success(`Installed ${(r.installed ?? [driverId]).join(", ")}`, { id: t });
+        // The wizard needs the driver as the controller now describes it, not as the
+        // catalog did.
+        const fresh = await api.project();
+        driver = fresh.drivers.find((d) => d.driver_id === driverId);
+        refresh();
+      } catch (e) {
+        toast.error(String(e), { id: t });
+        return;
+      }
+      if (!driver) return;
+    }
+    if (driver.parent) {
+      const bridge = project.drivers.find((d) => d.driver_id === driver.parent);
+      setErr(`${driver.name} lives behind a ${bridge?.name ?? driver.parent}. Add that; its ` +
+             `devices come with it.`);
+      return;
+    }
+    if (!room) { setErr("Pick a room first."); return; }
+    // Dropped onto a room, or added to the selected one. Either way the room is settled and
+    // the wizard should not ask for it again on the last screen.
+    setWizard({ driver, room: room.title, roomFixed: true });
+  }
+
+  /** Every device the drag named, not just the one under the cursor. Sequential because each
+   *  call is a write to the same project, and reporting every failure rather than stopping at
+   *  the first keeps a run of twelve from hiding eleven problems behind one. */
+  async function moveDevices(deviceIds: number[], roomTitle: string) {
+    setErr(null);
+    const failed: string[] = [];
+    for (const id of deviceIds) {
+      const r = await api.setDeviceRoom(id, roomTitle);
+      if (r.error) {
+        const name = project.devices.find((d) => d.id === id)?.name ?? String(id);
+        failed.push(`${name}: ${r.error}`);
+      }
+    }
+    if (failed.length) setErr(failed.join(" · "));
+    refresh();
+  }
+
+  /** Make a group out of the selection. The name is asked for up front because "Group" with a
+   *  number after it is not something anyone would say out loud, and the whole point of a
+   *  group is being able to ask for it by name. */
+  async function groupMarked() {
+    const ids = [...marked];
+    if (ids.length < 2) return;
+    const name = await dialog.ask({
+      title: `Group ${ids.length} devices`,
+      description: "They stay individually controllable — this adds one more thing that "
+        + "controls them together.",
+      placeholder: "Island Cans",
+      confirmLabel: "Group",
+    });
+    if (!name) return;
+
+    const r = await api.addGroup(name, ids);
+    if (r.error) { setErr(r.error); return; }
+    if (r.problems?.length) setErr(r.problems.join(" · "));
+    else toast.success(`Grouped ${ids.length} devices as ${name}`);
+    setMarked(new Set());
+    if (r.group !== undefined) setSel({ kind: "device", id: r.group });
+    refresh();
+  }
+
+  async function ungroup(device: Device) {
+    const r = await api.setDeviceGroup(device.id, null);
+    if (r.error) setErr(r.error); else refresh();
+  }
+
+  /** "Move to…", for one device or a whole selection. Typing a room that does not exist is
+   *  treated as wanting it — the alternative is cancelling, going to make the room, finding
+   *  the devices again, and coming back, which is four steps to answer a question the name
+   *  already answered. It still asks first: a typo should not quietly add a room to the house. */
+  async function moveToPrompt(deviceIds: number[], what: string) {
+    const titles = project.rooms.map((r) => r.title);
+    const to = await dialog.ask({
+      title: `Move ${what}`,
+      placeholder: "Room name",
+      confirmLabel: "Move",
+      options: titles,
+    });
+    if (!to) return;
+
+    const existing = titles.find((t) => t.toLowerCase() === to.toLowerCase());
+    if (!existing) {
+      if (!await dialog.confirm({
+        title: `Create room “${to}”?`,
+        description: `There is no room by that name. It will be made, and ${what} moved there.`,
+        confirmLabel: "Create and move",
+      })) return;
+      const made = await api.addRoom(to);
+      if (made.error) { setErr(made.error); return; }
+    }
+    // The room's own spelling wins, so a house does not end up with "Den" and "den".
+    await moveDevices(deviceIds, existing ?? to);
+  }
+
+  /** Plain click selects one. Shift extends from the last one clicked; ctrl/cmd adds or
+   *  removes a single row without disturbing the rest. */
+  function pickDevice(id: number, e: React.MouseEvent | React.KeyboardEvent) {
+    setSel({ kind: "device", id });
+    if (e.shiftKey && anchor !== null && anchor !== id) {
+      const order = visibleDevices(project, { open, openBridges, expanded });
+      const a = order.indexOf(anchor);
+      const b = order.indexOf(id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        setMarked(new Set(order.slice(lo, hi + 1)));
+        return;
+      }
+    }
+    if (e.metaKey || e.ctrlKey) {
+      setMarked(toggleIn(marked, id));
+      setAnchor(id);
+      return;
+    }
+    setMarked(new Set());
+    setAnchor(id);
+  }
+
+  async function removeMarked() {
+    const ids = [...marked];
+    if (ids.length === 0) return;
+    const named = ids
+      .map((id) => project.devices.find((d) => d.id === id)?.name ?? String(id));
+    if (!await dialog.confirm({
+      title: `Remove ${ids.length} devices?`,
+      description: named.join(", "),
+      confirmLabel: "Remove", danger: true,
+    })) return;
+
+    // Children first: core refuses to remove a bridge while anything is still behind it, so
+    // removing a bridge and its bulbs together only works in that order.
+    const depth = (id: number) =>
+      project.devices.find((d) => d.id === id)?.children.length ?? 0;
+    const failed: string[] = [];
+    for (const id of ids.sort((a, b) => depth(a) - depth(b))) {
+      const r = await api.removeDevice(id);
+      if (r.error) failed.push(`${project.devices.find((d) => d.id === id)?.name}: ${r.error}`);
+    }
+    setMarked(new Set());
+    setAnchor(null);
+    setSel({ kind: "project" });
+    if (failed.length) failed.forEach((f) => toast.error(f));
+    else toast.success(`Removed ${ids.length} device${ids.length === 1 ? "" : "s"}`);
+    refresh();
+  }
+
+  function menuItems(): MenuItem[] {
+    const target = menu.open?.target;
+    if (!target) return [];
+
+    if (target.kind === "room") {
+      const room = target.room;
+      return [
+        { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
+            const title = await dialog.ask({
+              title: "Rename room", initial: room.title, confirmLabel: "Rename",
+            });
+            if (title && title !== room.title) {
+              await api.updateRoom(room.id, { title }); refresh();
+            }
+          } },
+        { label: "Add a device…", icon: <Plus size={14} />, onSelect: () => {
+            setSel({ kind: "room", id: room.id });
+            if (pickedDriver) addTo(pickedDriver, room);
+            else setErr("Pick a driver in Items, then right-click the room again.");
+          } },
+        { divider: true, label: "" },
+        { label: "Remove room", icon: <Trash2 size={14} />, danger: true, onSelect: async () => {
+            if (!await dialog.confirm({
+              title: `Remove ${room.title}?`,
+              description: "Its devices stay, but end up in no room.",
+              confirmLabel: "Remove", danger: true,
+            })) return;
+            const r = await api.removeRoom(room.id);
+            if (r.error) toast.error(`${room.title}: ${r.error}`);
+            else toast.success(`Removed ${room.title}`);
+            refresh();
+          } },
+      ];
+    }
+
+    // A right-click inside a multi-selection is about the selection, not the row under the
+    // cursor. Offering "Rename…" for eight devices would be a lie.
+    if (target.kind === "device" && marked.size > 1 && marked.has(target.device.id)) {
+      return [
+        { label: `Group these ${marked.size} together…`, icon: <Link2 size={14} />,
+          onSelect: groupMarked },
+        { label: `Move ${marked.size} devices to…`, icon: <PanelsTopLeft size={14} />,
+          onSelect: () => moveToPrompt([...marked], `${marked.size} devices`) },
+        { divider: true, label: "" },
+        { label: `Remove ${marked.size} devices`, icon: <Trash2 size={14} />, danger: true,
+          onSelect: removeMarked },
+      ];
+    }
+
+    if (target.kind === "device") {
+      const device = target.device;
+      const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
+      const isBridge = device.bindings.some((b) => b.kind === "bridge");
+      return [
+        { label: "Rename…", icon: <Pencil size={14} />, onSelect: async () => {
+            const name = await dialog.ask({
+              title: "Rename device", initial: device.name, confirmLabel: "Rename",
+            });
+            if (name && name !== device.name) {
+              await api.renameDevice(device.id, name); refresh();
+            }
+          } },
+        { label: "Properties", icon: <PanelsTopLeft size={14} />,
+          onSelect: () => setSel({ kind: "device", id: device.id }) },
+        ...(isBridge && driver
+          ? [{ label: "Add devices from this bridge…", icon: <Plus size={14} />,
+               // No room preselected: a bridge's devices are scattered across the house, so
+               // the first room in the list is a guess dressed up as an answer. They come in
+               // unplaced and get filed from the tree.
+               onSelect: () => setWizard({ driver, room: "", browse: device.id }) }]
+          : []),
+        // Moving a device between rooms without dragging, for anyone who would rather not.
+        // Offered even with no rooms yet, since the prompt can make the first one.
+        { label: "Move to…", icon: <PanelsTopLeft size={14} />,
+          onSelect: () => moveToPrompt([device.id], device.name) },
+        ...(device.group !== null
+          ? [{ label: "Remove from group", icon: <Link2 size={14} />,
+               onSelect: () => ungroup(device) }]
+          : []),
+        { divider: true, label: "" },
+        { label: "Remove device", icon: <Trash2 size={14} />, danger: true,
+          disabled: device.children.length > 0,
+          onSelect: async () => {
+            const r = await api.removeDevice(device.id);
+            if (r.error) toast.error(`${device.name}: ${r.error}`);
+            else toast.success(`Removed ${device.name}`);
+            refresh();
+          } },
+      ];
+    }
+
+    const driver = target.driver;
+    return [
+      { label: `Add ${driver.name}…`, icon: <Plus size={14} />, disabled: !!driver.parent,
+        onSelect: () => addTo(driver.driver_id, selectedRoom) },
+      { label: "Show in Drivers", icon: <Cpu size={14} />,
+        onSelect: () => setPicked(driver.driver_id) },
+    ];
+  }
+
+  return (
+    <div className="composer">
+      <SystemTree project={project} sel={sel} marked={marked} expanded={expanded}
+                  open={open} openBridges={openBridges}
+                  onSelect={setSel} onPick={pickDevice}
+                  onExpand={(id) => setExpanded(toggleIn(expanded, id))}
+                  onToggleRoom={(id) => setOpen(toggleIn(open, id))}
+                  onToggleBridges={() => setOpenBridges(!openBridges)}
+                  onMenu={menu.show}
+                  onDropDevices={moveDevices} onDropDriver={addTo}
+                  onDeleteMarked={removeMarked} onAddRoom={() => setNewRoom(true)} />
+
+      {/* ---- properties ------------------------------------------------------------ */}
+      <div className="panel">
+        {err && <p className="err" style={{ padding: "10px 14px 0" }}>{err}</p>}
+        {sel.kind === "room" && selectedRoom
+          ? <RoomProperties room={selectedRoom} project={project} refresh={refresh}
+                            onAddDriver={addTo} />
+          : selectedDevice
+            ? <DeviceProperties device={selectedDevice}
+                                project={project} refresh={refresh}
+                                room={selectedRoom}
+                                onBrowse={(d, driver) =>
+                                  setWizard({ driver, room: "", browse: d })}
+                                onPair={(d, driver) =>
+                                  setWizard({ driver, room: "", applyTo: d })}
+                                onAddDriver={addTo}
+                                onGone={() => setSel({ kind: "project" })} />
+            : <ProjectProperties project={project} refresh={refresh} />}
+      </div>
+
+      {/* ---- items ----------------------------------------------------------------- */}
+      <div className="panel items">
+        <div className="panel-head"><span className="panel-title">Items</span></div>
+        <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
+                      refresh={refresh} onMenu={menu.show}
+                      onAdd={(driverId) => {
+                        const driver = project.drivers.find((d) => d.driver_id === driverId);
+                        // No room preselected: something just found on the network has not said
+                        // where it lives, and the first room in the list is a guess dressed up
+                        // as an answer.
+                        if (driver) setWizard({ driver, room: "" });
+                        else setErr(`${driverId} is not installed on this controller.`);
+                      }} />
+        <div className="toolbar">
+          <Tip text={!selectedRoom ? "Select a room first" : "Add to the selected room"}>
+            {/* A disabled button swallows pointer events and with them the tooltip, so the
+                span is what the pointer actually reaches. */}
+            <span style={{ width: "100%" }}>
+              <button className="act primary" style={{ width: "100%" }}
+                      disabled={!pickedDriver || !selectedRoom}
+                      onClick={() => addTo(pickedDriver!, selectedRoom)}>
+                {selectedRoom ? `Add to ${selectedRoom.title}` : "Select a room"}
+              </button>
+            </span>
+          </Tip>
+        </div>
+      </div>
+
+      {menu.open && (
+        <ContextMenu x={menu.open.x} y={menu.open.y} items={menuItems()}
+                     onClose={menu.close} />
+      )}
+
+      {newRoom && (
+        <NewRoom onClose={() => setNewRoom(false)}
+                 onAdd={async (title, icon) => {
+                   const r = await api.addRoom(title, icon || undefined);
+                   if (r.error) toast.error(r.error);
+                   else { setNewRoom(false); refresh(); }
+                 }} />
+      )}
+
+      {/* Setting a device up is a dialog over the project, not a replacement for it —
+          losing sight of the tree while adding to it is disorienting. */}
+      {wizard && (
+        <div className="scrim" onMouseDown={() => setWizard(null)}>
+          <div className="modal" onMouseDown={(e) => e.stopPropagation()} role="dialog"
+               aria-modal="true" aria-label={`Set up ${wizard.driver.name}`}>
+            <div className="modal-head">
+              <h2>{wizard.driver.name}</h2>
+              <span className="sub">
+                {wizard.browse !== undefined ? "add devices" : `into ${wizard.room}`}
+              </span>
+              <button aria-label="Close" onClick={() => setWizard(null)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
+                           roomFixed={wizard.roomFixed} browseDevice={wizard.browse}
+                           applyTo={wizard.applyTo}
+                           onDone={() => { setWizard(null); refresh(); }}
+                           onCancel={() => setWizard(null)} />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

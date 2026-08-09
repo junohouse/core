@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "check": "node src/doc.check.ts && node src/dragsel.check.ts && node --experimental-strip-types src/color.check.ts && node --experimental-strip-types src/layout.check.ts"
+    "check": "node src/lib/doc.check.ts && node src/lib/dragsel.check.ts && node --experimental-strip-types src/lib/color.check.ts && node --experimental-strip-types src/lib/layout.check.ts"
   },
   "dependencies": {
     "@radix-ui/react-alert-dialog": "^1.1.23",

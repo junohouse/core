@@ -4,8 +4,8 @@ import ShadeSlider from "@uiw/react-color-shade-slider";
 import EditableInputRGBA from "@uiw/react-color-editable-input-rgba";
 import Swatch from "@uiw/react-color-swatch";
 import { hsvaToHex, hexToHsva, type HsvaColor } from "@uiw/color-convert";
-import type { Automation, Project } from "./api";
-import { cctToHex, projectColors, STOCK, type Hs } from "./color";
+import type { Automation, Project } from "../api";
+import { cctToHex, projectColors, STOCK, type Hs } from "../lib/color";
 
 /** What a light is being told to become.
  *

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { api, type Adapter, type AdapterNode, type Device, type Project } from "./api";
-import { Tip } from "./dialog";
+import { api, type Adapter, type AdapterNode, type Device, type Project } from "../../api";
+import { Tip } from "../../components/Dialogs";
 
 /** Everything an adapter coordinator has to say about itself.
  *

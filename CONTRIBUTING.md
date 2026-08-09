@@ -47,7 +47,8 @@ manifest format, the package format, and the reference published from them.
 | Add a driver runtime (Python, WASM) | `src/driver/`, implementing `DriverModule` |
 | Change what an installer can wire | `src/house/project.rs` |
 | Change how drivers are found, installed, or updated | `src/driver/catalog.rs` |
-| Add a trigger, condition or action | `src/house/automation.rs`, then the editor in `ui/src/automations.tsx` and its types in `ui/src/doc.ts` |
+| Add a trigger, condition or action | `src/house/automation.rs`, then the editor in `ui/src/pages/automations/` and its types in `ui/src/lib/doc.ts` |
+| Change anything in the configurator | `ui/src/` — its layout is described in `ui/src/README.md` |
 | Change what the house learns from history | `src/house/insight.rs` |
 | Change what a reviewer may adjust | `insight::Amendment` — and think hard before adding a field that names a device |
 | Change when the house speaks unprompted | `src/house/moment.rs` |

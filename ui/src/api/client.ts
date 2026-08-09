@@ -1,0 +1,318 @@
+/** Every call the configurator makes to the controller.
+ *
+ *  One object rather than `fetch` scattered through the panes: the URL a panel talks to is a
+ *  contract with core, and a contract nobody can list is one that drifts. The shapes these
+ *  answer with are in `types.ts`.
+ */
+
+import type { Doc } from "../lib/doc";
+import type {
+  Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
+  DeviceWiring, InspectedPackage, Project, Regret, Session, Sighting, SignalConn, SignalEnds,
+  Suggestion, Unreviewed,
+} from "./types";
+
+async function json<T>(path: string, init?: RequestInit): Promise<T> {
+  const r = await fetch(path, init);
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json() as Promise<T>;
+}
+
+/** A write. Every one of these was three identical lines of headers and `JSON.stringify`; the
+ *  one that got them subtly wrong would have failed at runtime with a shrug from core. */
+const post = <T>(path: string, body: unknown) =>
+  json<T>(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+/** Bytes rather than a document — a `.junodrv` package or a project archive. */
+const upload = <T>(path: string, file: File | Blob) =>
+  json<T>(path, {
+    method: "POST",
+    headers: { "content-type": "application/octet-stream" },
+    body: file,
+  });
+
+/**
+ * Wait for a job the controller started, and hand back what it produced.
+ *
+ * `POST /setup/start` and `/setup/advance` do not answer with a session any more — they answer
+ * with a job id and get on with it, because a setup step talks to hardware and holding an HTTP
+ * request open for a bridge that is thinking about it is how a page ends up looking frozen.
+ * The session arrives as the job's `detail` once it is `done`.
+ *
+ * This lives here rather than in the wizard so there is one place that knows the job protocol,
+ * and the wizard keeps asking for a session and getting one.
+ */
+async function awaitJob<T>(job: string): Promise<{ ok?: boolean; session?: T; error?: string }> {
+  // Setup steps are seconds, not minutes: a bridge probe, a pairing wait, a light list. The
+  // ceiling is generous enough for a slow bridge and short enough that a wedged job surfaces
+  // as an error rather than a spinner nobody ever stops watching.
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    const r = await json<{ state?: string; detail?: unknown; error?: string }>(
+      `/job?id=${encodeURIComponent(job)}`,
+    );
+    if (r.error) return { error: r.error };
+    if (r.state === "done") return { ok: true, session: r.detail as T };
+    if (r.state === "failed") return { error: String(r.detail ?? "the setup step failed") };
+    if (r.state === "cancelled") return { error: "cancelled" };
+    await new Promise((done) => setTimeout(done, 400));
+  }
+  return { error: "the controller is taking too long to answer" };
+}
+
+/** Start a setup step and wait for the session it produces. The three entry points differ only
+ *  in what they post, so they are one function with three doors. */
+async function setupJob(path: string, body: unknown) {
+  const started = await post<{ job?: string; session?: Session; error?: string }>(path, body);
+  if (started.error) return started;
+  // A controller that answered directly is still answered directly.
+  if (!started.job) return started;
+  return awaitJob<Session>(started.job);
+}
+
+export const api = {
+  project: () => json<Project>("/project"),
+
+  /** Every command the assistant can issue also works from here — one gate, not two. */
+  call: (name: string, args: unknown, room?: string) =>
+    post<Record<string, unknown>>("/call", { name, arguments: args, room }),
+
+  /** What a room can be asked to do, and the scenes it could activate. Served rather than
+   *  written down in the configurator — core owns the list. */
+  roomCommands: () =>
+    json<{
+      commands: { name: string; title: string; args: string[] }[];
+      scenes: { id: number; key: string; title: string; rooms: number[] }[];
+    }>("/room/commands"),
+
+  /** Save a rule. A `doc` carrying an id replaces that rule; without one it is new. */
+  saveAutomation: (doc: Doc) =>
+    post<{ ok?: boolean; automation?: number; error?: string }>("/automation", doc),
+
+  automations: () => json<{ automations: Automation[]; regrets: Regret[] }>("/automations"),
+
+  adapters: () => json<{ adapters: Adapter[] }>("/adapters"),
+
+  adapterNodes: () => json<{ nodes: AdapterNode[] }>("/adapter/nodes"),
+
+  /** The driver's own settings page, as text. Fetched separately from the list because it is
+   *  large and only the open one is ever shown. */
+  adapterUi: (driver_id: string) =>
+    json<{ html?: string; error?: string }>(
+      `/adapter/ui?driver_id=${encodeURIComponent(driver_id)}`,
+    ),
+
+  /** Take offered nodes into the project. Omitting `nodes` takes everything that coordinator
+   *  has, which is what importing a system somebody already commissioned means. */
+  adapterAdopt: (coordinator: number, room?: string, nodes?: string[]) =>
+    post<{ ok?: boolean; adopted?: number; error?: string }>(
+      "/adapter/adopt", { coordinator, room, nodes }),
+
+  installDriver: (path: string) =>
+    post<Record<string, unknown>>("/drivers/install", { path, origin: "sideloaded" }),
+
+  removeDriver: (driver_id: string) =>
+    post<Record<string, unknown>>("/drivers/remove", { driver_id }),
+
+  /** `icon` only when somebody picked one — left out, the room follows its name. */
+  addRoom: (title: string, icon?: string) =>
+    post<{ error?: string; id?: number }>("/room", { title, icon }),
+
+  setupStart: (driver_id: string) => setupJob("/setup/start", { driver_id }),
+
+  /** Browse what is behind a bridge that is already set up — no pairing needed. */
+  setupBrowse: (device: number) => setupJob("/setup/start", { device }),
+
+  setupAdvance: (session: Session, input: Record<string, unknown>) =>
+    setupJob("/setup/advance", { session, input }),
+
+  /** `rules` are automations the far side already had. Core creates them disabled — see
+   *  `ImportedRule` — and names back the ones it managed, so the wizard can say how many
+   *  are waiting rather than leaving somebody to find them by accident. */
+  setupAdopt: (
+    driver_id: string,
+    devices: Candidate[],
+    room: string,
+    parent?: number,
+    rules?: unknown[],
+    scenes?: unknown[],
+  ) =>
+    post<{
+      ok?: boolean;
+      added?: { name: string; verified: string; room?: string }[];
+      imported?: string[];
+      scenes?: string[];
+      problems?: string[];
+      error?: string;
+    }>("/setup/adopt", { driver_id, devices, room, parent, rules, scenes }),
+
+  /** Make a group out of devices that are already there. */
+  addGroup: (name: string, members: number[]) =>
+    post<{ ok?: boolean; group?: number; problems?: string[]; error?: string }>(
+      "/group", { name, members }),
+
+  /** Put one device in a group, or `null` to take it out. */
+  setDeviceGroup: (device: number, group: number | null) =>
+    post<{ ok?: boolean; error?: string }>("/device/group", { device, group }),
+
+  setDeviceRoom: (device: number, room: string) =>
+    post<{ ok?: boolean; error?: string }>("/device/room", { device, room }),
+
+  setParent: (device: number, parent: number) =>
+    post<{ ok?: boolean; error?: string }>("/device/parent", { device, parent }),
+
+  removeDevice: (device: number) =>
+    post<{ ok?: boolean; error?: string }>("/device/remove", { device }),
+
+  setProperty: (device: number, name: string, value: unknown) =>
+    post<{ ok?: boolean; error?: string }>("/device/property", { device, name, value }),
+
+  /** Put a dummy device where the hardware would be: trip a sensor, open a contact, set a
+   *  temperature. Dev mode only, and only dummies — core refuses anything else. */
+  setDummyState: (binding: number, key: string, value: unknown) =>
+    post<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", { binding, key, value }),
+
+  renameDevice: (device: number, name: string) =>
+    post<{ ok?: boolean; error?: string }>("/device/rename", { device, name }),
+
+  updateRoom: (room: number, patch: Record<string, unknown>) =>
+    post<{ ok?: boolean; error?: string }>("/room/update", { room, ...patch }),
+
+  removeRoom: (room: number) =>
+    post<{ ok?: boolean; error?: string }>("/room/remove", { room }),
+
+  /** Keep how a space is set right now. One room, several for a grouping the walls do not
+   *  agree with, or neither for the whole house.
+   *
+   *  Capture rather than a form, because the way anybody arrives at a scene is by getting the
+   *  room right and then wanting to keep it. Naming one room of an open plan captures the whole
+   *  space — the floorplan is asked which rooms have no wall between them. */
+  captureScene: (title: string, room?: string, rooms?: string[]) =>
+    post<{ ok?: boolean; scene?: number; error?: string }>(
+      "/scene/capture", { title, room, rooms }),
+
+  activateScene: (scene: number) =>
+    post<{ ok?: boolean; did?: string[]; problems?: string[]; error?: string }>(
+      "/scene/activate", { scene }),
+
+  removeScene: (scene: number) =>
+    post<{ ok?: boolean; error?: string }>("/scene/remove", { scene }),
+
+  /** The whole house as one file: the project, plus the driver packages it needs.
+   *
+   *  Bytes, not text — it is a zip now. A project restored without its drivers is a list of
+   *  devices nothing can talk to, and the registry's newest build is not always the build
+   *  that was running. */
+  exportProject: () => fetch("/export").then((r) => r.blob()),
+
+  /** Accepts an archive or a bare project.json — every export before archives existed was
+   *  one, and refusing to read your own backups is not an upgrade. */
+  importProject: (file: File | Blob) =>
+    upload<{ ok?: boolean; error?: string; rooms?: number; devices?: number;
+             problems?: string[]; installed?: string[] }>("/import", file),
+
+  /** What a `.junodrv` contains, without installing it. What the drop prompt reads. */
+  inspectPackage: (file: File) =>
+    upload<InspectedPackage & { error?: string }>("/drivers/inspect", file),
+
+  /** Send a `.junodrv` over the wire. `installDriver` takes a path on the controller, which
+   *  is only useful to someone with a shell on it. */
+  uploadPackage: (file: File) =>
+    upload<{ ok?: boolean; installed?: string[]; file?: string; error?: string }>(
+      "/drivers/upload", file),
+
+  /** How one device is wired: the control connections its driver needs, its signal endpoints,
+   *  and for each what it is joined to and what it could be joined to. Assembled by the
+   *  controller because the manifests only exist there. */
+  connections: (device: number) =>
+    json<{ control: ControlConn[]; signal: SignalConn[]; error?: string }>(
+      `/device/connections?device=${device}`),
+
+  /** Every device's wiring in one answer — what the connections graph is drawn from. Names
+   *  and rooms are not repeated here; they come from `/project`. */
+  wiring: () =>
+    json<{
+      devices: DeviceWiring[]; control_links: ControlLink[]; signal_links: SignalEnds[];
+      /** Where each device's box was left, by device id. Empty for one never moved. */
+      layout: Record<string, { x: number; y: number }>;
+    }>("/connections"),
+
+  /** Save where the boxes sit. The arrangement of a wiring diagram is part of the drawing, so
+   *  it lives in the project rather than in this browser. */
+  saveLayout: (layout: Record<string, { x: number; y: number }>) =>
+    post<{ ok?: boolean; error?: string }>("/connections/layout", { layout }),
+
+  /** Join a control connection to a provider binding; `to: null` unplugs it. */
+  wire: (device: number, control: number, to: number | null) =>
+    post<{ ok?: boolean; error?: string }>("/device/wire", { device, control, to }),
+
+  /** Draw or erase one cable. Provider end first, the way the signal travels. */
+  signalLink: (link: SignalEnds, remove = false) =>
+    post<{ ok?: boolean; error?: string }>("/device/signal", { ...link, remove }),
+
+  /** Every driver that exists, installed or not, with `where` saying which. The merge is the
+   *  controller's, so "installed" means what it means to the thing doing the installing. */
+  catalog: (channel?: "stable" | "beta") =>
+    json<{ drivers: CatalogDriver[] }>(
+      `/catalog${channel === "beta" ? "?channel=beta" : ""}`),
+
+  /** Whatever the last scan found, immediately. Never blocks on the network: a listen window
+   *  is seconds long, so the controller scans in the background and this reads the result.
+   *  `scanning` says one is in flight; `age_secs` how stale the answer is. */
+  discover: (channel?: "stable" | "beta") =>
+    json<{ found: Sighting[]; scanning: boolean; age_secs: number | null }>(
+      `/discover${channel === "beta" ? "?channel=beta" : ""}`),
+
+  /** Ask again now. Returns as soon as the scan is started, not when it finishes. */
+  rescan: (channel?: "stable" | "beta") =>
+    post<{ ok: boolean; scanning: boolean; started: boolean }>("/discover/scan", { channel }),
+
+  /** Fetch and load one driver the survey offered. Separate from looking, deliberately.
+   *  Distinct from `installDriver`, which sideloads a file already on the controller. */
+  installFromRegistry: (driver_id: string, channel?: "stable" | "beta") =>
+    post<{ ok?: boolean; installed?: string[]; error?: string }>(
+      "/discover/install", { driver_id, channel }),
+
+  /** What the house has noticed, and how long it has been watching.
+   *
+   *  `events` and `observed_days` matter as much as the list: a new controller has nothing to
+   *  suggest because nobody has lived in front of it yet, and a UI that cannot tell that from
+   *  "no habits here" looks broken for the first fortnight. */
+  suggestions: () =>
+    json<{ suggestions: Suggestion[]; events: number; observed_days: number;
+           window_days: number; error?: string }>("/suggestions"),
+
+  /** Routines waiting for a review. Nothing here has been shown to the household. */
+  unreviewed: () =>
+    json<{ routines: Unreviewed[]; error?: string }>("/suggestions/unreviewed"),
+
+  /** Look again now rather than waiting for the hour. */
+  refreshSuggestions: () =>
+    post<{ ok?: boolean; suggestions?: Suggestion[]; error?: string }>(
+      "/suggestions/refresh", {}),
+
+  /** Turn a suggestion into a real rule. Re-validated on the way through, so one mined three
+   *  weeks ago that names a device since removed fails here rather than installing broken. */
+  acceptSuggestion: (suggestion: number) =>
+    post<{ ok?: boolean; automation?: number; summary?: string; error?: string }>(
+      "/suggestions/accept", { suggestion }),
+
+  /** Turn one down. Without `snooze_days` it is never offered again — which is the property
+   *  that decides whether this feature is welcome or a nuisance. */
+  dismissSuggestion: (suggestion: number, snooze_days?: number) =>
+    post<{ ok?: boolean; status?: string; error?: string }>(
+      "/suggestions/dismiss", { suggestion, snooze_days }),
+
+  /** Where the house is, for the rules that are really about daylight. Answers with today's
+   *  sunrise and sunset, because reading them back is how a mistyped longitude gets caught. */
+  setPosition: (latitude: number, longitude: number) =>
+    post<{ ok?: boolean; sunrise?: string; sunset?: string; error?: string }>(
+      "/position", { latitude, longitude }),
+
+  simulate: (device: number, sensor_id: string, detected: boolean) =>
+    post<Record<string, unknown>>("/simulate", { device, sensor_id, detected }),
+};

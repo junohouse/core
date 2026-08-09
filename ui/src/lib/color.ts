@@ -4,7 +4,7 @@
  *  implementation, with the corners already found. What is left here is the part no picker
  *  knows about: what a *kelvin* looks like, and which colours this house already uses.
  */
-import type { Automation, Project } from "./api";
+import type { Automation, Project } from "../api";
 
 export type Hs = { hue: number; sat: number };
 

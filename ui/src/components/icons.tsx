@@ -1,8 +1,30 @@
 import {
-  Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, Dumbbell, Gamepad2, Sofa,
-  Trees, Tv, UtensilsCrossed, WashingMachine, Warehouse, PanelsTopLeft,
+  Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, CircleDot, Cpu, Dumbbell, Gamepad2,
+  Gauge, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, RadioTower, Router, Sofa,
+  Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine, Warehouse,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+
+/** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
+ *  is for; text alone makes every row look the same. */
+export function classIcon(kind: string, size = 14) {
+  const p = { size, strokeWidth: 1.8 };
+  switch (kind) {
+    case "light": return <Lightbulb {...p} />;
+    case "switch": return <Lamp {...p} />;
+    case "bridge": return <Router {...p} />;
+    case "thermostat": return <Thermometer {...p} />;
+    case "sensor": return <Gauge {...p} />;
+    case "keypad": return <CircleDot {...p} />;
+    case "media_player": return <MonitorSpeaker {...p} />;
+    case "tv": return <Tv {...p} />;
+    case "receiver": return <Volume2 {...p} />;
+    case "relay": case "contact": return <Link2 {...p} />;
+    case "ir_out": return <RadioTower {...p} />;
+    case "serial_port": return <Cpu {...p} />;
+    default: return <Speaker {...p} />;
+  }
+}
 
 /** An icon per kind of room.
  *

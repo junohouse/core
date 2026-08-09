@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import { DeviceNode, GATE_OPS, GateNode, RoomNode } from "./nodes";
-import type { DeviceData, RoomData, GateData } from "./nodes";
-import type { Gate } from "./doc";
-import { DRIVABLE, canSource, keyList } from "./buttonlink";
-import type { Binding, Command, Device, DeviceWiring, Project } from "./api";
+import type { RoomData, GateData } from "./sockets";
+import type { Gate } from "../../../lib/doc";
+import type { Command, DeviceWiring, Project } from "../../../api";
+import { roomName } from "../../../lib/project";
+import { deviceData } from "./build";
 
 /** What can be dragged onto the connections canvas.
  *
@@ -23,37 +24,6 @@ export type Dropped =
 /** The payload a palette block carries. Read by the canvas's drop handler. */
 export const PALETTE_MIME = "application/juno-block";
 
-/** The sockets a device box shows, built the way the canvas builds them. Passing the wiring in
- *  means the preview has the receiver's eleven inputs on it, not a guess at them. */
-function deviceData(project: Project, wiring: DeviceWiring | undefined, d: Device): DeviceData {
-  const sourceEdges = (b: Binding) =>
-    b.kind === "keypad" ? [] : (b.states ?? [])
-      .filter((st) => st.type === "bool" && st.key !== "online")
-      .flatMap((st) => [
-        { key: st.key, to: true, label: st.title, binding: b.id },
-        { key: st.key, to: false, label: `Not ${st.title.toLowerCase()}`, binding: b.id },
-      ]);
-  return {
-    onPick: () => {},
-    label: d.name,
-    keys: d.bindings.filter((b) => b.kind === "keypad")
-      .flatMap((b) => keyList(b).map((k) => ({ ...k, binding: b.id }))),
-    edges: d.bindings.flatMap(sourceEdges),
-    loads: d.bindings.filter((b) => DRIVABLE.has(b.kind))
-      .map((b) => ({ id: b.id, name: b.name, kind: b.kind })),
-    room: project.rooms.find((r) => d.bindings.some((b) => r.bindings.includes(b.id)))?.title
-      ?? "no room",
-    focused: false,
-    signal: wiring?.signal ?? [],
-    control: wiring?.control ?? [],
-    ports: d.bindings.filter((b) => CONTROL_PROXIES.has(b.kind))
-      .map((b) => ({ id: b.id, name: b.name, kind: b.kind })),
-    preview: true,
-  };
-}
-
-const CONTROL_PROXIES = new Set(["relay", "contact", "ir_out", "serial_port"]);
-
 export function Palette({ project, wiring, roomCommands, showLogic, onPick, onClose }: {
   project: Project;
   wiring: DeviceWiring[];
@@ -72,14 +42,13 @@ export function Palette({ project, wiring, roomCommands, showLogic, onPick, onCl
 
   const devices = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    const roomOf = (d: Device) =>
-      project.rooms.find((r) => d.bindings.some((b) => r.bindings.includes(b.id)));
     return project.devices
-      .filter((d) => !needle || `${d.name} ${roomOf(d)?.title ?? ""}`.toLowerCase()
+      .filter((d) => !needle || `${d.name} ${roomName(project, d, "")}`.toLowerCase()
         .includes(needle))
       .map((d) => ({
         device: d,
-        data: deviceData(project, wiring.find((w) => w.device === d.id), d),
+        data: deviceData(project, wiring.find((w) => w.device === d.id), d,
+                         { onPick: () => {}, preview: true }),
       }));
   }, [project, wiring, q]);
 
@@ -161,8 +130,3 @@ export function Palette({ project, wiring, roomCommands, showLogic, onPick, onCl
     </div>
   );
 }
-
-/** Whether a device is worth offering at all — the same test the canvas uses to decide a box
- *  has something to wire. */
-export const wirable = (d: Device, wired: boolean) =>
-  wired || d.bindings.some((b) => canSource(b) || DRIVABLE.has(b.kind));

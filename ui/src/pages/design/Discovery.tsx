@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, type DriverCandidate, type Sighting } from "./api";
+import { api, type DriverCandidate, type Sighting } from "../../api";
 
 /** Kilobytes, so "how big is this download" is answerable at a glance. */
 function size(bytes: number): string {
