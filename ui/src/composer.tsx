@@ -35,6 +35,14 @@ export function classIcon(kind: string, size = 14) {
   }
 }
 
+/** Whether a driver is a hub rather than a thing in a room.
+ *
+ *  The device-side test is `d.bindings.some(b => b.kind === "bridge")`, but a driver that has
+ *  not been added yet has no bindings — so ask the manifest what it declares. */
+function isBridgeDriver(driver: Driver) {
+  return driver.proxies.includes("bridge");
+}
+
 /** Enter and Space should do what a click does. Without this the tree is mouse-only, which
  *  in a tool an installer uses all day is not a small thing. */
 function activate(e: React.KeyboardEvent, run: () => void) {
@@ -106,6 +114,10 @@ export function SystemDesign({ project, refresh }: {
   // house, so filing it under one room says something untrue about where its lights are.
   const isBridge = (d: Device) => d.bindings.some((b) => b.kind === "bridge");
   const bridges = project.devices.filter(isBridge);
+  // What is highlighted in Items, and whether it is a hub — the Add button below needs both.
+  const pickedIsBridge = !!pickedDriver
+    && (project.drivers.find((d) => d.driver_id === pickedDriver)?.proxies.includes("bridge")
+        ?? false);
   // A grouped light is drawn under its group, not beside it — the group is where somebody
   // reaches for it now. It keeps its room, so this hides it from the room's top level only.
   const inRooms = (d: Device) => !isBridge(d) && !!roomOf(d) && d.group === null;
@@ -133,7 +145,6 @@ export function SystemDesign({ project, refresh }: {
     // decision, so the download happens here rather than behind a button that has to be
     // found and pressed first.
     if (!driver) {
-      if (!room) { setErr("Pick a room first."); return; }
       const t = toast.loading(`Fetching ${driverId}…`);
       try {
         const r = await api.installFromRegistry(driverId, "beta");
@@ -156,10 +167,16 @@ export function SystemDesign({ project, refresh }: {
              `devices come with it.`);
       return;
     }
-    if (!room) { setErr("Pick a room first."); return; }
+    // A bridge is infrastructure, not furniture. It lives in a cupboard and serves the whole
+    // house, so "which room" is a question with no true answer, and refusing to add one until
+    // it is answered makes somebody invent a lie to get past the button. Its devices are
+    // placed one at a time afterwards — usually by the hub itself, which knows its own rooms
+    // better than a dropdown does.
+    if (!room && !isBridgeDriver(driver)) { setErr("Pick a room first."); return; }
     // Dropped onto a room, or added to the selected one. Either way the room is settled and
-    // the wizard should not ask for it again on the last screen.
-    setWizard({ driver, room: room.title, roomFixed: true });
+    // the wizard should not ask for it again on the last screen. With no room, the wizard's
+    // last screen asks — and "Assign later" is one of the answers.
+    setWizard({ driver, room: room?.title ?? "", roomFixed: !!room });
   }
 
   /** Every device the drag named, not just the one under the cursor. Sequential because each
@@ -572,11 +589,18 @@ export function SystemDesign({ project, refresh }: {
                         else setErr(`${driverId} is not installed on this controller.`);
                       }} />
         <div className="toolbar">
+          {/* A hub needs no room, so it must not need one to get past this button. Everything
+              else does: dropping a lamp into the house at large loses it. */}
           <button className="act primary" style={{ width: "100%" }}
-                  disabled={!pickedDriver || !selectedRoom}
-                  title={!selectedRoom ? "Select a room first" : "Add to the selected room"}
+                  disabled={!pickedDriver || (!selectedRoom && !pickedIsBridge)}
+                  title={selectedRoom ? "Add to the selected room"
+                         : pickedIsBridge ? "A hub serves the whole house — its devices get "
+                                            + "their rooms afterwards"
+                         : "Select a room first"}
                   onClick={() => addTo(pickedDriver!, selectedRoom)}>
-            {selectedRoom ? `Add to ${selectedRoom.title}` : "Select a room"}
+            {selectedRoom ? `Add to ${selectedRoom.title}`
+             : pickedIsBridge ? "Add — no room needed"
+             : "Select a room"}
           </button>
         </div>
       </div>
