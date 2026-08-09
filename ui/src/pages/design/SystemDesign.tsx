@@ -54,6 +54,10 @@ export function SystemDesign({ project, refresh }: {
       driver: Driver; room: string; browse?: number; applyTo?: number; roomFixed?: boolean;
     } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
+  // Whether what is highlighted in Items is a hub — the Add button needs no room for one.
+  const pickedIsBridge = !!pickedDriver
+    && (project.drivers.find((d) => d.driver_id === pickedDriver)?.proxies.includes("bridge")
+        ?? false);
   const [err, setErr] = useState<string | null>(null);
   // Multi-selection, for removing a run of devices in one go. Kept apart from `sel` — that
   // one drives the properties pane, which can only ever show one thing.
@@ -80,7 +84,6 @@ export function SystemDesign({ project, refresh }: {
     // decision, so the download happens here rather than behind a button that has to be
     // found and pressed first.
     if (!driver) {
-      if (!room) { setErr("Pick a room first."); return; }
       const t = toast.loading(`Fetching ${driverId}…`);
       try {
         const r = await api.installFromRegistry(driverId, "beta");
@@ -103,10 +106,19 @@ export function SystemDesign({ project, refresh }: {
              `devices come with it.`);
       return;
     }
-    if (!room) { setErr("Pick a room first."); return; }
+    // A bridge is infrastructure, not furniture. It lives in a cupboard and serves the whole
+    // house, so "which room" is a question with no true answer, and refusing to add one until
+    // it is answered makes somebody invent a lie to get past the button. Its devices are placed
+    // one at a time afterwards — usually by the hub itself, which knows its own rooms better
+    // than a dropdown does.
+    if (!room && !driver.proxies.includes("bridge")) {
+      setErr("Pick a room first.");
+      return;
+    }
     // Dropped onto a room, or added to the selected one. Either way the room is settled and
-    // the wizard should not ask for it again on the last screen.
-    setWizard({ driver, room: room.title, roomFixed: true });
+    // the wizard should not ask for it again on the last screen. With no room, the wizard's
+    // last screen asks — and "Assign later" is one of the answers.
+    setWizard({ driver, room: room?.title ?? "", roomFixed: !!room });
   }
 
   /** Every device the drag named, not just the one under the cursor. Sequential because each
@@ -379,14 +391,19 @@ export function SystemDesign({ project, refresh }: {
                         else setErr(`${driverId} is not installed on this controller.`);
                       }} />
         <div className="toolbar">
-          <Tip text={!selectedRoom ? "Select a room first" : "Add to the selected room"}>
+          <Tip text={selectedRoom ? "Add to the selected room"
+                     : pickedIsBridge ? "A hub serves the whole house — its devices get their "
+                                        + "rooms afterwards"
+                     : "Select a room first"}>
             {/* A disabled button swallows pointer events and with them the tooltip, so the
                 span is what the pointer actually reaches. */}
             <span style={{ width: "100%" }}>
               <button className="act primary" style={{ width: "100%" }}
-                      disabled={!pickedDriver || !selectedRoom}
+                      disabled={!pickedDriver || (!selectedRoom && !pickedIsBridge)}
                       onClick={() => addTo(pickedDriver!, selectedRoom)}>
-                {selectedRoom ? `Add to ${selectedRoom.title}` : "Select a room"}
+                {selectedRoom ? `Add to ${selectedRoom.title}`
+                 : pickedIsBridge ? "Add — no room needed"
+                 : "Select a room"}
               </button>
             </span>
           </Tip>

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, type Binding } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
-import { CommandControl, label, primary } from "./widgets";
+import { CommandControl, Widget, label, primary } from "./widgets";
 
 /** Controls are generated from the proxy contract, never written per device class.
  *
@@ -44,7 +44,12 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
   // A binding that only reports still has something to show, and showing nothing is how a
   // freshly paired sensor looks identical to a broken one. Its readings are the whole surface.
   if (binding.commands.length === 0) {
-    return <Readings binding={binding} />;
+    return (
+      <>
+        <Readings binding={binding} />
+        <Report binding={binding} />
+      </>
+    );
   }
 
   // A few classes earn a purpose-built surface: a d-pad is a cross, not a dropdown, and a
@@ -83,6 +88,8 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
         <CommandControl key={c.name} command={c} binding={binding}
                         busy={busy === c.name} onSend={(a) => send(c.name, a)} />
       ))}
+
+      <Report binding={binding} />
     </div>
   );
 }
@@ -131,3 +138,116 @@ const CLAIMED: Record<string, string[]> = {
   media_player: ["dpad", "launch_app"],
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],
 };
+
+/** Fire one of the things this device reports, as though it had reported it.
+ *
+ *  Commissioning. A rule that starts with a press cannot be tried without pressing, which means
+ *  walking to the keypad — and for the four-button dimmer at the top of the stairs, walking to
+ *  it four times. The engine runs for real: the rule fires, the lights move, the journal
+ *  records it.
+ *
+ *  Recorded as a person at a screen rather than as the device, so a fortnight of testing never
+ *  teaches the habit miner a routine nobody has.
+ *
+ *  It cannot reach the far side of a hub. A Hue bridge runs its own behaviours off the radio and
+ *  offers no way in — its `button` resource refuses a written `last_event`, silently ignores a
+ *  written `button_report`, and answers "the instance doesn't support triggers" to a behaviour.
+ *  A rule living on the bridge has to be tried by hand, or imported and tried here.
+ */
+function Report({ binding }: { binding: Binding }) {
+  const [err, setErr] = useState<string | null>(null);
+  const [said, setSaid] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  if (binding.events.length === 0) return null;
+
+  async function fire(name: string, params: Record<string, unknown>, what: string) {
+    setErr(null);
+    setBusy(true);
+    try {
+      const r = await api.reportEvent(binding.id, name, params);
+      if (r.error) setErr(String(r.error));
+      else {
+        // What it set off, not just that it went. "Nothing" is the answer somebody testing a
+        // rule most needs, and the one a success tick hides.
+        const n = r.fired ?? 0;
+        setSaid(`${what} — ${n === 0 ? "no rule ran" : `${n} rule${n === 1 ? "" : "s"} ran`}`);
+        setTimeout(() => setSaid(null), 4000);
+      }
+    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+  }
+
+  // How many keys, and what is printed on them. Both come off the resolved contract, so a
+  // one-button smart button draws one and a Tap Dial draws four with their real names.
+  const caps = binding.capabilities ?? {};
+  const count = Math.max(1, Number(caps.key_count ?? 1));
+  const labels = String(caps.key_labels ?? "")
+    .split(",").map((s) => s.trim()).filter(Boolean);
+  const keyed = binding.events.filter((e) => e.params.some((p) => p.name === "key"));
+  const rest = binding.events.filter((e) => !e.params.some((p) => p.name === "key"));
+
+  return (
+    <div className="ctl" style={{ marginTop: 14 }}>
+      <div className="section" style={{ marginTop: 0 }}>Report an event</div>
+      <p className="hint" style={{ marginTop: 0 }}>
+        Fires it as though the device had, so rules here run for real. A rule that lives on a
+        hub is not reached — only this controller's own.
+      </p>
+      {err && <p className="err">{err}</p>}
+      {said && <p className="hint" style={{ color: "var(--on)" }}>{said}</p>}
+
+      {/* One row per key, because that is the object: four rows of the same three verbs beats
+          twelve buttons in a heap, and the labels are what is printed on the wall. */}
+      {keyed.length > 0 && Array.from({ length: count }, (_, i) => i + 1).map((key) => (
+        <div className="ctl-row wrap" key={key} style={{ marginBottom: 6 }}>
+          <span style={{ minWidth: 90, color: "var(--dim)", fontSize: 12 }}>
+            {labels[key - 1] ?? `Key ${key}`}
+          </span>
+          {keyed.map((e) => (
+            <button key={e.name} className="act" disabled={busy}
+                    onClick={() => fire(e.name, { key },
+                      `${labels[key - 1] ?? `Key ${key}`} ${label(e.name).toLowerCase()}`)}>
+              {e.title || label(e.name)}
+            </button>
+          ))}
+        </div>
+      ))}
+
+      {/* Everything else it can say — a battery reading, going offline, a dial turning. */}
+      {rest.map((e) => (
+        <ReportOther key={e.name} event={e} binding={binding} busy={busy}
+                     onFire={(params) => fire(e.name, params, e.title || label(e.name))} />
+      ))}
+    </div>
+  );
+}
+
+/** An event that is not about a key: collect whatever it does take, then send. */
+function ReportOther(
+  { event, binding, busy, onFire }: {
+    event: Binding["events"][number];
+    binding: Binding;
+    busy: boolean;
+    onFire: (params: Record<string, unknown>) => void;
+  },
+) {
+  const [args, setArgs] = useState<Record<string, unknown>>({});
+  const needed = event.params.filter((p) => !p.optional);
+
+  return (
+    <div className="ctl-row wrap" style={{ marginBottom: 6 }}>
+      <span style={{ minWidth: 90, color: "var(--dim)", fontSize: 12 }}>
+        {event.title || label(event.name)}
+      </span>
+      {needed.map((p) => (
+        <Widget key={p.name} param={p} binding={binding} busy={busy}
+                value={args[p.name]}
+                onCommit={(v) => setArgs({ ...args, [p.name]: v })} />
+      ))}
+      <button className="act" disabled={busy || needed.some((p) => args[p.name] === undefined)}
+              onClick={() => onFire(args)}>
+        Report
+      </button>
+    </div>
+  );
+}

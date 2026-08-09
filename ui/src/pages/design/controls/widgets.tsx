@@ -69,7 +69,7 @@ export function CommandControl({ command, binding, busy, onSend }: {
 }
 
 /** The widget for one parameter, chosen from its resolved shape. */
-function Widget({ param, binding, busy, value, onCommit }: {
+export function Widget({ param, binding, busy, value, onCommit }: {
   param: Param; binding: Binding; busy: boolean;
   value?: unknown; onCommit: (v: unknown) => void;
 }) {

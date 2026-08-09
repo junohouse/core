@@ -1120,6 +1120,24 @@ impl Runtime {
         let fired = self.fire(&events);
         Ok((events, fired))
     }
+
+    /// Say a device reported something, and run whatever that sets off.
+    ///
+    /// The same ending as [`deliver_and_fire`](Self::deliver_and_fire) from a different
+    /// beginning — see [`report_as_device`](crate::runtime::Runtime::report_as_device) for why
+    /// the beginning has to be different. Firing the rules is the entire point: a press that
+    /// reached the journal and not the engine would test nothing.
+    pub fn report_and_fire(
+        &mut self,
+        binding: BindingId,
+        name: &str,
+        args: &Args,
+        surface: crate::runtime::Surface,
+    ) -> Result<(Vec<Event>, Vec<Fired>), crate::runtime::DispatchError> {
+        let events = self.report_as_device(binding, name, args, surface)?;
+        let fired = self.fire(&events);
+        Ok((events, fired))
+    }
 }
 
 /// Whether a rule refers to any of these bindings — used when a device goes away, since a

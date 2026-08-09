@@ -40,8 +40,11 @@ export type Binding = {
   commands: Command[];
   /** State keys this device reports — what a rule can trigger on or test. */
   states: { key: string; type: string; title: string }[];
-  /** Notifications it emits — a button press, rather than a value that changed. */
-  events: { name: string; title: string }[];
+  /** Notifications it emits — a button press, rather than a value that changed.
+   *
+   *  `params` is the same shape a command's is, because firing a press by hand needs the same
+   *  schema pressing one does: which key, how far a dial turned. */
+  events: { name: string; title: string; params: Param[] }[];
   /** The contract as resolved for this device: how many keys a keypad has, what is printed
    *  on them, whether a bulb does colour. What button links and controls are built from. */
   capabilities?: Record<string, unknown>;

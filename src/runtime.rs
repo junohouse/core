@@ -1626,6 +1626,65 @@ impl Runtime {
         Ok(events)
     }
 
+    /// Report a notification on a binding as though the device had sent it.
+    ///
+    /// The commissioning door. A rule that starts with a keypad press cannot be tried without
+    /// pressing the keypad, which means walking to it — and for the four-button dimmer at the
+    /// top of the stairs, walking to it four times. This fires the same event the remote would,
+    /// through the same gate, so everything downstream is the real thing: the automation engine
+    /// runs, the journal records it, the revision moves, dashboards notice.
+    ///
+    /// Deliberately **not** [`deliver`](Self::deliver). That hands the note to the driver, which
+    /// is right for a dummy — it has a door for exactly this — and useless for everything else:
+    /// a Hue driver has nothing to do with a note core invented, and no bridge in the world can
+    /// be told one of its remotes was pressed. Going straight to `emit` is what makes this work
+    /// on the device somebody actually owns.
+    ///
+    /// Attributed to a person at a screen, because that is what happened. Recording it as
+    /// [`Cause::Device`] would put a press in the history that nobody made, and the habit miner
+    /// reads that history — a fortnight of testing would teach the house a routine out of
+    /// rehearsals. `Person(Ui)` is both true and already understood everywhere.
+    ///
+    /// Refuses an event the contract does not declare, and parameters it does not accept: the
+    /// gate in [`emit`](Self::emit) is the same one a driver's own notifications pass, so this
+    /// cannot inject something a real device could never have said.
+    pub fn report_as_device(
+        &mut self,
+        binding: BindingId,
+        name: &str,
+        args: &Args,
+        surface: Surface,
+    ) -> Result<Vec<Event>, DispatchError> {
+        // A key this remote does not have. Bounded *here* rather than in `emit`, and the
+        // asymmetry is deliberate: the contract leaves `key` open at the top on purpose — "a
+        // keypad reporting a key beyond it is a driver bug worth seeing rather than hiding" — so
+        // a real driver saying `key: 9` must still get through and be visible. Nobody learns
+        // anything from a person at a screen saying it, though. That is not a discovery, it is a
+        // typo, and the rule editor already refuses the matching rule.
+        if let Some(key) = args.get("key").and_then(Value::as_u64)
+            && let Some(contract) = self.contract_of(binding)
+            && let Some(count) = contract.cap("key_count").as_u64()
+            && count > 0
+            && (key < 1 || key > count)
+        {
+            return Err(DispatchError::BadNotification(
+                binding,
+                CallError::OutOfRange {
+                    param: "key".into(),
+                    value: key as f64,
+                    min: 1.0,
+                    max: count as f64,
+                },
+            ));
+        }
+
+        let mut events = Vec::new();
+        self.attributed(Cause::Person(surface), |rt| {
+            rt.emit(binding, name, args, 0, &mut events)
+        })?;
+        Ok(events)
+    }
+
     /// Installer-set values from the manifest's `property` blocks.
     pub fn set_property(&mut self, device: DeviceId, name: &str, value: Value) {
         if let Some(d) = self.project.devices.iter_mut().find(|d| d.id == device) {
