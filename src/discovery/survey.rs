@@ -312,10 +312,32 @@ impl Runtime {
     ) -> Sighting {
         let matches = index.match_discovery(seen);
 
-        sighting.installed = matches
-            .iter()
-            .map(|e| e.id.clone())
-            .find(|id| self.driver_loaded(id));
+        // The catalog is not the only thing that knows what a driver claims. `survey_targets`
+        // already reads both the index and the installed manifests to decide what to *look*
+        // for; matching what came back has to read both too, or a driver that is installed and
+        // sitting right there is not credited with the thing it just found.
+        //
+        // This is not a corner case. A house whose registry is unreachable — no internet, or
+        // `driver.juno.house` serving something that is not an index — has an empty catalog, so
+        // *nothing* is ever claimed and every sighting reads "No certified driver claims this
+        // yet" with the driver for it loaded and running. Sideloaded drivers never appear in a
+        // catalog at all and would be permanently unclaimable.
+        let installed_match = self.manifests().find(|m| {
+            let h = &m.discovery;
+            let hit = |theirs: &[String], ours: &[String]| {
+                theirs.iter().any(|t| ours.iter().any(|o| o == t))
+            };
+            hit(&h.mdns, &seen.mdns) || hit(&h.ssdp, &seen.ssdp)
+        });
+
+        sighting.installed = installed_match
+            .map(|m| m.driver.id.clone())
+            .or_else(|| {
+                matches
+                    .iter()
+                    .map(|e| e.id.clone())
+                    .find(|id| self.driver_loaded(id))
+            });
 
         if sighting.installed.is_none() {
             sighting.candidates = matches

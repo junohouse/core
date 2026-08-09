@@ -20,7 +20,18 @@ function size(bytes: number): string {
  * every row says what it *would* install — which driver, which version, how big, and from
  * which repo — and waits to be asked.
  */
-export function DiscoveryPanel({ refresh }: { refresh: () => void }) {
+export function DiscoveryPanel({
+  refresh,
+  onAdd,
+  addresses,
+}: {
+  refresh: () => void;
+  /** Addresses already in the project, so a thing that is here is not offered again. */
+  addresses?: Set<string>;
+  /** Start the driver's own setup flow for something found here. Absent means the panel is
+   *  being shown somewhere that cannot open a wizard, and it falls back to saying where to go. */
+  onAdd?: (driverId: string) => void;
+}) {
   const [found, setFound] = useState<Sighting[] | null>(null);
   const [scanning, setScanning] = useState(false);
   const [beta, setBeta] = useState(false);
@@ -123,7 +134,7 @@ export function DiscoveryPanel({ refresh }: { refresh: () => void }) {
         return (
           <div className="card" key={key}>
             <h3>
-              {s.name}
+              <span>{s.name}</span>
               <span className="tag">{s.via}</span>
               {s.installed && <span className="tag accent">driver installed</span>}
             </h3>
@@ -133,9 +144,22 @@ export function DiscoveryPanel({ refresh }: { refresh: () => void }) {
             </p>
 
             {s.installed && (
-              <p style={{ marginTop: 6 }}>
-                Driven by <code>{s.installed}</code>. Add it from its room, or from Drivers.
-              </p>
+              <div className="row" style={{ marginTop: 8, gap: 8, flexWrap: "wrap" }}>
+                <span style={{ flex: 1, minWidth: 180 }}>
+                  Driven by <code>{s.installed}</code>.
+                  {addresses?.has(s.address) && " Already added."}
+                </span>
+                {/* Finding a thing and adding it are one intention, so they are one click.
+                    Telling somebody who just found a bridge to go and look for it again in
+                    another pane is asking them to do the search twice. */}
+                {onAdd && !addresses?.has(s.address) ? (
+                  <button className="act primary" onClick={() => onAdd(s.installed!)}>
+                    Add it
+                  </button>
+                ) : addresses?.has(s.address) ? null : (
+                  <span className="mono">Add it from its room, or from Drivers.</span>
+                )}
+              </div>
             )}
 
             {!s.installed && s.candidates.length > 0 && (

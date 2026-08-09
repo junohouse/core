@@ -562,7 +562,15 @@ export function SystemDesign({ project, refresh }: {
       <div className="panel items">
         <div className="panel-head"><span className="panel-title">Items</span></div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked} refresh={refresh}
-                      onMenu={menu.show} />
+                      onMenu={menu.show}
+                      onAdd={(driverId) => {
+                        const driver = project.drivers.find((d) => d.driver_id === driverId);
+                        // No room preselected: something just found on the network has not said
+                        // where it lives, and the first room in the list is a guess dressed up
+                        // as an answer.
+                        if (driver) setWizard({ driver, room: "" });
+                        else setErr(`${driverId} is not installed on this controller.`);
+                      }} />
         <div className="toolbar">
           <button className="act primary" style={{ width: "100%" }}
                   disabled={!pickedDriver || !selectedRoom}
@@ -688,12 +696,28 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   );
 }
 
-function ItemsBrowser({ project, picked, setPicked, onMenu, refresh }: {
+function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
   refresh: () => void;
+  /** Start a driver's setup flow for something Discovery found. Owned by `SystemDesign`,
+   *  which is where the wizard lives. */
+  onAdd: (driverId: string) => void;
 }) {
   const [tab, setTab] = useState<"items" | "discovery">("items");
+
+  // Every address the project already reaches something at. A bridge that is already a device
+  // should not be offered again — adding it twice makes a second device pointed at the same
+  // hardware, which then fights the first one for it.
+  const known = new Set(
+    project.devices.flatMap((d) => {
+      const props = { ...d.inherited, ...d.properties } as Record<string, unknown>;
+      return Object.entries(props)
+        .filter(([k]) => /address/i.test(k))
+        .map(([, v]) => String(v ?? "").replace(/^tcp:\/\//, "").split(":")[0])
+        .filter(Boolean);
+    }),
+  );
   const [q, setQ] = useState("");
   const [catalog, setCatalog] = useState<CatalogDriver[] | null>(null);
 
@@ -731,7 +755,11 @@ function ItemsBrowser({ project, picked, setPicked, onMenu, refresh }: {
       </div>
 
       {tab === "discovery" ? (
-        <DiscoveryPanel refresh={() => { refresh(); load(); }} />
+        <DiscoveryPanel
+          refresh={() => { refresh(); load(); }}
+          onAdd={onAdd}
+          addresses={known}
+        />
       ) : (
         <>
           <div className="items-search">

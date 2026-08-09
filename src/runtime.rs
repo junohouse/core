@@ -300,6 +300,8 @@ pub struct Runtime {
     pub topology: crate::house::path::TopologyCache,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
+    /// Where adapters keep state that must outlive their package. See `Adapter::spawn`.
+    adapter_state_dir: std::path::PathBuf,
     /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
     /// is still there on the next start.
     driver_dir: std::path::PathBuf,
@@ -436,6 +438,7 @@ impl Runtime {
             topology: crate::house::path::TopologyCache::default(),
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
+            adapter_state_dir: std::env::temp_dir().join("juno-adapter-state"),
             driver_dir: std::path::PathBuf::from("dist"),
             next_session: 0,
             outbox: Vec::new(),
@@ -1023,6 +1026,12 @@ impl Runtime {
 
     pub fn set_plugin_dir(&mut self, dir: std::path::PathBuf) {
         self.plugin_dir = dir;
+    }
+
+    /// Where adapters keep what must outlive their package — identities, device databases,
+    /// network keys. Set beside the house so it is backed up and restored with it.
+    pub fn set_adapter_state_dir(&mut self, dir: std::path::PathBuf) {
+        self.adapter_state_dir = dir;
     }
 
     /// Install every `.junodrv` in a directory. Returns what loaded and what did not.
@@ -2079,10 +2088,13 @@ impl Runtime {
                 continue;
             };
             let cwd = self.plugin_dir.join(driver_id);
+            // Beside the house, not inside the package: the package tree is replaced at every
+            // start, and an adapter's identity and device database have to survive that.
+            let state = self.adapter_state_dir.join(driver_id);
             let inbox = Arc::clone(&self.inbox);
             let started = self
                 .adapters
-                .ensure(driver_id, &decl, &cwd, move |frame| {
+                .ensure(driver_id, &decl, &cwd, &state, move |frame| {
                     let mut q = inbox.lock();
                     q.push_back(frame);
                 })
