@@ -1,0 +1,157 @@
+/* The Floorplan page.
+
+   `.panel`, `.panel-head`, `.panel-body`, `.group`, `.act` and `.icon-btn` are
+   `design.css`'s and `base.css`'s, reused verbatim — a second set of the same rules drifts a
+   pixel at a time from the one the rest of the app uses.
+
+   Only tokens that exist are used here. `base.css:3-9` declares ten: --bg --bar --side --line
+   --text --dim --accent --on --warn --bad. `--fg`, `--card`, `--hover` and `--btn` are referenced
+   in four other stylesheets and defined nowhere, so they resolve to nothing and whatever property
+   used them silently keeps its inherited value. Do not add a fifth file that does that. */
+
+:root {
+  /* The drawing's own four, because webui's `--color-*` are Tailwind theme variables that do not
+     exist in this app. Floor is lighter than the page so a room reads as something standing on
+     it; the wall is the darkest thing on screen, which is what a printed plan does too. */
+  --plan-page: #191a1f;
+  --plan-floor: #262a33;
+  --plan-wall: #0b0d12;
+  --plan-ink: #dbe0ea;
+  --plan-muted: #8b91a0;
+  --plan-grid: #ffffff10;
+}
+
+/* Three columns, and nothing in the document scrolls. `.work` is already
+   `flex:1; min-height:0; overflow:hidden`, so every ancestor down to the canvas repeats the pair
+   — one missing `min-height:0` anywhere in the chain and the grid grows to its content instead of
+   to the window, which puts the status bar off the bottom of the screen. */
+.pl {
+  display: grid; grid-template-columns: 264px 1fr 300px;
+  height: 100%; min-height: 0; overflow: hidden;
+}
+@media (max-width: 1180px) { .pl { grid-template-columns: 230px 1fr 260px; } }
+
+.pl-board { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+
+.pl-strap {
+  flex: none; display: flex; align-items: center; gap: 12px;
+  padding: 7px 12px; background: var(--bar); border-bottom: 1px solid var(--line);
+  font-size: 11.5px; color: var(--dim);
+}
+.pl-floorname { color: var(--text); font-weight: 600; }
+.pl-status { text-transform: uppercase; letter-spacing: .07em; font-size: 10.5px; }
+.pl-status.saved { color: var(--on); }
+.pl-status.saving { color: var(--accent); }
+.pl-status.unsaved { color: var(--warn); }
+.pl-status.refused, .pl-status.conflict { color: var(--bad); }
+
+/* A refusal stays on screen. A toast that fades is exactly wrong for it: a refused plan means
+   this editor's clamps and core's `check()` have drifted, which will happen again in a minute and
+   is a bug rather than something somebody did. */
+.pl-refusal {
+  flex: none; margin: 10px 12px 0; padding: 11px 13px; border-radius: 9px;
+  border: 1px solid var(--bad); background: #ff6b6b14; color: var(--text);
+}
+.pl-refusal strong { display: block; margin-bottom: 4px; }
+.pl-refusal p { margin: 0 0 7px; color: var(--dim); }
+.pl-refusal ul { margin: 0; padding-left: 18px; color: var(--bad); font-size: 12px; }
+/* Two ways out of a conflict, and they must not read as one wide button. */
+.pl-refusal .act + .act { margin-left: 8px; }
+.pl-refusal li { margin: 2px 0; }
+
+/* ---------------------------------------------------------------- the canvas */
+
+.pl-canvas { flex: 1; min-height: 0; width: 100%; display: block; background: var(--bg);
+             cursor: default; user-select: none; }
+.pl-canvas.tool-room, .pl-canvas.tool-stairs, .pl-canvas.tool-void { cursor: crosshair; }
+.pl-canvas.tool-door, .pl-canvas.tool-window,
+.pl-canvas.tool-archway, .pl-canvas.tool-halfwall { cursor: copy; }
+
+.pl-page { fill: var(--plan-page); stroke: var(--line); stroke-width: .02; }
+
+/* Focus has to be visible on a drawing board or the keyboard path is a rumour. Drawn as a halo
+   rather than an outline: an SVG `outline` is a box round the whole group's bounding rect, which
+   for a quarter-turned L is not the shape anybody is looking at. */
+.pl-pick { cursor: pointer; }
+.pl-pick.sel > * { filter: drop-shadow(0 0 .06px var(--accent)); }
+.pl-pick.sel path, .pl-pick.sel rect:not([fill^="url"]) { stroke: var(--accent); }
+.pl-pick:focus { outline: none; }
+.pl-pick:focus-visible > * { stroke: var(--accent); filter: drop-shadow(0 0 .12px var(--accent)); }
+
+.pl-handle { fill: var(--accent); stroke: #04060c; stroke-width: .01; cursor: nwse-resize; }
+.pl-draft { fill: #6ea8ff1f; stroke: var(--accent); }
+.pl-spot { fill: none; stroke: var(--accent); }
+.pl-spot.bad { stroke: var(--bad); }
+
+/* ---------------------------------------------------------------- devices
+
+   Dashed and faded is a guess; solid is somebody's decision. That difference is the whole
+   affordance — without it a drawing of forty dots cannot say which of them anybody ever looked
+   at, and `lib/place.ts` writes nothing down until the drag that makes one solid. */
+
+.pl-dot { fill: var(--accent); stroke: #04060c; stroke-width: .03; }
+.pl-dot.ghost { fill: none; stroke: var(--accent); stroke-width: .05;
+                stroke-dasharray: .1 .075; opacity: .6; }
+.pl-dot-name { fill: var(--plan-muted); }
+/* The generic `.sel` rule strokes paths and rects, and a dot is a circle — so a selected solid
+   dot would be indistinguishable from an unselected one without this. */
+.pl-pick.sel .pl-dot { stroke: #fff; stroke-width: .05; }
+.pl-pick.sel .pl-dot-name { fill: var(--accent); }
+
+.pl-adrift { list-style: none; margin: 6px 0 0; padding: 0; }
+.pl-adrift li { display: grid; grid-template-columns: 1fr auto; align-items: center;
+                gap: 4px 8px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.pl-adrift-name { font-size: 12.5px; }
+.pl-adrift .sub { grid-column: 1; color: var(--dim); font-size: 10.5px; }
+.pl-adrift .act { grid-row: 1 / span 2; padding: 4px 8px; font-size: 11.5px; }
+
+/* ---------------------------------------------------------------- the two panels */
+
+.pl-tools .panel-body, .pl-inspector .panel-body { padding: 4px 12px 26px; }
+.pl-section { margin-top: 14px; }
+.pl-section .group { padding-left: 0; display: flex; align-items: center; gap: 6px; }
+
+.pl-strip { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 10px; }
+.pl-tool {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font: inherit; font-size: 12px; text-align: left;
+  background: #262932; color: var(--text); border: 1px solid var(--line);
+  border-radius: 7px; padding: 5px 8px; cursor: pointer;
+}
+.pl-tool:hover { border-color: var(--dim); }
+.pl-tool.on { background: var(--accent); color: #04060c; border-color: var(--accent);
+              font-weight: 600; }
+.pl-tool kbd { font: inherit; font-size: 10px; opacity: .6; }
+
+/* A label wrapping its own input, so the caption is the input's accessible name without an
+   `id`/`for` pair to keep unique across a panel that rebuilds on every selection. */
+.pl-num { display: grid; grid-template-columns: 74px 1fr auto; align-items: center;
+          gap: 8px; margin: 0 0 6px; }
+.pl-num.wide { grid-template-columns: 74px 1fr; }
+.pl-num > span:first-child { color: var(--dim); font-size: 11.5px; text-transform: none;
+                             letter-spacing: 0; margin: 0; }
+.pl-num input, .pl-num select { width: 100%; padding: 4px 7px; font-size: 12px; }
+.pl-num .sub { color: var(--dim); font-size: 11px; }
+.pl-num.off > span:first-child, .pl-num.off .sub { opacity: .45; }
+.pl-num input:disabled { opacity: .45; }
+.pl-dim { font-variant-numeric: tabular-nums; }
+
+.pl-hint { margin: 4px 0 0; color: var(--dim); font-size: 11px; line-height: 1.45; }
+.pl-form .sub { color: var(--dim); font-size: 11.5px; }
+.pl-form .empty { display: block; margin-top: 10px; }
+
+.pl-turns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-bottom: 6px; }
+.pl-turns .act { padding: 4px 0; font-size: 11.5px; }
+
+/* The floor selector. Present even when the building has one floor: hiding the strip on a
+   single-storey house hides the only way to make it a two-storey one. */
+.pl-floors { list-style: none; margin: 6px 0 0; padding: 0; }
+.pl-floor { display: flex; align-items: center; gap: 1px; border-radius: 7px; padding: 1px 2px; }
+.pl-floor:hover { background: #ffffff0a; }
+.pl-floor.on { background: #2a4d80; }
+.pl-floor-pick { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: start;
+                 background: none; border: 0; color: var(--text); font: inherit;
+                 padding: 4px 6px; cursor: pointer; text-align: left; }
+.pl-floor-name { font-size: 12.5px; }
+.pl-floor-pick .sub { color: var(--dim); font-size: 10.5px; }
+.pl-floor.on .pl-floor-pick .sub { color: #cbd6e8; }

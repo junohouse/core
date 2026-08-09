@@ -6,16 +6,18 @@ import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
 import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
+import { FloorplanPage } from "./pages/plan/FloorplanPage";
 import logo from "./juno-logo.svg";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "automations";
+type View = "design" | "automations" | "plan";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "automations", label: "Automations" },
+  { id: "plan", label: "Floorplan" },
 ];
 
 export default function App() {
@@ -62,10 +64,16 @@ export default function App() {
         <span className="grow" />
       </div>
 
+      {/* System Design and the Floorplan fill `.work` themselves — it is
+          `flex:1; min-height:0; overflow:hidden` and both are a full-height layout with their own
+          panels. Automations is a document, so it gets the scrolling `.pane` the two states
+          above use. */}
       <div className="work">
         {view === "design"
           ? <SystemDesign project={project} refresh={refresh} />
-          : <div className="pane"><AutomationsPage project={project} refresh={refresh} /></div>}
+          : view === "plan"
+            ? <FloorplanPage project={project} />
+            : <div className="pane"><AutomationsPage project={project} refresh={refresh} /></div>}
       </div>
 
       <footer className="status">

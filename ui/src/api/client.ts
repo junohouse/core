@@ -8,8 +8,8 @@
 import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
-  DeviceWiring, InspectedPackage, Project, Regret, Session, Sighting, SignalConn, SignalEnds,
-  Suggestion, Unreviewed,
+  DeviceWiring, Floorplan, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
+  SignalEnds, Suggestion, Unreviewed,
 } from "./types";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -23,6 +23,16 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
 const post = <T>(path: string, body: unknown) =>
   json<T>(path, {
     method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+/** A replace. There is exactly one of these and it is the floorplan: core takes the drawing
+ *  whole because a plan is edited by one person at a board, and "move this wall 20 cm" is a diff
+ *  nobody needs to express over HTTP when the entire document is a few kilobytes. */
+const put = <T>(path: string, body: unknown) =>
+  json<T>(path, {
+    method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -312,6 +322,23 @@ export const api = {
   setPosition: (latitude: number, longitude: number) =>
     post<{ ok?: boolean; sunrise?: string; sunset?: string; error?: string }>(
       "/position", { latitude, longitude }),
+
+  /** The house as somebody drew it. Not part of `/project`: it is a few kilobytes of geometry
+   *  that changes only while a drawing board is open, and the project poll runs every 2 s. */
+  floorplan: () => json<Floorplan>("/floorplan"),
+
+  /** Save the drawing, whole.
+   *
+   *  `problems` is the interesting half and it is a list rather than one error: a plan is checked
+   *  and refused in one piece, so an installer who pasted an export with three bad rooms gets all
+   *  three. A refusal also means the editor's clamps and core's `check()` have drifted, which is
+   *  a bug in this app and belongs on screen rather than in a toast that fades.
+   *
+   *  `unlinked` is shapes that claimed a room core no longer has — core unlinks them and says so
+   *  rather than refusing the drawing over it. */
+  saveFloorplan: (plan: Floorplan) =>
+    put<{ ok?: boolean; unlinked?: number[]; error?: string;
+          problems?: string[] }>("/floorplan", plan),
 
   simulate: (device: number, sensor_id: string, detected: boolean) =>
     post<Record<string, unknown>>("/simulate", { device, sensor_id, detected }),

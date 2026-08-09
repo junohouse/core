@@ -1,0 +1,711 @@
+/**
+ * The plan's geometry, and every bound core will refuse a drawing for.
+ *
+ * Pure: no DOM, no React, no `api`. That is what lets `plan.check.ts` run the whole thing under
+ * bare node, and what makes it possible to prove the arithmetic before a pixel depends on it.
+ *
+ * ## There are two copies of this arithmetic, on purpose
+ *
+ * `outline`, `quarter`, `polygon`, `flight`, `path`, `area`, `label`, `contains`, `deepest`,
+ * `round` and `clamp` are `webui/src/floorplan.ts`'s, verbatim. That file is the original and
+ * stays the original; the resident wall panel draws the same house from the same document, and
+ * if the two ever disagree the configurator and the panel are drawing different buildings.
+ *
+ * ponytail: second copy of `webui/src/floorplan.ts`'s geometry. `git rev-parse --show-toplevel`
+ * in each gives two different roots and there is no repository above them, so sharing this means
+ * publishing a package, giving it a version, and accepting a window in which the two consumers
+ * are skewed — for about 120 lines of arithmetic that has not changed since it was written. What
+ * stands in for the shared module is that both repositories' check files pin the same L and the
+ * same turn-1 bounding box. Publish the package when a third consumer appears.
+ *
+ * Verbatim is not a figure of speech. `quarter` uses `h` for turn 1 and `w` for turn 3, and
+ * `polygon` generates the outline in a box with `w` and `h` swapped, because `PlanRoom.w`/`h`
+ * are the box *after* rotation. A resize handle written as though they were the box before
+ * rotation makes a quarter-turned room jump the first time somebody drags its corner.
+ *
+ * ## A shape is parameters, not points
+ *
+ * An L is a box plus the size of the bite out of it, and the polygon is derived when something
+ * draws it. No gesture may ever compute an outline and store it: resize changes `w`/`h`, rotate
+ * steps `turn` by a quarter, an L's bite drags as a fraction. Storing the polygon instead lets
+ * the corners drift out of square the first time somebody drags one, which is the one thing a
+ * floorplan must not do.
+ */
+
+import type {
+  Floorplan, On, PlanItem, PlanOpening, PlanPoint, PlanRect, PlanRoom, PlanShape, Storey,
+} from "../api";
+
+/* ------------------------------------------------------------------ what core will refuse */
+
+/**
+ * The bounds `Floorplan::check` enforces, mirrored here so a gesture can be stopped at the edge
+ * of what is drawable rather than at the moment somebody presses save.
+ *
+ * They are core's, read off `core/src/floorplan.rs`, and they are duplicated for the same reason
+ * that file gives for having them at all: the editor is no longer the only writer, so core
+ * checks the document it is handed. The editor checks the gesture. A refusal from core therefore
+ * means these two have drifted, and that is worth putting on screen rather than in a toast.
+ */
+export const MIN_PLAN = 3;
+export const MAX_PLAN = 60;
+export const WALL_MIN = 0.05;
+export const WALL_MAX = 0.6;
+/** Smaller than this is not a room anyone walks into; it is a drag that got away. */
+export const MIN_ROOM = 1;
+export const MIN_ITEM = 0.4;
+export const CUT_MIN = 0.1;
+export const CUT_MAX = 0.9;
+export const STEPS_MIN = 2;
+export const STEPS_MAX = 40;
+/** A half wall you can see over but not walk through. Below this it is a kerb; above, a wall. */
+export const HALF_WALL_MIN = 0.4;
+export const HALF_WALL_MAX = 1.6;
+/** Where an L's landing may sit along the run. Outside this it is not a turn. */
+export const LANDING_MIN = 0.2;
+export const LANDING_MAX = 0.8;
+/** Core's floor on an opening's width. Narrower than a cat flap, but it is what `check` says. */
+export const OPENING_MIN = 0.1;
+/** Taller than a house. Not a drawing limit — a trust boundary, and the reason the floor
+ *  selector can never grow without end. */
+export const MAX_STOREYS = 8;
+
+export const DEFAULT_PLAN = { w: 10.4, h: 7.3 };
+export const DEFAULT_WALL = 0.2;
+
+/**
+ * The bite every room is drawn with, including the ones that have no bite.
+ *
+ * `check()` validates `cut.w` and `cut.h` into 0.1–0.9 for **every** room, a rectangle included,
+ * and a rectangle ignores its cut entirely — so a new rectangle emitted with `{w: 0, h: 0}` is
+ * refused, and it takes the whole document with it because a plan is accepted or refused whole.
+ * Every fixture core ships sends 0.4 or 0.5 for exactly this reason. So: every rectangle emits
+ * this, and turning one into an L is then a change of `shape` alone rather than a shape with a
+ * bite nobody chose.
+ */
+export const DEFAULT_CUT = { w: 0.4, h: 0.4 };
+
+/* ------------------------------------------------------------------ the shape itself */
+
+/**
+ * The outline of a room, in its own box, before rotation.
+ *
+ * Every edge is axis-aligned by construction. That is what lets openings sit on walls, walls
+ * read as walls where two rooms meet, and dimension chains be drawn without any trigonometry.
+ */
+function outline(shape: PlanShape, w: number, h: number, cut: { w: number; h: number }): PlanPoint[] {
+  // Never let the bite eat the whole box: a U with no legs is a rectangle that lies about
+  // what it is.
+  const cw = clamp(cut.w, CUT_MIN, CUT_MAX) * w;
+  const ch = clamp(cut.h, CUT_MIN, CUT_MAX) * h;
+  const left = (w - cw) / 2;
+  const right = (w + cw) / 2;
+
+  switch (shape) {
+    case "l":
+      // A bite out of the top-right corner.
+      return [
+        { x: 0, y: 0 },
+        { x: w - cw, y: 0 },
+        { x: w - cw, y: ch },
+        { x: w, y: ch },
+        { x: w, y: h },
+        { x: 0, y: h },
+      ];
+    case "u":
+      // A slot down from the top edge, between two legs.
+      return [
+        { x: 0, y: 0 },
+        { x: left, y: 0 },
+        { x: left, y: ch },
+        { x: right, y: ch },
+        { x: right, y: 0 },
+        { x: w, y: 0 },
+        { x: w, y: h },
+        { x: 0, y: h },
+      ];
+    case "t":
+      // A bar across the top with a stem hanging off it.
+      return [
+        { x: 0, y: 0 },
+        { x: w, y: 0 },
+        { x: w, y: ch },
+        { x: right, y: ch },
+        { x: right, y: h },
+        { x: left, y: h },
+        { x: left, y: ch },
+        { x: 0, y: ch },
+      ];
+    default:
+      return [
+        { x: 0, y: 0 },
+        { x: w, y: 0 },
+        { x: w, y: h },
+        { x: 0, y: h },
+      ];
+  }
+}
+
+/** One quarter turn clockwise inside a box of `w` × `h`, which becomes `h` × `w`. */
+function quarter(p: PlanPoint, turns: number, w: number, h: number): PlanPoint {
+  switch (((turns % 4) + 4) % 4) {
+    case 1:
+      return { x: h - p.y, y: p.x };
+    case 2:
+      return { x: w - p.x, y: h - p.y };
+    case 3:
+      return { x: p.y, y: w - p.x };
+    default:
+      return p;
+  }
+}
+
+/**
+ * A room's outline on the plan.
+ *
+ * `w`/`h` are the box *after* rotation — what you see and what a dimension chain measures —
+ * so a quarter-turned room is generated in a box with those swapped and turned into place.
+ */
+export function polygon(room: PlanRoom): PlanPoint[] {
+  const turns = ((room.turn % 4) + 4) % 4;
+  const odd = turns % 2 === 1;
+  const [lw, lh] = odd ? [room.h, room.w] : [room.w, room.h];
+  return outline(room.shape, lw, lh, room.cut)
+    .map((p) => quarter(p, turns, lw, lh))
+    .map((p) => ({ x: room.x + p.x, y: room.y + p.y }));
+}
+
+/**
+ * A flight of stairs: the treads, and the arrow that says which way it goes.
+ *
+ * Built in a box running bottom to top, then turned — the same trick the room shapes use, so
+ * a flight and an L rotate by the same arithmetic rather than by two that have to agree.
+ *
+ * The arrow always points the way you *travel*, and stops short of the top tread so the head
+ * does not sit on a line. Which end it starts from is `going`: a plan draws the arrow from
+ * the floor you are on towards where the flight takes you. It comes back as a polyline rather
+ * than a pair, because an L's arrow turns with the flight and one segment drawn corner to
+ * corner would cross the landing diagonally.
+ */
+export function flight(item: PlanItem): { treads: [PlanPoint, PlanPoint][]; arrow: PlanPoint[] } {
+  const turns = ((item.turn % 4) + 4) % 4;
+  const odd = turns % 2 === 1;
+  const [lw, lh] = odd ? [item.h, item.w] : [item.w, item.h];
+  const steps = clamp(Math.round(item.steps), STEPS_MIN, STEPS_MAX);
+
+  const put = (p: PlanPoint) => {
+    const t = quarter(p, turns, lw, lh);
+    return { x: item.x + t.x, y: item.y + t.y };
+  };
+
+  const treads: [PlanPoint, PlanPoint][] = [];
+
+  if (item.stair !== "l") {
+    // Treads across the run. The two ends of the box are its outline, not treads, so the
+    // interior lines are the ones drawn.
+    for (let i = 1; i < steps; i++) {
+      const y = (lh * i) / steps;
+      treads.push([put({ x: 0, y }), put({ x: lw, y })]);
+    }
+    // Up runs towards the top of the box; down runs away from it.
+    const [tail, head] = item.going === "up" ? [lh * 0.94, lh * 0.1] : [lh * 0.06, lh * 0.9];
+    return { treads, arrow: [put({ x: lw / 2, y: tail }), put({ x: lw / 2, y: head })] };
+  }
+
+  // A quarter turn: a run up one side of the well, a landing in the corner, a run out along
+  // the top. The landing line is measured from the **foot** of the flight rather than from
+  // whichever end you happen to be walking from, so the same stairwell drawn `up` downstairs
+  // and `down` upstairs puts its landing in the same corner of the page. Core's field says
+  // "how far along the run" and does not say from which end; a drawing that contradicts
+  // itself between two floors is the worse of the two readings.
+  const f = clamp(item.landing || 0.5, LANDING_MIN, LANDING_MAX);
+  const line = lh * (1 - f);
+  // The ribbon's width, and with it the landing square. Capped so the second run always has
+  // somewhere to go: an L drawn in a long thin box is not a stairwell, but it still has to
+  // stay inside the box somebody drew.
+  const wide = Math.min(line, lw * 0.6);
+  // Handedness is read facing the way you walk, which is core's wording — so a `down` flight
+  // turns the opposite way on the page from an `up` flight of the same hand.
+  //
+  // The one place this file is not literally webui's. There the field is always present and the
+  // test reads `handed === 'right'`; here core leaves it out when it is right, so the same test
+  // would hand every default flight the wrong way round. Same behaviour, written for a field
+  // that can be absent.
+  const rightward = (item.going === "up") === (item.handed !== "left");
+  const near = rightward ? 0 : lw - wide;
+  const turn = rightward ? wide : lw - wide;
+  const far = rightward ? lw : 0;
+
+  const runA = lh - line;
+  const runB = Math.abs(far - turn);
+  const nA = clamp(Math.round((steps * runA) / (runA + runB)), 1, steps - 1);
+  const nB = steps - nA;
+
+  // The first run, foot upwards. The last of these lands on the landing's near edge, which is
+  // a line a plan draws.
+  for (let i = 1; i <= nA; i++) {
+    const y = lh - (runA * i) / nA;
+    treads.push([put({ x: near, y }), put({ x: near + wide, y })]);
+  }
+  // The second run, across. The first of these is the landing's far edge, for the same reason.
+  for (let j = 0; j < nB; j++) {
+    const x = turn + ((far - turn) * j) / nB;
+    treads.push([put({ x, y: 0 }), put({ x, y: line })]);
+  }
+
+  const mid = line / 2;
+  const arrow = [
+    put({ x: near + wide / 2, y: lh * 0.97 }),
+    put({ x: near + wide / 2, y: mid }),
+    put({ x: far - (far - turn) * 0.08, y: mid }),
+  ];
+  return { treads, arrow: item.going === "up" ? arrow : arrow.reverse() };
+}
+
+export const path = (points: PlanPoint[]) =>
+  points.map((p, i) => `${i === 0 ? "M" : "L"} ${round(p.x)} ${round(p.y)}`).join(" ") + " Z";
+
+/** Shoelace. Absolute, because point order differs between shapes and nobody cares. */
+export function area(points: PlanPoint[]): number {
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(sum) / 2;
+}
+
+/**
+ * Where to write a room's name and area.
+ *
+ * The centre of the box, unless the box's centre is in the bite — which it is for a U, and
+ * can be for an L or a T. Then sit in the band that is always solid: the far edge from the
+ * cut. A centroid would be worse, not better: for a U it lands in the slot.
+ */
+export function label(room: PlanRoom): PlanPoint {
+  const centre = { x: room.x + room.w / 2, y: room.y + room.h / 2 };
+  if (room.shape === "rect") return centre;
+  return contains(polygon(room), centre) ? centre : deepest(polygon(room));
+}
+
+/** Ray casting. Only ever asked about a point in the middle of a room, so the usual
+ *  vertex-on-the-ray pedantry does not arise. */
+export function contains(points: PlanPoint[], p: PlanPoint): boolean {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const a = points[i];
+    const b = points[j];
+    if (a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/** The middle of the widest horizontal band of the shape — somewhere the label fits. */
+export function deepest(points: PlanPoint[]): PlanPoint {
+  const ys = [...new Set(points.map((p) => p.y))].sort((a, b) => a - b);
+  let best = { x: points[0].x, y: points[0].y, span: -1 };
+  for (let i = 0; i < ys.length - 1; i++) {
+    const y = (ys[i] + ys[i + 1]) / 2;
+    // Where this horizontal line crosses the outline, left to right.
+    const xs: number[] = [];
+    for (let k = 0, j = points.length - 1; k < points.length; j = k++) {
+      const a = points[k];
+      const b = points[j];
+      if (a.y > y !== b.y > y) xs.push(((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x);
+    }
+    xs.sort((m, n) => m - n);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const span = xs[k + 1] - xs[k];
+      if (span > best.span) best = { x: (xs[k] + xs[k + 1]) / 2, y, span };
+    }
+  }
+  return { x: best.x, y: best.y };
+}
+
+export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** Four decimals is a tenth of a millimetre. Past that it is float noise in the SVG. */
+export const round = (v: number) => Math.round(v * 1e4) / 1e4;
+
+/* ------------------------------------------------------------------ what a room's box means */
+
+/**
+ * Does this room's boundary run through the given point? Core's `PlanRoom::touches`, ported.
+ *
+ * The bounding-box frame, never the outline — which is core's rule and not a simplification of
+ * it. An opening is a join because the same point lands on both rooms it separates, and this is
+ * the only test that decides whether it does. Anything the editor draws an archway on and this
+ * says no to is an archway that joins nothing.
+ */
+export function touches(room: PlanRect, x: number, y: number, wall: number): boolean {
+  const slack = Math.max(wall, 0.05);
+  const [l, r] = [room.x - slack, room.x + room.w + slack];
+  const [t, b] = [room.y - slack, room.y + room.h + slack];
+  if (x < l || x > r || y < t || y > b) return false;
+  // On the frame of the box, not somewhere out in the middle of the floor.
+  const nearV = Math.abs(x - room.x) <= slack || Math.abs(x - (room.x + room.w)) <= slack;
+  const nearH = Math.abs(y - room.y) <= slack || Math.abs(y - (room.y + room.h)) <= slack;
+  return nearV || nearH;
+}
+
+/* ------------------------------------------------------------------ which floor */
+
+/**
+ * The floor every building has, and most houses here only have.
+ *
+ * A function rather than a constant so nothing can hand the same arrays to two plans, and
+ * matching core's `Storey::default` field for field, because this is also what a document
+ * written before storeys existed turns out to have been all along.
+ */
+export const ground = (): Storey => ({
+  id: "0", name: "Ground", level: 0, rooms: [], openings: [], items: [],
+});
+
+/**
+ * The floor at the bottom of the stack.
+ *
+ * By `level` and not by position in the array: a basement added to a drawn house sorts under the
+ * ground floor wherever core happens to list it. This is the answer to "which floor does the
+ * editor open on" and to "which floor does an arrangement belong to when nobody said".
+ */
+export function lowest(storeys: Storey[]): Storey {
+  let low = storeys[0] ?? ground();
+  for (const s of storeys) if (s.level < low.level) low = s;
+  return low;
+}
+
+/**
+ * The rectangle a core room occupies, and the floor it is on.
+ *
+ * Where somebody arranged it, else the box of the shape drawn for it, else nothing at all.
+ * `null` rather than a guess: a room nobody has drawn or placed has no position, and inventing
+ * one puts a bulb in a wall and makes it look deliberate.
+ */
+export function roomBox(plan: Floorplan, room: number): On<PlanRect> | null {
+  const placed = plan.placement.rooms[room];
+  if (placed) return placed;
+  for (const s of plan.storeys) {
+    const drawn = s.rooms.find((r) => r.roomId === room);
+    if (drawn) return { storey: s.id, x: drawn.x, y: drawn.y, w: drawn.w, h: drawn.h };
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ auto-placement */
+
+/** Off the walls, and clear of the room name that sits along the top. In metres. */
+const INSET = { side: 0.3, top: 0.55 };
+
+/**
+ * Devices nobody has arranged yet: a grid inside their own room, inset off the walls.
+ *
+ * `webui/src/layout.ts`, with one addition — the box is floored at `MIN_ROOM` before anything
+ * divides by it. `box.w - 0.6` goes negative on a box narrower than the inset and the cell width
+ * comes out negative with it, which walks the dots backwards out through the left wall. Core now
+ * refuses an arrangement smaller than `MIN_ROOM`, so this only fires on a box the editor built
+ * mid-drag; that is exactly when somebody is watching.
+ */
+export function defaultDevice(box: PlanRect, index: number, count: number): PlanPoint {
+  const w = Math.max(box.w, MIN_ROOM);
+  const h = Math.max(box.h, MIN_ROOM);
+  const cols = Math.max(1, Math.ceil(Math.sqrt(count)));
+  const rows = Math.ceil(count / cols);
+  const cellW = (w - INSET.side * 2) / cols;
+  const cellH = (h - INSET.top - INSET.side) / rows;
+  return {
+    x: box.x + INSET.side + cellW * ((index % cols) + 0.5),
+    y: box.y + INSET.top + cellH * (Math.floor(index / cols) + 0.5),
+  };
+}
+
+/* ------------------------------------------------------------------ clamped as you drag */
+
+/**
+ * Clamp, but a `NaN` lands on the low end rather than staying a `NaN`.
+ *
+ * Every one of these values can be reached by a division somewhere in a gesture, and core's
+ * `finite()` refuses the whole document for one of them. `Math.min(hi, Math.max(lo, NaN))` is
+ * `NaN`, so the plain clamp is not enough on its own.
+ */
+const fit = (v: number, lo: number, hi: number) => (Number.isFinite(v) ? clamp(v, lo, hi) : lo);
+
+const quarterOf = (turn: number) =>
+  Number.isFinite(turn) ? (((Math.round(turn) % 4) + 4) % 4) : 0;
+
+/** Zero is not a cut anybody chose, and core refuses it. A missing or nonsensical one becomes
+ *  the default rather than being clamped up to 0.1, which would be a shape nobody drew. */
+const cutOf = (v: number | undefined, fallback: number) =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? clamp(v, CUT_MIN, CUT_MAX) : fallback;
+
+/**
+ * Everything below is applied on **every edit**, never only on save.
+ *
+ * The point is not tidiness. `PUT /floorplan` is refused whole, and nothing journals a plan
+ * edit, so a document core will not take is a drawing with nowhere to go — the only copy is the
+ * one on screen. Clamping the gesture as it happens means a save can never be refused for
+ * anything a pointer caused, and a refusal that does arrive means these bounds and core's have
+ * drifted, which is a bug rather than a user error.
+ *
+ * ## Where the page ends is not one of the bounds
+ *
+ * These are core's and nothing tighter, and core has no rule that a room lies inside `w`×`h`:
+ * `check` asks for a finite `x`, a finite `y`, and a width and height between `MIN_ROOM` and
+ * `MAX_PLAN`. Keeping a room on the page from here cost geometry both ways round. Capping `w`
+ * against `plan.w - x` — which this used to do — meant an ordinary drag to the right silently
+ * rewrote the width, and dragging the room home again did not widen it back; a move must never
+ * change a size. Capping `x` against `plan.w - w` instead would mean that typing a smaller page
+ * shunts every room inwards while the openings drawn on their walls stay where they are, and an
+ * opening a hair off its wall is an adjacency core stops reading with nothing anywhere reporting
+ * it. So position and size are clamped independently, both against `MAX_PLAN`. Stopping a gesture
+ * at the edge of the page, if that is ever wanted, is the gesture's business.
+ */
+export function clampRoom(room: PlanRoom): PlanRoom {
+  return {
+    ...room,
+    x: fit(room.x, 0, MAX_PLAN),
+    y: fit(room.y, 0, MAX_PLAN),
+    w: fit(room.w, MIN_ROOM, MAX_PLAN),
+    h: fit(room.h, MIN_ROOM, MAX_PLAN),
+    turn: quarterOf(room.turn),
+    cut: { w: cutOf(room.cut?.w, DEFAULT_CUT.w), h: cutOf(room.cut?.h, DEFAULT_CUT.h) },
+  };
+}
+
+export function clampOpening(opening: PlanOpening): PlanOpening {
+  return {
+    ...opening,
+    x: fit(opening.x, 0, MAX_PLAN),
+    y: fit(opening.y, 0, MAX_PLAN),
+    width: fit(opening.width, OPENING_MIN, MAX_PLAN),
+    along: opening.along === "v" ? "v" : "h",
+    // Only a half wall may carry one, and core refuses the document over it — so changing a half
+    // wall to a door has to drop the sill with it rather than leave it lying in the object.
+    // Zero is a real answer meaning "the drawing's default", which is why it is not floored at
+    // `HALF_WALL_MIN`: clamping a missing sill up to 0.4 invents a kerb nobody drew.
+    height:
+      opening.kind === "halfwall" && opening.height
+        ? fit(opening.height, HALF_WALL_MIN, HALF_WALL_MAX)
+        : 0,
+  };
+}
+
+export function clampItem(item: PlanItem): PlanItem {
+  return {
+    ...item,
+    x: fit(item.x, 0, MAX_PLAN),
+    y: fit(item.y, 0, MAX_PLAN),
+    w: fit(item.w, MIN_ITEM, MAX_PLAN),
+    h: fit(item.h, MIN_ITEM, MAX_PLAN),
+    turn: quarterOf(item.turn),
+    steps: Number.isFinite(item.steps) ? clamp(Math.round(item.steps), STEPS_MIN, STEPS_MAX) : 13,
+    going: item.going === "down" ? "down" : "up",
+    // A void with a stair shape is refused by name — "only stairs have a shape" — so turning a
+    // flight into a hole in the floor has to forget the turn it used to make.
+    stair: item.kind === "stairs" && item.stair === "l" ? "l" : "straight",
+    handed: item.handed === "left" ? "left" : "right",
+    landing: item.landing ? fit(item.landing, LANDING_MIN, LANDING_MAX) : 0,
+  };
+}
+
+/**
+ * One floor, drawable.
+ *
+ * `level` is rounded because core's field is an `i32`: a fractional one does not fail `check`,
+ * it fails to deserialise, and the answer is "that is not a floorplan" with nothing said about
+ * which floor. An empty id would be worse than wrong — an arrangement written before storeys
+ * existed says "" for its floor, so a storey with an empty id silently adopts every one of them.
+ */
+export function clampStorey(storey: Storey): Storey {
+  return {
+    ...storey,
+    id: storey.id || ground().id,
+    level: Number.isFinite(storey.level) ? Math.round(storey.level) : 0,
+    rooms: (storey.rooms ?? []).map(clampRoom),
+    openings: (storey.openings ?? []).map(clampOpening),
+    items: (storey.items ?? []).map(clampItem),
+  };
+}
+
+/**
+ * The whole document, drawable.
+ *
+ * The two things here that are not clamps are both repairs to an arrangement's storey, and both
+ * exist because core refuses the whole plan by name over either — which would wedge the editor
+ * with a document it cannot save and no gesture on the page that fixes it, since nothing here
+ * writes `placement` by hand.
+ *
+ * The first is a storey that has been deleted: the entry moves to the bottom floor, because a
+ * room in the wrong place is visible and draggable and a refused save is neither.
+ *
+ * The second is an arrangement that names a floor its own shape is not drawn on. Core's `check`
+ * reads the rectangle from the arrangement and the floor's name from the shape, so a document
+ * where the two disagree describes a first-floor room as being on the ground in one sentence with
+ * neither half flagged — and it refuses the document rather than pick. Linking a shape on a new
+ * floor to a room that was arranged on the old one is four clicks in the Inspector, so this is
+ * reachable rather than theoretical. The shape wins, matching `Floorplan::drawn`: it is the
+ * drawing, and the arrangement is a rectangle inside it.
+ */
+export function clampPlan(plan: Floorplan): Floorplan {
+  const w = fit(plan.w, MIN_PLAN, MAX_PLAN);
+  const h = fit(plan.h, MIN_PLAN, MAX_PLAN);
+  const storeys = (plan.storeys?.length ? plan.storeys : [ground()]).map(clampStorey);
+  const floor = lowest(storeys).id;
+  const on = <T>(entry: On<T>): string =>
+    storeys.some((s) => s.id === entry.storey) ? entry.storey : floor;
+
+  // First shape claiming a room wins, in the order the storeys are listed — `Floorplan::drawn`
+  // takes the first match too, and a second shape claiming the same room is silently ignored
+  // rather than refused, so agreeing with it is what keeps the two halves telling one story.
+  const drawnOn = new Map<number, string>();
+  for (const s of storeys) {
+    for (const r of s.rooms) if (r.roomId != null && !drawnOn.has(r.roomId)) drawnOn.set(r.roomId, s.id);
+  }
+
+  const rooms: Floorplan["placement"]["rooms"] = {};
+  for (const [id, at] of Object.entries(plan.placement?.rooms ?? {})) {
+    rooms[Number(id)] = {
+      storey: drawnOn.get(Number(id)) ?? on(at),
+      x: fit(at.x, 0, MAX_PLAN),
+      y: fit(at.y, 0, MAX_PLAN),
+      w: fit(at.w, MIN_ROOM, MAX_PLAN),
+      h: fit(at.h, MIN_ROOM, MAX_PLAN),
+    };
+  }
+  const devices: Floorplan["placement"]["devices"] = {};
+  for (const [id, at] of Object.entries(plan.placement?.devices ?? {})) {
+    devices[Number(id)] = { storey: on(at), x: fit(at.x, 0, MAX_PLAN), y: fit(at.y, 0, MAX_PLAN) };
+  }
+
+  return { w, h, wall: fit(plan.wall, WALL_MIN, WALL_MAX), storeys, placement: { rooms, devices } };
+}
+
+/* ------------------------------------------------------------------ the check */
+
+/**
+ * Run by `npm run check`. Lives in the module rather than in `plan.check.ts` because
+ * `tsconfig.json` excludes `src/lib/*.check.ts` from the build — assertions written in the runner
+ * are never seen by `tsc`, so a check that no longer compiles would pass silently.
+ */
+export function check(): string {
+  const ok = (c: boolean, why: string) => {
+    if (!c) throw new Error(why);
+  };
+  const close = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+  const box: PlanRoom = {
+    id: "r1", name: "Kitchen", shape: "l", x: 1, y: 2, w: 4, h: 3,
+    cut: { w: 0.5, h: 0.5 }, turn: 0,
+  };
+
+  const l = polygon(box);
+  ok(l.length === 6, `an L is six corners, not ${l.length}`);
+  ok(close(area(l), 9), `a 4×3 L bitten in half is 9 m², not ${area(l)}`);
+  ok(polygon({ ...box, shape: "rect" }).length === 4, "a rectangle grew a corner");
+  ok(close(area(polygon({ ...box, shape: "rect" })), 12), "a 4×3 rectangle is 12 m²");
+  ok(polygon({ ...box, shape: "u" }).length === 8, "a U is eight corners");
+
+  // The asymmetry in `quarter`: turn 1 reads `h` and turn 3 reads `w`. Get it wrong and the area
+  // survives while the outline walks off the box, which is the failure that looks like a room
+  // jumping when somebody drags a resize handle rather than like a broken rotation.
+  const turned = polygon({ ...box, turn: 1 });
+  ok(close(area(turned), 9), "a quarter turn changed how big the room is");
+  ok(
+    turned.every(
+      (p) =>
+        p.x >= box.x - 1e-9 && p.x <= box.x + box.w + 1e-9 &&
+        p.y >= box.y - 1e-9 && p.y <= box.y + box.h + 1e-9,
+    ),
+    "a quarter-turned room left the box its own w/h describe",
+  );
+  ok(close(area(polygon({ ...box, turn: 3 })), 9), "three quarters changed how big the room is");
+
+  // The label sits somewhere solid. A U's box centre is in the slot, so this is the case that
+  // proves `contains` and `deepest` are both doing something.
+  const u = { ...box, shape: "u" as const };
+  ok(contains(polygon(u), label(u)), "a U's label landed in its own slot");
+  ok(contains(polygon(box), label(box)), "an L's label landed in the bite");
+
+  ok(round(1.23456789) === 1.2346, "round is four decimals, a tenth of a millimetre");
+  ok(round(0.05 * 3) === 0.15, "float noise survived rounding");
+
+  // Four devices in the smallest room core will accept. The dots used to be laid out by
+  // dividing the box by the inset, which throws them through the wall on a box this size.
+  const small = { x: 0, y: 0, w: 1, h: 1 };
+  const dots = [0, 1, 2, 3].map((i) => defaultDevice(small, i, 4));
+  ok(
+    dots.every((d) => d.x > small.x && d.x < small.x + small.w && d.y > small.y && d.y < small.y + small.h),
+    `a device landed outside a 1 m room: ${JSON.stringify(dots)}`,
+  );
+  ok(new Set(dots.map((d) => `${d.x},${d.y}`)).size === 4, "two devices on the same spot");
+  // And the box the clamp is there for: narrower than the inset it subtracts, so the cell width
+  // comes out negative and the row is laid out right to left, through the wall it started at.
+  const pinched = [0, 1].map((i) => defaultDevice({ x: 0, y: 0, w: 0.4, h: 0.4 }, i, 4));
+  ok(pinched[1].x > pinched[0].x, "a pinched room laid its devices out backwards");
+
+  // Every bound core states, against a room built to break all of them at once. This is the
+  // assertion that stands for "a PUT can never be refused for anything a gesture caused".
+  const wild = clampRoom(
+    { id: "r2", name: "", shape: "rect", x: -40, y: 1e9, w: 900, h: NaN, cut: { w: 0, h: 0 }, turn: 7 },
+  );
+  ok(Number.isFinite(wild.x) && Number.isFinite(wild.y), "core refuses a coordinate that is not a number");
+  ok(wild.w >= MIN_ROOM && wild.w <= MAX_PLAN, `width ${wild.w} is outside what core accepts`);
+  ok(wild.h >= MIN_ROOM && wild.h <= MAX_PLAN, `height ${wild.h} is outside what core accepts`);
+  ok(wild.cut.w >= CUT_MIN && wild.cut.h >= CUT_MIN, "core validates a rectangle's cut too");
+  ok(wild.turn <= 3, "there are four quarters");
+  // A rectangle emits the default rather than a clamped zero: 0.1 is a bite nobody chose, and it
+  // becomes visible the moment somebody switches the shape to an L.
+  ok(
+    wild.cut.w === DEFAULT_CUT.w && wild.cut.h === DEFAULT_CUT.h,
+    "a rectangle did not emit DEFAULT_CUT",
+  );
+
+  const hole = clampItem(
+    { id: "i1", kind: "void", x: 1, y: 1, w: 1, h: 1, turn: 0, steps: 13, going: "up",
+      stair: "l", landing: 0.9 },
+  );
+  ok(hole.stair === "straight", "core refuses a shape on anything that is not stairs");
+  ok((hole.landing ?? 0) <= LANDING_MAX, "a landing outside 0.2–0.8 is not a turn");
+
+  const door = clampOpening(
+    { id: "o1", kind: "door", x: 1, y: 1, width: 0.9, along: "h", height: 1.1 },
+  );
+  ok(door.height === 0, "core refuses a height on anything but a half wall");
+
+  // A move is a move. This clamp used to hold a room inside the page by shrinking it, so dragging
+  // one to the right edge of a 10.4 m canvas took 2.6 m off its width and dragging it back did not
+  // give them back — the size a person set, destroyed by the commonest gesture on the page, with
+  // one Ctrl-Z to notice it in.
+  const moved = clampRoom({ ...box, shape: "rect", x: 9, y: 6 });
+  ok(moved.w === box.w && moved.h === box.h, `a move resized a room to ${moved.w}×${moved.h}`);
+  ok(moved.x === 9 && moved.y === 6, "a move did not move the room");
+
+  // Deleting a floor somebody had arranged a room on used to make the document unsaveable, with
+  // no gesture left that could fix it.
+  const orphaned = clampPlan({
+    w: 10.4, h: 7.3, wall: 0.2,
+    storeys: [{ ...ground(), id: "1", name: "First", level: 1 }],
+    placement: { rooms: { 3: { storey: "gone", x: 1, y: 1, w: 4, h: 3 } }, devices: {} },
+  });
+  ok(orphaned.placement.rooms[3].storey === "1", "an arrangement kept a storey nobody drew");
+  ok(clampPlan({ ...orphaned, storeys: [] }).storeys.length === 1, "a building needs a floor");
+
+  // And the other half of the same wedge: an arrangement left on the ground floor after its shape
+  // was drawn upstairs. Core names it — "arranged on storey `0` but its shape is drawn on `1`" —
+  // and refuses the whole document every time, for as long as the tab stays open.
+  const moved3 = clampPlan({
+    w: 10.4, h: 7.3, wall: 0.2,
+    storeys: [
+      { ...ground() },
+      { ...ground(), id: "1", name: "First", level: 1, rooms: [{ ...box, roomId: 3 }] },
+    ],
+    placement: { rooms: { 3: { storey: "0", x: 1, y: 1, w: 4, h: 3 } }, devices: {} },
+  });
+  ok(
+    moved3.placement.rooms[3].storey === "1",
+    `an arrangement stayed on ${moved3.placement.rooms[3].storey} while its shape moved to 1`,
+  );
+
+  return "plan ok";
+}

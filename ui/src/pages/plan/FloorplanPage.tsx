@@ -1,0 +1,999 @@
+/**
+ * The Floorplan tab: the document, the gestures, the undo stack and the save.
+ *
+ * `Canvas.tsx` owns pixels, `draw.tsx` owns ink, `Inspector.tsx` owns the fields and `Tools.tsx`
+ * owns the strip. Everything that changes the drawing happens here, because everything that
+ * changes the drawing has to go through the same three things — the clamps, one undo snapshot per
+ * committed gesture, and the debounced save — and three places doing that is three places to get
+ * it wrong.
+ *
+ * ## Fetched once, never polled
+ *
+ * `App.tsx` re-renders every two seconds with a fresh `Project`, which is right for a house whose
+ * lights other people are switching. A plan is not that: it changes only while somebody has this
+ * page open, and a re-fetch landing mid-drag overwrites the wall they are holding. So the drawing
+ * is read once on mount and re-read only after a save, and the poll upstairs never touches it.
+ *
+ * ## Nobody presses Save on a drawing they have just tidied
+ *
+ * The house's own pattern — `ConnectionsGraph.onNodeDragStop` saves each drag as it happens. But
+ * every non-GET rewrites the whole project document to `config.db` and pumps the outbox, so a
+ * `PUT` per `pointermove` would be sixty full project saves a second. Hence the 800 ms debounce
+ * and the `unsaved · saving · saved` word in the strip, which is the whole of the affordance a
+ * Save button was providing.
+ *
+ * ## Nothing here is reachable only by dragging
+ *
+ * A drafting surface is the hardest thing in this app to operate without a pointer and the
+ * likeliest to have that quietly cut. Two complete paths exist and both are kept working: the
+ * always-mounted numeric field with the letter keys, and the Inspector. Everything drawn is
+ * focusable with a real label, arrows nudge a snap step and Shift-arrow ten, `[`/`]` rotate a
+ * quarter, and the live region at the bottom says what is selected and how big it is.
+ */
+
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { toast } from "sonner";
+import {
+  api, type Floorplan, type OpeningKind, type PlanItem, type PlanOpening, type PlanRoom,
+  type Project, type Storey,
+} from "../../api";
+import { dots as guess, type Adrift, type Dot } from "../../lib/place";
+import {
+  DEFAULT_CUT, MIN_ITEM, MIN_ROOM, clamp, clampItem, clampOpening, clampPlan, clampRoom, contains,
+  lowest, polygon,
+} from "../../lib/plan";
+import { snap, wallHit, type SnapWorld } from "../../lib/snap";
+import {
+  length as showLength, loadUnit, saveUnit, step as unitStep, type Unit,
+} from "../../lib/units";
+import { cx } from "../../lib/ui";
+import {
+  Canvas, boxOf, fit, type Box, type Draft, type Mods, type Spot, type Target,
+} from "./Canvas";
+import type { Sel, Tool } from "./draw";
+import { Inspector } from "./Inspector";
+import { TOOLS, Tools } from "./Tools";
+
+/** How long after the last edit the drawing goes to the controller. Long enough that a run of
+ *  nudges is one save, short enough that closing the tab straight after a drag does not lose it. */
+const SETTLE_MS = 800;
+
+/** Whole-document snapshots, capped.
+ *
+ *  ponytail: the plan is a few kilobytes, and a command log — one undoable object per kind of
+ *  gesture, each carrying its own inverse — would be more code than the editing it undoes, with
+ *  every new gesture having to remember to write one. Fifty snapshots at a few kB each is well
+ *  under a megabyte. Move to a command log if the document ever carries an image, or if fifty
+ *  steps stops being enough to get back out of a mistake. */
+const UNDO_CAP = 50;
+
+/** Two edits closer together than this share one undo step. Typing a room name is one change to
+ *  the person typing it, not eleven, and a fifty-deep stack full of single characters cannot
+ *  reach the thing they actually want back. */
+const COALESCE_MS = 600;
+
+/** What each kind of opening is by default, in metres. Doors and windows are the sizes they are
+ *  in a house; an archway and a half wall are wider, because width is most of what makes them
+ *  read as one thing rather than the other. */
+const OPENING_WIDTH: Record<OpeningKind, number> = {
+  door: 0.9, window: 1.2, archway: 1.2, halfwall: 1.6,
+};
+
+/** The tools that put something in a wall, by the kind they put there. Anything not in here is
+ *  dragged out corner to corner. */
+const OPENING_TOOLS: Partial<Record<Tool, OpeningKind>> = {
+  door: "door", window: "window", archway: "archway", halfwall: "halfwall",
+};
+
+/** What a gesture is part-way through. `held` alongside it is the document as it was when the
+ *  pointer went down, and that is what one undo step goes back to. */
+type Gesture =
+  | { at: "make"; tool: Tool; from: Spot; to: Spot }
+  | { at: "open"; opening: OpeningKind; on: { x: number; y: number } | null }
+  | { at: "move"; sel: Sel; grab: Spot; origin: Spot }
+  | { at: "size"; sel: Sel; anchor: Spot };
+
+type Status = "loading" | "saved" | "unsaved" | "saving" | "refused" | "conflict";
+
+/* --------------------------------------------------------------- document surgery, in one place */
+
+const withRoom = (id: string, f: (r: PlanRoom) => PlanRoom) => (s: Storey): Storey =>
+  ({ ...s, rooms: s.rooms.map((r) => (r.id === id ? f(r) : r)) });
+const withOpening = (id: string, f: (o: PlanOpening) => PlanOpening) => (s: Storey): Storey =>
+  ({ ...s, openings: s.openings.map((o) => (o.id === id ? f(o) : o)) });
+const withItem = (id: string, f: (i: PlanItem) => PlanItem) => (s: Storey): Storey =>
+  ({ ...s, items: s.items.map((i) => (i.id === id ? f(i) : i)) });
+
+export function FloorplanPage({ project }: { project: Project }) {
+  const [plan, setPlan] = useState<Floorplan | null>(null);
+  const [storeyId, setStorey] = useState<string | null>(null);
+  const [sel, setSel] = useState<Sel | null>(null);
+  const [tool, setTool] = useState<Tool>("select");
+  const [unit, setUnitState] = useState<Unit>(loadUnit);
+  const [grid, setGrid] = useState(0.05);
+  const [view, setView] = useState<Box>({ x: 0, y: 0, w: 12, h: 9 });
+  const [gesture, showGesture] = useState<Gesture | null>(null);
+  const [axis, setAxis] = useState(0);
+  const [status, setStatus] = useState<Status>("loading");
+  const [problems, setProblems] = useState<string[]>([]);
+  const [fatal, setFatal] = useState<string | null>(null);
+
+  /* ---------------------------------------------------------------- the live document */
+
+  // Handlers built on one render must still write against the document as it is now, not the one
+  // they closed over — the discipline `ConnectionsGraph` uses for its edits. The keydown listener
+  // below is registered once at mount and would otherwise undo into a plan from two minutes ago.
+  const planRef = useRef<Floorplan | null>(null);
+  planRef.current = plan;
+  /** What the controller is holding, as far as this tab knows. Never rendered: it exists only so
+   *  that a save can tell "I changed this" from "somebody else did". */
+  const stored = useRef<Floorplan | null>(null);
+  /** What it turned out to be holding when a save was refused for being out of date. Kept so that
+   *  the refusal has a way out other than throwing the session away — see the banner. */
+  const theirs = useRef<Floorplan | null>(null);
+  const past = useRef<Floorplan[]>([]);
+  const future = useRef<Floorplan[]>([]);
+  const pushedAt = useRef(0);
+  const held = useRef<Floorplan | null>(null);
+  /**
+   * The gesture in flight, in a ref as well as in state.
+   *
+   * State alone loses whole drags. React batches every handler that runs in one task, so a
+   * pointerdown followed by moves and an up before the browser yields — a trackpad flick, a
+   * replayed event stream, an automated test — leaves `onMove` and `onUp` reading the `null` from
+   * before the press and the drag silently does nothing. The state copy exists only so the rubber
+   * band renders; every handler reads the ref.
+   */
+  const grip = useRef<Gesture | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const near = useRef(0.15);
+  /** The debounce fires a function that does not exist yet when the timer is set. Through a ref
+   *  rather than through the closure so the timer always runs today's save. */
+  const saveRef = useRef<() => void>(() => {});
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+
+  const storey = useMemo(
+    () => (plan ? plan.storeys.find((s) => s.id === storeyId) ?? lowest(plan.storeys) : null),
+    [plan, storeyId],
+  );
+
+  /**
+   * Every device in the house, with somewhere to draw it — or a reason there is nowhere.
+   *
+   * Derived on every render and never stored. A `placement.devices` entry is a person's decision;
+   * everything here that is not one of those is a guess, and writing a guess into the document
+   * would put a coordinate for every binding into a file the controller re-serialises on every
+   * button press and cannot afterwards tell from a coordinate somebody chose. `lib/place.ts` makes
+   * the argument at length.
+   */
+  const { placed, adrift } = useMemo(
+    (): { placed: Dot[]; adrift: Adrift[] } =>
+      (plan ? guess(plan, project) : { placed: [], adrift: [] }),
+    [plan, project],
+  );
+  /** The dots by their `Sel` id, for the handlers — which read refs rather than state, because a
+   *  whole drag's worth of moves can share one render. */
+  const dotRef = useRef(new Map<string, Dot>());
+  dotRef.current = new Map(placed.map((d) => [String(d.binding), d]));
+
+  const setGesture = useCallback((g: Gesture | null) => {
+    grip.current = g;
+    showGesture(g);
+  }, []);
+
+  /**
+   * The floor as it is right now, for the handlers rather than for the render.
+   *
+   * `storey` above is a `useMemo` off state, which is one render behind inside a run of handlers
+   * that share a task — three arrow presses before React yields, a drag's worth of moves. Every
+   * one of them would then measure from the same stale floor and the last write would win, which
+   * is a nudge that silently only moves once. Rendering keeps the memo; anything that computes
+   * from the drawing reads this.
+   */
+  const floor = useRef<string | null>(null);
+  floor.current = storeyId;
+  const now = useCallback((): Storey | null => {
+    const doc = planRef.current;
+    if (!doc) return null;
+    return doc.storeys.find((s) => s.id === floor.current) ?? lowest(doc.storeys);
+  }, []);
+
+  /* ---------------------------------------------------------------- saving */
+
+  const schedule = useCallback(() => {
+    setStatus((s) => (s === "conflict" ? s : "unsaved"));
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => saveRef.current(), SETTLE_MS);
+  }, []);
+
+  /**
+   * Read before writing, and refuse rather than overwrite.
+   *
+   * `PUT /floorplan` is last-write-wins with no guard of its own, and nothing journals a plan
+   * edit — `take_journal` yields nothing for a PUT — so the only other copy of somebody else's
+   * drawing is an `/export` they may never have taken. A `GET` first is eight lines, and it turns
+   * silently deleting their walls into a sentence somebody can act on.
+   */
+  const save = useCallback(async () => {
+    const doc = planRef.current;
+    if (!doc || !stored.current) return;
+    setStatus("saving");
+    try {
+      const server = await api.floorplan();
+      if (JSON.stringify(server) !== JSON.stringify(stored.current)) {
+        theirs.current = server;
+        setStatus("conflict");
+        return;
+      }
+      const answer = await api.saveFloorplan(doc);
+      if (answer.error || answer.problems?.length) {
+        // Kept on screen, not toasted. Every bound core checks is mirrored in `lib/plan.ts` and
+        // applied to every gesture, so a refusal means those two have drifted — a bug in this app
+        // rather than a mistake somebody made, and one that will happen again in a minute. The
+        // local edits stay: core stored nothing, so what is on screen is the only copy.
+        setProblems(answer.problems?.length ? answer.problems
+          : [answer.error ?? "the plan was refused"]);
+        setStatus("refused");
+        return;
+      }
+      setProblems([]);
+      if (answer.unlinked?.length) {
+        toast(`${answer.unlinked.length} shape(s) pointed at a room that no longer exists, and are now unlinked.`);
+      }
+      // Re-read rather than assume core stored what was sent: the PUT unlinks orphan shapes and
+      // prunes `placement.rooms` on the way in, so the document it now holds is not the one this
+      // tab posted — and the next read-before-save guard would call that somebody else's edit.
+      stored.current = await api.floorplan();
+      if (planRef.current === doc) setStatus("saved");
+      else schedule();
+    } catch (e) {
+      setStatus("unsaved");
+      toast.error(String(e));
+    }
+  }, [schedule]);
+  saveRef.current = () => { void save(); };
+
+  /**
+   * Take the controller's copy as what this tab started from, and write over it.
+   *
+   * The guard above has to be able to fire without a second person drawing anywhere. Core edits
+   * the plan on its own account — `forget_room` when a room is deleted in System Design, over MCP
+   * or by the model, `forget_binding` when a device goes — and each of those unlinks a shape and
+   * drops a `placement` entry without any `PUT` happening. The read-before-save then sees a
+   * document it does not recognise and refuses, `schedule` deliberately never clears the latch,
+   * and from that moment the tab can be drawn on for an hour with nothing reaching the controller
+   * and Reload the only offered way out, which throws all of it away.
+   *
+   * Re-basing rather than merging, and only when somebody presses the button: the two documents
+   * cannot be merged — a floorplan is replaced whole — but posting this one is what the guard was
+   * protecting against and no more. The `PUT` unlinks unknown room ids and re-prunes `placement`
+   * on the way in, so core's own housekeeping survives being overwritten; what does not is
+   * anything a *person* drew elsewhere in the meantime, which is why this is a press and Reload
+   * is still beside it.
+   */
+  const keepMine = useCallback(() => {
+    if (!theirs.current) return;
+    stored.current = theirs.current;
+    theirs.current = null;
+    void save();
+  }, [save]);
+
+  /* ---------------------------------------------------------------- editing */
+
+  const pushUndo = useCallback((before: Floorplan) => {
+    const now = Date.now();
+    // Coalesced by time, and the *older* snapshot is the one kept — so one undo goes back to
+    // before the whole burst rather than into the middle of a word.
+    if (now - pushedAt.current > COALESCE_MS) {
+      past.current = [...past.current, before].slice(-UNDO_CAP);
+    }
+    pushedAt.current = now;
+    future.current = [];
+    rerender();
+  }, []);
+
+  const write = useCallback((next: Floorplan, frame: boolean) => {
+    const before = planRef.current;
+    // A frame of a drag takes no snapshot: `settle()` pushes the one that covers the whole
+    // gesture, because sixty snapshots a second is a stack holding a third of a second of history.
+    if (!frame && before) pushUndo(before);
+    const clamped = clampPlan(next);
+    planRef.current = clamped;
+    setPlan(clamped);
+    schedule();
+  }, [pushUndo, schedule]);
+
+  /** A change worth one undo step: a field, a keystroke, a floor added. Clamped on the way in, so
+   *  a save can never be refused for anything this page produced. */
+  const edit = useCallback((next: Floorplan) => write(next, false), [write]);
+
+  /** One floor, rewritten. Everything that edits a single storey goes through this, so "which
+   *  floor am I on" is answered in one place. */
+  const patch = useCallback((mut: (s: Storey) => Storey, frame = false) => {
+    const doc = planRef.current;
+    const on = now();
+    if (!doc || !on) return;
+    write({ ...doc, storeys: doc.storeys.map((s) => (s.id === on.id ? mut(s) : s)) }, frame);
+  }, [now, write]);
+
+  const begin = () => { held.current = planRef.current; };
+  const settle = () => {
+    if (held.current && held.current !== planRef.current) pushUndo(held.current);
+    held.current = null;
+  };
+
+  const step = useCallback((from: "past" | "future") => {
+    const take = from === "past" ? past.current : future.current;
+    const keep = from === "past" ? future.current : past.current;
+    const next = take.pop();
+    const now = planRef.current;
+    if (!next || !now) return;
+    keep.push(now);
+    planRef.current = next;
+    setPlan(next);
+    // A fresh coalescing window: the edit after an undo is its own step, not part of whatever
+    // burst was running when the undo happened.
+    pushedAt.current = 0;
+    schedule();
+    rerender();
+  }, [schedule]);
+  const undo = useCallback(() => step("past"), [step]);
+  const redo = useCallback(() => step("future"), [step]);
+
+  /* ---------------------------------------------------------------- first read */
+
+  useEffect(() => {
+    let gone = false;
+    void (async () => {
+      try {
+        const doc = await api.floorplan();
+        if (gone) return;
+        stored.current = doc;
+        // Clamped on arrival too. Core's own `check` has passed, so this changes nothing in
+        // practice — but it is what guarantees `storeys` is non-empty, and an editor opening onto
+        // a building with no floors has no canvas to draw the first wall on.
+        const clamped = clampPlan(doc);
+        planRef.current = clamped;
+        setPlan(clamped);
+        const bottom = lowest(clamped.storeys);
+        setStorey(bottom.id);
+        setView(fit(clamped, bottom));
+        setStatus("saved");
+      } catch (e) {
+        if (!gone) setFatal(String(e));
+      }
+    })();
+    return () => { gone = true; };
+  }, []);
+
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+
+  /* ---------------------------------------------------------------- geometry */
+
+  /**
+   * Everything a gesture may snap to — except the thing it is holding.
+   *
+   * `holding` is not a refinement. A drag snaps the object's own origin corner, and the object is
+   * still standing at that corner while the pointer moves: leave it in the candidate set and the
+   * `end` tier matches it first, every time, for as long as the drag is shorter than the snap
+   * radius. The room springs back under the hand, moves in whole radius-sized jumps, and no nudge
+   * smaller than one is possible at all. A resize is the same story from the other corner.
+   */
+  const world = useCallback((mods: Mods, holding?: string): SnapWorld => {
+    const on = now();
+    return {
+      boxes: [
+        ...(on?.rooms ?? []).map((r) => ({ id: r.id, x: r.x, y: r.y, w: r.w, h: r.h })),
+        ...(on?.items ?? []).map((i) => ({ id: i.id, x: i.x, y: i.y, w: i.w, h: i.h })),
+      ].filter((b) => b.id !== holding),
+      grid,
+      lock: mods.shift,
+    };
+  }, [now, grid]);
+
+  /** Where the pointer really meant. Alt is the escape hatch: one gesture placed exactly where
+   *  the hand put it, for the wall that genuinely is 7 cm off its neighbour. */
+  const put = useCallback((at: Spot, mods: Mods, anchor?: Spot, holding?: string): Spot =>
+    mods.alt ? at : snap(at, world(mods, holding), near.current, anchor), [world]);
+
+  /** Ids are unique per kind across the whole **document**, not per floor: core's `check` refuses
+   *  otherwise, and `Placement` and `PlanRoom.room_id` are building-wide keys. So a new room on
+   *  the first floor may not take an id the ground floor has. */
+  const freshId = useCallback((prefix: "r" | "o" | "i"): string => {
+    const taken = new Set<string>();
+    for (const s of planRef.current?.storeys ?? []) {
+      for (const x of prefix === "r" ? s.rooms : prefix === "o" ? s.openings : s.items) {
+        taken.add(x.id);
+      }
+    }
+    let n = 1;
+    while (taken.has(`${prefix}${n}`)) n++;
+    return `${prefix}${n}`;
+  }, []);
+
+  /**
+   * The nearest point on any room's bounding-box **frame**, for placing an opening without a
+   * pointer.
+   *
+   * Box edges only, never the outline — the trap `lib/snap.ts` documents at length. An opening on
+   * the inside face of an L's bite draws as a perfect archway and joins nothing, because core's
+   * `touches` tests the frame, and the two rooms it looked like it opened between quietly stop
+   * being one space with nothing anywhere reporting an error.
+   */
+  const nearestWall = useCallback((at: Spot) => {
+    const doc = planRef.current;
+    const on = now();
+    if (!doc || !on) return null;
+    let best: { d: number; x: number; y: number } | null = null;
+    for (const r of on.rooms) {
+      const xs = clamp(at.x, r.x, r.x + r.w);
+      const ys = clamp(at.y, r.y, r.y + r.h);
+      for (const p of [{ x: xs, y: r.y }, { x: xs, y: r.y + r.h },
+                       { x: r.x, y: ys }, { x: r.x + r.w, y: ys }]) {
+        const d = Math.hypot(p.x - at.x, p.y - at.y);
+        if (!best || d < best.d) best = { d, ...p };
+      }
+    }
+    // Back through `wallHit`, so what an opening claims to join is what core will say it joins
+    // rather than a second opinion worked out here.
+    return best ? wallHit(on, doc.wall, best.x, best.y) : null;
+  }, [now]);
+
+  /* ---------------------------------------------------------------- making things */
+
+  const addOpening = useCallback((kind: OpeningKind, at: Spot) => {
+    const doc = planRef.current;
+    const on = now();
+    if (!doc || !on) return;
+    const hit = wallHit(on, doc.wall, at.x, at.y);
+    if (!hit) {
+      toast.error("An opening has to sit on a wall. Drop it on the edge of a room.");
+      return;
+    }
+    const id = freshId("o");
+    const next: PlanOpening = {
+      id, kind, x: hit.x, y: hit.y, width: OPENING_WIDTH[kind],
+      // Never guessed and never typed: which way an opening runs is which way the wall it landed
+      // on runs, and a door lying across its own wall is a hole in the floor.
+      along: hit.along,
+      height: 0,
+    };
+    patch((s) => ({ ...s, openings: [...s.openings, clampOpening(next)] }));
+    setSel({ kind: "opening", id });
+  }, [now, freshId, patch]);
+
+  const addRoom = useCallback((box: Box) => {
+    const id = freshId("r");
+    const room: PlanRoom = {
+      id, name: `Room ${id.slice(1)}`, shape: "rect", x: box.x, y: box.y, w: box.w, h: box.h,
+      // Every rectangle carries the default bite. Core validates `cut` on every room, a plain
+      // rect included, and refuses the whole document over a zero — and a bite of 0.1 clamped up
+      // from nothing is a shape nobody chose that appears the moment they switch to an L.
+      cut: { ...DEFAULT_CUT }, turn: 0,
+    };
+    patch((s) => ({ ...s, rooms: [...s.rooms, clampRoom(room)] }));
+    setSel({ kind: "room", id });
+  }, [freshId, patch]);
+
+  const addItem = useCallback((kind: "stairs" | "void", box: Box) => {
+    const id = freshId("i");
+    const item: PlanItem = {
+      id, kind, x: box.x, y: box.y, w: box.w, h: box.h,
+      turn: 0, steps: 13, going: "up", stair: "straight", handed: "right", landing: 0,
+    };
+    patch((s) => ({ ...s, items: [...s.items, clampItem(item)] }));
+    setSel({ kind: "item", id });
+  }, [freshId, patch]);
+
+  /* ---------------------------------------------------------------- devices */
+
+  /**
+   * A device dot, dragged. The first and only writer of `placement.devices` in the system.
+   *
+   * The entry lands on **the floor being shown**, which is the whole of what a drag on this canvas
+   * can mean: the dot was put down here, on this drawing, and the drawing is one floor. Inheriting
+   * the storey from wherever the guess came from would mean dragging a ghost that had been guessed
+   * onto the ground floor and having it save itself upstairs.
+   */
+  const moveDot = useCallback((binding: number, to: Spot, frame: boolean) => {
+    const doc = planRef.current;
+    const on = now();
+    if (!doc || !on) return;
+    write({
+      ...doc,
+      placement: {
+        ...doc.placement,
+        devices: { ...doc.placement.devices, [binding]: { storey: on.id, x: to.x, y: to.y } },
+      },
+    }, frame);
+  }, [now, write]);
+
+  /**
+   * Put a device with nowhere to go in the middle of the view, selected.
+   *
+   * The keyboard half of "drag it in by hand", and the only way onto the plan for a device whose
+   * room nobody has drawn. One press rather than a second drag-and-drop path onto the canvas: a
+   * drop needs its own screen-to-metres conversion and cannot be reached without a pointer at all,
+   * and once the dot is on the floor it drags and nudges like every other.
+   */
+  const putOnFloor = useCallback((binding: number) => {
+    moveDot(binding, { x: view.x + view.w / 2, y: view.y + view.h / 2 }, false);
+    setSel({ kind: "device", id: String(binding) });
+  }, [moveDot, view]);
+
+  /** Forget where somebody put a device, so it goes back to being a guess. The only way back from
+   *  a drag other than undo, and the reason Delete on a dot is not a destructive gesture. */
+  const forgetDot = useCallback((binding: number) => {
+    const doc = planRef.current;
+    if (!doc || !doc.placement.devices[binding]) return;
+    const devices = { ...doc.placement.devices };
+    delete devices[binding];
+    write({ ...doc, placement: { ...doc.placement, devices } }, false);
+  }, [write]);
+
+  /**
+   * Say what a drag did and did not do, when a dot lands outside the room it belongs to.
+   *
+   * It does not move the device between rooms, and it must not: a plan is a drawing, and which
+   * room a device is in is a fact about the project that System Design owns. Rewriting it from a
+   * drag would mean a nudge that overshot a wall silently re-homed a light — and the scenes, the
+   * open-space widening and every "turn the kitchen off" would follow it.
+   */
+  const strayed = useCallback((dot: Dot, to: Spot) => {
+    const doc = planRef.current;
+    const on = now();
+    if (!doc || !on || dot.room == null) return;
+    const shape = on.rooms.find((r) => r.roomId === dot.room);
+    if (!shape || contains(polygon(shape), to)) return;
+    toast(`${dot.name} is drawn outside ${shape.name} now. Which room it belongs to is set in `
+      + `System Design — this moved the drawing, not the house.`);
+  }, [now]);
+
+  const removeSel = useCallback(() => {
+    const gone = sel;
+    if (!gone) return;
+    if (gone.kind === "device") {
+      // Not a delete. Nothing on this page may remove a device from the house — that is System
+      // Design's, and a Delete key that unpaired a bulb because somebody meant to tidy the drawing
+      // would be the worst gesture in the app. All this forgets is where it was put.
+      const dot = dotRef.current.get(gone.id);
+      if (!dot?.arranged) {
+        toast(`${dot?.name ?? "That device"} is already where the drawing guessed. `
+          + "Drag it to say where it really is.");
+        return;
+      }
+      forgetDot(Number(gone.id));
+      toast(`${dot.name} is back to where the plan guesses it is.`,
+        { action: { label: "Undo", onClick: () => undo() } });
+      return;
+    }
+    patch((s) => ({
+      ...s,
+      rooms: gone.kind === "room" ? s.rooms.filter((r) => r.id !== gone.id) : s.rooms,
+      openings: gone.kind === "opening" ? s.openings.filter((o) => o.id !== gone.id) : s.openings,
+      items: gone.kind === "item" ? s.items.filter((i) => i.id !== gone.id) : s.items,
+    }));
+    setSel(null);
+    // The affordance a delete needs. The shortcut is not discoverable and the undo stack is
+    // invisible, so the one destructive gesture on this page says out loud how to take it back.
+    toast(`${gone.kind === "room" ? "Room" : gone.kind === "opening" ? "Opening" : "Item"} removed.`,
+      { action: { label: "Undo", onClick: () => undo() } });
+  }, [sel, patch, undo, forgetDot]);
+
+  /**
+   * Move or resize whatever is selected, in **parameters**.
+   *
+   * `f` is handed the object's current box and answers with what changes about it. There is no
+   * path anywhere on this page by which a gesture computes an outline and stores it: an L keeps
+   * its bite as a fraction and comes out the right shape at the new size, where a stored polygon
+   * would come out of square the first time somebody dragged a corner.
+   */
+  const shape = useCallback((on: Sel, frame: boolean, f: (box: Box) => Partial<Box>) => {
+    if (on.kind === "room") {
+      patch(withRoom(on.id, (r) => clampRoom({ ...r, ...f(r) })), frame);
+    } else if (on.kind === "item") {
+      patch(withItem(on.id, (i) => clampItem({ ...i, ...f(i) })), frame);
+    }
+  }, [patch]);
+
+  /** An opening moves by asking which wall it is over now, not by adding a delta. Nudged round a
+   *  corner it lands on the next wall; dragged into open floor it stays where it was, because an
+   *  opening off a wall is an opening core reads as joining nothing. */
+  const slide = useCallback((id: string, to: Spot, frame: boolean) => {
+    const doc = planRef.current;
+    const on = now();
+    if (!doc || !on) return;
+    const hit = wallHit(on, doc.wall, to.x, to.y);
+    if (!hit) return;
+    patch(withOpening(id, (o) =>
+      clampOpening({ ...o, x: hit.x, y: hit.y, along: hit.along })), frame);
+  }, [now, patch]);
+
+  /* ---------------------------------------------------------------- gestures */
+
+  const boxOfDraft = (g: Gesture): Box => {
+    if (g.at !== "make") return { x: 0, y: 0, w: 0, h: 0 };
+    return {
+      x: Math.min(g.from.x, g.to.x), y: Math.min(g.from.y, g.to.y),
+      w: Math.abs(g.to.x - g.from.x), h: Math.abs(g.to.y - g.from.y),
+    };
+  };
+
+  const finish = useCallback((tool_: Tool, box: Box) => {
+    if (tool_ === "room") addRoom(box);
+    else if (tool_ === "stairs") addItem("stairs", box);
+    else if (tool_ === "void") addItem("void", box);
+  }, [addRoom, addItem]);
+
+  const onDown = useCallback((at: Spot, target: Target, mods: Mods) => {
+    const doc = planRef.current;
+    const here = now();
+    if (!doc || !here) return;
+    const opening = OPENING_TOOLS[tool];
+    if (opening) {
+      setGesture({ at: "open", opening, on: wallHit(here, doc.wall, at.x, at.y) });
+      return;
+    }
+    if (tool !== "select") {
+      const p = put(at, mods);
+      setGesture({ at: "make", tool, from: p, to: p });
+      return;
+    }
+    if (target?.kind === "handle") {
+      const box = sel && boxOf(here, sel);
+      if (!sel || !box) return;
+      // The corner diagonally opposite the one being dragged stays where it is. That is what
+      // makes a resize a resize rather than a move with a size change stapled to it.
+      const opposite = [
+        { x: box.x + box.w, y: box.y + box.h }, { x: box.x, y: box.y + box.h },
+        { x: box.x, y: box.y }, { x: box.x + box.w, y: box.y },
+      ][target.corner];
+      begin();
+      setGesture({ at: "size", sel, anchor: opposite });
+      return;
+    }
+    if (target) {
+      // A dot is not in the storey — it is in `placement.devices`, or nowhere yet because it is
+      // still a guess. Either way its own position is what the drag measures from, so that
+      // grabbing the edge of a dot does not snap its centre to the pointer.
+      const from = target.kind === "device" ? dotRef.current.get(target.id) : boxOf(here, target);
+      setSel(target);
+      begin();
+      setGesture({ at: "move", sel: target, grab: at, origin: from ? { x: from.x, y: from.y } : at });
+      return;
+    }
+    setSel(null);
+  }, [now, tool, sel, put, setGesture]);
+
+  const onMove = useCallback((at: Spot, mods: Mods) => {
+    const doc = planRef.current;
+    const here = now();
+    const g = grip.current;
+    if (!doc || !here || !g) return;
+
+    if (g.at === "make") { setGesture({ ...g, to: put(at, mods, g.from) }); return; }
+    if (g.at === "open") {
+      setGesture({ ...g, on: wallHit(here, doc.wall, at.x, at.y) });
+      return;
+    }
+    if (g.at === "size") {
+      const p = put(at, mods, g.anchor, g.sel.id);
+      shape(g.sel, true, () => ({
+        x: Math.min(p.x, g.anchor.x), y: Math.min(p.y, g.anchor.y),
+        w: Math.abs(p.x - g.anchor.x), h: Math.abs(p.y - g.anchor.y),
+      }));
+      return;
+    }
+    if (g.sel.kind === "opening") { slide(g.sel.id, at, true); return; }
+    // Snap the object's own origin corner rather than the pointer, so two rooms dragged together
+    // meet on their corners instead of wherever the hand happened to grab them — and hand `world`
+    // the id being dragged, or that corner's first candidate is the corner it is standing on.
+    const p = put(
+      { x: g.origin.x + (at.x - g.grab.x), y: g.origin.y + (at.y - g.grab.y) },
+      mods, undefined, g.sel.id,
+    );
+    if (g.sel.kind === "device") { moveDot(Number(g.sel.id), p, true); return; }
+    shape(g.sel, true, () => ({ x: p.x, y: p.y }));
+  }, [now, put, shape, slide, moveDot, setGesture]);
+
+  const onUp = useCallback(() => {
+    const g = grip.current;
+    setGesture(null);
+    if (!g) return;
+    if (g.at === "open") {
+      if (g.on) addOpening(g.opening, g.on);
+      else toast.error("An opening has to sit on a wall. Drop it on the edge of a room.");
+      return;
+    }
+    if (g.at === "make") {
+      const box = boxOfDraft(g);
+      // A click with a tool up is a click, not a room the size of a pinhead. Clamping it up to
+      // the minimum instead would leave a 1 m box in the corner of the drawing every single time
+      // somebody put the tool down without drawing.
+      const floor = (g.tool === "room" ? MIN_ROOM : MIN_ITEM) / 2;
+      if (box.w < floor && box.h < floor) return;
+      finish(g.tool, box);
+      return;
+    }
+    settle();
+    if (g.at === "move" && g.sel.kind === "device") {
+      // Where the drag actually left it, off `planRef` rather than off the dot: `dotRef` is built
+      // during render and the last frame of a drag may not have rendered yet, so the dot still
+      // says where the gesture started.
+      const dot = dotRef.current.get(g.sel.id);
+      const at = planRef.current?.placement.devices[Number(g.sel.id)];
+      if (dot && at) strayed(dot, at);
+    }
+    // `settle` and `boxOfDraft` are re-made every render and read nothing that outlives a frame.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addOpening, finish, strayed, setGesture]);
+
+  /* ---------------------------------------------------------------- the numeric field */
+
+  const selRoom = sel?.kind === "room" ? storey?.rooms.find((r) => r.id === sel.id) : undefined;
+  const selItem = sel?.kind === "item" ? storey?.items.find((i) => i.id === sel.id) : undefined;
+  const selOpening = sel?.kind === "opening"
+    ? storey?.openings.find((o) => o.id === sel.id) : undefined;
+  const across = axis % 2 === 0;
+
+  const dim = (() => {
+    if (gesture?.at === "make") {
+      const b = boxOfDraft(gesture);
+      return { label: across ? "Width" : "Height", metres: across ? b.w : b.h };
+    }
+    if (selRoom) return { label: across ? "Width" : "Height", metres: across ? selRoom.w : selRoom.h };
+    if (selItem) return { label: across ? "Width" : "Height", metres: across ? selItem.w : selItem.h };
+    if (selOpening) return { label: "Opening width", metres: selOpening.width };
+    return { label: "New room", metres: 3 };
+  })();
+
+  /** A typed length lands wherever the drawing is: on the rubber band if one is up, on the
+   *  selection if there is one, and otherwise on a new room in the middle of the view. That last
+   *  arm is what makes this field a drawing path on its own rather than a shortcut for one. */
+  const onDim = useCallback((metres: number) => {
+    const g = grip.current;
+    if (g?.at === "make") {
+      // Away from the point the drag started, keeping whichever direction it was already going.
+      const sign = (d: number) => Math.sign(d) || 1;
+      const to = across
+        ? { x: g.from.x + sign(g.to.x - g.from.x) * metres, y: g.to.y }
+        : { x: g.to.x, y: g.from.y + sign(g.to.y - g.from.y) * metres };
+      setGesture(null);
+      finish(g.tool, boxOfDraft({ ...g, to }));
+      return;
+    }
+    if (sel && sel.kind !== "opening") {
+      shape(sel, false, () => (across ? { w: metres } : { h: metres }));
+      return;
+    }
+    if (selOpening) {
+      patch(withOpening(selOpening.id, (o) => clampOpening({ ...o, width: metres })));
+      return;
+    }
+    addRoom({ x: view.x + view.w / 2 - metres / 2, y: view.y + view.h / 2 - metres / 2,
+              w: metres, h: metres });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [across, sel, selOpening, shape, patch, addRoom, finish, view, setGesture]);
+
+  /* ---------------------------------------------------------------- the keyboard */
+
+  const say = useCallback((m: number) =>
+    (unit === "metric" ? `${m.toFixed(1)} metres` : showLength(m, unit)), [unit]);
+
+  const describe = useCallback((s: Sel): string => {
+    const on = storey;
+    if (!on) return "";
+    if (s.kind === "device") {
+      const d = dotRef.current.get(s.id);
+      if (!d) return "";
+      // The sentence ends on whether it is a guess, because that is the one thing a screen reader
+      // cannot get from the dashes.
+      return `${d.name}, ${d.kind}, ${on.name}`
+        + (d.arranged ? ", placed by hand" : ", placed automatically");
+    }
+    if (s.kind === "room") {
+      const r = on.rooms.find((x) => x.id === s.id);
+      return r ? `${r.name || "Room"}, ${say(r.w)} by ${say(r.h)}, ${on.name}` : "";
+    }
+    if (s.kind === "item") {
+      const i = on.items.find((x) => x.id === s.id);
+      if (!i) return "";
+      const what = i.kind === "stairs" ? `Stairs going ${i.going}` : "Void";
+      return `${what}, ${say(i.w)} by ${say(i.h)}, ${on.name}`;
+    }
+    const o = on.openings.find((x) => x.id === s.id);
+    return o ? `${o.kind}, ${say(o.width)} wide, ${on.name}` : "";
+  }, [storey, say]);
+
+  const nudge = useCallback((dx: number, dy: number, big: boolean) => {
+    const on = now();
+    if (!sel || !on) return;
+    const by = unitStep(unit) * (big ? 10 : 1);
+    // A dot is not in the storey; it is a guess or a `placement` entry. Nudging one is the whole
+    // keyboard path onto the plan for a device, and the first arrow press is also what turns a
+    // guess into a decision — which is the same thing the first drag does.
+    const from = sel.kind === "device" ? dotRef.current.get(sel.id) : boxOf(on, sel);
+    if (!from) return;
+    const to = { x: from.x + dx * by, y: from.y + dy * by };
+    if (sel.kind === "device") moveDot(Number(sel.id), to, false);
+    else if (sel.kind === "opening") slide(sel.id, to, false);
+    else shape(sel, false, () => to);
+  }, [sel, now, unit, slide, shape, moveDot]);
+
+  const rotate = useCallback((by: number) => {
+    if (!sel) return;
+    // A quarter, never an angle. The box stays square to the page, so a dimension chain along it
+    // still measures something.
+    if (sel.kind === "room") patch(withRoom(sel.id, (r) => clampRoom({ ...r, turn: r.turn + by })));
+    if (sel.kind === "item") patch(withItem(sel.id, (i) => clampItem({ ...i, turn: i.turn + by })));
+  }, [sel, patch]);
+
+  /** A letter puts one of that kind in the middle of the view, selected and ready to be typed at.
+   *  The same letters the tool strip shows, off the same table, so the two cannot drift. */
+  const place = useCallback((want: Tool) => {
+    setTool(want);
+    const centre = { x: view.x + view.w / 2, y: view.y + view.h / 2 };
+    const opening = OPENING_TOOLS[want];
+    if (opening) {
+      const hit = nearestWall(centre);
+      if (!hit) {
+        toast.error("Nothing on this floor to put an opening in yet. Draw a room first.");
+        return;
+      }
+      addOpening(opening, hit);
+      return;
+    }
+    if (want === "room") addRoom({ x: centre.x - 1.5, y: centre.y - 1.5, w: 3, h: 3 });
+    if (want === "stairs") addItem("stairs", { x: centre.x - 0.5, y: centre.y - 1.5, w: 1, h: 3 });
+    if (want === "void") addItem("void", { x: centre.x - 0.5, y: centre.y - 0.5, w: 1, h: 1 });
+  }, [view, nearestWall, addOpening, addRoom, addItem]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const meta = e.metaKey || e.ctrlKey;
+      if (meta && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (timer.current) clearTimeout(timer.current);
+        void save();
+        return;
+      }
+      if (meta && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo(); else undo();
+        return;
+      }
+      // Everything below is a bare key, and a bare key belongs to whatever is being typed into.
+      const el = e.target as HTMLElement | null;
+      if (el && /^(input|select|textarea)$/i.test(el.tagName)) return;
+      if (meta || e.altKey) return;
+
+      if (e.key === "Escape") {
+        setGesture(null);
+        if (held.current) {
+          // A cancelled gesture puts the document back where the pointer went down. It still
+          // schedules: the frames already written are on screen and in `planRef`, so leaving the
+          // rollback unsaved would keep the abandoned drag on the controller.
+          planRef.current = held.current;
+          setPlan(held.current);
+          held.current = null;
+          schedule();
+        }
+        setSel(null);
+        return;
+      }
+      if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); removeSel(); return; }
+      if (e.key === "[") { rotate(-1); return; }
+      if (e.key === "]") { rotate(1); return; }
+      if (e.key === "0") {
+        const on = now();
+        if (planRef.current && on) setView(fit(planRef.current, on));
+        return;
+      }
+      if (e.key.startsWith("Arrow")) {
+        e.preventDefault();
+        const [dx, dy] = e.key === "ArrowLeft" ? [-1, 0] : e.key === "ArrowRight" ? [1, 0]
+          : e.key === "ArrowUp" ? [0, -1] : [0, 1];
+        nudge(dx, dy, e.shiftKey);
+        return;
+      }
+      const t = TOOLS.find((x) => x.key === e.key.toLowerCase());
+      if (!t) return;
+      if (t.id === "select") setTool("select"); else place(t.id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [save, undo, redo, removeSel, rotate, nudge, place, now, schedule, setGesture]);
+
+  /* ---------------------------------------------------------------- rendering */
+
+  const setUnit = (u: Unit) => { setUnitState(u); saveUnit(u); };
+
+  if (fatal) {
+    return (
+      <div className="pane">
+        <h1>The drawing could not be read</h1>
+        <p className="lede">{fatal}</p>
+      </div>
+    );
+  }
+  if (!plan || !storey) return <div className="pane"><p className="empty">Loading the plan…</p></div>;
+
+  const draft: Draft | null =
+    gesture?.at === "make" ? { kind: "box", ...boxOfDraft(gesture) }
+      : gesture?.at === "open"
+        ? { kind: "spot", x: gesture.on?.x ?? view.x + view.w / 2,
+            y: gesture.on?.y ?? view.y + view.h / 2, ok: !!gesture.on }
+        : null;
+
+  const word: Record<Status, string> = {
+    loading: "loading", saved: "saved", unsaved: "unsaved", saving: "saving…",
+    refused: "refused", conflict: "out of date",
+  };
+
+  return (
+    <div className="pl">
+      <Tools plan={plan} storey={storey.id} setStorey={setStorey} edit={edit}
+             tool={tool} setTool={setTool} unit={unit} setUnit={setUnit}
+             grid={grid} setGrid={setGrid} adrift={adrift} putOnFloor={putOnFloor}
+             dim={dim} axis={axis} setAxis={setAxis} live={!!gesture} onDim={onDim}
+             onCancel={() => setGesture(null)}
+             undo={undo} redo={redo}
+             canUndo={past.current.length > 0} canRedo={future.current.length > 0} />
+
+      <div className="pl-board">
+        <div className="pl-strap">
+          <span className="pl-floorname">{storey.name}</span>
+          <span className={cx("pl-status", status)}>{word[status]}</span>
+          <span className="spread" />
+          <span className="sub">
+            {storey.rooms.length} rooms · {storey.openings.length} openings · {storey.items.length} items
+            {" · "}wheel zooms, space drags, 0 fits
+          </span>
+        </div>
+
+        {status === "conflict" && (
+          <div className="pl-refusal">
+            <strong>The controller is holding a plan this tab has not seen.</strong>
+            <p>
+              A floorplan is replaced whole, so this has to be one or the other. Somebody may have
+              redrawn it — or a room or a device was removed elsewhere in the app, which edits the
+              plan without anybody drawing. Nothing here has been saved since, and it will not be
+              until you pick.
+            </p>
+            <button className="act primary" onClick={keepMine}>Keep what is on this screen</button>
+            <button className="act" onClick={() => window.location.reload()}>
+              Reload theirs, discarding this
+            </button>
+          </div>
+        )}
+        {problems.length > 0 && (
+          <div className="pl-refusal">
+            <strong>The controller refused this drawing.</strong>
+            <p>
+              Nothing was stored, so what is on screen is the only copy. Every one of these is a
+              bound this editor should have applied as you drew — it is a bug here, not a mistake
+              you made.
+            </p>
+            <ul>{problems.map((p) => <li key={p}>{p}</li>)}</ul>
+          </div>
+        )}
+
+        <Canvas plan={plan} storey={storey} sel={sel} tool={tool} unit={unit}
+                dots={placed.filter((d) => d.storey === storey.id)}
+                view={view} setView={setView} draft={draft} grid={grid}
+                setNear={(m) => { near.current = m; }}
+                onDown={onDown} onMove={onMove} onUp={onUp}
+                onSelect={setSel} describe={describe} />
+
+        {/* Without this a screen reader gets nothing at all out of a drawing board: the shapes are
+            focusable, but moving one with the arrow keys is silent, and so is every change the
+            Inspector makes to whatever is selected. */}
+        <p className="sr-only" aria-live="polite">{sel ? describe(sel) : "Nothing selected"}</p>
+      </div>
+
+      <Inspector plan={plan} storey={storey} sel={sel} project={project} unit={unit}
+                 dot={sel?.kind === "device" ? dotRef.current.get(sel.id) : undefined}
+                 moveDot={moveDot} patch={patch} remove={removeSel} />
+    </div>
+  );
+}

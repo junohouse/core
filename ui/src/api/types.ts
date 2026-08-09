@@ -362,3 +362,156 @@ export type AdapterNode = {
   /** Where the far side says it lives. A suggestion; the room picker still wins. */
   room: string | null;
 };
+
+/* ------------------------------------------------------------------ the drawing */
+
+/**
+ * The floorplan, field for field off `core/src/floorplan.rs`.
+ *
+ * Everything below is metres. Feet and centimetres are a display concern that never reaches the
+ * wire — see `lib/units.ts`.
+ *
+ * `PlanRoom` is the only type in that Rust file carrying `#[serde(rename_all = "camelCase")]`,
+ * which is why `roomId` is the one name here spelled differently from the field it stands for.
+ * Everything else serialises verbatim and happens to be one word each. Getting a key wrong is
+ * not a type error on this side and does not fail quietly either: core deserialises the whole
+ * document or refuses it, so one wrong spelling means every save comes back "that is not a
+ * floorplan" and no drawing is ever stored.
+ *
+ * The optional fields are optional because core leaves them out when they hold their default —
+ * `skip_serializing_if`, so that a plan drawn before the field existed round-trips byte for
+ * byte. They arrive absent, not null.
+ */
+export type PlanShape = "rect" | "l" | "u" | "t";
+
+/**
+ * What is in a wall. Four, not two.
+ *
+ * An `archway` is a doorway with no door in it and a `halfwall` stops at waist height; both are
+ * permanently open, and core's `is_open()` turns on exactly that to decide which rooms are one
+ * space. Drawing a kitchen that flows into a living room as two rooms joined by a `door` says
+ * something false about the house, and what it goes on to decide is what a captured scene keeps
+ * and what "here" means to a voice command.
+ */
+export type OpeningKind = "door" | "window" | "archway" | "halfwall";
+export type PlanItemKind = "stairs" | "void";
+/** Which way a wall runs. A door in a north wall is horizontal. */
+export type Along = "h" | "v";
+export type Going = "up" | "down";
+/** A straight run, or a quarter turn at a landing. */
+export type StairShape = "straight" | "l";
+/** Which way a flight turns at its landing, facing the way you are walking. */
+export type Handed = "right" | "left";
+
+export type PlanPoint = { x: number; y: number };
+export type PlanRect = { x: number; y: number; w: number; h: number };
+
+/**
+ * The bite out of a shape's box, as a fraction of it. Meaningless for a rectangle — but core
+ * validates it into 0.1–0.9 for every room including a plain rect, so a rectangle still has to
+ * carry one. See `DEFAULT_CUT` in `lib/plan.ts`.
+ */
+export type PlanCut = { w: number; h: number };
+
+export type PlanOpening = {
+  id: string;
+  kind: OpeningKind;
+  /** The mid-point of the opening, in metres. */
+  x: number;
+  y: number;
+  /** How wide, measured along the wall. */
+  width: number;
+  along: Along;
+  /** How high the sill stands. Only a half wall may have one — core refuses a height on
+   *  anything else — and zero means "whatever the drawing uses by default". */
+  height?: number;
+};
+
+export type PlanRoom = {
+  id: string;
+  name: string;
+  shape: PlanShape;
+  x: number;
+  y: number;
+  /** The bounding box **after** rotation: what you see and what a dimension chain measures. */
+  w: number;
+  h: number;
+  cut: PlanCut;
+  /** Quarter turns clockwise, 0–3. */
+  turn: number;
+  /** The core room this shape *is*, when somebody has said so. Drawing a room called "Kitchen"
+   *  does not create a kitchen; this link is what makes the live plan use the shape. */
+  roomId?: number;
+};
+
+/** Something on a floor that is not a room: a flight of stairs, or a hole in it. */
+export type PlanItem = {
+  id: string;
+  kind: PlanItemKind;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Quarter turns clockwise, 0–3. For stairs, which way the flight runs. */
+  turn: number;
+  steps: number;
+  going: Going;
+  /** Stairs only — core refuses a shape on a void. */
+  stair?: StairShape;
+  handed?: Handed;
+  /** How far along the run the landing sits, as a fraction. Zero means halfway. */
+  landing?: number;
+};
+
+/**
+ * One floor of the building, drawn.
+ *
+ * The canvas and the wall thickness are not here: they belong to the building, because a first
+ * floor drawn to a different wall thickness than the ground floor is a mistake somebody made
+ * rather than a fact about the house.
+ */
+export type Storey = {
+  /** Stable, and named by `Placement`. Core never reuses one. */
+  id: string;
+  /** What the household calls it: "Ground", "First", "Basement". */
+  name: string;
+  /** Where it sits in the stack — ground is 0, a basement negative. An integer: core's field is
+   *  an `i32` and a fractional level fails to deserialise, taking the whole save with it. */
+  level: number;
+  rooms: PlanRoom[];
+  openings: PlanOpening[];
+  items: PlanItem[];
+};
+
+/**
+ * Which storey something is arranged on, and where on it.
+ *
+ * The floor rides on the entry, flattened into it, exactly as core serialises it. A room is on
+ * one storey, so nesting the maps per floor would make "which floor is the kitchen on" a search
+ * and would let the same room be arranged on two floors at once.
+ */
+export type On<T> = T & { storey: string };
+
+/**
+ * Where core's own rooms and bindings sit on the plan.
+ *
+ * Distinct from `PlanRoom` deliberately: a `PlanRoom` is a wall somebody drew, this is the
+ * rectangle a room *occupies* and the point a device stands at. Sparse — a missing entry means
+ * "put me somewhere sensible", not an error — which is why nothing may write an entry nobody
+ * dragged.
+ */
+export type Placement = {
+  rooms: Record<number, On<PlanRect>>;
+  /** Keyed by binding id — the thing every command names — not by device. */
+  devices: Record<number, On<PlanPoint>>;
+};
+
+/** The whole building's drawing: one document, one GET, one PUT, refused or accepted whole. */
+export type Floorplan = {
+  /** The canvas, in metres. The building's, not a floor's. */
+  w: number;
+  h: number;
+  wall: number;
+  storeys: Storey[];
+  placement: Placement;
+};
