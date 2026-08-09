@@ -17,12 +17,12 @@ use serde_json::json;
 
 /// A house with a keypad and a lamp in it.
 ///
-/// `dummy.button` rather than the virtual keypad, because a dummy is the one with a door to push
+/// `dummy.keypad` rather than the virtual keypad, because a dummy is the one with a door to push
 /// events through — `POST /dev/set`, the same door a real remote's presses arrive by.
 fn house() -> (Runtime, u32, u32) {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     rt.load_dummies();
-    let keypad = rt.add_device("dummy.button", "Hall Keypad").expect("a keypad");
+    let keypad = rt.add_device("dummy.keypad", "Hall Keypad").expect("a keypad");
     let lamp = rt.add_device("dummy.light", "Hall Lamp").expect("a lamp");
     (rt, keypad, lamp)
 }
@@ -77,7 +77,7 @@ fn fired(events: &[Event], name: &str) -> bool {
 /// this ever resolves to something non-empty, a keypad has grown a control and is pretending to be
 /// the load somebody wired it next to.
 #[test]
-fn a_button_resolves_to_no_commands() {
+fn a_keypad_resolves_to_no_commands() {
     let (rt, keypad, _) = house();
     let contract = rt
         .contract_of(binding_of(&rt, keypad))
@@ -120,8 +120,8 @@ fn a_rule_starts_on_one_button_and_not_another() {
     rt.load_dummies();
     // Two keypads stand in for two buttons of one: distinct bindings either way, which is the
     // thing under test. A real four-button dimmer is one device with four of them.
-    let brighter = rt.add_device("dummy.button", "Brighter").expect("a button");
-    let off = rt.add_device("dummy.button", "Off").expect("a button");
+    let brighter = rt.add_device("dummy.keypad", "Brighter").expect("a button");
+    let off = rt.add_device("dummy.keypad", "Off").expect("a button");
     let lamp = rt.add_device("dummy.light", "Hall Lamp").expect("a lamp");
     let (brighter_b, off_b, lamp_b) = (
         binding_of(&rt, brighter),
@@ -359,7 +359,7 @@ fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     rt.load_dummies();
     let kitchen = rt.project.add_room("kitchen", "Kitchen");
-    let keypad = rt.add_device("dummy.button", "Keypad").expect("a keypad");
+    let keypad = rt.add_device("dummy.keypad", "Keypad").expect("a keypad");
     let keypad_b = binding_of(&rt, keypad);
 
     let rule: Automation = serde_json::from_value(json!({
@@ -385,7 +385,7 @@ fn a_rule_calling_a_real_room_command_is_accepted() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     rt.load_dummies();
     let kitchen = rt.project.add_room("kitchen", "Kitchen");
-    let keypad = rt.add_device("dummy.button", "Keypad").expect("a keypad");
+    let keypad = rt.add_device("dummy.keypad", "Keypad").expect("a keypad");
     let keypad_b = binding_of(&rt, keypad);
 
     for command in ["all_lights_on", "all_lights_off", "dim_up", "dim_down"] {
@@ -411,7 +411,7 @@ fn an_imported_rule_arrives_disabled_and_says_where_it_came_from() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     rt.load_dummies();
     let kitchen = rt.project.add_room("kitchen", "Kitchen");
-    let keypad = rt.add_device("dummy.button", "Hall Dimmer").expect("a keypad");
+    let keypad = rt.add_device("dummy.keypad", "Hall Dimmer").expect("a keypad");
 
     let rule = ImportedRule {
         label: "Hall dimmer — brighter".into(),
@@ -486,7 +486,7 @@ fn an_imported_rule_for_an_unpicked_device_is_skipped_quietly() {
 fn an_imported_rule_naming_an_unknown_room_is_refused() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     rt.load_dummies();
-    let keypad = rt.add_device("dummy.button", "Keypad").expect("a keypad");
+    let keypad = rt.add_device("dummy.keypad", "Keypad").expect("a keypad");
 
     let rule = ImportedRule {
         label: "Conservatory lights".into(),

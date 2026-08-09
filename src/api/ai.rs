@@ -653,10 +653,10 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
                 parts.push(format!("{v}"));
             }
         }
-        // A button has no state in the way the others do — the only true answer to "what is the
+        // A keypad has no state in the way the others do — the only true answer to "what is the
         // keypad doing" is "nothing, it is a keypad". What it last did is the useful thing, and
         // saying it is also how somebody checks a remote is reaching the bridge at all.
-        "button" => {
+        "keypad" => {
             if let Some(a) = get("last_action").and_then(Value::as_str) {
                 parts.push(a.into());
             }

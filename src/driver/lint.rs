@@ -146,7 +146,7 @@ pub fn check(manifest: &Manifest, proxies: &ProxyRegistry) -> Vec<Finding> {
             // without the other has described half a gesture: rules would get a stream of ticks
             // with no `held` to start on and no `released` to stop on, which is precisely the shape
             // a hold-to-dim rule needs and cannot build.
-            "button" if flag("has_repeat") && !flag("has_hold") => {
+            "keypad" if flag("has_repeat") && !flag("has_hold") => {
                 finding(
                     "reports repeats while a button is held but never says a hold began or \
                      ended, so a hold-to-dim rule has nothing to start or stop on",

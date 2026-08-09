@@ -328,7 +328,7 @@ impl Runtime {
             // keypad can be.
             if matches!(
                 kind.as_str(),
-                "light" | "switch" | "thermostat" | "sensor" | "lock" | "button"
+                "light" | "switch" | "thermostat" | "sensor" | "lock" | "keypad"
             ) {
                 continue;
             }

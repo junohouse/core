@@ -781,19 +781,20 @@ primary = true
 capabilities = { kind = "temperature", unit = "°C" }
 "#,
     },
-    // A keypad, and the first virtual device that takes no commands at all — a button reports and
+    // A keypad, and the first virtual device that takes no commands at all — a keypad reports and
     // does not obey, so there is nothing on its tile to press and `Virtual` has no `on_event` to
     // press it through. It is here to be *shown*: a demo house with no keypad cannot demonstrate a
     // rule that starts with somebody pressing something, which is most of what a keypad is for.
-    // Firing one by hand in dev is `POST /dev/set` against `dummy.button`, which every contract
+    // Firing one by hand in dev is `POST /dev/set` against `dummy.keypad`, which every contract
     // gets for free and which does have that door.
     //
-    // Four bindings rather than one, because that is the shape the contract asks for and a demo
-    // showing a single "keypad" would not exercise the thing worth exercising: that each button is
-    // separately triggerable.
+    // One binding, because that is the shape the contract asks for now: a Pico is one object
+    // somebody picks up. What is worth exercising is that each key is separately triggerable
+    // anyway — a rule matches `pressed { key = 2 }` on this one binding, which is the whole
+    // reason the contract stopped being one binding per key.
     Kind {
         id: "juno.virtual.keypad",
-        proxies: &[(1, "button"), (2, "button"), (3, "button"), (4, "button")],
+        proxies: &[(1, "keypad")],
         sensor: None,
         manifest: r#"
 [driver]
@@ -805,28 +806,12 @@ runtime = "builtin"
 
 [[proxy]]
 id = 1
-type = "button"
-name = "On"
+type = "keypad"
 primary = true
-capabilities = { label = "On", has_hold = true, has_repeat = true, has_battery = true }
+# One binding, four keys. A Pico on the wall is one object somebody picks up; four bindings
+# would make it four tiles and four things that go offline separately.
+capabilities = { key_count = 4, key_labels = "On,Up,Down,Off", has_hold = true, has_repeat = true, has_battery = true }
 
-[[proxy]]
-id = 2
-type = "button"
-name = "Brighter"
-capabilities = { label = "Brighter", has_hold = true, has_repeat = true }
-
-[[proxy]]
-id = 3
-type = "button"
-name = "Dimmer"
-capabilities = { label = "Dimmer", has_hold = true, has_repeat = true }
-
-[[proxy]]
-id = 4
-type = "button"
-name = "Off"
-capabilities = { label = "Off", has_hold = true, has_repeat = true }
 "#,
     },
 ];
