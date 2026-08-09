@@ -2041,16 +2041,27 @@ fn route(
                 return json!({ "error": "title is required" });
             };
             let mut rt = rt.lock();
-            // No room is a scene of the whole house, which is a different and real thing —
-            // "bedtime" is not a room's business.
-            let room = match req.get("room").and_then(Value::as_str).map(str::trim) {
-                Some(q) if !q.is_empty() => match ai::resolve_room(&rt.project, q) {
-                    Ok(r) => Some(r),
-                    Err(_) => return json!({ "error": format!("no room matching `{q}`") }),
-                },
-                _ => None,
+            // `rooms` for a space that is several of them — an open plan, or any grouping the
+            // walls do not agree with. `room` for the ordinary one. Neither is a scene of the
+            // whole house, which is a different and real thing: "bedtime" is not a room's
+            // business.
+            let named: Vec<&str> = match req.get("rooms").and_then(Value::as_array) {
+                Some(list) => list.iter().filter_map(Value::as_str).collect(),
+                None => req
+                    .get("room")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .filter(|q| !q.trim().is_empty())
+                    .collect(),
             };
-            match rt.capture_scene(room, title) {
+            let mut rooms = Vec::new();
+            for q in named {
+                match ai::resolve_room(&rt.project, q) {
+                    Ok(r) => rooms.push(r),
+                    Err(_) => return json!({ "error": format!("no room matching `{q}`") }),
+                }
+            }
+            match rt.capture_scene(&rooms, title) {
                 Ok(id) => json!({ "ok": true, "scene": id }),
                 Err(e) => json!({ "error": e }),
             }

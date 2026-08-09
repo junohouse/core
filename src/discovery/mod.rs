@@ -726,16 +726,16 @@ impl Runtime {
         let mut problems = Vec::new();
 
         for scene in scenes {
-            let room = match scene.room.trim() {
-                "" => None,
-                named => match crate::api::ai::resolve_room_exactly(&self.project, named) {
-                    Ok(id) => Some(id),
-                    // The room was not created, so nothing of it was adopted, so the scene has
-                    // nothing to act on. Quiet rather than a problem: it is a consequence of what
-                    // the installer picked, not something that went wrong.
-                    Err(_) => continue,
-                },
-            };
+            // A scene can cover several rooms — an open plan, or a grouping the far side has that
+            // does not follow walls. Any it names that do not exist here are dropped rather than
+            // created: nothing of that room was adopted, so the scene has nothing to do in it.
+            let rooms: Vec<crate::house::project::RoomId> = scene
+                .rooms
+                .iter()
+                .filter_map(|named| {
+                    crate::api::ai::resolve_room_exactly(&self.project, named).ok()
+                })
+                .collect();
 
             let mut steps = Vec::new();
             for step in &scene.steps {
@@ -767,7 +767,7 @@ impl Runtime {
             if steps.is_empty() {
                 continue;
             }
-            self.project.put_scene(&scene.title, room, steps);
+            self.project.put_scene(&scene.title, rooms, steps);
             made.push(scene.title.clone());
         }
         (made, problems)

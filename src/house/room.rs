@@ -455,9 +455,38 @@ impl Runtime {
     /// has said nothing since the controller started contributes nothing, because guessing at it
     /// would bake a default into a scene somebody thinks they captured from the room in front of
     /// them.
+    /// The rooms that are one space with this one, worked out from the plan.
+    ///
+    /// A kitchen open to a dining room is two rooms and one space, and the floorplan already
+    /// knows which — an opening that is an archway or a half wall joins them, a door does not,
+    /// because a door is shut. This is the first thing to ask it, and the question its
+    /// `open_spaces` was written for: what somebody standing at the kitchen speaker is looking at.
+    ///
+    /// Just the room itself where the plan says nothing, which covers every house that has not
+    /// been drawn.
+    pub fn open_space_of(
+        &self,
+        room: crate::house::project::RoomId,
+    ) -> Vec<crate::house::project::RoomId> {
+        let plan = &self.project.floorplan;
+        let of_plan = |id: &String| {
+            plan.rooms
+                .iter()
+                .find(|r| r.id == *id)
+                .and_then(|r| r.room_id)
+        };
+        for space in plan.open_spaces() {
+            let ids: Vec<_> = space.iter().filter_map(of_plan).collect();
+            if ids.contains(&room) {
+                return ids;
+            }
+        }
+        vec![room]
+    }
+
     pub fn capture_scene(
         &mut self,
-        room: Option<crate::house::project::RoomId>,
+        rooms: &[crate::house::project::RoomId],
         title: &str,
     ) -> Result<crate::house::scene::SceneId, String> {
         use crate::house::scene::{SceneStep, capture_binding, worth_capturing};
@@ -465,20 +494,38 @@ impl Runtime {
         if title.trim().is_empty() {
             return Err("a scene needs a name".into());
         }
-        let bindings: Vec<BindingId> = match room {
-            Some(r) => self
-                .project
-                .room(r)
-                .map(|r| r.bindings.clone())
-                .ok_or_else(|| format!("no room {r}"))?,
+
+        // One room that is part of an open space captures the space. Somebody standing in a
+        // kitchen that flows into the dining room and saying "save this as Relax" is looking at
+        // both, and a scene that kept half of what they were looking at would be wrong in a way
+        // they would only find out about later. The rooms it ended up covering are recorded on
+        // the scene, so what happened is visible rather than magic.
+        let covered: Vec<crate::house::project::RoomId> = match rooms {
+            [] => Vec::new(),
+            [one] => self.open_space_of(*one),
+            several => several.to_vec(),
+        };
+
+        let bindings: Vec<BindingId> = match covered.as_slice() {
             // A scene of the whole house is every binding that is in a room. Anything unplaced is
             // left out: a device nobody has filed is not part of an arrangement of the house.
-            None => self
+            [] => self
                 .project
                 .rooms
                 .iter()
                 .flat_map(|r| r.bindings.clone())
                 .collect(),
+            some => {
+                let mut out = Vec::new();
+                for r in some {
+                    let room = self
+                        .project
+                        .room(*r)
+                        .ok_or_else(|| format!("no room {r}"))?;
+                    out.extend(room.bindings.clone());
+                }
+                out
+            }
         };
 
         let mut steps = Vec::new();
@@ -505,7 +552,7 @@ impl Runtime {
         if steps.is_empty() {
             return Err("nothing in that room is reporting anything to save".into());
         }
-        Ok(self.project.put_scene(title, room, steps))
+        Ok(self.project.put_scene(title, covered, steps))
     }
 
     /// Every dimmable light in the room a step from where it already is.

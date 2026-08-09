@@ -1404,16 +1404,20 @@ fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     };
     // "house" said out loud is the one word people reach for, and it is not a room.
     let said = str_arg(a, "room");
-    let room = match said.as_deref().map(str::trim) {
-        Some("house") | Some("whole house") | Some("everywhere") => None,
+    let rooms: Vec<crate::house::project::RoomId> = match said.as_deref().map(str::trim) {
+        Some("house") | Some("whole house") | Some("everywhere") => Vec::new(),
         Some(q) if !q.is_empty() => match resolve_room(&rt.project, q) {
-            Ok(r) => Some(r),
+            Ok(r) => vec![r],
             Err(e) => return json!({ "error": e.to_string() }),
         },
         // Where it was said. The room is always explicit and never guessed from words.
-        _ => cx.room,
+        //
+        // One room, which `capture_scene` widens to the whole open space if the plan says this
+        // one has no wall between it and the next. Somebody at the kitchen speaker in an open
+        // plan is looking at three rooms and means all of them.
+        _ => cx.room.into_iter().collect(),
     };
-    match rt.capture_scene(room, &name) {
+    match rt.capture_scene(&rooms, &name) {
         Ok(id) => json!({ "ok": true, "scene": id, "saved": name }),
         Err(e) => json!({ "error": e }),
     }
