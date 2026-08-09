@@ -350,6 +350,37 @@ export type Adapter = {
 };
 
 /** One device an adapter has found and nobody has adopted. */
+/** Something a driver can be asked to do that no proxy contract covers.
+ *
+ *  Mirrors `ActionDecl` in core. These are deliberately not commands: "open the mesh for 60
+ *  seconds" and "hold presence for 30 seconds" belong to a particular driver, not to the
+ *  `bridge` or `sensor` class, and a contract that grew them would be promising them of every
+ *  device in the class.
+ */
+export type DriverAction = {
+  name: string;
+  label: string;
+  description: string;
+  /** Ask first. Set for anything that changes the world rather than reading it. */
+  confirm: boolean;
+  /** Ask *and* make it look dangerous — losing a device off the mesh, say. */
+  danger: boolean;
+  arg: DriverActionArg[];
+};
+
+export type DriverActionArg = {
+  name: string;
+  label: string;
+  /** `number`, `string`, `bool`, or a string with `values` filled in for a choice. */
+  type: string;
+  min: number | null;
+  max: number | null;
+  default: unknown;
+  required: boolean;
+  /** A fixed set to pick from. Empty means free entry. */
+  values: string[];
+};
+
 export type AdapterNode = {
   driver: string;
   coordinator: number;

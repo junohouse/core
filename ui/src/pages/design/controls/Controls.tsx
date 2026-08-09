@@ -41,8 +41,10 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
     }
   }
 
+  // A binding that only reports still has something to show, and showing nothing is how a
+  // freshly paired sensor looks identical to a broken one. Its readings are the whole surface.
   if (binding.commands.length === 0) {
-    return <p className="hint">This one only reports; it takes no commands.</p>;
+    return <Readings binding={binding} />;
   }
 
   // A few classes earn a purpose-built surface: a d-pad is a cross, not a dropdown, and a
@@ -83,6 +85,45 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
       ))}
     </div>
   );
+}
+
+/** What a device that only reports has to say.
+ *
+ *  The keys come from the contract, so every reporting class gets this and no class needs a
+ *  panel written for it. A key the device has not sent yet reads "not reported yet" rather
+ *  than being hidden: for a battery sensor that is the normal state for hours after pairing,
+ *  and an empty pane makes a working device look like a failed one — which is exactly the
+ *  question somebody standing next to it is trying to answer.
+ */
+function Readings({ binding }: { binding: Binding }) {
+  if (!binding.states.length) {
+    return <p className="hint">This one only reports, and its contract declares no readings.</p>;
+  }
+  return (
+    <div className="ctl">
+      <table className="pg">
+        <tbody>
+          {binding.states.map((s) => {
+            const v = binding.values[s.key];
+            const missing = v === undefined || v === null;
+            return (
+              <tr key={s.key}>
+                <td className="k">{s.title}</td>
+                <td className={missing ? "sub" : undefined}>
+                  {missing ? "not reported yet" : show(v)}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function show(v: unknown) {
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  return String(v);
 }
 
 /** Commands a bespoke surface draws itself, so the generic renderer leaves them alone. */

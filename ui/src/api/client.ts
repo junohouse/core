@@ -8,8 +8,8 @@
 import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
-  DeviceWiring, InspectedPackage, Project, Regret, Session, Sighting, SignalConn, SignalEnds,
-  Suggestion, Unreviewed,
+  DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
+  SignalEnds, Suggestion, Unreviewed,
 } from "./types";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -98,6 +98,19 @@ export const api = {
   adapters: () => json<{ adapters: Adapter[] }>("/adapters"),
 
   adapterNodes: () => json<{ nodes: AdapterNode[] }>("/adapter/nodes"),
+
+  /** What a device's driver can be asked to do beyond its proxy contract.
+   *
+   *  Separate from commands on purpose: putting a mesh into pairing mode or writing a sensor's
+   *  hold time is not something a `sensor` or a `bridge` contract can express, and it is not
+   *  something every driver of that class has. Read per device, because the answer is the
+   *  driver's manifest and two devices in one room can have different ones. */
+  deviceActions: (device: number) =>
+    json<{ actions?: DriverAction[]; error?: string }>(`/device/actions?device=${device}`),
+
+  runAction: (device: number, action: string, args: Record<string, unknown> = {}) =>
+    post<{ ok?: boolean; events?: number; error?: string }>(
+      "/device/action", { device, action, args }),
 
   /** The driver's own settings page, as text. Fetched separately from the list because it is
    *  large and only the open one is ever shown. */
