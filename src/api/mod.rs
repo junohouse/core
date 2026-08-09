@@ -1470,10 +1470,11 @@ fn route(
                 return json!({ "error": "device is required" });
             };
             let rt = rt.lock();
-            match rt.manifest_of(device) {
-                Some(m) => json!({ "actions": m.action }),
-                None => json!({ "error": format!("no driver for device {device}") }),
+            if rt.manifest_of(device).is_none() {
+                return json!({ "error": format!("no driver for device {device}") });
             }
+            // Resolved for this device, not the driver's whole list — see `actions_for`.
+            json!({ "actions": rt.actions_for(device) })
         }
 
         // The wiring of one device: the control connections its driver needs, the signal

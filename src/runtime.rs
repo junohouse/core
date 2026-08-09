@@ -1333,6 +1333,75 @@ impl Runtime {
         Some(&self.drivers.get(driver_id)?.manifest)
     }
 
+    /// The actions *this device* can be asked to perform.
+    ///
+    /// Resolved per device, exactly as the command set is, and for the same reason: one adapter
+    /// manifest covers a coordinator and every node behind it, so the driver's whole list is
+    /// true of almost none of them. Unfiltered, a battery sensor offered "Allow devices to join"
+    /// and the radio offered "Hold presence for". The driver refuses both with a reason, so
+    /// nothing broke — which is worse, because a list of buttons that mostly do not work is one
+    /// nobody reads, and the two that do work are hidden in it.
+    ///
+    /// Three narrowings, in the order they can be known:
+    ///
+    /// 1. `on` — whether this is the driver's own device or something behind it. Static.
+    /// 2. `on = "<proxy>"` — the device carries a binding of that type. From the project.
+    /// 3. `needs` — the device reported those settings. From the adapter, at adopt time.
+    pub fn actions_for(&self, device: DeviceId) -> Vec<&crate::driver::manifest::ActionDecl> {
+        use crate::driver::manifest::ActionOn;
+
+        let Some(d) = self.project.device(device) else {
+            return Vec::new();
+        };
+        let Some(manifest) = self.manifest_of(device) else {
+            return Vec::new();
+        };
+
+        // An adopted node is one core routes by node id. That is the same test `device_of_node`
+        // makes, so "is a node" cannot drift between the two.
+        let is_node = d.properties.contains_key(Self::NODE_PROPERTY);
+
+        // Absent and empty are different answers, and conflating them breaks one case each way.
+        //
+        // `None` — no adapter ever said. Older adapters do not report settings at all, and
+        // hiding a working button on every node adopted before they did would be a silent
+        // regression nobody could trace. Keep everything the scope allows.
+        //
+        // `Some([])` — an adapter looked and this device has no knobs. A door contact is a
+        // `sensor` like a presence sensor is, and it is exactly the case the proxy type cannot
+        // decide. Filter.
+        let reported: Option<Vec<&str>> = d
+            .properties
+            .get(Self::SETTINGS_PROPERTY)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect());
+
+        let kinds: Vec<&str> = self
+            .project
+            .bindings_of(device)
+            .map(|b| b.proxy_type.as_str())
+            .collect();
+
+        manifest
+            .action
+            .iter()
+            .filter(|a| match &a.on {
+                ActionOn::Own => !is_node,
+                ActionOn::Node => is_node,
+                ActionOn::Proxy(p) => kinds.iter().any(|k| k == p),
+            })
+            .filter(|a| {
+                if a.needs_one_of.is_empty() {
+                    return true;
+                }
+                match &reported {
+                    None => true,
+                    Some(have) => a.needs_one_of.iter().any(|n| have.contains(&n.as_str())),
+                }
+            })
+            .collect()
+    }
+
     /// Wire a device's control connection to a provider binding.
     pub fn wire(
         &mut self,
@@ -1973,6 +2042,13 @@ impl Runtime {
     /// its own would be a driver core cannot route.
     pub const NODE_PROPERTY: &'static str = "node";
 
+    /// The property a node's per-device settings are kept under.
+    ///
+    /// The adapter is the only thing that knows which knobs a given model has — the answer lives
+    /// in a converters database that changes weekly — so it is recorded at adopt time and read
+    /// back by `actions_for` rather than recomputed.
+    pub const SETTINGS_PROPERTY: &'static str = "settings";
+
     /// Which coordinator devices exist, and for which adapter driver.
     ///
     /// A coordinator is a device on an adapter driver with no parent — the bridge itself. Its
@@ -2049,6 +2125,18 @@ impl Runtime {
         self.node_contracts.insert(binding, resolved);
         self.instances.insert(device, Instance::new(device));
         self.set_property(device, Self::NODE_PROPERTY, Value::from(node.node.clone()));
+        // What this node can be *configured* to do, as against commanded. Kept on the device
+        // because `actions_for` has to answer for a device the adapter may not have re-offered
+        // since the controller started — the offer is gone the moment it is adopted, and asking
+        // the adapter again would make the answer depend on whether a radio is awake.
+        //
+        // Written even when empty. "This device has no knobs" is an answer, and the only thing
+        // that distinguishes a door contact from a node adopted before adapters reported any.
+        self.set_property(
+            device,
+            Self::SETTINGS_PROPERTY,
+            Value::from(node.settings.clone()),
+        );
         self.project.assign(target, binding);
 
         // Routable immediately, rather than from the next `Present`. Without this a device
@@ -2206,6 +2294,26 @@ impl Runtime {
                         .find(|(kc, kn, _)| *kc == c && kn == node)
                         .and_then(|(_, _, d)| *d)
                 });
+
+                // Refresh what an already-adopted node says it can be configured to do.
+                //
+                // Recorded at adopt time too, but not only there: a node adopted before its
+                // adapter reported settings has none, and a firmware update or a converters
+                // release can add a knob to a device somebody adopted a year ago. An inventory
+                // is the adapter's current answer, so taking it here means the actions offered
+                // for a device track the device rather than the day it was added.
+                for (_, node_id, device) in &known {
+                    let (Some(device), Some(node)) =
+                        (*device, nodes.iter().find(|n| &n.node == node_id))
+                    else {
+                        continue;
+                    };
+                    self.set_property(
+                        device,
+                        Self::SETTINGS_PROPERTY,
+                        Value::from(node.settings.clone()),
+                    );
+                }
                 // Rewritten rather than merged: a node that has left the mesh stops being
                 // offered, which a merge would never notice.
                 let offers: Vec<(u32, crate::driver::Node)> = nodes
@@ -2357,10 +2465,15 @@ impl Runtime {
         args: &Args,
         events: &mut Vec<Event>,
     ) -> Result<(), DispatchError> {
+        // Resolved for this device, not looked up in the driver's whole list. Refusing here
+        // rather than in the UI is the same rule commands follow: an action this device does not
+        // have does not exist, whoever is asking — the configurator, the assistant, or curl.
+        // Leaving the check to the caller means the one caller that forgets it reaches a driver
+        // that was never written to be asked.
         let decl = self
-            .manifest_of(device)
-            .ok_or(DispatchError::NoDriver(device))?
-            .action(name)
+            .actions_for(device)
+            .into_iter()
+            .find(|a| a.name == name)
             .ok_or_else(|| DispatchError::NoAction(device, name.to_string()))?
             .clone();
         decl.validate_args(args)
