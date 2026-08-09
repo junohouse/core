@@ -3452,7 +3452,9 @@ fn snapshot(rt: &Runtime) -> Value {
                         "events": rt.contract_of(*b).map(|c| c.notifications.clone())
                             .unwrap_or_default(),
                         // `key_count` and `key_labels`, so four keys can be drawn and named.
-                        "caps": rt.contract_of(*b).map(|c| c.caps.clone()).unwrap_or_default(),
+                        // Same word `/project` uses, because it is the same thing.
+                        "capabilities": rt.contract_of(*b).map(|c| c.caps.clone())
+                            .unwrap_or_default(),
                         // Grouping, in the terms this feed is already in: bindings, not
                         // devices. A dashboard drawing a room needs to know that three of
                         // these tiles belong under a fourth, or it draws four things where
@@ -3541,11 +3543,6 @@ fn project_json(rt: &Runtime) -> Value {
                             // to draw a control for it. `POST /device/event` fires one by hand.
                             "params": ai::event_params(rt, b.id, n),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
-                        // What the driver said this particular unit can do — `key_count = 4`,
-                        // `key_labels = "On,Up,Down,Off"`. The resolved command and event lists
-                        // are computed *from* these, but the numbers themselves never left core,
-                        // so nothing could draw four keys and name them.
-                        "caps": contract.map(|c| c.caps.clone()).unwrap_or_default(),
                         // Name, a rendered signature, and the same parameters structured.
                         // The configurator builds its controls from `params` — a slider needs
                         // the range, and a channel list needs the values — so that a proxy
