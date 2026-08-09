@@ -24,7 +24,7 @@ export function classIcon(kind: string, size = 14) {
     case "bridge": return <Router {...p} />;
     case "thermostat": return <Thermometer {...p} />;
     case "sensor": return <Gauge {...p} />;
-    case "button": return <CircleDot {...p} />;
+    case "keypad": return <CircleDot {...p} />;
     case "media_player": return <MonitorSpeaker {...p} />;
     case "tv": return <Tv {...p} />;
     case "receiver": return <Volume2 {...p} />;

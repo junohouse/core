@@ -17,7 +17,8 @@ export type Trigger =
   /** "No motion for ten minutes" — the only way to say "when they leave", because leaving is
    *  not an event any sensor sends. Reset by the value changing back, not merely postponed. */
   | { kind: "state_for"; binding: number; key: string; to: unknown; for_seconds: number }
-  | { kind: "event"; binding: number; name: string }
+  /** `params` narrows it: `{key: 2}` is one key of a keypad, where the name alone is any key. */
+  | { kind: "event"; binding: number; name: string; params?: Record<string, unknown> }
   /** The scheduler: `at` is HH:MM, `days` is 0 Sunday to 6 Saturday, empty for every day. */
   | { kind: "time"; at: string; days?: number[] }
   /** `offset` is minutes; negative is before. */

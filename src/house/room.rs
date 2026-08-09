@@ -90,6 +90,24 @@ impl Runtime {
                     .unwrap_or(10);
                 Ok(self.nudge(room, if command == "dim_up" { step } else { -step }))
             }
+            "activate_scene" => {
+                let Some(name) = args.get("name").and_then(Value::as_str) else {
+                    return Err("which scene?".into());
+                };
+                match self.project.scene_named(Some(room), name) {
+                    Some(id) => Ok(self.activate_scene(id)),
+                    None => {
+                        let known = crate::house::scene::titles(&self.project, room);
+                        Err(match known.is_empty() {
+                            true => format!("there is no scene called `{name}`, and none here yet"),
+                            false => format!(
+                                "there is no scene called `{name}` — there is {}",
+                                known.join(", ")
+                            ),
+                        })
+                    }
+                }
+            }
             "set_volume" | "volume_up" | "volume_down" | "set_mute" => {
                 self.volume(room, command, args)
             }
@@ -322,7 +340,7 @@ impl Runtime {
             // Lights are not part of "off" for an AV room — that is `all_lights_off`, and
             // conflating them is how a room goes dark when someone stops the music.
             //
-            // A button is here for the same reason a sensor is: there is nothing to turn off. It
+            // A keypad is here for the same reason a sensor is: there is nothing to turn off. It
             // would fall through harmlessly — it has no commands to find — but a keypad whose
             // device happened to be in use would be reported as "left on", which is not a thing a
             // keypad can be.
@@ -394,6 +412,100 @@ impl Runtime {
 
     fn lights_off(&mut self, room: RoomId) -> Outcome {
         self.lights(room, None)
+    }
+
+    /// Put a room into a scene.
+    ///
+    /// Every step is tried even when one fails, the same bargain the rest of this module makes: a
+    /// bulb somebody unplugged should not leave the other five where they were. What went wrong
+    /// lands in `problems`, and the room still ends up as close to the scene as it can get.
+    ///
+    /// A step naming a binding that has since been removed is skipped rather than reported. A
+    /// scene outliving one of its lights is ordinary — somebody replaced a lamp — and it is not
+    /// something the person who just pressed the button can do anything about.
+    pub fn activate_scene(&mut self, scene: crate::house::scene::SceneId) -> Outcome {
+        let mut outcome = Outcome::default();
+        let Some(steps) = self.project.scene(scene).map(|s| s.steps.clone()) else {
+            outcome.problems.push(format!("no scene {scene}"));
+            return outcome;
+        };
+
+        for step in steps {
+            let Some(name) = self
+                .project
+                .binding(step.binding)
+                .map(|b| b.name.clone())
+            else {
+                continue;
+            };
+            match self.command(step.binding, &step.command, &step.args) {
+                Ok(events) => {
+                    outcome.steps.push(format!("{name}: {}", step.command));
+                    outcome.events.extend(events);
+                }
+                Err(e) => outcome.problems.push(format!("{name}: {e}")),
+            }
+        }
+        outcome
+    }
+
+    /// Write down what a room is doing now, under a name.
+    ///
+    /// Only the bindings in the room, and only what each is currently reporting — a device that
+    /// has said nothing since the controller started contributes nothing, because guessing at it
+    /// would bake a default into a scene somebody thinks they captured from the room in front of
+    /// them.
+    pub fn capture_scene(
+        &mut self,
+        room: Option<crate::house::project::RoomId>,
+        title: &str,
+    ) -> Result<crate::house::scene::SceneId, String> {
+        use crate::house::scene::{SceneStep, capture_binding, worth_capturing};
+
+        if title.trim().is_empty() {
+            return Err("a scene needs a name".into());
+        }
+        let bindings: Vec<BindingId> = match room {
+            Some(r) => self
+                .project
+                .room(r)
+                .map(|r| r.bindings.clone())
+                .ok_or_else(|| format!("no room {r}"))?,
+            // A scene of the whole house is every binding that is in a room. Anything unplaced is
+            // left out: a device nobody has filed is not part of an arrangement of the house.
+            None => self
+                .project
+                .rooms
+                .iter()
+                .flat_map(|r| r.bindings.clone())
+                .collect(),
+        };
+
+        let mut steps = Vec::new();
+        for b in bindings {
+            let Some(contract) = self.contract_of(b).cloned() else {
+                continue;
+            };
+            let Some(proxy) = self.proxies.get(&contract.proxy_type) else {
+                continue;
+            };
+            let state = self.state_of(b);
+            if !worth_capturing(state) {
+                continue;
+            }
+            for (command, args) in capture_binding(&contract, proxy, state.expect("checked")) {
+                steps.push(SceneStep {
+                    binding: b,
+                    command,
+                    args,
+                });
+            }
+        }
+
+        if steps.is_empty() {
+            return Err("nothing in that room is reporting anything to save".into());
+        }
+        Ok(self.project.put_scene(title, room, steps))
     }
 
     /// Every dimmable light in the room a step from where it already is.

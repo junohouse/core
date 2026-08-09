@@ -193,8 +193,19 @@ export type Session = { id: number; driver_id: string; state: unknown; step: Set
 
 export type Proxy = { name: string; title: string; category: string; commands: string[] };
 
+/** A named arrangement of a room — "Relax". `room` is null for one that spans the house.
+ *  Flat, with ids, the same way a room carries its bindings; the client joins them. */
+export type Scene = {
+  id: number;
+  key: string;
+  title: string;
+  room: number | null;
+  steps: { binding: number; command: string; args: Record<string, unknown> }[];
+};
+
 export type Project = {
   rooms: Room[];
+  scenes: Scene[];
   devices: Device[];
   drivers: Driver[];
   automations: Automation[];
@@ -474,6 +485,28 @@ export const api = {
     json<{ ok?: boolean; error?: string }>("/room/remove", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ room }),
+    }),
+
+  /** Keep how a room is set right now. Omit `room` for a scene of the whole house.
+   *
+   *  Capture rather than a form, because the way anybody arrives at a scene is by getting the
+   *  room right and then wanting to keep it. */
+  captureScene: (title: string, room?: string) =>
+    json<{ ok?: boolean; scene?: number; error?: string }>("/scene/capture", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title, room }),
+    }),
+
+  activateScene: (scene: number) =>
+    json<{ ok?: boolean; did?: string[]; problems?: string[]; error?: string }>("/scene/activate", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scene }),
+    }),
+
+  removeScene: (scene: number) =>
+    json<{ ok?: boolean; error?: string }>("/scene/remove", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scene }),
     }),
 
   /** The whole house as one file: the project, plus the driver packages it needs.

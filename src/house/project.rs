@@ -150,6 +150,10 @@ pub struct Project {
     pub signal_links: Vec<SignalLink>,
     #[serde(default)]
     pub rooms: Vec<Room>,
+    /// Named arrangements of a room — see [`crate::house::scene`]. Empty in a project saved
+    /// before scenes existed, which is the whole of the migration.
+    #[serde(default)]
+    pub scenes: Vec<crate::house::scene::Scene>,
     /// What the house looks like. Optional in the sense that a project saved before plans
     /// lived here loads with an empty canvas rather than failing — see [`crate::floorplan`].
     #[serde(default)]
@@ -234,6 +238,17 @@ impl Project {
     fn next(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// An id for a new scene, from the same counter as everything else.
+    ///
+    /// The same counter deliberately. Devices, bindings, rooms and scenes are all `u32`, and a
+    /// second counter is the only way one of them could ever mean two things — which is a bug
+    /// that would surface as a scene activating a room, months later, in somebody's house.
+    /// Exposed here rather than as a public `next()` because the counter travels in the saved
+    /// file and handing it out freely is how it stops being trustworthy.
+    pub(crate) fn next_scene_id(&mut self) -> crate::house::scene::SceneId {
+        self.next()
     }
 
     /// Install a driver as a new device, creating one binding per declared proxy.

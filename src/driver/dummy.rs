@@ -254,13 +254,25 @@ impl Dummy {
     ///
     /// Required parameters are filled from the contract's own bounds, exactly as `report` does, so
     /// what comes out crosses the same validation gate a real driver's would.
-    fn fire(&self, name: &str) -> Option<HostCall> {
+    fn fire(&self, name: &str, given: &Args) -> Option<HostCall> {
         let spec = self.contract.notifications.get(name)?;
         let mut args = Args::new();
         for (param, param_spec) in &spec.params {
-            if !param_spec.optional {
-                args.insert(param.clone(), coerce(&Value::Null, param_spec));
+            if let Some(value) = given.get(param) {
+                args.insert(param.clone(), coerce(value, param_spec));
+                continue;
             }
+            if param_spec.optional {
+                continue;
+            }
+            // Bottom of the declared range, not zero. A keypad's `key` starts at 1, and a
+            // zero there is refused by the same gate a real driver crosses — so the dummy
+            // would be unable to press the one contract that most needs pressing.
+            let floor = param_spec
+                .min
+                .map(|m| serde_json::json!(m as i64))
+                .unwrap_or(Value::Null);
+            args.insert(param.clone(), coerce(&floor, param_spec));
         }
         Some(HostCall::notify(self.proxy, name, args))
     }
@@ -385,7 +397,15 @@ impl DriverModule for Dummy {
         // contract whose whole point is that it leaves no state behind — a keypad's `held` changes
         // nothing readable, so there is no state key to name and `report` can never find it.
         // Without this a virtual button is a device that cannot be pressed.
-        if let Some(call) = self.fire(key) {
+        // `params` carries the rest of the event: which key of a keypad was touched. Without it
+        // a dev-mode press could only ever be key 1, and the thing worth exercising about a
+        // keypad is telling its keys apart.
+        let given: Args = args
+            .get("params")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        if let Some(call) = self.fire(key, &given) {
             return vec![call];
         }
         vec![HostCall::warn(format!(

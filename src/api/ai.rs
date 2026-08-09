@@ -727,6 +727,13 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
         return out;
     }
 
+    // Titles only. The room card has a couple of hundred tokens to work in, and what the model
+    // needs is that "Relax" is a thing it can ask for here — not the five levels behind it.
+    let scenes = crate::house::scene::titles(&rt.project, room);
+    if !scenes.is_empty() {
+        let _ = writeln!(out, "Scenes: {}", scenes.join(", "));
+    }
+
     let _ = writeln!(out, "Devices:");
     for &b in &r.bindings {
         let Some(binding) = rt.project.binding(b) else {
@@ -769,10 +776,25 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            // A keypad's keys, so the model can name one. Without this it knows the remote sends
+            // `clicked` and has no idea there are four of them or what is printed on them, and
+            // `when_params` could never be filled in.
+            let keys = rt
+                .contract_of(b)
+                .filter(|c| c.proxy_type == "keypad")
+                .map(|c| {
+                    let labels = c.cap("key_labels").as_str().unwrap_or_default().to_string();
+                    let count = c.cap("key_count").as_u64().unwrap_or(1);
+                    match labels.is_empty() {
+                        false => format!(", keys {labels}"),
+                        true => format!(", {count} keys"),
+                    }
+                })
+                .unwrap_or_default();
             if events.is_empty() {
                 let _ = writeln!(out, " — read only");
             } else {
-                let _ = writeln!(out, " — read only, sends {}", events.join(" "));
+                let _ = writeln!(out, " — read only, sends {}{keys}", events.join(" "));
             }
         } else {
             let _ = writeln!(out, " — {commands}");
@@ -917,6 +939,7 @@ pub const TOOLS: &[Tool] = &[
                 "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
                 "when_becomes": { "description": "Value it must become. Defaults to true." },
                 "when_event": { "type": "string", "description": "For a keypad, remote or dial, which reports events rather than state: the event to start on, e.g. `clicked` or `held`. The device listing says what each one sends. Use this instead of when_key and when_becomes, never as well." },
+                "when_params": { "type": "object", "description": "Which one, when the device is several things: {\"key\": 2} for the second key of a keypad. A keypad is one device however many keys it has, so naming it says which remote and not which key. Omit for any key of it." },
                 "only_between": { "type": "array", "items": { "type": "string" },
                                   "description": "Optional [\"22:00\", \"06:00\"] window" },
                 "then": { "type": "array", "description": "Actions to run",
@@ -929,6 +952,19 @@ pub const TOOLS: &[Tool] = &[
               "required": ["name", "then"] })
         },
         run: create_automation,
+    },
+    Tool {
+        name: "save_scene",
+        description: "Save how a room is set right now, under a name — \"save this as Relax\". \
+                      Captures what every light in the room is currently doing; it does not take \
+                      a description, because the room in front of you is the description.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string", "description": "What to call it, e.g. 'Relax'" },
+                "room": { "type": "string", "description": "Room to capture. Omit for the one being spoken in; say 'house' for the whole house." } },
+              "required": ["name"] })
+        },
+        run: save_scene,
     },
     Tool {
         name: "list_automations",
@@ -974,6 +1010,7 @@ pub const TOOLS: &[Tool] = &[
                 "when_key": { "type": "string" },
                 "when_becomes": {},
                 "when_event": { "type": "string", "description": "For a keypad or remote: the event to start on, e.g. `clicked` or `held`. Instead of when_key, not as well." },
+                "when_params": { "type": "object", "description": "Which key, e.g. {\"key\": 2}" },
                 "when_for_seconds": { "type": "integer", "description": "It must stay that way this long first — for \"once the room has been empty ten minutes\"" },
                 "only_between": { "type": "array", "items": { "type": "string" } },
                 "only_between_sun": { "type": "array", "items": { "type": "string", "enum": ["sunrise", "sunset"] } },
@@ -1361,6 +1398,27 @@ fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     }
 }
 
+fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(name) = str_arg(a, "name") else {
+        return json!({ "error": "what should it be called?" });
+    };
+    // "house" said out loud is the one word people reach for, and it is not a room.
+    let said = str_arg(a, "room");
+    let room = match said.as_deref().map(str::trim) {
+        Some("house") | Some("whole house") | Some("everywhere") => None,
+        Some(q) if !q.is_empty() => match resolve_room(&rt.project, q) {
+            Ok(r) => Some(r),
+            Err(e) => return json!({ "error": e.to_string() }),
+        },
+        // Where it was said. The room is always explicit and never guessed from words.
+        _ => cx.room,
+    };
+    match rt.capture_scene(room, &name) {
+        Ok(id) => json!({ "ok": true, "scene": id, "saved": name }),
+        Err(e) => json!({ "error": e }),
+    }
+}
+
 fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     let (Some(room_q), Some(command)) = (str_arg(a, "room"), str_arg(a, "command")) else {
         return json!({ "error": "room and command are both required" });
@@ -1401,6 +1459,7 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         Err(e) => json!({
             "error": e,
             "available": ["watch", "listen", "off", "launch_app", "all_lights_on", "all_lights_off",
+                          "dim_up", "dim_down", "activate_scene",
                           "set_volume", "volume_up", "volume_down", "set_mute"],
         }),
     }
@@ -2322,18 +2381,22 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
                     spoken_duration(*for_seconds)
                 )
             }
-            Trigger::Event { binding, name, params } => {
-                // Named, because "the keypad sends pressed" is true of every button on it and
-                // useless in a list somebody is scanning to find the rule they meant.
-                let which = params
-                    .iter()
-                    .map(|(k, v)| format!("{k} {}", v.to_string().trim_matches('"')))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if which.is_empty() {
-                    format!("{} sends {name}", name_of(*binding))
-                } else {
-                    format!("{} sends {name} ({which})", name_of(*binding))
+            Trigger::Event {
+                binding,
+                name,
+                params,
+            } => {
+                // "Hall Dimmer sends clicked" is not enough to tell two rules on one keypad
+                // apart, and telling them apart is the whole point of the parameters.
+                let narrowed: Vec<String> =
+                    params.iter().map(|(k, v)| format!("{k} {v}")).collect();
+                match narrowed.is_empty() {
+                    true => format!("{} sends {name}", name_of(*binding)),
+                    false => format!(
+                        "{} sends {name} on {}",
+                        name_of(*binding),
+                        narrowed.join(", ")
+                    ),
                 }
             }
             Trigger::Time { at, days } => {

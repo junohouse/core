@@ -15,14 +15,43 @@ use junod::house::automation::{Automation, DraftAutomation, Trigger};
 use junod::runtime::{Event, Journalled, Runtime};
 use serde_json::json;
 
-/// A house with a keypad and a lamp in it.
+/// A four-key remote, declared here rather than taken from `dummy.keypad`.
 ///
-/// `dummy.keypad` rather than the virtual keypad, because a dummy is the one with a door to push
-/// events through — `POST /dev/set`, the same door a real remote's presses arrive by.
+/// The generated dummies turn on every *bool* capability and leave the rest at their contract
+/// default, so `dummy.keypad` has one key — and one key cannot demonstrate the thing this whole
+/// file is about. Four is a Hue Dimmer, a Pico, and most of what is on a wall.
+const FOUR_KEY: &str = r#"
+[driver]
+id = "test.keypad"
+name = "Four-key keypad"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "keypad"
+primary = true
+capabilities = { key_count = 4, key_labels = "On,Brighter,Dimmer,Off", has_hold = true, has_repeat = true, has_battery = true }
+"#;
+
+/// A house with a four-key keypad and a lamp in it.
+///
+/// A dummy rather than the virtual keypad, because a dummy is the one with a door to push events
+/// through — `POST /dev/set`, the same door a real remote's presses arrive by.
 fn house() -> (Runtime, u32, u32) {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     rt.load_dummies();
-    let keypad = rt.add_device("dummy.keypad", "Hall Keypad").expect("a keypad");
+    let contract = rt.proxies.get("keypad").expect("a keypad contract").clone();
+    rt.load_driver(
+        junod::driver::manifest::Manifest::parse(FOUR_KEY).expect("parses"),
+        std::sync::Arc::new(junod::driver::dummy::Dummy::new(
+            "Four-key keypad".into(),
+            contract,
+            1,
+        )),
+    )
+    .expect("the keypad loads");
+    let keypad = rt.add_device("test.keypad", "Hall Keypad").expect("a keypad");
     let lamp = rt.add_device("dummy.light", "Hall Lamp").expect("a lamp");
     (rt, keypad, lamp)
 }
@@ -39,6 +68,16 @@ fn binding_of(rt: &Runtime, device: u32) -> u32 {
 /// Push an event through the dummy's hand-set door and run the rules on whatever came out.
 fn press(rt: &mut Runtime, device: u32, event: &str) -> Vec<Event> {
     let args = Args::from([("key".to_string(), json!(event))]);
+    let (events, _fired) = rt.deliver_and_fire(device, SET, &args).expect("delivered");
+    events
+}
+
+/// The same, naming which key of the keypad was touched.
+fn press_key(rt: &mut Runtime, device: u32, event: &str, key: u64) -> Vec<Event> {
+    let args = Args::from([
+        ("key".to_string(), json!(event)),
+        ("params".to_string(), json!({ "key": key })),
+    ]);
     let (events, _fired) = rt.deliver_and_fire(device, SET, &args).expect("delivered");
     events
 }
@@ -65,6 +104,16 @@ fn rule(name: &str, on: u32, event: &str, then: u32) -> Automation {
     .expect("the rule parses")
 }
 
+/// A rule on one key of one keypad.
+fn key_rule(name: &str, on: u32, event: &str, key: u64, then: u32, command: &str) -> Automation {
+    serde_json::from_value(json!({
+        "name": name,
+        "trigger": [{ "kind": "event", "binding": on, "name": event, "params": { "key": key } }],
+        "action": [{ "kind": "device", "binding": then, "command": command }],
+    }))
+    .expect("the rule parses")
+}
+
 fn fired(events: &[Event], name: &str) -> bool {
     events
         .iter()
@@ -77,7 +126,7 @@ fn fired(events: &[Event], name: &str) -> bool {
 /// this ever resolves to something non-empty, a keypad has grown a control and is pretending to be
 /// the load somebody wired it next to.
 #[test]
-fn a_keypad_resolves_to_no_commands() {
+fn a_button_resolves_to_no_commands() {
     let (rt, keypad, _) = house();
     let contract = rt
         .contract_of(binding_of(&rt, keypad))
@@ -109,38 +158,92 @@ fn a_press_can_be_fired_by_name_on_a_device_with_no_state() {
     );
 }
 
-/// The property one-binding-per-button exists for.
+/// One key of one keypad, and not the others.
 ///
-/// A rule bound to the "brighter" button must not be woken by the "off" button. With a single
-/// binding carrying a button number this is impossible to express, because a trigger matches a
-/// binding and a notification name and cannot look inside the parameters.
+/// The whole reason a keypad can be one device. A remote is one object somebody picks up, and
+/// splitting it into four bindings so a rule could name a key made it four tiles that go offline
+/// separately. Naming the key in the trigger is what buys back the addressing.
 #[test]
-fn a_rule_starts_on_one_button_and_not_another() {
-    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
-    rt.load_dummies();
-    // Two keypads stand in for two buttons of one: distinct bindings either way, which is the
-    // thing under test. A real four-button dimmer is one device with four of them.
-    let brighter = rt.add_device("dummy.keypad", "Brighter").expect("a button");
-    let off = rt.add_device("dummy.keypad", "Off").expect("a button");
-    let lamp = rt.add_device("dummy.light", "Hall Lamp").expect("a lamp");
-    let (brighter_b, off_b, lamp_b) = (
-        binding_of(&rt, brighter),
-        binding_of(&rt, off),
-        binding_of(&rt, lamp),
-    );
+fn a_rule_starts_on_one_key_and_not_another() {
+    let (mut rt, keypad, lamp) = house();
+    let (keypad_b, lamp_b) = (binding_of(&rt, keypad), binding_of(&rt, lamp));
 
-    rt.add_automation(rule("Brighter turns the lamp on", brighter_b, "clicked", lamp_b))
+    rt.add_automation(key_rule("Key 2 on", keypad_b, "clicked", 2, lamp_b, "on"))
         .expect("the rule is valid");
 
-    press(&mut rt, off, "clicked");
-    assert!(
-        !is_on(&rt, lamp_b),
-        "the wrong button must not run the rule"
-    );
+    press_key(&mut rt, keypad, "clicked", 4);
+    assert!(!is_on(&rt, lamp_b), "another key must not run the rule");
 
-    press(&mut rt, brighter, "clicked");
-    assert!(is_on(&rt, lamp_b), "the right button must run it");
-    let _ = off_b;
+    press_key(&mut rt, keypad, "clicked", 2);
+    assert!(is_on(&rt, lamp_b), "its own key must");
+}
+
+/// Two keys of one keypad doing opposite things — the four-button dimmer, in miniature.
+#[test]
+fn two_keys_of_one_keypad_drive_the_same_lamp_opposite_ways() {
+    let (mut rt, keypad, lamp) = house();
+    let (keypad_b, lamp_b) = (binding_of(&rt, keypad), binding_of(&rt, lamp));
+
+    rt.add_automation(key_rule("On", keypad_b, "clicked", 1, lamp_b, "on"))
+        .expect("valid");
+    rt.add_automation(key_rule("Off", keypad_b, "clicked", 4, lamp_b, "off"))
+        .expect("valid");
+
+    press_key(&mut rt, keypad, "clicked", 1);
+    assert!(is_on(&rt, lamp_b), "key 1 turns it on");
+    press_key(&mut rt, keypad, "clicked", 4);
+    assert!(!is_on(&rt, lamp_b), "key 4 turns it off, and key 1's rule did not also run");
+}
+
+/// A trigger naming no key is any key of the remote, which is what "when I touch it" means.
+#[test]
+fn a_trigger_with_no_key_answers_to_every_key() {
+    let (mut rt, keypad, lamp) = house();
+    let (keypad_b, lamp_b) = (binding_of(&rt, keypad), binding_of(&rt, lamp));
+
+    rt.add_automation(rule("Any key", keypad_b, "clicked", lamp_b))
+        .expect("valid");
+    press_key(&mut rt, keypad, "clicked", 3);
+    assert!(is_on(&rt, lamp_b), "an unnarrowed trigger takes any key");
+}
+
+/// A key the keypad does not have is refused when the rule is saved.
+///
+/// `key: 9` on a four-key remote is a rule that is silent for ever, and silence is indisponible
+/// from a rule whose moment has not come — so it has to be caught at the door.
+#[test]
+fn a_rule_naming_a_key_the_keypad_does_not_have_is_refused() {
+    let (mut rt, keypad, lamp) = house();
+    let (keypad_b, lamp_b) = (binding_of(&rt, keypad), binding_of(&rt, lamp));
+
+    let problems = rt
+        .add_automation(key_rule("Key 9", keypad_b, "clicked", 9, lamp_b, "on"))
+        .expect_err("there is no key 9");
+    assert!(
+        problems.iter().any(|p| p.contains("key 9")),
+        "the refusal should say so: {problems:?}"
+    );
+}
+
+/// And a parameter the notification does not carry at all.
+#[test]
+fn a_rule_matching_a_parameter_that_does_not_exist_is_refused() {
+    let (mut rt, keypad, lamp) = house();
+    let (keypad_b, lamp_b) = (binding_of(&rt, keypad), binding_of(&rt, lamp));
+
+    let rule: Automation = serde_json::from_value(json!({
+        "name": "Nonsense",
+        "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked",
+                      "params": { "colour": "red" } }],
+        "action": [{ "kind": "device", "binding": lamp_b, "command": "on" }],
+    }))
+    .expect("it parses");
+
+    let problems = rt.add_automation(rule).expect_err("clicked carries no colour");
+    assert!(
+        problems.iter().any(|p| p.contains("colour")),
+        "the refusal should name it: {problems:?}"
+    );
 }
 
 /// The property one-notification-per-action exists for.
@@ -224,7 +327,7 @@ fn drafting_a_keypad_rule_with_an_event_compiles_to_an_event_trigger() {
         vec![Trigger::Event {
             binding: binding_of(&rt, keypad),
             name: "held".into(),
-            params: Default::default(),
+            params: Args::new(),
         }]
     );
 }
@@ -352,9 +455,8 @@ fn dimming_all_the_way_down_stops_short_of_off() {
 
 /// A room command the house cannot honour is refused when the rule is saved.
 ///
-/// `activate_scene` was in the room contract, drawn in the editor's command list, and answered by
-/// core with an error. A rule using it saved cleanly and then did nothing at eleven at night,
-/// because room actions were checked for the room existing and nothing else.
+/// Room actions used to be checked for the room existing and nothing else, so a rule naming a
+/// command core had no answer for saved cleanly and then did nothing at eleven at night.
 #[test]
 fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
@@ -364,10 +466,9 @@ fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
     let keypad_b = binding_of(&rt, keypad);
 
     let rule: Automation = serde_json::from_value(json!({
-        "name": "Recall a scene",
+        "name": "Do the thing",
         "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked" }],
-        "action": [{ "kind": "room", "room": kitchen, "command": "activate_scene",
-                     "args": { "name": "evening" } }],
+        "action": [{ "kind": "room", "room": kitchen, "command": "make_tea" }],
     }))
     .expect("it parses");
 
@@ -375,7 +476,7 @@ fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
         .add_automation(rule)
         .expect_err("a command the house has no answer for is not a rule");
     assert!(
-        problems.iter().any(|p| p.contains("activate_scene")),
+        problems.iter().any(|p| p.contains("make_tea")),
         "the refusal should name it: {problems:?}"
     );
 }
@@ -389,7 +490,14 @@ fn a_rule_calling_a_real_room_command_is_accepted() {
     let keypad = rt.add_device("dummy.keypad", "Keypad").expect("a keypad");
     let keypad_b = binding_of(&rt, keypad);
 
-    for command in ["all_lights_on", "all_lights_off", "dim_up", "dim_down"] {
+    for command in [
+        "all_lights_on",
+        "all_lights_off",
+        "dim_up",
+        "dim_down",
+        // Back in the contract, and this time with scenes behind it.
+        "activate_scene",
+    ] {
         let rule: Automation = serde_json::from_value(json!({
             "name": format!("Keypad {command}"),
             "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked" }],
