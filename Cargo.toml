@@ -21,9 +21,14 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
-# v0.9.0 carries the `keypad` contract. The stale note about tracking a branch is gone with it:
-# the branch was merged and tagged, so this is reproducible from the lockfile again.
-driver-sdk = { git = "https://github.com/junohouse/driver-sdk", branch = "add-button-proxy", features = ["pack"] }
+# v0.10.0 carries the `keypad` contract, but the tag was cut just before the scene half of the
+# host API landed — it has `activate_scene` on the room contract and no `ImportedScene` or
+# `Done { scenes }` to put behind it, so the scene import here does not compile against it.
+#
+# Pinned to the commit that merges the tag back into that work rather than to the branch: a
+# branch pin is the thing v0.10.0 was cut to get rid of, and a rev is as reproducible as a tag.
+# Should become `tag = "v0.10.1"` as soon as one is cut from it.
+driver-sdk = { git = "https://github.com/junohouse/driver-sdk", rev = "fd3a2f48e70a335e5ac6d03a70809bf982e8b7a8", features = ["pack"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

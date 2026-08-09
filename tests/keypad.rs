@@ -126,7 +126,7 @@ fn fired(events: &[Event], name: &str) -> bool {
 /// this ever resolves to something non-empty, a keypad has grown a control and is pretending to be
 /// the load somebody wired it next to.
 #[test]
-fn a_keypad_resolves_to_no_commands() {
+fn a_button_resolves_to_no_commands() {
     let (rt, keypad, _) = house();
     let contract = rt
         .contract_of(binding_of(&rt, keypad))
@@ -327,7 +327,7 @@ fn drafting_a_keypad_rule_with_an_event_compiles_to_an_event_trigger() {
         vec![Trigger::Event {
             binding: binding_of(&rt, keypad),
             name: "held".into(),
-            params: Default::default(),
+            params: Args::new(),
         }]
     );
 }

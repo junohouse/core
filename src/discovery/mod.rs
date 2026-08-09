@@ -620,9 +620,9 @@ impl Runtime {
                     .map(|name| Trigger::Event {
                         binding,
                         name: name.clone(),
-                        // Which key, for a keypad. A driver's suggested rule names a proxy, and
-                        // one binding now covers every key on a remote — so without this a
-                        // "brighter is held" suggestion would fire on all four.
+                        // Which key of the keypad, when it has several. The proxy id says which
+                        // remote and can no longer say which button, so this is what separates
+                        // Up from Off.
                         params: rule.when_params.clone().into_iter().collect(),
                     })
                     .collect()
