@@ -703,6 +703,77 @@ impl Runtime {
         (made, problems)
     }
 
+    /// Turn the named arrangements a driver found on the far side into scenes this house has.
+    ///
+    /// Run after the batch is adopted, for the reason a rule is: a scene names bindings, and none
+    /// exist until their devices do.
+    ///
+    /// Live rather than held back, unlike an imported rule. A rule left switched on would start
+    /// changing a house at midnight; a scene sits there until somebody asks for it by name, so
+    /// there is nothing to protect anybody from.
+    ///
+    /// A scene whose lights were mostly not adopted still comes over with the ones that were. A
+    /// half-imported "Relax" is a reasonable thing — the room has fewer lights in Juno than it
+    /// does in Hue, and the arrangement of the ones it has is still the arrangement.
+    pub fn import_scenes(
+        &mut self,
+        scenes: &[crate::driver::host::ImportedScene],
+        adopted: &[Option<crate::driver::DeviceId>],
+    ) -> (Vec<String>, Vec<String>) {
+        use crate::driver::host::ImportedAction;
+        use crate::house::scene::SceneStep;
+
+        let mut made = Vec::new();
+        let mut problems = Vec::new();
+
+        for scene in scenes {
+            // A scene can cover several rooms — an open plan, or a grouping the far side has that
+            // does not follow walls. Any it names that do not exist here are dropped rather than
+            // created: nothing of that room was adopted, so the scene has nothing to do in it.
+            let rooms: Vec<crate::house::project::RoomId> = scene
+                .rooms
+                .iter()
+                .filter_map(|named| {
+                    crate::api::ai::resolve_room_exactly(&self.project, named).ok()
+                })
+                .collect();
+
+            let mut steps = Vec::new();
+            for step in &scene.steps {
+                let ImportedAction::Device {
+                    device,
+                    proxy,
+                    command,
+                    args,
+                } = step
+                else {
+                    // A scene is device states. A room command inside one is how a scene comes to
+                    // contain itself, and `SceneStep` exists so it cannot.
+                    problems.push(format!("{}: a scene cannot act on a room", scene.title));
+                    continue;
+                };
+                let Some(Some(target)) = adopted.get(*device).copied() else {
+                    continue; // that light was not picked
+                };
+                let Some(binding) = self.project.binding_of(target, *proxy) else {
+                    continue;
+                };
+                steps.push(SceneStep {
+                    binding,
+                    command: command.clone(),
+                    args: args.clone(),
+                });
+            }
+
+            if steps.is_empty() {
+                continue;
+            }
+            self.project.put_scene(&scene.title, rooms, steps);
+            made.push(scene.title.clone());
+        }
+        (made, problems)
+    }
+
     /// Whether a device belongs outside the room tree — a bridge, a processor, a hub.
     pub fn is_infrastructure(&self, device: crate::driver::DeviceId) -> bool {
         self.project

@@ -164,7 +164,7 @@ export type SetupStep =
   | { step: "wait"; title: string; body: string; retry_ms: number }
   /** `rules` are automations the driver found already set up on the far side. Passed back to
    *  `/setup/adopt` untouched; core resolves them against what actually got adopted. */
-  | { step: "done"; devices: Candidate[]; rules?: unknown[] }
+  | { step: "done"; devices: Candidate[]; rules?: unknown[]; scenes?: unknown[] }
   | { step: "failed"; reason: string };
 
 export type SetupField = {
@@ -193,13 +193,14 @@ export type Session = { id: number; driver_id: string; state: unknown; step: Set
 
 export type Proxy = { name: string; title: string; category: string; commands: string[] };
 
-/** A named arrangement of a room — "Relax". `room` is null for one that spans the house.
+/** A named arrangement — "Relax". `rooms` is the set it covers: one for an ordinary room,
+ *  several for an open plan where the walls and the space disagree, empty for the whole house.
  *  Flat, with ids, the same way a room carries its bindings; the client joins them. */
 export type Scene = {
   id: number;
   key: string;
   title: string;
-  room: number | null;
+  rooms: number[];
   steps: { binding: number; command: string; args: Record<string, unknown> }[];
 };
 
@@ -459,17 +460,19 @@ export const api = {
     room: string,
     parent?: number,
     rules?: unknown[],
+    scenes?: unknown[],
   ) =>
     json<{
       ok?: boolean;
       added?: { name: string; verified: string; room?: string }[];
       imported?: string[];
+      scenes?: string[];
       problems?: string[];
       error?: string;
     }>("/setup/adopt", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ driver_id, devices, room, parent, rules }),
+      body: JSON.stringify({ driver_id, devices, room, parent, rules, scenes }),
     }),
 
   /** Make a group out of devices that are already there. */
@@ -538,14 +541,16 @@ export const api = {
       body: JSON.stringify({ room }),
     }),
 
-  /** Keep how a room is set right now. Omit `room` for a scene of the whole house.
+  /** Keep how a space is set right now. One room, several for a grouping the walls do not
+   *  agree with, or neither for the whole house.
    *
    *  Capture rather than a form, because the way anybody arrives at a scene is by getting the
-   *  room right and then wanting to keep it. */
-  captureScene: (title: string, room?: string) =>
+   *  room right and then wanting to keep it. Naming one room of an open plan captures the whole
+   *  space — the floorplan is asked which rooms have no wall between them. */
+  captureScene: (title: string, room?: string, rooms?: string[]) =>
     json<{ ok?: boolean; scene?: number; error?: string }>("/scene/capture", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title, room }),
+      body: JSON.stringify({ title, room, rooms }),
     }),
 
   activateScene: (scene: number) =>

@@ -47,13 +47,18 @@ pub struct Scene {
     pub key: String,
     /// What people call it out loud.
     pub title: String,
-    /// The room it belongs to, or `None` for one that spans the house.
+    /// The rooms it covers. Empty means the whole house.
     ///
-    /// Optional because both exist and mean different things. "Reading" belongs to the room with
-    /// the reading lamp in it and should not be offered anywhere else; "Bedtime" is the whole
-    /// ground floor going quiet at once and belongs to nowhere in particular.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub room: Option<RoomId>,
+    /// A set rather than one room, because houses are not built the way the room tree implies. A
+    /// kitchen open to a dining room open to a living room is one space to anybody standing in
+    /// it, and an evening in that space is one arrangement of a dozen lights — there is no room
+    /// it belongs to, and asking somebody to save it three times, once per room, would be asking
+    /// them to lie about their own house.
+    ///
+    /// Ordinary rooms are the one-element case and stay simple. The whole house is the empty
+    /// case, and is a different thing again: "Bedtime" is not a big room, it is everywhere.
+    #[serde(default)]
+    pub rooms: Vec<RoomId>,
     #[serde(default)]
     pub steps: Vec<SceneStep>,
 }
@@ -71,7 +76,7 @@ impl Project {
     pub fn scenes_in(&self, room: RoomId) -> impl Iterator<Item = &Scene> {
         self.scenes
             .iter()
-            .filter(move |s| s.room == Some(room) || s.room.is_none())
+            .filter(move |s| s.rooms.is_empty() || s.rooms.contains(&room))
     }
 
     /// A scene by name, as somebody would say it: the room's own first, then the house's.
@@ -83,23 +88,30 @@ impl Project {
         let matches = |s: &&Scene| {
             s.title.to_lowercase() == wanted || s.key.to_lowercase() == wanted
         };
-        // The room's own wins a tie. Two scenes called "Bright" — one here, one house-wide — is
-        // not a mistake, and the nearer one is what somebody standing in the room meant.
-        room.and_then(|r| self.scenes.iter().find(|s| s.room == Some(r) && matches(s)))
-            .or_else(|| self.scenes.iter().find(|s| s.room.is_none() && matches(s)))
-            .map(|s| s.id)
+        // One naming this room wins a tie. Two scenes called "Bright" — one covering here, one
+        // covering the house — is not a mistake, and the nearer one is what somebody standing in
+        // the room meant.
+        room.and_then(|r| {
+            self.scenes
+                .iter()
+                .find(|s| s.rooms.contains(&r) && matches(s))
+        })
+        .or_else(|| self.scenes.iter().find(|s| s.rooms.is_empty() && matches(s)))
+        .map(|s| s.id)
     }
 
     /// Keep a scene, replacing one of the same name in the same room.
     ///
     /// Replacing rather than adding a second: "save this as Relax" said twice in one room is
     /// somebody adjusting the lamp and saving again, not asking for two scenes with one name.
-    pub fn put_scene(&mut self, title: &str, room: Option<RoomId>, steps: Vec<SceneStep>) -> SceneId {
+    pub fn put_scene(&mut self, title: &str, rooms: Vec<RoomId>, steps: Vec<SceneStep>) -> SceneId {
         let key = title.trim().to_lowercase().replace(' ', "_");
+        // Matched on the name and the rooms together. "Relax" in the kitchen and "Relax" in the
+        // bedroom are two scenes; saving over the kitchen one twice is one.
         if let Some(existing) = self
             .scenes
             .iter_mut()
-            .find(|s| s.room == room && s.key == key)
+            .find(|s| s.rooms == rooms && s.key == key)
         {
             existing.title = title.trim().to_string();
             existing.steps = steps;
@@ -110,7 +122,7 @@ impl Project {
             id,
             key,
             title: title.trim().to_string(),
-            room,
+            rooms,
             steps,
         });
         id
@@ -218,7 +230,7 @@ pub fn to_json(scene: &Scene) -> Value {
         "id": scene.id,
         "key": scene.key,
         "title": scene.title,
-        "room": scene.room,
+        "rooms": scene.rooms,
         "steps": scene.steps.iter().map(|s| serde_json::json!({
             "binding": s.binding,
             "command": s.command,
