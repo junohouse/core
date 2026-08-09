@@ -455,9 +455,8 @@ fn dimming_all_the_way_down_stops_short_of_off() {
 
 /// A room command the house cannot honour is refused when the rule is saved.
 ///
-/// `activate_scene` was in the room contract, drawn in the editor's command list, and answered by
-/// core with an error. A rule using it saved cleanly and then did nothing at eleven at night,
-/// because room actions were checked for the room existing and nothing else.
+/// Room actions used to be checked for the room existing and nothing else, so a rule naming a
+/// command core had no answer for saved cleanly and then did nothing at eleven at night.
 #[test]
 fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
@@ -467,10 +466,9 @@ fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
     let keypad_b = binding_of(&rt, keypad);
 
     let rule: Automation = serde_json::from_value(json!({
-        "name": "Recall a scene",
+        "name": "Do the thing",
         "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked" }],
-        "action": [{ "kind": "room", "room": kitchen, "command": "activate_scene",
-                     "args": { "name": "evening" } }],
+        "action": [{ "kind": "room", "room": kitchen, "command": "make_tea" }],
     }))
     .expect("it parses");
 
@@ -478,7 +476,7 @@ fn a_rule_calling_a_room_command_that_does_not_exist_is_refused() {
         .add_automation(rule)
         .expect_err("a command the house has no answer for is not a rule");
     assert!(
-        problems.iter().any(|p| p.contains("activate_scene")),
+        problems.iter().any(|p| p.contains("make_tea")),
         "the refusal should name it: {problems:?}"
     );
 }
@@ -492,7 +490,14 @@ fn a_rule_calling_a_real_room_command_is_accepted() {
     let keypad = rt.add_device("dummy.keypad", "Keypad").expect("a keypad");
     let keypad_b = binding_of(&rt, keypad);
 
-    for command in ["all_lights_on", "all_lights_off", "dim_up", "dim_down"] {
+    for command in [
+        "all_lights_on",
+        "all_lights_off",
+        "dim_up",
+        "dim_down",
+        // Back in the contract, and this time with scenes behind it.
+        "activate_scene",
+    ] {
         let rule: Automation = serde_json::from_value(json!({
             "name": format!("Keypad {command}"),
             "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked" }],

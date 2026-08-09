@@ -727,6 +727,13 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
         return out;
     }
 
+    // Titles only. The room card has a couple of hundred tokens to work in, and what the model
+    // needs is that "Relax" is a thing it can ask for here — not the five levels behind it.
+    let scenes = crate::house::scene::titles(&rt.project, room);
+    if !scenes.is_empty() {
+        let _ = writeln!(out, "Scenes: {}", scenes.join(", "));
+    }
+
     let _ = writeln!(out, "Devices:");
     for &b in &r.bindings {
         let Some(binding) = rt.project.binding(b) else {
@@ -945,6 +952,19 @@ pub const TOOLS: &[Tool] = &[
               "required": ["name", "then"] })
         },
         run: create_automation,
+    },
+    Tool {
+        name: "save_scene",
+        description: "Save how a room is set right now, under a name — \"save this as Relax\". \
+                      Captures what every light in the room is currently doing; it does not take \
+                      a description, because the room in front of you is the description.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string", "description": "What to call it, e.g. 'Relax'" },
+                "room": { "type": "string", "description": "Room to capture. Omit for the one being spoken in; say 'house' for the whole house." } },
+              "required": ["name"] })
+        },
+        run: save_scene,
     },
     Tool {
         name: "list_automations",
@@ -1378,6 +1398,27 @@ fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     }
 }
 
+fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(name) = str_arg(a, "name") else {
+        return json!({ "error": "what should it be called?" });
+    };
+    // "house" said out loud is the one word people reach for, and it is not a room.
+    let said = str_arg(a, "room");
+    let room = match said.as_deref().map(str::trim) {
+        Some("house") | Some("whole house") | Some("everywhere") => None,
+        Some(q) if !q.is_empty() => match resolve_room(&rt.project, q) {
+            Ok(r) => Some(r),
+            Err(e) => return json!({ "error": e.to_string() }),
+        },
+        // Where it was said. The room is always explicit and never guessed from words.
+        _ => cx.room,
+    };
+    match rt.capture_scene(room, &name) {
+        Ok(id) => json!({ "ok": true, "scene": id, "saved": name }),
+        Err(e) => json!({ "error": e }),
+    }
+}
+
 fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     let (Some(room_q), Some(command)) = (str_arg(a, "room"), str_arg(a, "command")) else {
         return json!({ "error": "room and command are both required" });
@@ -1418,6 +1459,7 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         Err(e) => json!({
             "error": e,
             "available": ["watch", "listen", "off", "launch_app", "all_lights_on", "all_lights_off",
+                          "dim_up", "dim_down", "activate_scene",
                           "set_volume", "volume_up", "volume_down", "set_mute"],
         }),
     }

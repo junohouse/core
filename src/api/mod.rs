@@ -2028,6 +2028,61 @@ fn route(
             json!({ "ok": true })
         }
 
+        // Save what a room is doing now, under a name.
+        //
+        // Capture rather than a form, because the way anybody arrives at a scene is by getting
+        // the room right and then wanting to keep it. Describing the same arrangement in a
+        // dialogue — five lights, a level and a colour each — is a thing nobody would finish.
+        ("POST", "/scene/capture") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(title) = req.get("title").and_then(Value::as_str) else {
+                return json!({ "error": "title is required" });
+            };
+            let mut rt = rt.lock();
+            // No room is a scene of the whole house, which is a different and real thing —
+            // "bedtime" is not a room's business.
+            let room = match req.get("room").and_then(Value::as_str).map(str::trim) {
+                Some(q) if !q.is_empty() => match ai::resolve_room(&rt.project, q) {
+                    Ok(r) => Some(r),
+                    Err(_) => return json!({ "error": format!("no room matching `{q}`") }),
+                },
+                _ => None,
+            };
+            match rt.capture_scene(room, title) {
+                Ok(id) => json!({ "ok": true, "scene": id }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        ("POST", "/scene/activate") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("scene").and_then(Value::as_u64) else {
+                return json!({ "error": "scene is required" });
+            };
+            let mut rt = rt.lock();
+            let outcome = rt.activate_scene(id as u32);
+            json!({ "ok": outcome.problems.is_empty(),
+                    "did": outcome.steps, "problems": outcome.problems })
+        }
+
+        ("POST", "/scene/remove") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("scene").and_then(Value::as_u64) else {
+                return json!({ "error": "scene is required" });
+            };
+            let mut rt = rt.lock();
+            match rt.project.remove_scene(id as u32) {
+                true => json!({ "ok": true }),
+                false => json!({ "error": format!("no scene {id}") }),
+            }
+        }
+
         ("POST", "/room") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -3011,6 +3066,10 @@ fn project_json(rt: &Runtime) -> Value {
 
     json!({
         "rooms": rooms,
+        // Flat, with `room` as an id, the same way a room carries its bindings as ids. The
+        // client joins them; nesting would mean sending a house-wide scene nowhere or everywhere.
+        "scenes": rt.project.scenes.iter()
+            .map(crate::house::scene::to_json).collect::<Vec<_>>(),
         "devices": devices,
         // Whether the dummy drivers exist and can be set by hand. The configurator has no
         // other way to know, and a Simulate panel on a real controller would be a lie.

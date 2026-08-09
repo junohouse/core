@@ -180,6 +180,23 @@ pub fn capture_binding(
             out.push((command.clone(), args));
         }
     }
+
+    // Nothing carried a value, and the thing might still be on. A non-dimming light and a plain
+    // switch are exactly this: their whole state is a boolean, and the only way to say it is a
+    // command that takes no arguments — which the rule above had to exclude, or every scene would
+    // have said turn on, turn off and toggle at once.
+    //
+    // "Downlights off" is a real part of an evening, so the exclusion cannot be the last word.
+    // `on`/`off` is a naming convention rather than something the contract states, and it is the
+    // one convention every switched contract in the set keeps; a device that names its two
+    // positions something else contributes nothing here rather than being guessed at.
+    if out.is_empty()
+        && contract.supports("on")
+        && contract.supports("off")
+        && let Some(on) = state.get("on").and_then(Value::as_bool)
+    {
+        out.push(((if on { "on" } else { "off" }).to_string(), Args::new()));
+    }
     out
 }
 
