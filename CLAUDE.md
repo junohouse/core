@@ -21,8 +21,6 @@ rather than parking it on a branch. Somebody will ask.
 
 Do not add `Co-Authored-By: Claude` or any variant to commits. The commit is the author's.
 
-Use `jttelaak@hotmail.com` as the git identity here.
-
 ## Never `--force`
 
 Not on `main`, not on a tag anybody could have pulled, not "just this once". If a push is
