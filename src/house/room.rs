@@ -471,12 +471,6 @@ impl Runtime {
         outcome
     }
 
-    /// Write down what a room is doing now, under a name.
-    ///
-    /// Only the bindings in the room, and only what each is currently reporting — a device that
-    /// has said nothing since the controller started contributes nothing, because guessing at it
-    /// would bake a default into a scene somebody thinks they captured from the room in front of
-    /// them.
     /// The rooms that are one space with this one, worked out from the plan.
     ///
     /// A kitchen open to a dining room is two rooms and one space, and the floorplan already
@@ -491,12 +485,7 @@ impl Runtime {
         room: crate::house::project::RoomId,
     ) -> Vec<crate::house::project::RoomId> {
         let plan = &self.project.floorplan;
-        let of_plan = |id: &String| {
-            plan.rooms
-                .iter()
-                .find(|r| r.id == *id)
-                .and_then(|r| r.room_id)
-        };
+        let of_plan = |id: &String| plan.rooms().find(|r| r.id == *id).and_then(|r| r.room_id);
         for space in plan.open_spaces() {
             let ids: Vec<_> = space.iter().filter_map(of_plan).collect();
             if ids.contains(&room) {
@@ -506,6 +495,79 @@ impl Runtime {
         vec![room]
     }
 
+    /// The rooms next to this one, and what is between them.
+    ///
+    /// [`Self::open_space_of`] answers "what am I standing in"; this answers "what is around me",
+    /// which is the other half and the one a model needs to be any use about a house it cannot
+    /// see. Empty for a house nobody has drawn, which is most of them — a guess about what is
+    /// next to the kitchen is worse than not knowing, because the guess gets acted on.
+    ///
+    /// The second list is this room's openings that touch nothing else: the outdoors. A window on
+    /// an outside wall is how a room says it has daylight, and there is nowhere else in the
+    /// system that fact is written down.
+    pub fn next_to(
+        &self,
+        room: crate::house::project::RoomId,
+    ) -> (
+        Vec<(crate::house::project::RoomId, crate::floorplan::OpeningKind)>,
+        Vec<crate::floorplan::OpeningKind>,
+    ) {
+        let plan = &self.project.floorplan;
+        // Building-wide, and safe to be: a shape id is unique across the document and
+        // `neighbours` never pairs two floors, so a pair resolved here cannot cross one.
+        // A shape nobody linked to a core room is dropped silently, exactly as `open_space_of`
+        // drops it — a wall somebody drew and never said what it was is not a room yet.
+        let of_plan = |id: &str| plan.rooms().find(|r| r.id == id).and_then(|r| r.room_id);
+        let mut inside = Vec::new();
+        let mut outside = Vec::new();
+        for (a, b, kind) in plan.neighbours() {
+            match b {
+                None => {
+                    if of_plan(a) == Some(room) {
+                        outside.push(kind);
+                    }
+                }
+                Some(b) => {
+                    let (Some(a), Some(b)) = (of_plan(a), of_plan(b)) else { continue };
+                    // Two shapes both linked to one core room is not refused anywhere, and it
+                    // would otherwise report the kitchen as being next to the kitchen.
+                    if a == b {
+                        continue;
+                    }
+                    let other = if a == room {
+                        b
+                    } else if b == room {
+                        a
+                    } else {
+                        continue;
+                    };
+                    // One wall often carries a door and a hatch. The room is named once, by the
+                    // most open thing between the two — "Dining (open), Dining (door)" reads as
+                    // two rooms.
+                    //
+                    // Ranked rather than asked `is_open`, which answers a different question and
+                    // put a door and a window on the same footing: neither is open, so whichever
+                    // was drawn first won. A kitchen with a serving hatch beside its door came
+                    // back as "Dining (window)" or "Dining (door)" depending on the order the
+                    // installer happened to draw them in, and the first of those tells the model
+                    // it cannot walk into the dining room.
+                    match inside.iter_mut().find(|(id, _)| *id == other) {
+                        Some(seen) if openness(kind) > openness(seen.1) => seen.1 = kind,
+                        Some(_) => {}
+                        None => inside.push((other, kind)),
+                    }
+                }
+            }
+        }
+        (inside, outside)
+    }
+
+    /// Write down what a room is doing now, under a name.
+    ///
+    /// Only the bindings in the room, and only what each is currently reporting — a device that
+    /// has said nothing since the controller started contributes nothing, because guessing at it
+    /// would bake a default into a scene somebody thinks they captured from the room in front of
+    /// them.
     pub fn capture_scene(
         &mut self,
         rooms: &[crate::house::project::RoomId],
@@ -826,5 +888,21 @@ impl Runtime {
             volume: Some(owner),
             ..Outcome::default()
         })
+    }
+}
+
+/// How much of a way through a wall each kind of opening is.
+///
+/// Not [`crate::floorplan::OpeningKind::is_open`], which asks whether sight and sound pass with
+/// nobody touching the thing — true of an archway, false of a door and a window alike. That is
+/// the right question for an open plan and the wrong one for "which of these two openings should
+/// name the wall": a door is how you get to the next room and a window is not, so they cannot
+/// tie. `api::ai::between` gives them different words for the same reason.
+fn openness(kind: crate::floorplan::OpeningKind) -> u8 {
+    use crate::floorplan::OpeningKind::*;
+    match kind {
+        Archway | HalfWall => 2,
+        Door => 1,
+        Window => 0,
     }
 }

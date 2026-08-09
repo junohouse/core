@@ -1963,7 +1963,7 @@ fn route(
             // A shape claiming to be a room that does not exist would be drawn live and
             // never filled in. Unlink it and say so rather than refusing the drawing.
             let mut orphans = Vec::new();
-            for shape in &mut plan.rooms {
+            for shape in plan.storeys.iter_mut().flat_map(|s| &mut s.rooms) {
                 if let Some(id) = shape.room_id
                     && !known.contains(&id)
                 {

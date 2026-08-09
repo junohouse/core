@@ -25,8 +25,10 @@
 //! The model runs locally on a fanless box, so context is the scarce resource:
 //!
 //! - Only the **current room** goes in the prompt. The rest of the house is a tool call away.
-//! - Digests are **pre-rendered and cached**, invalidated on config change, never rebuilt per
-//!   query.
+//! - Digests are **rebuilt per query**. Cheap at house sizes, and the prefix above the daypart
+//!   line is byte-identical between turns, so the local runtime's KV cache survives anyway. This
+//!   used to claim a cache that was never written; a comment describing protection that is not
+//!   there is worse than no comment.
 //! - Command signatures are **names and ranges**, not prose. The `doc` fields exist for the
 //!   docs site and the UI, and are stripped here.
 //! - History never enters context raw — see `query_history`, which answers in aggregates.
@@ -690,6 +692,132 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
     }
 }
 
+/// What is between two rooms, in a word the model already has.
+///
+/// A `match` rather than [`crate::floorplan::OpeningKind::is_open`], because that answers a
+/// different question: a window is neither open nor shut in the sense that matters here. You can
+/// see through it and you cannot walk through it, and both halves change the answer to "is it
+/// dark in there" and "can they hear the telly".
+fn between(kind: crate::floorplan::OpeningKind) -> &'static str {
+    use crate::floorplan::OpeningKind::*;
+    match kind {
+        Door => "door",
+        Window => "window",
+        Archway | HalfWall => "open",
+    }
+}
+
+/// What an opening on an outside wall is, counted in a sentence.
+///
+/// An archway or a half wall on an outside wall is a porch or a terrace rail. Neither earns its
+/// own noun in a line a model reads for daylight and ways out.
+fn outdoors(kind: crate::floorplan::OpeningKind) -> &'static str {
+    use crate::floorplan::OpeningKind::*;
+    match kind {
+        Door => "door",
+        Window => "window",
+        Archway | HalfWall => "opening",
+    }
+}
+
+/// Whether two names for a floor are the same floor. "Ground" and "Ground Floor" are; "Ground"
+/// and "Underground" are not.
+///
+/// The two names were typed months apart, one into System Design and one into a drawing, so the
+/// difference worth forgiving is the word "floor" and nothing else. A substring test forgives far
+/// more than that and forgives it in the wrong direction: "Underground" contains "Ground", so a
+/// cellar had its own name thrown away and the card said the room was on the ground floor. A fact
+/// the model is not given is silence; a fact it is given wrongly is the thing this line exists to
+/// avoid.
+fn same_floor(floor: &str, storey: &str) -> bool {
+    let tidy = |s: &str| s.trim().to_lowercase().trim_end_matches("floor").trim().to_string();
+    tidy(floor) == tidy(storey)
+}
+
+/// Where this room is in the building, in one line.
+///
+/// The only spatial fact the model is given, and the reason it is a line in the room card rather
+/// than a nineteenth tool: the tool listing is already the largest single thing in either prompt
+/// and every schema in it is paid on every turn whether it is called or not. This is ~90
+/// characters on the rooms that have a shape and nothing at all on the rooms that do not.
+///
+/// `None` when nobody has drawn this room, which is most rooms in most houses. Silence rather
+/// than "I don't know where that is": a guess about what is next to the kitchen is worse than not
+/// knowing, because the model acts on it and nobody finds out until it turns off the wrong room.
+fn plan_line(rt: &Runtime, r: &crate::house::project::Room) -> Option<String> {
+    let plan = &rt.project.floorplan;
+    let (storey, shape) = plan.drawn(r.id)?;
+
+    // The arrangement wins over the shape's own box: it is where the room was *put*, and it is
+    // the rectangle whatever draws lays the devices out inside.
+    let (w, h) = plan
+        .placement
+        .rooms
+        .get(&r.id)
+        .map(|on| (on.at.w, on.at.h))
+        .unwrap_or((shape.w, shape.h));
+
+    // Two names for one floor: the storey the drawing calls it, and the free text somebody typed
+    // in System Design. Both only when they disagree — "on Ground (Ground Floor)" spends tokens
+    // saying one thing twice — and `Room.floor` is otherwise the one vertical fact in the whole
+    // system that never reaches the model at all.
+    let place = match (storey.name.as_str(), r.floor.as_str()) {
+        ("", "") => String::new(),
+        ("", f) | (f, "") => format!(" on {f}"),
+        (s, f) if same_floor(f, s) => format!(" on {s}"),
+        (s, f) => format!(" on {s} ({f})"),
+    };
+    let mut line = format!("On the plan: {w:.1} x {h:.1} m{place}");
+
+    let (inside, outside) = rt.next_to(r.id);
+    let named: Vec<String> = inside
+        .iter()
+        .filter_map(|(id, kind)| {
+            rt.project
+                .room(*id)
+                .map(|other| format!("{} ({})", other.title, between(*kind)))
+        })
+        .collect();
+    if !named.is_empty() {
+        let _ = write!(line, ", next to {}", named.join(", "));
+    }
+
+    // Collapsed to counts. Six separate windows named one by one would be six times the tokens
+    // to say the one thing that matters, which is that the room has daylight.
+    let mut tally: Vec<(&str, usize)> = Vec::new();
+    for kind in outside {
+        let noun = outdoors(kind);
+        match tally.iter_mut().find(|(n, _)| *n == noun) {
+            Some(seen) => seen.1 += 1,
+            None => tally.push((noun, 1)),
+        }
+    }
+    if !tally.is_empty() {
+        let phrases: Vec<String> = tally
+            .iter()
+            .map(|(noun, n)| match n {
+                1 if noun.starts_with(['a', 'e', 'i', 'o', 'u']) => format!("an {noun}"),
+                1 => format!("a {noun}"),
+                n => format!("{n} {noun}s"),
+            })
+            .collect();
+        // Commas up to the last one, the way the neighbour list above reads. Joined on " and "
+        // throughout, a through-room with windows, a patio door and a conservatory arch came out
+        // as "2 windows and a door and an opening" — three conjunctions in a clause that already
+        // starts with ", and ".
+        let (last, rest) = phrases.split_last().expect("the tally is not empty");
+        let listed = match rest.is_empty() {
+            true => last.clone(),
+            false => format!("{} and {last}", rest.join(", ")),
+        };
+        let joiner = if named.is_empty() { ", with " } else { ", and " };
+        let _ = write!(line, "{joiner}{listed} outside");
+    }
+
+    line.push('.');
+    Some(line)
+}
+
 /// The room card that goes in the system prompt. Target: under ~250 tokens.
 ///
 /// This is the whole context-budget strategy in one function — everything the model needs to
@@ -720,6 +848,13 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
     }
     for (k, v) in &r.context.facts {
         let _ = writeln!(out, "- {k}: {v}");
+    }
+
+    // Above the early return below, deliberately. A room with no devices in it still has walls,
+    // a floor and a doorway into the next room, and "is the kitchen next to the dining room" is
+    // a question about the house rather than about what is plugged into it.
+    if let Some(line) = plan_line(rt, r) {
+        let _ = writeln!(out, "{line}");
     }
 
     if r.bindings.is_empty() {

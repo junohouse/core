@@ -237,8 +237,11 @@ fn capturing_one_room_of_an_open_plan_captures_the_space() {
         turn: 0,
         room_id: Some(room_id),
     };
-    rt.project.floorplan.rooms = vec![drawn("lounge", 0.0, lounge), drawn("kitchen", 4.0, kitchen)];
-    rt.project.floorplan.openings = vec![Opening {
+    // On the ground floor, which is the one a fresh plan comes with. A bungalow, and the open
+    // space this proves is a space on one floor — an archway between two storeys is not a thing.
+    let ground = &mut rt.project.floorplan.storeys[0];
+    ground.rooms = vec![drawn("lounge", 0.0, lounge), drawn("kitchen", 4.0, kitchen)];
+    ground.openings = vec![Opening {
         id: "arch".into(),
         // Not a door. A door is shut, and a shut door is a wall as far as one space goes.
         kind: OpeningKind::Archway,
