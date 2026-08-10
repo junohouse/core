@@ -11,12 +11,13 @@
 
 import { ChevronDown, ChevronUp, Pencil, Plus, Redo, Trash2, Undo } from "lucide-react";
 import { toast } from "sonner";
-import type { Floorplan, Storey } from "../../api";
+import type { Floorplan, PlanPoint, Storey, Underlay } from "../../api";
 import { useDialog } from "../../components/Dialogs";
 import { Segmented } from "../../components/fields";
 import type { Adrift } from "../../lib/place";
 import {
-  MAX_PLAN, MAX_STOREYS, MIN_PLAN, WALL_MAX, WALL_MIN, clampPlan, ground, lowest,
+  MAX_PLAN, MAX_STOREYS, MIN_PLAN, UNDERLAY_FADE_MIN, WALL_MAX, WALL_MIN, clampPlan, ground, lowest,
+  turnUnderlay,
 } from "../../lib/plan";
 import { PLAN_MIME, planDrag, type PlanDrop } from "../../lib/plandrop";
 import { fromMetres, inputUnit, toMetres, type Unit } from "../../lib/units";
@@ -41,11 +42,51 @@ export const TOOLS: { id: Tool; label: string; key: string }[] = [
  *  point is on it" — turning the grid off rather than turning snapping off. */
 const GRIDS = [0, 0.05, 0.1, 0.25, 0.5, 1];
 
+/**
+ * Everything about the scan being traced over, in one prop.
+ *
+ * One object rather than eight more parameters on a component that already takes thirty. The page
+ * owns all of it — the bytes are a `POST`, the rectangle is a plan edit, and the two have to be
+ * kept apart because uploading and then abandoning the tab must leave the drawing untouched.
+ */
+export type UnderlayPanel = {
+  /** Where it sits on the canvas, when there is one. Absent is the ordinary case. */
+  at?: Underlay;
+  /** Whether the *controller* is holding a picture, which is not the same question as `at`. The
+   *  bytes and the rectangle are two writes and an Undo reverses only the second, so `held` without
+   *  `at` is an orphan: invisible on the board, in every export, and removable only from here. */
+  held: boolean;
+  /** How big the file is, when the controller said. Only ever used in a sentence. */
+  bytes: number | null;
+  put: (file: File) => void;
+  /** Move, rotate or fade it. An ordinary plan edit: undoable, clamped, autosaved. */
+  set: (u: Underlay) => void;
+  remove: () => void;
+  /** The points picked so far, or `null` when the scale is not being set. */
+  calib: PlanPoint[] | null;
+  calibrate: (on: boolean) => void;
+  /** Type a point rather than clicking it — see the hint beside the fields. */
+  setPoint: (i: 0 | 1, p: PlanPoint) => void;
+};
+
+/** A file size somebody can act on. The whole point of showing it is the nudge, and "8.3 MB" is
+ *  what makes that nudge land where "8700448 bytes" does not — while two decimals below a
+ *  megabyte keeps a small scan from reading as "0.0 MB", which says the opposite of the truth.
+ *
+ *  Exported because the toolbar's nudge says the same number, and two roundings of one figure on
+ *  one screen is a discrepancy somebody has to stop and resolve. */
+export const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(bytes > 1024 * 1024 ? 1 : 2)} MB`;
+
 export function Tools({
   plan, storey, setStorey, edit, layer, tool, setTool, unit, setUnit, grid, setGrid, adrift,
   putOnFloor, startDrag, dim, axis, setAxis, live, onDim, onCancel, undo, redo, canUndo, canRedo,
+  underlay, importFile,
 }: {
   plan: Floorplan;
+  underlay: UnderlayPanel;
+  /** A drawing to read: a DXF, a plan exported from here, or a room capture. The page decides which
+   *  it is and takes over the right-hand panel; all this end does is hand over the file. */
+  importFile: (f: File) => void;
   storey: string;
   setStorey: (id: string) => void;
   /** On the lighting layer the drawing half of this panel is put away rather than left inert. A
@@ -253,7 +294,13 @@ export function Tools({
             <span className="sub">{inputUnit(unit)}</span>
           </label>
           <p className="pl-hint">
-            {live ? "Enter sets it · Tab switches side · Escape cancels"
+            {/* The calibration arm first: while a scale is being set this field does nothing else,
+                and promising a new room is a promise pressing Enter does not keep. */}
+            {underlay.calib?.length === 2
+              ? "Enter scales the scan so the two marked points are this far apart"
+              : underlay.calib
+                ? "Click the two points on the scan first, or type them below"
+                : live ? "Enter sets it · Tab switches side · Escape cancels"
                   : "Enter applies it to the selection, or draws a new room"}
           </p>
         </div>
@@ -275,6 +322,146 @@ export function Tools({
           <Segmented value={unit} onChange={setUnit} label="Units"
                      options={[{ id: "metric", label: "Metric" },
                                { id: "imperial", label: "Imperial" }]} />
+        </div>
+
+        {/* The other half of the answer to "import from CAD", and the one that is only safe because
+            of what it does not do: it reads the file into rooms drawn over the drawing and commits
+            none of them until somebody has looked. A DXF is polyline soup and recovering rooms from
+            it is shape recognition, whose mistakes look plausible — a wall recovered half a degree
+            off is a wrong adjacency, which is what "here" means to a voice command and which rooms
+            a captured scene covers. The preview is what turns that from a silent wrong answer into
+            a visible one. */}
+        <div className="pl-section">
+          <div className="group">Import a drawing</div>
+          <label className="pl-file">
+            <span>Choose a DXF or a plan…</span>
+            <input type="file" accept=".dxf,.json,application/json"
+                   onChange={(e) => {
+                     const f = e.target.files?.[0];
+                     // Cleared, so picking the same file again after a cancel is a second change
+                     // event rather than nothing happening.
+                     e.target.value = "";
+                     if (f) importFile(f);
+                   }} />
+          </label>
+          <p className="pl-hint">
+            An ASCII DXF, a plan exported from here, or a room capture. Nothing is added until you
+            have seen it on the board and pressed the button. Binary DXF and DWG cannot be
+            read — save as ASCII DXF.
+          </p>
+        </div>
+
+        {/* Import from CAD, answered honestly. Every CAD and BIM tool exports a page as a picture;
+            dropping that on the board and tracing the walls over it with the snapping that is
+            already here takes twenty minutes and is right, where recovering rectangles from the
+            polylines takes a second and is plausibly wrong — and a plausibly wrong wall is a
+            plausibly wrong adjacency, which is what "here" means for a voice command. */}
+        <div className="pl-section">
+          <div className="group">Trace over a scan</div>
+          {!underlay.at && (<>
+            {/* A real file input, not a styled div: it is the keyboard path onto this feature and
+                it is one line, where a button plus a hidden input plus a click forward is six and
+                loses the focus ring. */}
+            <label className="pl-file">
+              <span>Choose a PNG or JPEG…</span>
+              <input type="file" accept="image/png,image/jpeg"
+                     onChange={(e) => {
+                       const f = e.target.files?.[0];
+                       // Cleared so that picking the same file twice in a row after a Remove is a
+                       // second change event rather than nothing happening.
+                       e.target.value = "";
+                       if (f) underlay.put(f);
+                     }} />
+            </label>
+            <p className="pl-hint">
+              Or drop one on the drawing. Export the page from SketchUp, AutoCAD, Revit or an
+              estate agent&rsquo;s brochure, set its scale, then trace the walls over it.
+            </p>
+            {/* A picture the controller is still holding that nothing on the plan points at — an
+                Undo after a drop, or a save the conflict guard refused. Nothing draws it, so the
+                only sign it exists is this line and the size of every export from here on. */}
+            {underlay.held && (<>
+              <p className="pl-hint">
+                A scan is still in the project{underlay.bytes != null && <> at {mb(underlay.bytes)}</>},
+                with nothing on the plan pointing at it. It is not drawn, and it rides in every
+                export.
+              </p>
+              <button className="act danger" onClick={underlay.remove}>
+                <Trash2 size={13} /> Remove the scan
+              </button>
+            </>)}
+          </>)}
+
+          {underlay.at && (<>
+            <p className="pl-hint">
+              <strong>{underlay.at.w.toFixed(1)} × {underlay.at.h.toFixed(1)} m</strong> on the page
+              {underlay.bytes != null && <> · {mb(underlay.bytes)} in the project</>}
+            </p>
+
+            <label className="pl-num">
+              <span>Fade</span>
+              <input type="range" min={UNDERLAY_FADE_MIN} max={1} step={0.05}
+                     value={underlay.at.fade || 0.35}
+                     aria-label="How faint the scan is drawn"
+                     onChange={(e) =>
+                       underlay.set({ ...underlay.at!, fade: Number(e.target.value) })} />
+              <span className="sub">{Math.round((underlay.at.fade || 0.35) * 100)}%</span>
+            </label>
+
+            {/* Four buttons and not a slider. A photograph of a paper plan is sideways or it is
+                not; it is almost never three degrees off, and a picture at three degrees is one to
+                straighten before importing rather than a rotation for this document to carry.
+
+                `turnUnderlay` and not `{...at, turn}`: `w`/`h` are the box on the page, so an odd
+                quarter transposes them, and a turn that writes only `turn` stretches the scan by
+                the square of its aspect with nothing able to take it back out. */}
+            <div className="pl-turns" role="group" aria-label="Rotate the scan">
+              {[0, 1, 2, 3].map((t) => (
+                <button key={t} className={cx("act", (underlay.at!.turn ?? 0) === t && "primary")}
+                        aria-pressed={(underlay.at!.turn ?? 0) === t}
+                        aria-label={`Turn the scan ${t * 90} degrees`}
+                        onClick={() => underlay.set(turnUnderlay(underlay.at!, t))}>{t * 90}°</button>
+              ))}
+            </div>
+
+            {!underlay.calib && (
+              <button className="act" onClick={() => underlay.calibrate(true)}>Set scale</button>
+            )}
+
+            {underlay.calib && (<>
+              <p className="pl-hint">
+                Click two points on the scan whose real distance you know — a door width, a
+                dimension already printed on it — then type that distance into
+                <em> Dimension</em> above and press Enter. The first point stays put and everything
+                scales about it.
+              </p>
+              {/* The same two points as numbers, which is the whole keyboard path: Tab to these,
+                  type the coordinates off the drawing, Tab to Dimension, type the distance, Enter.
+                  A calibration reachable only by clicking is one a keyboard cannot do at all, and
+                  they double as the readout of what was clicked — which is what makes a stray
+                  click fixable rather than a reason to start again. */}
+              {([0, 1] as const).map((i) => (
+                <div className="pl-pair" key={i}>
+                  <Field label={`Point ${i + 1} X`} value={underlay.calib?.[i]?.x ?? 0}
+                         lo={-MAX_PLAN} hi={MAX_PLAN} step={0.1} suffix="m"
+                         onChange={(v) =>
+                           underlay.setPoint(i, { x: v, y: underlay.calib?.[i]?.y ?? 0 })} />
+                  <Field label="Y" value={underlay.calib?.[i]?.y ?? 0}
+                         lo={-MAX_PLAN} hi={MAX_PLAN} step={0.1} suffix="m"
+                         onChange={(v) =>
+                           underlay.setPoint(i, { x: underlay.calib?.[i]?.x ?? 0, y: v })} />
+                </div>
+              ))}
+              <button className="act" onClick={() => underlay.calibrate(false)}>Done</button>
+            </>)}
+
+            {/* An 8 MB drafting aid riding in every export forever because nobody remembered is
+                the failure this whole section is designed against. The button is here as well as
+                in the nudge over the board, because the nudge is dismissible and this is not. */}
+            <button className="act danger" onClick={underlay.remove}>
+              <Trash2 size={13} /> Remove the scan
+            </button>
+          </>)}
         </div>
         </>}
 

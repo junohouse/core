@@ -202,6 +202,10 @@ fn is_straight(v: &StairShape) -> bool {
     *v == StairShape::Straight
 }
 
+fn is_no_turn(v: &u8) -> bool {
+    *v == 0
+}
+
 fn is_right(v: &Handed) -> bool {
     *v == Handed::Right
 }
@@ -449,6 +453,35 @@ pub struct Placement {
     pub devices: BTreeMap<BindingId, On<Point>>,
 }
 
+/// A scan or a photograph to trace over, and where it sits on the canvas.
+///
+/// The picture itself is **not** here. The project is re-serialised into `config.db` after every
+/// non-GET request the controller answers, so a two-megabyte photograph riding in this document
+/// would put a two-megabyte write on the path of pressing a light switch. This is where it sits
+/// and how faint it is drawn; the bytes live in a row of their own — see `Store::save_underlay`.
+///
+/// One per building rather than one per storey. Somebody tracing a two-storey house re-drops the
+/// first-floor scan when they get to it, which is a drop and a calibration; carrying a picture per
+/// floor would mean a document that can hold eight of them and an export that carries all eight
+/// long after every wall in the house has been traced.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Underlay {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Quarter turns clockwise, 0–3. A photograph of a paper plan is often sideways; it is almost
+    /// never three degrees off, and a picture at three degrees is one to straighten before
+    /// importing rather than a rotation to model — a free angle here would be a second geometry
+    /// in a file whose whole argument is that a shape is parameters.
+    #[serde(default, skip_serializing_if = "is_no_turn")]
+    pub turn: u8,
+    /// How faint, 0.05–1. Zero means whatever the drawing uses by default, so a plan that says
+    /// nothing about it is still a plan rather than an invisible picture.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade: f64,
+}
+
 /// The whole building's drawing: one document, replaced whole.
 ///
 /// Multi-storey, but still one `GET /floorplan` and one `PUT`. A house is drawn by one person
@@ -463,6 +496,11 @@ pub struct Floorplan {
     pub wall: f64,
     pub storeys: Vec<Storey>,
     pub placement: Placement,
+    /// Appended last, and left out entirely when there is none, so that every plan drawn before
+    /// tracing existed serialises byte for byte the way it always did — the guard `Opening::height`
+    /// and `Item::stair` already carry, for the reason written above them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlay: Option<Underlay>,
 }
 
 /// Both shapes of the document on the way in, so that reading one cannot lose the other.
@@ -503,6 +541,12 @@ struct Wire {
     items: Vec<Item>,
     #[serde(default)]
     placement: Placement,
+    /// Carried through rather than reconstructed. Every field of `Floorplan` has to appear here
+    /// or it is silently dropped on the way in — `#[serde(from = "Wire")]` means this struct, not
+    /// the one above it, is what a `PUT` body is read into — and a drafting aid that vanished on
+    /// the first save after it was calibrated would look like the calibration had failed.
+    #[serde(default)]
+    underlay: Option<Underlay>,
 }
 
 impl From<Wire> for Floorplan {
@@ -530,7 +574,14 @@ impl From<Wire> for Floorplan {
                 *storey = ground.clone();
             }
         }
-        Floorplan { w: wire.w, h: wire.h, wall: wire.wall, storeys, placement }
+        Floorplan {
+            w: wire.w,
+            h: wire.h,
+            wall: wire.wall,
+            storeys,
+            placement,
+            underlay: wire.underlay,
+        }
     }
 }
 
@@ -544,6 +595,7 @@ impl Default for Floorplan {
             // canvas to draw the first wall on.
             storeys: vec![Storey::default()],
             placement: Placement::default(),
+            underlay: None,
         }
     }
 }
@@ -807,6 +859,22 @@ impl Floorplan {
             }
             finite(&at, "x", on.at.x, &mut problems);
             finite(&at, "y", on.at.y, &mut problems);
+        }
+
+        if let Some(u) = &self.underlay {
+            let at = "underlay";
+            finite(at, "x", u.x, &mut problems);
+            finite(at, "y", u.y, &mut problems);
+            // 0.1 rather than MIN_ROOM. A mis-calibration that collapses the picture to nothing is
+            // worth refusing — it is unrecoverable by dragging, because there is nothing left on
+            // screen to take hold of — but an underlay is not a room and has no floor to inherit
+            // one from: a photograph of a single doorway is a legitimate thing to trace over.
+            span("underlay width", u.w, 0.1, MAX_PLAN, &mut problems);
+            span("underlay height", u.h, 0.1, MAX_PLAN, &mut problems);
+            turn(at, u.turn, &mut problems);
+            if u.fade != 0.0 {
+                span("underlay fade", u.fade, 0.05, 1.0, &mut problems);
+            }
         }
 
         problems
@@ -1154,6 +1222,46 @@ mod tests {
 
         assert!(plan.check().is_empty(), "{:?}", plan.check());
         assert!(!plan.is_empty());
+    }
+
+    /// Two halves of one promise. A plan with nothing to trace over grows no `underlay` key —
+    /// every fixture in this file and in `tests/floorplan_api.rs` is compared byte for byte, and a
+    /// document that quietly gained a `null` would fail all of them — and one with a picture on it
+    /// comes back with the picture where it was left.
+    #[test]
+    fn an_underlay_round_trips_and_a_plan_without_one_grows_no_key() {
+        let bare: Floorplan = serde_json::from_value(as_drawn_before_storeys()).unwrap();
+        let out = serde_json::to_value(&bare).unwrap();
+        assert!(out.get("underlay").is_none(), "{out}");
+
+        let json = serde_json::json!({
+            "w": 10.4, "h": 7.3, "wall": 0.2,
+            "storeys": [{ "id": "0", "name": "Ground", "level": 0,
+                          "rooms": [], "openings": [], "items": [] }],
+            "placement": { "rooms": {}, "devices": {} },
+            "underlay": { "x": 0.0, "y": 0.0, "w": 10.0, "h": 7.0 }
+        });
+        let plan: Floorplan = serde_json::from_value(json.clone()).unwrap();
+        assert!(plan.check().is_empty(), "{:?}", plan.check());
+        assert_eq!(plan.underlay.unwrap().w, 10.0);
+        // A square turn and a default fade are left out again, so a picture nobody rotated does
+        // not make the document grow two keys the moment it is dropped.
+        assert_eq!(serde_json::to_value(&plan).unwrap(), json);
+    }
+
+    /// The two ways a calibration goes wrong: a scale factor that collapses the picture to a
+    /// speck, and a fade that hides it. Both leave nothing on screen to drag, so refusing is what
+    /// keeps the drawing recoverable.
+    #[test]
+    fn an_underlay_scaled_into_nothing_is_refused() {
+        let with = |u: Underlay| Floorplan { underlay: Some(u), ..Default::default() };
+        let ok = Underlay { x: 0.0, y: 0.0, w: 10.0, h: 7.0, turn: 0, fade: 0.35 };
+        assert!(with(ok).check().is_empty());
+        assert!(with(Underlay { w: 0.0, ..ok }).check().iter().any(|p| p.contains("underlay width")));
+        assert!(with(Underlay { fade: 0.01, ..ok }).check().iter().any(|p| p.contains("fade")));
+        assert!(with(Underlay { turn: 4, ..ok }).check().iter().any(|p| p.contains("four quarters")));
+        // Zero fade is "whatever the drawing uses", not a hidden picture.
+        assert!(with(Underlay { fade: 0.0, ..ok }).check().is_empty());
     }
 
     #[test]

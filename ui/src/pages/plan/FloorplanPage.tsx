@@ -31,17 +31,23 @@
  * quarter, and the live region at the bottom says what is selected and how big it is.
  */
 
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  Suspense, lazy, useCallback, useEffect, useMemo, useReducer, useRef, useState,
+} from "react";
 import { toast } from "sonner";
 import {
   api, type Binding, type Floorplan, type OpeningKind, type PlanItem, type PlanOpening,
-  type PlanRoom, type Project, type Room, type Storey,
+  type PlanPoint, type PlanRoom, type Project, type Room, type Storey,
 } from "../../api";
 import { Segmented } from "../../components/fields";
+// The DXF reader and the panel that drives it, split out. Every CAD file this will ever be handed
+// is read by code most sessions never load — the same bargain `RuleEditor` strikes with Monaco.
+const Import = lazy(() => import("./Import").then((m) => ({ default: m.Import })));
+import type { Candidate } from "../../lib/import";
 import { dots as guess, type Adrift, type Dot } from "../../lib/place";
 import {
-  DEFAULT_CUT, MIN_ITEM, MIN_ROOM, clamp, clampItem, clampOpening, clampPlan, clampRoom, contains,
-  lowest, openSpace, polygon,
+  DEFAULT_CUT, MAX_PLAN, MIN_ITEM, MIN_ROOM, calibrate, clamp, clampItem, clampOpening, clampPlan,
+  clampRoom, contains, fitUnderlay, lowest, openSpace, polygon,
 } from "../../lib/plan";
 import { planDrop, type PlanDrop } from "../../lib/plandrop";
 import {
@@ -49,7 +55,7 @@ import {
 } from "../../lib/scene";
 import { snap, wallHit, type SnapWorld } from "../../lib/snap";
 import {
-  length as showLength, loadUnit, saveUnit, step as unitStep, type Unit,
+  length as showLength, lengthUnit, loadUnit, saveUnit, step as unitStep, type Unit,
 } from "../../lib/units";
 import { cx } from "../../lib/ui";
 import {
@@ -58,7 +64,7 @@ import {
 import type { Fixture, Layer, Sel, Tool } from "./draw";
 import { Inspector } from "./Inspector";
 import { Lighting, type Space } from "./Lighting";
-import { TOOLS, Tools } from "./Tools";
+import { TOOLS, Tools, mb, type UnderlayPanel } from "./Tools";
 
 /** How long after the last edit the drawing goes to the controller. Long enough that a run of
  *  nudges is one save, short enough that closing the tab straight after a drag does not lose it. */
@@ -72,6 +78,14 @@ const SETTLE_MS = 800;
  *  under a megabyte. Move to a command log if the document ever carries an image, or if fifty
  *  steps stops being enough to get back out of a mistake. */
 const UNDO_CAP = 50;
+
+/** After this many rooms are traced, say once that the scan is still in the project.
+ *
+ *  A count and not a timer, because it is the *stage of the work* that makes the reminder land:
+ *  ten rooms in and the tracing is essentially done, where a reminder after ten minutes arrives in
+ *  the middle of it. An 8 MB drafting aid riding in every export forever because nobody remembered
+ *  is the failure this is designed against. */
+const TRACED_ENOUGH = 10;
 
 /** Two edits closer together than this share one undo step. Typing a room name is one change to
  *  the person typing it, not eleven, and a fifty-deep stack full of single characters cannot
@@ -158,6 +172,51 @@ export function FloorplanPage({ project }: { project: Project }) {
   const [status, setStatus] = useState<Status>("loading");
   const [problems, setProblems] = useState<string[]>([]);
   const [fatal, setFatal] = useState<string | null>(null);
+
+  /* ---------------------------------------------------------------- the scan being traced */
+
+  /**
+   * Whether the controller is holding a picture, how big it is, and a token that changes when it is
+   * replaced.
+   *
+   * The `<image>` is loaded by the browser from `/floorplan/underlay`, which is one URL for every
+   * picture there will ever be — so dropping a second scan over a first leaves the board showing
+   * the first one out of the HTTP cache. `no-cache` on the response makes the browser *revalidate*
+   * rather than never store, and an `<image href>` whose string did not change is not re-fetched
+   * at all. The counter in the query string is what forces it.
+   *
+   * `held` is what the panel is keyed on, and it is a different question from `plan.underlay`. A
+   * drop is two writes — the bytes to a row of `config.db`, the rectangle to the plan — and every
+   * way of reversing only the second leaves the first behind: Undo, which walks the document stack
+   * and knows nothing about the store; a debounced save refused by the read-before-save guard; a
+   * tab closed between the two. Keyed on the rectangle, the Remove button vanishes at exactly the
+   * moment there is something to remove, and an 8 MB drafting aid rides in every export forever
+   * with nothing in the configurator able to issue the DELETE — which is the failure this whole
+   * section is written against.
+   */
+  const [scan, setScan] =
+    useState<{ held: boolean; bytes: number | null; n: number }>({ held: false, bytes: null, n: 0 });
+  /** The two points of a calibration, or `null` when the scale is not being set. An empty array is
+   *  armed and waiting for the first click, which is a different state from not calibrating and
+   *  decides whether a press on the board draws or measures. */
+  const [calib, setCalib] = useState<PlanPoint[] | null>(null);
+  /** Said once. A reminder that comes back every tenth room is one people learn to ignore, which
+   *  costs the one time it mattered. */
+  const [nudged, setNudged] = useState(false);
+
+  /* ---------------------------------------------------------------- a drawing being imported */
+
+  /**
+   * The file being read, and what it currently proposes.
+   *
+   * Two pieces of state and not one, because they change for different reasons: the file is picked
+   * once, and the candidate changes every time somebody ticks a layer or corrects the units. The
+   * candidate is drawn over the drawing and is not in the document — it becomes rooms only when
+   * `acceptImport` runs, which is the whole safety property of a reader that recovers walls by
+   * shape recognition. See `pages/plan/Import.tsx`.
+   */
+  const [importing, setImporting] = useState<File | null>(null);
+  const [proposed, setProposed] = useState<Candidate | null>(null);
 
   /**
    * The lighting layer's whole session, held here rather than in `Lighting.tsx`.
@@ -517,6 +576,14 @@ export function FloorplanPage({ project }: { project: Project }) {
         setStorey(bottom.id);
         setView(fit(clamped, bottom));
         setStatus("saved");
+        // Whether there is a scan at all, and how big it is. A `HEAD`, so opening the page does not
+        // download a photograph twice — the `<image>` is about to fetch it anyway — and the number
+        // is only ever used in a sentence, so a controller that does not send a length costs
+        // nothing. Asked whether or not the plan points at one, which is the point: a picture no
+        // document mentions is invisible otherwise, and this is the only screen that can throw it
+        // away.
+        const found = await api.underlayHeld().catch(() => ({ held: false, bytes: null }));
+        if (!gone) setScan({ ...found, n: 0 });
       } catch (e) {
         if (!gone) setFatal(String(e));
       }
@@ -682,6 +749,178 @@ export function FloorplanPage({ project }: { project: Project }) {
     setSel({ kind: "item", id });
   }, [freshId, patch]);
 
+  /* ---------------------------------------------------------------- the scan you trace over */
+
+  /**
+   * A picture dropped or chosen: keep the bytes, then put the rectangle on the plan.
+   *
+   * Two writes, deliberately in that order and deliberately not one. The bytes go to a row of their
+   * own in `config.db` — core re-serialises the whole project after every request that changes
+   * anything, so a two-megabyte photograph in the plan document would put a two-megabyte write on
+   * the path of pressing a light switch — and the rectangle is an ordinary plan edit that rides the
+   * debounced `PUT` with everything else. If the upload is refused, nothing touches the drawing.
+   *
+   * The aspect ratio is read here rather than guessed, and `createImageBitmap` rather than an
+   * `<img>` and a load event: it is the platform's own decoder, it needs no element in the
+   * document, and it rejects on a file that is not really an image — which is a second opinion in
+   * front of core's sniff, given for free and in the browser where the person is.
+   */
+  const dropImage = useCallback(async (file: File) => {
+    const doc = planRef.current;
+    if (!doc) return;
+    let aspect = 1;
+    try {
+      const bitmap = await createImageBitmap(file);
+      aspect = bitmap.width / bitmap.height;
+      bitmap.close();
+    } catch {
+      toast.error(`${file.name} could not be read as a picture. A PNG or a JPEG.`);
+      return;
+    }
+    // Caught, the way `removeUnderlay` below already catches. `upload` throws on any status that is
+    // not 200 — the 413 from the global `MAX_BODY`, a controller that has gone away — and the route's
+    // own eight-megabyte refusal is the only failure that arrives as `{error}` at 200. Uncaught, the
+    // rest were an unhandled rejection: the file was dropped and absolutely nothing happened, on
+    // screen or in the toast strip.
+    const answer: { ok?: boolean; bytes?: number; error?: string } =
+      await api.putUnderlay(file).catch((e: unknown) => ({ error: String(e) }));
+    if (!answer.ok) {
+      toast.error(answer.error ?? "the controller would not keep that scan");
+      return;
+    }
+    setScan((s) => ({ held: true, bytes: answer.bytes ?? null, n: s.n + 1 }));
+    // Landed on the page rather than where the cursor let go: a scan is a sheet laid over the whole
+    // board, and the next thing anybody does is set its scale, which moves it anyway.
+    edit({ ...planRef.current!, underlay: fitUnderlay(planRef.current!, aspect) });
+    setCalib([]);
+    toast("Scan added. Click two points you know the real distance between, then type it.");
+  }, [edit]);
+
+  const setUnderlay = useCallback((u: Floorplan["underlay"]) => {
+    const doc = planRef.current;
+    if (!doc) return;
+    edit({ ...doc, underlay: u });
+  }, [edit]);
+
+  /**
+   * Throw the scan away: the bytes and the rectangle both.
+   *
+   * The bytes first. A plan whose `underlay` points at nothing draws a broken image; a stored
+   * picture no plan points at is invisible and merely wasteful — so if only one of the two writes
+   * lands, that is the direction to fail in.
+   */
+  const removeUnderlay = useCallback(async () => {
+    setCalib(null);
+    const answer = await api.removeUnderlay().catch((e: unknown) => ({ error: String(e) }));
+    if ("error" in answer && answer.error) { toast.error(answer.error); return; }
+    setScan({ held: false, bytes: null, n: 0 });
+    const doc = planRef.current;
+    // The rectangle may already be gone — an Undo takes it and leaves the bytes — and this is then
+    // the only half there was to remove. Not a reason to skip the toast: something was thrown away.
+    if (!doc?.underlay) {
+      toast("Scan removed. It is out of the project and out of every export from here on.");
+      return;
+    }
+    const { underlay: _gone, ...rest } = doc;
+    edit(rest);
+    // No Undo on this one, unlike every other destructive gesture on this page. The undo stack
+    // holds documents, and the document only ever held the rectangle — the picture itself is a row
+    // in `config.db` that this has already deleted. An Undo here would put the rectangle back
+    // pointing at nothing and draw a broken image, which is worse than the removal it was offering
+    // to reverse. Dropping the scan again is a drop away; the walls traced from it are untouched.
+    toast("Scan removed. It is out of the project and out of every export from here on.");
+  }, [edit]);
+
+  /** One end of the span being measured, clicked on the board or typed in the panel. Two points is
+   *  the whole of it, so a third click replaces the second rather than growing a polyline. */
+  const setPoint = useCallback((i: 0 | 1, p: PlanPoint) => {
+    setCalib((was) => {
+      const next = [...(was ?? [])];
+      next[i] = p;
+      // A gap would make `calib[1]` real and `calib[0]` undefined, which the span cannot use and
+      // the marks would draw at the origin. Typing point 2 first fills point 1 with the origin,
+      // which is visible and draggable rather than silently broken.
+      if (!next[0]) next[0] = { x: 0, y: 0 };
+      return next;
+    });
+  }, []);
+
+  /* ---------------------------------------------------------------- importing a drawing */
+
+  /**
+   * A file let go on the board or picked in the panel: a scan to trace over, or a drawing to read.
+   *
+   * One door for both, because from the hand's point of view they are the same gesture and the
+   * difference is what is in the file. The scan path is the fallback for everything the reader
+   * cannot do, so the two belong within a sentence of each other on screen as well.
+   */
+  const takeFile = useCallback((file: File) => {
+    if (/^image\/(png|jpeg)$/.test(file.type)) { void dropImage(file); return; }
+    if (/\.(dxf|dwg|json)$/i.test(file.name)) {
+      // A preview drawn over a lit room is unreadable, and the panel that would explain it is where
+      // the lighting controls are. Moving rather than refusing: nothing about an import is a
+      // lighting decision, and there is no reason to make somebody find the toggle first.
+      setLayer("draw");
+      setImporting(file);
+      return;
+    }
+    toast.error(`${file.name} is not something this can read. A DXF or an exported plan to import, `
+      + "or a PNG or JPEG to trace over.");
+  }, [dropImage]);
+
+  /**
+   * Candidates become rooms. The only place an import touches the document.
+   *
+   * One `edit`, so the whole import is one undo step and one debounced save — reading it back out
+   * is a single Ctrl-Z, which is what makes accepting a recognition somebody is unsure about a safe
+   * thing to try. Ids are minted here rather than by the reader, because they have to be unique
+   * across the **whole document** — core refuses the plan otherwise — and `lib/import.ts` has never
+   * seen the plan.
+   *
+   * The page grows if the drawing is bigger than it, and never shrinks. A house that lands with its
+   * far wall off the edge of the page still saves and still draws, but every dimension chain and
+   * the extents then measure something that is not on the paper.
+   */
+  const acceptImport = useCallback((c: Candidate) => {
+    const doc = planRef.current;
+    const on = now();
+    if (!doc || !on) return;
+    const taken = { r: new Set<string>(), o: new Set<string>(), i: new Set<string>() };
+    for (const s of doc.storeys) {
+      for (const x of s.rooms) taken.r.add(x.id);
+      for (const x of s.openings) taken.o.add(x.id);
+      for (const x of s.items) taken.i.add(x.id);
+    }
+    const mint = (prefix: "r" | "o" | "i") => {
+      const seen = taken[prefix];
+      let n = 1;
+      while (seen.has(`${prefix}${n}`)) n++;
+      seen.add(`${prefix}${n}`);
+      return `${prefix}${n}`;
+    };
+    const rooms = c.rooms.map((r) => clampRoom({ ...r, id: mint("r") }));
+    const openings = c.openings.map((o) => clampOpening({ ...o, id: mint("o") }));
+    const items = c.items.map((i) => clampItem({ ...i, id: mint("i") }));
+    const far = (n: number, of: { x: number; y: number; w: number; h: number }[], axis: "x" | "y") =>
+      Math.max(n, ...of.map((b) => b[axis] + (axis === "x" ? b.w : b.h)));
+
+    edit({
+      ...doc,
+      w: Math.min(MAX_PLAN, far(doc.w, [...rooms, ...items], "x") + 0.5),
+      h: Math.min(MAX_PLAN, far(doc.h, [...rooms, ...items], "y") + 0.5),
+      storeys: doc.storeys.map((s) => (s.id === on.id
+        ? { ...s, rooms: [...s.rooms, ...rooms], openings: [...s.openings, ...openings],
+            items: [...s.items, ...items] }
+        : s)),
+    });
+    setImporting(null);
+    setProposed(null);
+    if (rooms[0]) setSel({ kind: "room", id: rooms[0].id });
+    toast(`${rooms.length} room${rooms.length === 1 ? "" : "s"} added to ${on.name}. They are `
+      + "ordinary rooms now — drag them, retype them, and link them under Is.",
+      { action: { label: "Undo", onClick: () => undo() } });
+  }, [now, edit, undo]);
+
   /* ---------------------------------------------------------------- devices */
 
   /**
@@ -827,6 +1066,14 @@ export function FloorplanPage({ project }: { project: Project }) {
     const doc = planRef.current;
     const here = now();
     if (!doc || !here) return;
+    // Setting a scan's scale is a measurement, not a gesture, so it comes first and swallows the
+    // press. Raw, never snapped: the points are features of a photograph — the ends of a printed
+    // dimension, the jambs of a door — and a 5 cm grid step would quantise the very span the
+    // typed distance is about to be divided by.
+    if (calib) {
+      setPoint(calib.length >= 2 ? 1 : (calib.length as 0 | 1), at);
+      return;
+    }
     // The lighting layer picks fixtures; it does not draw. Everything below this line writes the
     // document and saves it — a press inside a room starts a move, the corner handles resize —
     // while the tool strip, the handles, the extents and the Inspector are all hidden, so the
@@ -868,7 +1115,7 @@ export function FloorplanPage({ project }: { project: Project }) {
       return;
     }
     setSel(null);
-  }, [now, tool, sel, put, setGesture, layer]);
+  }, [now, tool, sel, put, setGesture, layer, calib, setPoint]);
 
   const onMove = useCallback((at: Spot, mods: Mods) => {
     const doc = planRef.current;
@@ -941,7 +1188,16 @@ export function FloorplanPage({ project }: { project: Project }) {
     ? storey?.openings.find((o) => o.id === sel.id) : undefined;
   const across = axis % 2 === 0;
 
+  /** The span being calibrated, once both ends are down. `null` at every other moment, which is
+   *  what the always-mounted field and the Enter key below both branch on. */
+  const span = calib?.length === 2
+    ? Math.hypot(calib[1].x - calib[0].x, calib[1].y - calib[0].y) : null;
+
   const dim = (() => {
+    // Above the selection, because a calibration is what the field is for while it is running —
+    // and the number in it is what the two clicked points currently measure, so typing over it is
+    // literally correcting the drawing's idea of the distance.
+    if (span != null) return { label: "Real distance", metres: span };
     if (gesture?.at === "make") {
       const b = boxOfDraft(gesture);
       return { label: across ? "Width" : "Height", metres: across ? b.w : b.h };
@@ -957,6 +1213,32 @@ export function FloorplanPage({ project }: { project: Project }) {
    *  arm is what makes this field a drawing path on its own rather than a shortcut for one. */
   const onDim = useCallback((metres: number) => {
     const g = grip.current;
+    // The scan's scale, and nothing else while it is being set. One `edit`, so the whole
+    // calibration is one undo step and one debounced save.
+    if (calib?.length === 2) {
+      const doc = planRef.current;
+      const scaled = doc?.underlay && calibrate(doc.underlay, calib[0], calib[1], metres);
+      if (!doc || !scaled) {
+        toast.error("Pick two points that are not the same point, and a distance above zero.");
+        return;
+      }
+      edit({ ...doc, underlay: scaled });
+      setCalib(null);
+      // `calibrate` caps the factor rather than the sides, so a scale that would take the picture
+      // off a 60 m page comes back at the page's own limit with its shape intact. Said out loud:
+      // the span typed is then not the span on screen, and the usual cause is the units — 20 m
+      // typed for a span that is 2. Silence here is a scan that is quietly the wrong size.
+      if (scaled.w >= MAX_PLAN || scaled.h >= MAX_PLAN) {
+        toast.warning(`Scan scaled as far as a ${MAX_PLAN} m page allows, keeping its shape — the `
+          + "distance you typed would put it past the edge. Check the units and try again.");
+        return;
+      }
+      // `length` answers with the bare number, because everywhere else it is used the unit is the
+      // dimension chain's and is implied by the drawing. In a sentence it has to be said.
+      toast(`Scan scaled so that span is ${showLength(metres, unit)} ${lengthUnit(unit)}. `
+        + "Trace away.");
+      return;
+    }
     if (g?.at === "make") {
       // Away from the point the drag started, keeping whichever direction it was already going.
       const sign = (d: number) => Math.sign(d) || 1;
@@ -978,7 +1260,7 @@ export function FloorplanPage({ project }: { project: Project }) {
     addRoom({ x: view.x + view.w / 2 - metres / 2, y: view.y + view.h / 2 - metres / 2,
               w: metres, h: metres });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [across, sel, selOpening, shape, patch, addRoom, finish, view, setGesture]);
+  }, [across, sel, selOpening, shape, patch, addRoom, finish, view, setGesture, calib, edit, unit]);
 
   /* ---------------------------------------------------------------- the keyboard */
 
@@ -1158,6 +1440,10 @@ export function FloorplanPage({ project }: { project: Project }) {
 
       if (e.key === "Escape") {
         setGesture(null);
+        // A half-set scale is the one thing Escape has to reach that is not a gesture: the board
+        // is in a mode with a crosshair on it and no rubber band, so without this the only way out
+        // is to find the Done button.
+        setCalib(null);
         if (held.current) {
           // A cancelled gesture puts the document back where the pointer went down. It still
           // schedules: the frames already written are on screen and in `planRef`, so leaving the
@@ -1235,6 +1521,23 @@ export function FloorplanPage({ project }: { project: Project }) {
       : { kind: "spot", x: to.x, y: to.y, ok: true };
   })();
 
+  const underlayPanel: UnderlayPanel = {
+    at: plan.underlay,
+    held: scan.held,
+    bytes: scan.bytes,
+    put: (f) => void dropImage(f),
+    set: setUnderlay,
+    remove: () => void removeUnderlay(),
+    calib,
+    calibrate: (on) => setCalib(on ? [] : null),
+    setPoint,
+  };
+
+  /** Every room in the building, not on this floor. The nudge is about what is in the *project*,
+   *  and a scan traced across two storeys is done when the house is done rather than when the
+   *  ground floor is. */
+  const traced = plan.storeys.reduce((n, s) => n + s.rooms.length, 0);
+
   const draft: Draft | null =
     gesture?.at === "make" ? { kind: "box", ...boxOfDraft(gesture) }
       : gesture?.at === "open"
@@ -1250,6 +1553,7 @@ export function FloorplanPage({ project }: { project: Project }) {
   return (
     <div className="pl">
       <Tools plan={plan} storey={storey.id} setStorey={setStorey} edit={edit} layer={layer}
+             underlay={underlayPanel} importFile={takeFile}
              tool={tool} setTool={setTool} unit={unit} setUnit={setUnit}
              grid={grid} setGrid={setGrid} adrift={adrift} putOnFloor={putOnFloor}
              startDrag={setCarry}
@@ -1303,14 +1607,38 @@ export function FloorplanPage({ project }: { project: Project }) {
           </div>
         )}
 
+        {/* Said once, and only when the tracing is essentially done. An 8 MB drafting aid riding
+            in every export forever because nobody remembered is what this whole feature has to be
+            designed against, and the moment to say so is when the walls are drawn — not while
+            somebody is still using it. */}
+        {plan.underlay && !nudged && traced >= TRACED_ENOUGH && (
+          <div className="pl-refusal">
+            <strong>{traced} rooms traced. Still carrying the scan?</strong>
+            <p>
+              It is in the project and in every export from here on
+              {scan.bytes != null && <>, at {mb(scan.bytes)}</>}. The walls do not need it any more.
+            </p>
+            <button className="act primary" onClick={() => { setNudged(true); void removeUnderlay(); }}>
+              Remove the scan
+            </button>
+            <button className="act" onClick={() => setNudged(true)}>Keep it for now</button>
+          </div>
+        )}
+
         <Canvas plan={plan} storey={storey} sel={sel} tool={tool} unit={unit}
                 layer={layer} light={light}
                 dots={placed.filter((d) => d.storey === storey.id)}
                 view={view} setView={setView} draft={draft} grid={grid}
+                // The counter is what makes a second scan appear: one URL serves every picture
+                // there will ever be, and an `href` whose string did not change is not re-fetched.
+                underlay={plan.underlay
+                  ? { href: `${api.underlayUrl}?v=${scan.n}`, at: plan.underlay } : null}
+                calib={calib} proposed={proposed}
                 setNear={(m) => { near.current = m; }}
                 onDown={onDown} onMove={onMove} onUp={onUp}
                 onDragTo={(at, mods) => setOver({ at, mods })}
                 onDragOut={() => setOver(null)} onDropAt={dropped}
+                onDropFile={takeFile}
                 onSelect={setSel} describe={describe} />
 
         {/* Without this a screen reader gets nothing at all out of a drawing board: the shapes are
@@ -1319,7 +1647,22 @@ export function FloorplanPage({ project }: { project: Project }) {
         <p className="sr-only" aria-live="polite">{sel ? describe(sel) : "Nothing selected"}</p>
       </div>
 
-      {layer === "light"
+      {/* An import takes the right-hand panel while it runs, over both the Inspector and the
+          lighting controls. It is a task with a beginning and an end and a decision at the end of
+          it, and the thing it needs the panel for — the layer list — is the whole of the
+          recognition. Cancelling or accepting gives the panel straight back. */}
+      {importing
+        ? (
+          <Suspense fallback={<div className="panel pl-inspector">
+            <div className="panel-head"><span className="panel-title">Import</span></div>
+            <div className="panel-body"><p className="empty">Opening the reader…</p></div>
+          </div>}>
+            <Import file={importing} storey={storey} onPreview={setProposed}
+                    onAccept={acceptImport}
+                    onClose={() => { setImporting(null); setProposed(null); }} />
+          </Suspense>
+        )
+        : layer === "light"
         ? (
           <Lighting project={project} fixtures={light?.fixtures ?? []} roomOf={roomOf}
                     sel={sel?.kind === "device" ? Number(sel.id) : null}

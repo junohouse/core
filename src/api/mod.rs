@@ -38,6 +38,9 @@
 //!   GET  /project               everything the configurator draws
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
+//!   GET  /floorplan/underlay    the scan being traced over, as bytes
+//!   POST /floorplan/underlay    a PNG or a JPEG, raw; sniffed, capped at 8 MB
+//!   DELETE /floorplan/underlay  throw the scan away once the walls are drawn
 //!   POST /scene                 write one out: {title, rooms, steps}; /scene/capture keeps
 //!                               what a room is already doing, /activate, /remove
 //!   POST /import                replace this controller's project with an exported one
@@ -142,6 +145,18 @@ async fn serve_async(
         .route("/events", axum::routing::get(events_route))
         .route("/artwork", axum::routing::get(artwork_route))
         .route("/export", axum::routing::get(export_route))
+        // Bytes, not JSON, so it cannot live in `route` — and a GET, so bypassing `settle` is
+        // right rather than merely convenient: nothing about handing a picture back changes the
+        // house, and `settle` would rewrite the whole project document for every read.
+        //
+        // `.fallback` and not just `.get`: registering a path here takes it out of the router's
+        // own fallback entirely, so without this the POST and the DELETE below answer 405 from
+        // axum before `route` is ever asked. The one path in the app whose verbs are split across
+        // both halves, and the failure is a method-not-allowed with no line of ours in it.
+        .route(
+            "/floorplan/underlay",
+            axum::routing::get(underlay_route).fallback(json_route),
+        )
         .route("/project", axum::routing::get(project_route))
         .route("/snapshot", axum::routing::get(snapshot_route))
         .nest_service(
@@ -258,7 +273,16 @@ async fn export_route(
     axum::extract::State(app): axum::extract::State<App>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let archive = in_the_house(move || app.rt.lock().export_archive()).await;
+    let archive = in_the_house(move || {
+        let rt = app.rt.lock();
+        // Runtime first and the store second, the order every other pair of locks in this file
+        // takes them in. The picture is not on the `Runtime` — it is a row in `config.db`, for the
+        // reason `Underlay`'s doc gives — so the export has to be handed it.
+        let held = app.store.as_ref().map(|s| s.lock());
+        let picture = held.as_ref().and_then(|s| s.load_underlay().ok()).flatten();
+        rt.export_archive(picture)
+    })
+    .await;
     match archive {
         Ok(bytes) => {
             let name = format!(
@@ -286,6 +310,46 @@ async fn export_route(
             )
         }
         Err(e) => json_body(500, json!({ "error": e.to_string() }).to_string()),
+    }
+}
+
+/// The scan somebody is tracing the plan over, handed back as the bytes that were uploaded.
+///
+/// `nosniff` is the load-bearing header and not a formality. This is client-supplied content served
+/// from core's own origin — the origin holding every pairing key in the house — on a service with
+/// no auth and `Access-Control-Allow-Origin: *`. `Store::save_underlay` is what makes the stored
+/// type honest; this stops a browser from disagreeing with it and content-sniffing its way to
+/// treating the same bytes as HTML. Both halves, because either alone is a bypass.
+async fn underlay_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let found = in_the_house(move || {
+        app.store
+            .as_ref()
+            .and_then(|s| s.lock().load_underlay().ok())
+            .flatten()
+    })
+    .await;
+    match found {
+        Some((mime, bytes)) => cors(
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
+                    ),
+                    // The picture is replaced in place by the next upload and the plan that points
+                    // at it is not versioned, so a cached copy is a traced-over wall in the wrong
+                    // place with nothing on screen saying why.
+                    (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                ],
+                bytes,
+            )
+                .into_response(),
+        ),
+        None => json_body(404, json!({ "error": "nothing is being traced over" }).to_string()),
     }
 }
 
@@ -2056,10 +2120,61 @@ fn route(
             json!({ "ok": true, "unlinked": orphans })
         }
 
+        // Keep a scan or a photograph of a paper plan for the drawing board to trace over.
+        //
+        // Raw bytes, the shape `/drivers/upload` already uses. It deliberately does **not** write
+        // `plan.underlay`: where the picture sits on the canvas is a plan edit and rides the
+        // ordinary `PUT /floorplan`, so dropping an image and then abandoning the tab leaves the
+        // drawing exactly as it was rather than as a plan pointing at a calibration nobody made.
+        ("POST", "/floorplan/underlay") => {
+            let Some(store) = store else {
+                return json!({
+                    "error": "this controller is running without a store, so there is nowhere to \
+                              keep a scan"
+                });
+            };
+            // Capped here rather than by lowering `MAX_BODY`, which is 128 MB, global, and shared
+            // with driver packages and bundled exports. The number lives beside `save_underlay`
+            // because the archive reader has to refuse the same size and two copies would drift.
+            use crate::house::store::Store;
+            if body.len() > Store::MAX_UNDERLAY {
+                return json!({
+                    "error": format!(
+                        "that scan is {:.1} MB and the limit is 8 MB. Export the page at a lower \
+                         resolution — a plan is traced from its lines, not its detail.",
+                        body.len() as f64 / (1024.0 * 1024.0),
+                    )
+                });
+            }
+            match store.lock().save_underlay(body) {
+                // The sniffed type, never the claimed one, and the caller is told which so that a
+                // JPEG uploaded as a PNG is visibly the same picture rather than a silent success.
+                Ok(mime) => json!({ "ok": true, "bytes": body.len(), "mime": mime }),
+                // `save_underlay` already names what is accepted; this adds only the half it
+                // cannot know, which is what to do about it.
+                Err(e) => json!({
+                    "error": format!("{e:#} — export the page as one, which every CAD and BIM \
+                                      tool can do."),
+                }),
+            }
+        }
+
+        // Throw the scan away once the walls are traced. The plan's own `underlay` goes with the
+        // next `PUT`, from whatever is drawing; this is the half that stops an eight-megabyte
+        // drafting aid riding in every export from here to the end of the house.
+        ("DELETE", "/floorplan/underlay") => match store {
+            None => json!({ "ok": true }),
+            Some(store) => match store.lock().clear_underlay() {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            },
+        },
+
         ("POST", "/import") => {
             let mut rt = rt.lock();
             let into = rt.driver_dir();
-            match rt.import_archive(body, &into) {
+            let held = store.map(|s| s.lock());
+            match rt.import_archive(body, &into, held.as_deref()) {
                 Ok((problems, installed)) => json!({
                     "ok": true,
                     "rooms": rt.project.rooms.len(),

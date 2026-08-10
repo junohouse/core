@@ -31,6 +31,12 @@ use std::path::Path;
 /// 3 — a mined suggestion carries the reviewer's verdict, so nothing is offered unreviewed.
 /// 4 — history records what was *asked*, not only what changed. See [`Store::record_intent`].
 /// 5 — the house can be told things about itself, review-gated. See [`Store::record_note`].
+///
+/// Deliberately **not** bumped for the `underlay` table. Every statement in [`Store::migrate`] is
+/// `IF NOT EXISTS` and runs on every open, so an older `config.db` comes forward with no migration
+/// step — while a bump is a one-way door, because the check below refuses a file written by a
+/// newer build by design. Bump this when a change would make an older controller *misread* what is
+/// already there; a table it has never heard of is not that.
 pub const SCHEMA: i64 = 5;
 
 /// Every `cause` value that means a person did it.
@@ -229,7 +235,25 @@ impl Store {
                  device    INTEGER NOT NULL,
                  doc       TEXT NOT NULL,
                  updated   INTEGER NOT NULL,
-                 PRIMARY KEY (driver_id, device));",
+                 PRIMARY KEY (driver_id, device));
+
+             -- A scan or a photograph of a paper plan, to trace over. In `config.db` because it is
+             -- part of the drawing and a restore without it is a restore that lost half of what
+             -- somebody was in the middle of doing; in a row of its own rather than in the project
+             -- document because that document is rewritten whole after every request that changes
+             -- anything, and a two-megabyte photograph does not belong on the path of pressing a
+             -- light switch.
+             --
+             -- One row, forced by the CHECK, for the reason `Underlay` gives: a building traces
+             -- one picture at a time, and a table free to hold eight is an export that carries
+             -- eight long after the last wall was drawn.
+             --
+             -- `mime` is what the bytes were sniffed to be and never what the uploader claimed —
+             -- see `save_underlay`. It is stored rather than re-derived on every read only so that
+             -- a format added later does not have to re-open every row to say what it is.
+             CREATE TABLE IF NOT EXISTS underlay (id INTEGER PRIMARY KEY CHECK (id = 1),
+                                                  mime  TEXT NOT NULL,
+                                                  bytes BLOB NOT NULL);",
         )?;
 
         // A schema-2 file has the suggestions table without the review columns. Everything in it
@@ -401,6 +425,87 @@ impl Store {
             None => Ok(None),
             Some(d) => Ok(Some(serde_json::from_str(&d)?)),
         }
+    }
+
+    /// What these bytes actually are, or `None` for anything this will not serve back.
+    ///
+    /// **The whole trust boundary is this function.** The controller has no auth and answers every
+    /// request with `Access-Control-Allow-Origin: *`, and the underlay is the one thing it hands
+    /// back to a browser as raw bytes on its own origin — the origin holding the pairing keys. An
+    /// SVG or an HTML file stored under a claimed `image/png` and served back is stored XSS there,
+    /// reachable by anything on the LAN that can talk somebody's browser into opening a URL.
+    ///
+    /// So the format is read out of the bytes and the caller's opinion is never asked for. That is
+    /// why `save_underlay` takes no mime: a parameter that must be ignored is one that eventually
+    /// is not, and the signature is a cheaper guarantee than a comment saying so.
+    ///
+    /// Two magic numbers, not a library. An `image` crate here would decode a hostile file to find
+    /// out what it is, which is a much larger attack surface than the eight bytes that answer the
+    /// question — and nothing in core ever looks *inside* the picture. GIF and WebP are left out
+    /// because no CAD tool exports them; add a pair of bytes when one does.
+    pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+        // The signature is checked *and then something after it*, because a prefix is not a format.
+        // `\x89PNG\r\n\x1a\n<svg onload=…>` is eight bytes of PNG followed by a script, and a bare
+        // `starts_with` called it a PNG and stored it — served back afterwards from core's own
+        // origin, the one holding every pairing key. `nosniff` is what stopped that being stored
+        // XSS, and one header is too thin a thing to be the whole defence.
+        //
+        // A PNG's first chunk is always `IHDR`, at a fixed offset, and it is always 13 bytes long.
+        // A JPEG's SOI is followed by a marker, which always begins `\xFF` and is never `\xFF\x00`
+        // (that is a stuffed byte inside entropy-coded data, not a marker). Neither is a decode —
+        // this is not the place to learn what a corrupt image is, and a browser refusing to draw a
+        // truncated photograph is a different problem from core storing a script.
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+        if bytes.starts_with(PNG) {
+            let ihdr = bytes.get(PNG.len()..PNG.len() + 8)?;
+            (ihdr == b"\x00\x00\x00\x0dIHDR").then_some("image/png")
+        } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+            // The third byte is the first marker's type; `\xFF\xD8\xFF\x00` is not a JPEG.
+            (bytes.get(3).copied()? != 0x00).then_some("image/jpeg")
+        } else {
+            None
+        }
+    }
+
+    /// The most a scan may be. A phone photograph of an A1 sheet with room to spare, and anything
+    /// past it is a file somebody meant to resize.
+    ///
+    /// Here rather than at the route because the route is not the only way in: an archive carries
+    /// `underlay.png` too, and a deflated run of zeros is a thousand times its size in the zip — so
+    /// a 60 kB `.junoproj` posted at an endpoint with no auth and `Access-Control-Allow-Origin: *`
+    /// would otherwise put sixty megabytes in `config.db`, served whole on every GET and re-zipped
+    /// by every export. One constant, so the two doors cannot drift apart.
+    pub const MAX_UNDERLAY: usize = 8 * 1024 * 1024;
+
+    /// Keep the picture somebody is tracing over, and say what it turned out to be.
+    ///
+    /// Refuses rather than storing anything it cannot name — see [`Self::sniff_image`]. The size cap
+    /// is not enforced here: it belongs where the bytes arrive, so that the request carrying them
+    /// can still be refused with a sentence rather than silently doing nothing.
+    pub fn save_underlay(&self, bytes: &[u8]) -> Result<&'static str> {
+        let Some(mime) = Self::sniff_image(bytes) else {
+            anyhow::bail!("that is not a PNG or a JPEG");
+        };
+        self.config.execute(
+            "INSERT INTO underlay (id, mime, bytes) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET mime = excluded.mime, bytes = excluded.bytes",
+            params![mime, bytes],
+        )?;
+        Ok(mime)
+    }
+
+    pub fn load_underlay(&self) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(self
+            .config
+            .query_row("SELECT mime, bytes FROM underlay WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    pub fn clear_underlay(&self) -> Result<()> {
+        self.config.execute("DELETE FROM underlay WHERE id = 1", [])?;
+        Ok(())
     }
 
     /// Replace the whole set. Wrapped in a transaction so a crash mid-write cannot leave a

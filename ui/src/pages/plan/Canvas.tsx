@@ -27,7 +27,7 @@ import {
   useEffect, useRef, type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent,
 } from "react";
-import type { Floorplan, Storey } from "../../api";
+import type { Floorplan, PlanItem, PlanOpening, PlanRoom, Storey, Underlay } from "../../api";
 import type { Dot } from "../../lib/place";
 import { clamp, path, polygon } from "../../lib/plan";
 import { PLAN_MIME } from "../../lib/plandrop";
@@ -75,6 +75,39 @@ export type LightLayer = {
   space: Set<string>;
 };
 
+/**
+ * The scan being traced over, drawn under everything.
+ *
+ * `w`/`h` are the box **after** rotation, the same convention `PlanRoom` uses and for the same
+ * reason: the handles, the extents and anything measuring the picture all want the rectangle it
+ * actually occupies on the page, not the one it would occupy if nobody had turned it. So the
+ * `<image>` is laid out in the box before rotation — swapped on an odd quarter — and turned about
+ * the box's own centre, which leaves it exactly inside the box the document describes.
+ *
+ * `preserveAspectRatio="none"` is safe *because* nothing ever changes the aspect of the box against
+ * the aspect of the picture: it arrives at the picture's own ratio from `fitUnderlay`, `calibrate`
+ * scales both axes by one number and caps the factor rather than the sides, and `turnUnderlay`
+ * transposes `w`/`h` with the turn so that the layout box below stays the picture's own shape. Were
+ * any of those ever not true, this would silently stretch the drawing somebody is tracing — which is
+ * exactly what a turn did before `turnUnderlay` existed, by the square of the aspect ratio.
+ */
+function UnderlayImage({ href, at }: { href: string; at: Underlay }) {
+  const cx_ = at.x + at.w / 2;
+  const cy_ = at.y + at.h / 2;
+  const odd = (at.turn ?? 0) % 2 === 1;
+  const [w, h] = odd ? [at.h, at.w] : [at.w, at.h];
+  return (
+    <image className="pl-underlay" href={href}
+           x={cx_ - w / 2} y={cy_ - h / 2} width={w} height={h}
+           transform={`rotate(${(at.turn ?? 0) * 90} ${cx_} ${cy_})`}
+           preserveAspectRatio="none" opacity={at.fade || 0.35}
+           // Never a press target. The whole job of this picture is to be traced over, and a
+           // full-page rectangle above the page and below the rooms would otherwise swallow every
+           // press that was meant to clear the selection.
+           pointerEvents="none" />
+  );
+}
+
 /** How far, in **pixels**, a snap reaches. Turned into metres against the live zoom before it
  *  reaches `snap()` — a fixed metre radius is a whole room at 3 m across and invisible at 60. */
 const SNAP_PX = 14;
@@ -121,11 +154,23 @@ function Pick({ kind, id, on, label, onSelect, children }: {
 
 export function Canvas({
   plan, storey, dots, sel, tool, unit, view, setView, draft, setNear, grid, layer, light,
-  onDown, onMove, onUp, onDragTo, onDragOut, onDropAt, onSelect, describe,
+  underlay, calib, proposed,
+  onDown, onMove, onUp, onDragTo, onDragOut, onDropAt, onDropFile, onSelect, describe,
 }: {
   plan: Floorplan;
   storey: Storey;
   layer: Layer;
+  /** The scan to trace over, and where the controller serves its bytes from. Null when there is
+   *  none, which is nearly always. */
+  underlay: { href: string; at: Underlay } | null;
+  /** The points picked so far while setting the scan's scale — none, one, or two. Non-null is what
+   *  makes this the calibration cursor rather than the drawing one. */
+  calib: Spot[] | null;
+  /** What an import currently proposes, drawn over the drawing and in nothing that has been saved.
+   *  Not a `Draft`: a draft is one thing a gesture is part-way through, and this is a whole floor
+   *  somebody is deciding about — so it is drawn with the real ink, which is the only way to judge
+   *  whether the recognition got it right. */
+  proposed: { rooms: PlanRoom[]; openings: PlanOpening[]; items: PlanItem[] } | null;
   /** Null on the draw layer. Non-null is what makes this the lighting drawing. */
   light: LightLayer | null;
   /** The devices standing on **this** floor, already filtered by the page. A dot on another
@@ -154,6 +199,12 @@ export function Canvas({
   /** Let go over the board. The payload is handed over unread: what a drag means is
    *  `lib/plandrop.ts`'s to say, and this file knows about pixels. */
   onDropAt: (at: Spot, mods: Mods, payload: string) => void;
+  /** A file dragged in off the desktop — a scan to trace over, or a drawing to import. Separate
+   *  from `onDropAt` because it is not one of this app's own drags at all: there is no `PLAN_MIME`
+   *  payload to read, only a file, and where it lands has nothing to do with the pointer. Which of
+   *  the two it is is the page's to decide, along with what to say about a file that is neither —
+   *  this file knows about pixels. */
+  onDropFile: (file: File) => void;
   onSelect: (sel: Sel | null) => void;
   /** The sentence a screen reader hears for an object. Built by the page, which is the only thing
    *  that knows the unit and the storey's name. */
@@ -286,6 +337,19 @@ export function Canvas({
    * drop out of a palette actually does: the strip keeps its buttons.
    */
   const over = (e: ReactDragEvent<SVGSVGElement>) => {
+    // A file dragged in off the desktop, which is how a scan arrives. Claimed here rather than by
+    // `PackageDropZone`, which listens on the window for `.junodrv` packages: its own handler
+    // ignores anything that is not one, so a PNG would otherwise reach the browser's default and
+    // navigate the whole app away to the image.
+    //
+    // `types` and not `items`: during a `dragover` the browser refuses to say what a file is
+    // called or how big it is — that is only readable on the drop — so "a file is coming" is the
+    // most that can be known while there is still time to say yes.
+    if (e.dataTransfer.types.includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      return;
+    }
     // Only ours. A `.junodrv` dragged in off the desktop belongs to `PackageDropZone`, which
     // listens on the window, and a `preventDefault` here is this board claiming it.
     if (!e.dataTransfer.types.includes(PLAN_MIME)) return;
@@ -305,7 +369,8 @@ export function Canvas({
     ? storey.rooms.find((r) => r.id === sel.id) : undefined;
 
   return (
-    <svg ref={svg} className={cx("pl-canvas", `tool-${tool}`, `layer-${layer}`)}
+    <svg ref={svg}
+         className={cx("pl-canvas", `tool-${tool}`, `layer-${layer}`, calib && "calibrating")}
          viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`}
          onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
          onWheel={wheel}
@@ -318,7 +383,20 @@ export function Canvas({
            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onDragOut();
          }}
          onDrop={(e) => {
+           // A file wins over a payload, because a drag carrying a file carries no `PLAN_MIME` at
+           // all.
+           const file = e.dataTransfer.files[0];
+           // Except the one file this page cannot read. `PackageDropZone` listens on the window so
+           // that a `.junodrv` installs from anywhere at all, and it steps aside for anything
+           // already claimed — so claiming this one would leave a package dropped on the largest
+           // surface on the tab answered by a red "not something this can read" and nothing else.
+           // Left unclaimed here, its handler sees the drop and opens the inspect-then-install
+           // dialog. The `dragover` above still claims it, because during a `dragover` the browser
+           // will not say what a file is called and refusing to claim would mean no `drop` fires at
+           // all — the cost is that the "Drop to install" overlay does not appear over the board.
+           if (file && /\.junodrv$/i.test(file.name)) return;
            e.preventDefault();
+           if (file) { onDropFile(file); return; }
            onDropAt(metres(e), { shift: e.shiftKey, alt: e.altKey },
                     e.dataTransfer.getData(PLAN_MIME));
          }}
@@ -344,6 +422,9 @@ export function Canvas({
           never once appeared. */}
       <rect className="pl-page" x={0} y={0} width={plan.w} height={plan.h}
             onPointerDown={(e) => { if (e.target === e.currentTarget) onSelect(null); }} />
+      {/* Over the page and under the grid, so the grid stays legible across a dark photograph and
+          the picture still reads as tracing paper laid on the board rather than as the board. */}
+      {underlay && <UnderlayImage href={underlay.href} at={underlay.at} />}
       {grid > 0 && (
         <rect x={0} y={0} width={plan.w} height={plan.h} fill="url(#pl-grid)" pointerEvents="none" />
       )}
@@ -417,6 +498,24 @@ export function Canvas({
               x={c.x - handle / 2} y={c.y - handle / 2} width={handle} height={handle} />
       ))}
 
+      {/* What an import proposes, over the drawing and above the handles: drawn with the same ink
+          the real rooms use, tinted and dashed, and with its labels — the area in the middle of a
+          room is the one number that gives away a units guess gone wrong, which is the likeliest
+          way an import is silently useless. Never a press target: none of it exists yet. */}
+      {proposed && (
+        <g className="pl-proposed" pointerEvents="none">
+          {proposed.rooms.map((room) => (
+            <g key={room.id}>
+              <RoomShape room={room} wall={plan.wall} />
+              <path className="pl-proposed-edge" d={path(polygon(room))} />
+            </g>
+          ))}
+          {proposed.openings.map((o) => <OpeningMark key={o.id} o={o} wall={plan.wall} />)}
+          {proposed.items.map((i) => <ItemMark key={i.id} item={i} wall={plan.wall} />)}
+          {proposed.rooms.map((room) => <RoomLabel key={room.id} room={room} unit={unit} />)}
+        </g>
+      )}
+
       {draft?.kind === "box" && (
         <rect className="pl-draft" x={draft.x} y={draft.y} width={draft.w} height={draft.h}
               strokeWidth={view.w / 400} strokeDasharray={`${view.w / 90} ${view.w / 160}`} />
@@ -424,6 +523,23 @@ export function Canvas({
       {draft?.kind === "spot" && (
         <circle className={cx("pl-spot", !draft.ok && "bad")} cx={draft.x} cy={draft.y}
                 r={view.w / 110} strokeWidth={view.w / 500} />
+      )}
+
+      {/* The span being calibrated, over everything: it is the only thing on screen while it is up,
+          and a mark hidden under a room somebody already traced is a click they cannot see landing.
+          Sized off the view like the handles, so it stays grabbable at any zoom. */}
+      {calib?.map((p, i) => (
+        <g key={i} className="pl-calib" pointerEvents="none">
+          <circle cx={p.x} cy={p.y} r={view.w / 130} strokeWidth={view.w / 500} />
+          <line x1={p.x - view.w / 60} y1={p.y} x2={p.x + view.w / 60} y2={p.y}
+                strokeWidth={view.w / 700} />
+          <line x1={p.x} y1={p.y - view.w / 60} x2={p.x} y2={p.y + view.w / 60}
+                strokeWidth={view.w / 700} />
+        </g>
+      ))}
+      {calib?.length === 2 && (
+        <line className="pl-calib-span" x1={calib[0].x} y1={calib[0].y}
+              x2={calib[1].x} y2={calib[1].y} strokeWidth={view.w / 500} pointerEvents="none" />
       )}
     </svg>
   );

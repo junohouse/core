@@ -540,6 +540,27 @@ export type Placement = {
   devices: Record<number, On<PlanPoint>>;
 };
 
+/**
+ * A scan or a photograph to trace over, and where it sits on the canvas.
+ *
+ * The picture itself is not here and never travels in this document: core re-serialises the whole
+ * project into `config.db` after every request that changes anything, so a two-megabyte photograph
+ * riding along would put a two-megabyte write on the path of pressing a light switch. The bytes are
+ * `GET /floorplan/underlay`; this is the rectangle they are drawn into.
+ */
+export type Underlay = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Quarter turns clockwise, 0–3. A photograph of a paper plan is often sideways; it is almost
+   *  never three degrees off, and a picture at three degrees is one to straighten before importing
+   *  rather than a rotation to model. */
+  turn?: number;
+  /** How faint, 0.05–1. Zero means whatever the drawing uses by default. */
+  fade?: number;
+};
+
 /** The whole building's drawing: one document, one GET, one PUT, refused or accepted whole. */
 export type Floorplan = {
   /** The canvas, in metres. The building's, not a floor's. */
@@ -548,4 +569,7 @@ export type Floorplan = {
   wall: number;
   storeys: Storey[];
   placement: Placement;
+  /** Absent for the overwhelming majority of plans, and core leaves the key out entirely rather
+   *  than sending `null` — every byte-equality test on both sides depends on that. */
+  underlay?: Underlay;
 };

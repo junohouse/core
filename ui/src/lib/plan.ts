@@ -33,7 +33,7 @@
  */
 
 import type {
-  Floorplan, On, PlanItem, PlanOpening, PlanPoint, PlanRect, PlanRoom, PlanShape, Storey,
+  Floorplan, On, PlanItem, PlanOpening, PlanPoint, PlanRect, PlanRoom, PlanShape, Storey, Underlay,
 } from "../api";
 
 /* ------------------------------------------------------------------ what core will refuse */
@@ -69,6 +69,15 @@ export const OPENING_MIN = 0.1;
 /** Taller than a house. Not a drawing limit — a trust boundary, and the reason the floor
  *  selector can never grow without end. */
 export const MAX_STOREYS = 8;
+/** How small a scan may be scaled. Not `MIN_ROOM`: a photograph of one doorway is a fair thing to
+ *  trace over. What this refuses is a mis-typed calibration that collapses the picture to a speck,
+ *  which leaves nothing on screen to drag back. */
+export const UNDERLAY_MIN = 0.1;
+/** How faint a scan may be drawn and still be a picture rather than a bug report. */
+export const UNDERLAY_FADE_MIN = 0.05;
+/** What a scan is drawn at when it lands, before anybody has had an opinion. Faint enough that the
+ *  walls traced over it read as the drawing and the photograph reads as the tracing paper. */
+export const UNDERLAY_FADE = 0.35;
 
 export const DEFAULT_PLAN = { w: 10.4, h: 7.3 };
 export const DEFAULT_WALL = 0.2;
@@ -616,7 +625,125 @@ export function clampPlan(plan: Floorplan): Floorplan {
     devices[Number(id)] = { storey: on(at), x: fit(at.x, 0, MAX_PLAN), y: fit(at.y, 0, MAX_PLAN) };
   }
 
-  return { w, h, wall: fit(plan.wall, WALL_MIN, WALL_MAX), storeys, placement: { rooms, devices } };
+  const out: Floorplan = {
+    w, h, wall: fit(plan.wall, WALL_MIN, WALL_MAX), storeys, placement: { rooms, devices },
+  };
+  // Assigned rather than spread in, so that a plan with nothing to trace over goes back over the
+  // wire without an `underlay` key at all. Core leaves the key out entirely — that is what makes
+  // every plan drawn before this existed serialise byte for byte — and a `"underlay": undefined`
+  // survives `JSON.stringify`'s dropping of it, but `"underlay": null` would not, and the
+  // read-before-save guard compares two documents as strings.
+  if (plan.underlay) out.underlay = clampUnderlay(plan.underlay);
+  return out;
+}
+
+/**
+ * The scan, drawable.
+ *
+ * `UNDERLAY_MIN` and not `MIN_ROOM`: a photograph of one doorway is a legitimate thing to trace
+ * over, and core says the same. What both refuse is a calibration that collapses the picture to
+ * nothing, because there is then nothing left on screen to take hold of and drag back — the one
+ * mistake on this page that a pointer cannot undo.
+ *
+ * The fade floor is the same shape of argument: a picture at 2% is one somebody will assume failed
+ * to load. Zero is left alone, because zero means "whatever the drawing uses".
+ */
+export function clampUnderlay(u: Underlay): Underlay {
+  const out: Underlay = {
+    x: fit(u.x, -MAX_PLAN, MAX_PLAN),
+    y: fit(u.y, -MAX_PLAN, MAX_PLAN),
+    w: fit(u.w, UNDERLAY_MIN, MAX_PLAN),
+    h: fit(u.h, UNDERLAY_MIN, MAX_PLAN),
+  };
+  // Both tails are left out when they are at their default, so a picture nobody rotated or faded
+  // round-trips byte for byte the way core writes it.
+  const turn = Number.isFinite(u.turn) ? (((Math.round(u.turn ?? 0) % 4) + 4) % 4) : 0;
+  if (turn) out.turn = turn;
+  if (u.fade) out.fade = fit(u.fade, UNDERLAY_FADE_MIN, 1);
+  return out;
+}
+
+/**
+ * The scan, given a quarter turn — and the box turned with it.
+ *
+ * `w`/`h` are the rectangle the picture occupies **on the page**, after rotation, the same
+ * convention `PlanRoom` uses. So a quarter turn transposes them, and writing `turn` on its own does
+ * not: the drawing board lays the `<image>` out in the box before rotation, which is the transpose
+ * of this one, and with `preserveAspectRatio="none"` a picture whose box did not transpose is
+ * stretched by the square of its own aspect ratio. A 3:2 scan turned once came out 2.25 times too
+ * wide along one axis, and calibration is a single isotropic factor, so nothing afterwards can undo
+ * it — every wall traced along one axis is wrong and nothing on the page says so.
+ *
+ * About the box's own centre, so a turn reads as the picture spinning where it lies rather than
+ * jumping to another part of the page.
+ */
+export function turnUnderlay(u: Underlay, turn: number): Underlay {
+  const to = (((Math.round(turn) % 4) + 4) % 4);
+  const swap = to % 2 !== (((u.turn ?? 0) % 2) + 2) % 2;
+  const [w, h] = swap ? [u.h, u.w] : [u.w, u.h];
+  const cx = u.x + u.w / 2;
+  const cy = u.y + u.h / 2;
+  return clampUnderlay({ ...u, turn: to, x: cx - w / 2, y: cy - h / 2, w, h });
+}
+
+/**
+ * Where a scan lands when it is dropped: the biggest rectangle of its own shape that fits the page.
+ *
+ * The aspect ratio is kept, and that is the whole reason this is not two lines inline. Calibration
+ * scales the picture by one number about one point, so an underlay that arrives stretched can never
+ * be un-stretched — the walls along one axis would come out right and the walls along the other
+ * would stay wrong, by a factor nothing on the page reveals. Landing it at the page's own aspect
+ * would do exactly that to every photograph that is not the shape of the canvas.
+ */
+export function fitUnderlay(plan: Floorplan, aspect: number): Underlay {
+  const wide = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const w = Math.min(plan.w, plan.h * wide);
+  const h = w / wide;
+  return {
+    x: (plan.w - w) / 2, y: (plan.h - h) / 2,
+    w: fit(w, UNDERLAY_MIN, MAX_PLAN), h: fit(h, UNDERLAY_MIN, MAX_PLAN),
+    fade: UNDERLAY_FADE,
+  };
+}
+
+/**
+ * Two points on the picture whose real distance you know → the picture at its real size.
+ *
+ * Scaled about `a`, so the point somebody clicked first does not move. That matters more than it
+ * sounds: the natural thing to click first is a corner already lined up with a wall, and scaling
+ * about the centre would slide it away and make the second half of the job a drag as well as a
+ * calibration.
+ *
+ * Isotropic, one factor for both axes, which is what keeps `fitUnderlay`'s aspect ratio true for
+ * the life of the picture. `turn` is untouched: rotating about the box's own centre and scaling
+ * about a point commute, so a sideways photograph calibrates exactly like an upright one.
+ *
+ * Answers `null` rather than throwing for the two degenerate cases — the same point clicked twice,
+ * and a distance of zero — because both are things a person does with a pointer and neither is an
+ * error worth a dialog.
+ *
+ * The factor is capped, not the sides, and that distinction is the whole of it. `clampUnderlay`
+ * bounds `w` and `h` at `MAX_PLAN` independently, so a scale that takes the picture past the page
+ * squashes it to a square: a 3:1 scan calibrated by somebody who typed 20 m where they meant 2 came
+ * back 60 × 60, aspect 1.000, and said "Trace away". Scaling is one number for both axes precisely
+ * so that the aspect can never move, and no second calibration can put it back — the only way out
+ * is Remove and drop it again. Capping `k` keeps the shape and lets the caller say the scale was
+ * capped, which is a sentence somebody can act on; `clampUnderlay`'s per-axis fit stays as the
+ * last-resort guard for a hand-written document.
+ */
+export function calibrate(
+  u: Underlay, a: PlanPoint, b: PlanPoint, metres: number,
+): Underlay | null {
+  const span = Math.hypot(b.x - a.x, b.y - a.y);
+  if (!(span > 1e-6) || !Number.isFinite(metres) || metres <= 0) return null;
+  const k = Math.min(metres / span, MAX_PLAN / u.w, MAX_PLAN / u.h);
+  return clampUnderlay({
+    ...u,
+    x: a.x + (u.x - a.x) * k,
+    y: a.y + (u.y - a.y) * k,
+    w: u.w * k,
+    h: u.h * k,
+  });
 }
 
 /* ------------------------------------------------------------------ the check */
@@ -772,6 +899,61 @@ export function check(): string {
   };
   ok(JSON.stringify(openSpace(run, 0.2, "r3")) === JSON.stringify(["r1", "r2", "r3"]),
      `a half wall two rooms away did not join the space: ${JSON.stringify(openSpace(run, 0.2, "r3"))}`);
+
+  /* --------------------------------------------------------------- the scan you trace over */
+
+  const page: Floorplan = {
+    w: 10, h: 8, wall: 0.2, storeys: [ground()], placement: { rooms: {}, devices: {} },
+  };
+
+  // A wide photograph on a page that is not as wide keeps its own shape. Landing it at the page's
+  // aspect would stretch it, and one scale factor can never un-stretch it afterwards.
+  const wide = fitUnderlay(page, 2);
+  ok(close(wide.w / wide.h, 2), `a 2:1 scan landed at ${wide.w / wide.h}:1`);
+  ok(wide.w <= 10 + 1e-9 && wide.h <= 8 + 1e-9, "a scan landed off the page");
+  ok(close(wide.x + wide.w / 2, 5) && close(wide.y + wide.h / 2, 4), "a scan landed off centre");
+  ok(close(fitUnderlay(page, 0.25).h, 8), "a tall scan did not fill the page's height");
+
+  // Two points 2 m apart on the drawing that are really 4 m apart: everything doubles about the
+  // first point, and the first point does not move.
+  const a = { x: 2, y: 2 };
+  const scaled = calibrate({ x: 1, y: 1, w: 4, h: 3, fade: 0.35 }, a, { x: 4, y: 2 }, 4);
+  ok(scaled != null, "a calibration over a 2 m span was refused");
+  ok(close(scaled!.w, 8) && close(scaled!.h, 6), `a 2× calibration gave ${scaled!.w}×${scaled!.h}`);
+  ok(close(scaled!.x, 0) && close(scaled!.y, 0), "the anchor point moved during a calibration");
+  ok(close(scaled!.w / scaled!.h, 4 / 3), "a calibration changed the aspect ratio");
+  ok(scaled!.fade === 0.35, "a calibration lost the fade");
+  // The two things a pointer does that are not calibrations: one click counted twice, and a typo.
+  ok(calibrate(scaled!, a, a, 4) === null, "the same point twice was taken as a span");
+  ok(calibrate(scaled!, a, { x: 4, y: 2 }, 0) === null, "a real distance of zero was accepted");
+  // And the typo that is a real number: 20 m typed where 2 m was meant, on a 3:1 scan. The factor
+  // is capped, not the sides — clamping w and h separately squashes it to a square, which is the
+  // one distortion nothing on this page can undo.
+  const far = calibrate(fitUnderlay(page, 3), { x: 1, y: 1 }, { x: 1.4, y: 1 }, 20)!;
+  ok(close(far.w / far.h, 3), `a calibration past the page changed the aspect to ${far.w / far.h}`);
+  ok(far.w <= MAX_PLAN + 1e-9 && far.h <= MAX_PLAN + 1e-9, "a capped calibration still left the page");
+
+  // A quarter turn transposes the box, because `w`/`h` are the rectangle on the page and the drawing
+  // board lays the picture out in the transpose of it. Writing `turn` alone stretches the scan by
+  // the square of its aspect, and no later calibration can take that out.
+  const upright = fitUnderlay(page, 1.5);
+  const sideways = turnUnderlay(upright, 1);
+  ok(close(sideways.w / sideways.h, upright.h / upright.w),
+     `a quarter turn gave ${sideways.w}×${sideways.h} from ${upright.w}×${upright.h}`);
+  ok(close(sideways.x + sideways.w / 2, upright.x + upright.w / 2)
+     && close(sideways.y + sideways.h / 2, upright.y + upright.h / 2),
+     "a turn moved the scan off its own centre");
+  ok(close(turnUnderlay(sideways, 3).w, sideways.w), "an odd turn to another odd turn transposed");
+  ok(close(turnUnderlay(sideways, 0).w, upright.w), "turning back did not restore the box");
+
+  // `clampPlan` rebuilds the document field by field, so the scan has to be carried deliberately —
+  // and left out entirely when there is none, or every byte-equality test on both sides fails.
+  ok(!("underlay" in clampPlan(page)), "a plan with nothing to trace over grew an underlay key");
+  const traced = clampPlan({ ...page, underlay: { x: 0, y: 0, w: 9, h: 6, turn: 5, fade: 0.01 } });
+  ok(traced.underlay?.turn === 1, `turn 5 clamped to ${traced.underlay?.turn}, not 1`);
+  ok(traced.underlay?.fade === UNDERLAY_FADE_MIN, "a scan was left invisible");
+  ok(clampUnderlay({ x: 0, y: 0, w: 0, h: 0 }).w === UNDERLAY_MIN, "a scan collapsed to nothing");
+  ok(!("turn" in clampUnderlay({ x: 0, y: 0, w: 9, h: 6 })), "an unrotated scan grew a turn key");
 
   return "plan ok";
 }
