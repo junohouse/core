@@ -880,6 +880,53 @@ fn route(
         // lives in the `ai` layer, reads these two endpoints, and posts a verdict back. Core
         // still does not know an LLM exists — it knows only that something looked at a routine
         // and said yes, no, or yes-with-changes.
+        // What one device has actually said, newest first.
+        //
+        // Bringing a driver up is mostly asking "did anything come back", and until now the
+        // answer lived only in the log the controller prints. The two store reads behind this
+        // were written and never called from anywhere — a history nobody could see.
+        //
+        // State and events together and interleaved, because the question is chronological. A
+        // device that reported a level and then a button press did those in an order, and two
+        // separate lists make somebody reconstruct it.
+        ("GET", "/device/activity") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Some(binding) = param("binding")
+                .and_then(|b| b.parse::<crate::house::project::BindingId>().ok())
+            else {
+                return json!({ "error": "binding is required" });
+            };
+            let limit = param("limit")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(40)
+                .min(200);
+
+            let store = store.lock();
+            let mut rows: Vec<Value> = Vec::new();
+            if let Ok(states) = store.recent(binding, limit) {
+                rows.extend(states.into_iter().map(|(at, key, value)| {
+                    json!({ "at": at, "kind": "state", "name": key, "value": value })
+                }));
+            }
+            if let Ok(events) = store.recent_events(binding, limit) {
+                rows.extend(events.into_iter().map(|(at, name, args)| {
+                    json!({ "at": at, "kind": "event", "name": name, "value": args })
+                }));
+            }
+            // Newest first, and the two reads arrive already sorted within themselves — this is
+            // the merge, not a sort of unordered data.
+            rows.sort_by(|a, b| {
+                b["at"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["at"].as_i64().unwrap_or(0))
+            });
+            rows.truncate(limit);
+            json!({ "activity": rows })
+        }
+
         ("GET", "/suggestions/unreviewed") => {
             let Some(store) = store else {
                 return json!({ "error": "no store" });
@@ -3570,7 +3617,15 @@ fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<St
     let mut missing: Vec<String> = manifest
         .property
         .iter()
-        .filter(|p| !answered.contains_key(&p.name))
+        .filter(|p| match answered.get(&p.name) {
+            None => true,
+            // A required property that is present but blank is not answered. A Sonos API key
+            // ships with its default stamped in by CI, so the field exists from the moment the
+            // driver is installed — and when no key was stamped it is an empty string, which
+            // would otherwise read as "set up" and leave somebody looking at a player that
+            // never connects and never says why.
+            Some(v) => p.required && v.as_str().is_some_and(str::is_empty),
+        })
         .map(|p| p.name.clone())
         .collect();
     // The same kind of unfinished and the worse one: without a bridge there is nothing on the
@@ -3603,6 +3658,16 @@ fn project_json(rt: &Runtime) -> Value {
                         // numbers behind it, so a slider opens where the load actually sits
                         // rather than snapping there on first drag.
                         "values": rt.state_of(b.id).cloned().unwrap_or_default(),
+                        // The last page this binding was asked to list, if it has been asked.
+                        // Results arrive as a notification rather than as an answer to the
+                        // command, so without this there is nowhere for a screen to see what
+                        // came back — and bringing up a media driver means finding out whether
+                        // anything did.
+                        "results": rt.browse_results(b.id).map(|p| json!({
+                            "items": p.items,
+                            "total": p.total,
+                            "searched": p.from_search,
+                        })),
                         // What this device can be triggered on: the state keys its contract
                         // declares, and the notifications it actually emits. Each carries the
                         // name a person uses for it — nobody should have to read
@@ -3655,9 +3720,10 @@ fn project_json(rt: &Runtime) -> Value {
                 // project before its setup does — skipped, or dropped in while the hardware is
                 // still in a box — and this is what the tree hangs its warning off.
                 //
-                // Declared with no default and no value is the whole test: a property worth
-                // declaring without one is a property the driver cannot work without. Resolved,
-                // so a bulb counts its bridge's address as answered rather than asking twice.
+                // Declared with no default and no value is most of the test — a property worth
+                // declaring without one is a property the driver cannot work without — and a
+                // property marked `required` also counts when its value is blank. Resolved, so
+                // a bulb counts its bridge's address as answered rather than asking twice.
                 "missing": missing_setup(rt, d),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),

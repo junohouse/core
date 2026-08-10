@@ -320,6 +320,18 @@ pub struct Runtime {
     pub(crate) last_schedule_minute: Option<i64>,
     /// State changes and rule firings waiting for the store. See [`Journalled`].
     journal: std::collections::VecDeque<Journalled>,
+    /// The last page of browse or search results each binding sent.
+    ///
+    /// Results arrive as a notification because a command cannot return one, so something has
+    /// to hold the answer between the driver sending it and whoever asked reading it. One page
+    /// per binding rather than a history: this is a person looking at a list, and the question
+    /// is always "what did I just ask for", never "what did I ask for before".
+    ///
+    /// Not state, and deliberately not journalled. A page of search results is not something
+    /// the house *did* — putting it in the history would teach the suggestion miner that
+    /// scrolling a music library is a habit, and put a Taylor Swift discography in the record
+    /// of what happened in the living room.
+    browse: BTreeMap<BindingId, BrowseResults>,
     /// Bumped whenever something a person could see has changed.
     ///
     /// Rendering the house to JSON is a pure function of it, and twenty wall panels polling
@@ -401,6 +413,24 @@ pub struct Runtime {
     group_contracts: BTreeMap<BindingId, Resolved>,
 }
 
+/// One page of what a driver was asked to list.
+///
+/// `items` is passed through untouched. Its shape belongs to a music service rather than to
+/// us — a Sonos favourite, a Spotify album and a DLNA folder agree on almost nothing except a
+/// name and an id — and core's job is to hold the answer, not to understand it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowseResults {
+    /// Echoed from the `browse` that asked. Empty when the driver was given none, which is
+    /// legal: one person at one screen is asking one thing at a time.
+    pub token: String,
+    pub items: Value,
+    /// Across all pages, when the source knows it.
+    pub total: Option<u64>,
+    pub offset: Option<u64>,
+    /// Whether this answered a `search` rather than a `browse`.
+    pub from_search: bool,
+}
+
 /// A timer waiting for the clock, and what to do when it arrives.
 ///
 /// Wall-clock seconds rather than an `Instant` so a test can hand the runtime a time and watch
@@ -445,6 +475,7 @@ impl Runtime {
             next_poll: BTreeMap::new(),
             last_schedule_minute: None,
             journal: std::collections::VecDeque::new(),
+            browse: BTreeMap::new(),
             revision: 0,
             cause: Cause::PERSON,
             timers: Vec::new(),
@@ -1777,6 +1808,21 @@ impl Runtime {
         self.revision += 1;
     }
 
+    /// The last page of results this binding sent, if it has sent one.
+    ///
+    /// Whoever issued the `browse` reads it from here. Nothing expires it: a stale page is a
+    /// list somebody was looking at a minute ago, and showing that beats showing nothing while
+    /// a re-fetch runs.
+    pub fn browse_results(&self, binding: BindingId) -> Option<&BrowseResults> {
+        self.browse.get(&binding)
+    }
+
+    /// Forget a binding's page — on a fresh `browse`, so a caller that times out cannot read
+    /// the previous answer and believe it is the new one.
+    pub fn clear_browse(&mut self, binding: BindingId) {
+        self.browse.remove(&binding);
+    }
+
     /// How many observable changes the house has been through.
     ///
     /// Only ever compared for equality, never interpreted: what it answers is "is what I
@@ -2656,6 +2702,38 @@ impl Runtime {
                 .unwrap_or(false);
             (state_keys, is_event)
         };
+
+        // A page of results is an answer to a question somebody asked, not something the house
+        // did. Held so whoever asked can read it, and returned from here before the journal —
+        // recording it would put a music library in the history of the living room and teach
+        // the suggestion miner that scrolling is a habit.
+        if let Some(from_search) = match name {
+            "browse_results" => Some(false),
+            "search_results" => Some(true),
+            _ => None,
+        } {
+            self.browse.insert(
+                binding,
+                BrowseResults {
+                    token: args
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    items: args.get("items").cloned().unwrap_or(Value::Null),
+                    total: args.get("total").and_then(Value::as_u64),
+                    offset: args.get("offset").and_then(Value::as_u64),
+                    from_search,
+                },
+            );
+            self.touched();
+            events.push(Event::Notification {
+                binding,
+                name: name.to_string(),
+                args: args.clone(),
+            });
+            return Ok(());
+        }
 
         events.push(Event::Notification {
             binding,

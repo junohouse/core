@@ -11,7 +11,7 @@ use junod::runtime::Runtime;
 
 fn rt_with_leap_driver() -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
-    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    let dist = common::beside("dist");
     let (loaded, failed) = rt.install_dir(&dist, "package");
     assert!(failed.is_empty(), "packages failed to load: {failed:?}");
     assert!(

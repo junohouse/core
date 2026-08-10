@@ -89,7 +89,11 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
                         busy={busy === c.name} onSend={(a) => send(c.name, a)} />
       ))}
 
+      <Results binding={binding} busy={busy !== null} onPlay={(id) => send("play_item", { id })} />
+
       <Report binding={binding} />
+
+      <Activity binding={binding} />
     </div>
   );
 }
@@ -131,6 +135,139 @@ function Readings({ binding }: { binding: Binding }) {
 function show(v: unknown) {
   if (typeof v === "boolean") return v ? "yes" : "no";
   return String(v);
+}
+
+/** What this device has actually said, newest first.
+ *
+ *  The question a driver bring-up asks over and over — did anything come back — and the answer
+ *  lived only in the log the controller prints. The readings above show where a value ended up;
+ *  this shows that it moved, and when, and what else happened around it. A driver that reports
+ *  the same level four times looks identical to one that reported once, until you look here.
+ *
+ *  Collapsed, because it is the third thing somebody wants and the panel is already long. Read
+ *  on open and on demand rather than polled: history that is seconds stale is still history, and
+ *  a request per second per open device is a real cost for a screen nobody is reading.
+ */
+function Activity({ binding }: { binding: Binding }) {
+  const [rows, setRows] = useState<Awaited<ReturnType<typeof api.activity>>["activity"]>([]);
+  const [open, setOpen] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function load() {
+    setErr(null);
+    try {
+      setRows((await api.activity(binding.id)).activity ?? []);
+    } catch (e) {
+      setErr(String(e));
+    }
+  }
+
+  return (
+    <div className="ctl" style={{ marginTop: 14 }}>
+      <details onToggle={(e) => {
+        const isOpen = (e.target as HTMLDetailsElement).open;
+        setOpen(isOpen);
+        if (isOpen) load();
+      }}>
+        <summary className="section" style={{ marginTop: 0, cursor: "pointer" }}>
+          Recent activity
+        </summary>
+
+        {err && <p className="err">{err}</p>}
+
+        <div className="ctl-row" style={{ marginTop: 6 }}>
+          <button className="act" onClick={load} disabled={!open}>Refresh</button>
+        </div>
+
+        {/* Never having said anything is a real answer, and the one a driver that is not
+            working gives. Saying so beats an empty box that could equally mean "still loading". */}
+        {rows.length === 0
+          ? <p className="hint">Nothing recorded for this one yet.</p>
+          : (
+            <table className="pg" style={{ marginTop: 6 }}>
+              <tbody>
+                {rows.map((r, i) => (
+                  <tr key={`${r.at}-${i}`}>
+                    <td className="sub" style={{ whiteSpace: "nowrap" }}>
+                      {new Date(r.at * 1000).toLocaleTimeString()}
+                    </td>
+                    <td className="sub">{r.kind}</td>
+                    <td className="k">{r.name}</td>
+                    <td>{r.value === null || r.value === undefined
+                      ? <i className="sub">—</i>
+                      : typeof r.value === "object"
+                        ? JSON.stringify(r.value)
+                        : String(r.value)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+      </details>
+    </div>
+  );
+}
+
+/** What came back from the last browse or search.
+ *
+ *  The half of `browse` that no other control can show. A command cannot return anything, so
+ *  the page arrives later as a notification — and without somewhere for it to land, pressing
+ *  Browse looks exactly like pressing a button that does nothing. Bringing up a media driver is
+ *  mostly finding out whether anything came back and whether the ids are usable.
+ *
+ *  Every item plays with the id the driver gave it, which is also the check that matters: an id
+ *  that does not round-trip through `play_item` is a driver bug, and this is where it shows.
+ */
+function Results({ binding, busy, onPlay }: {
+  binding: Binding; busy: boolean; onPlay: (id: string) => void;
+}) {
+  const page = binding.results;
+  if (!page) return null;
+
+  const items = page.items ?? [];
+  return (
+    <div className="ctl" style={{ marginTop: 14 }}>
+      <div className="section" style={{ marginTop: 0 }}>
+        {page.searched ? "Search results" : "Browse results"}
+        {page.total !== null && page.total > items.length && (
+          <i style={{ fontWeight: 400 }}> — {items.length} of {page.total}</i>
+        )}
+      </div>
+
+      {/* A driver that answered with nothing has still answered, and saying so is the whole
+          difference between "no results" and "the command never arrived". */}
+      {items.length === 0 && <p className="hint">Answered, with nothing in it.</p>}
+
+      {items.map((item, i) => (
+        <div className="ctl-row" key={`${item.id}-${i}`} style={{ marginBottom: 4 }}>
+          {item.art
+            ? <img src={item.art} alt="" width={28} height={28}
+                   style={{ borderRadius: 3, objectFit: "cover" }} />
+            : <span style={{ width: 28 }} />}
+          <span style={{ flex: 1, minWidth: 0 }}>
+            <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {item.name || <i>unnamed</i>}
+            </span>
+            {item.subtitle && <span className="sub">{item.subtitle}</span>}
+          </span>
+          {item.container && <span className="sub">container</span>}
+          <button className="act" disabled={busy || item.playable === false}
+                  onClick={() => onPlay(item.id)}>
+            Play
+          </button>
+        </div>
+      ))}
+
+      {/* The ids are the part worth reading when something is wrong — a name looks fine while
+          the id it plays with is empty. */}
+      <details style={{ marginTop: 6 }}>
+        <summary className="sub">Raw</summary>
+        <pre className="sub" style={{ overflowX: "auto", maxHeight: 200 }}>
+          {JSON.stringify(items, null, 2)}
+        </pre>
+      </details>
+    </div>
+  );
 }
 
 /** Commands a bespoke surface draws itself, so the generic renderer leaves them alone. */

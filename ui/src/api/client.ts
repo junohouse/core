@@ -210,6 +210,13 @@ export const api = {
       binding, name, params, surface: "ui",
     }),
 
+  /** What this one device has actually said, newest first — state and events interleaved,
+   *  because the question a driver bring-up asks is chronological. */
+  activity: (binding: number, limit = 40) =>
+    json<{ activity: { at: number; kind: "state" | "event"; name: string; value: unknown }[] }>(
+      `/device/activity?binding=${binding}&limit=${limit}`,
+    ),
+
   renameDevice: (device: number, name: string) =>
     post<{ ok?: boolean; error?: string }>("/device/rename", { device, name }),
 
