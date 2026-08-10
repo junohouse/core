@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, type Adapter, type AdapterNode, type Device, type Project } from "../../api";
 import { Tip } from "../../components/Dialogs";
+import { Actions } from "./Actions";
 
 /** Everything an adapter coordinator has to say about itself.
  *
@@ -91,6 +92,15 @@ export function AdapterTab({ device, project, refresh }: {
     <div className="panel-body">
       <Health adapter={adapter} coordinators={adapter?.coordinators.length ?? 0} />
 
+      {/* Pairing belongs here, next to the list it fills.
+        *
+        * A mesh is not a bridge: there is nothing to browse until somebody opens the network
+        * and presses a button on the device, so "found, not yet added" is empty by design
+        * until that happens. Putting the control anywhere else — or nowhere, which is where it
+        * was — leaves this pane reading "Nothing waiting" with no way to make anything wait. */}
+      <div className="section" style={{ marginTop: 0 }}>Pairing</div>
+      <Actions device={device.id} onRan={read} />
+
       {nodes.length > 0 && (
         <>
           <div className="panel-head" style={{ paddingLeft: 0 }}>
@@ -139,7 +149,8 @@ export function AdapterTab({ device, project, refresh }: {
 
       {!nodes.length && !adapter?.has_ui && (
         <p className="empty">
-          Nothing waiting. Anything this system finds from now on appears here.
+          Nothing waiting. Open the network above, then put the device into pairing mode —
+          on most it is a button held until the light blinks. It appears here when it joins.
         </p>
       )}
     </div>

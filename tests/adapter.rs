@@ -236,7 +236,7 @@ fn reconciling_one_coordinator_leaves_the_others_routes_alone() {
         kind: "light".into(),
         capabilities: Default::default(),
         online: true,
-        room: String::new(),
+        ..Default::default()
     }];
     let nodes_b = vec![Node {
         node: "n1".into(),
@@ -246,7 +246,7 @@ fn reconciling_one_coordinator_leaves_the_others_routes_alone() {
         kind: "light".into(),
         capabilities: Default::default(),
         online: true,
-        room: String::new(),
+        ..Default::default()
     }];
 
     // Coordinator 1's n1 is device 100; coordinator 2's n1 is device 200.
@@ -284,7 +284,7 @@ fn an_unadopted_node_gets_no_route() {
         kind: "light".into(),
         capabilities: Default::default(),
         online: true,
-        room: String::new(),
+        ..Default::default()
     }];
     adapters.reconcile(1, &nodes, &|_, _| None);
     assert!(adapters.node_of.lock().is_empty());

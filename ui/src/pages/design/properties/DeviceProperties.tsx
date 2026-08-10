@@ -8,6 +8,7 @@ import { coerce } from "../../../lib/project";
 import { classIcon } from "../../../components/icons";
 import { Markdown } from "../../../components/Markdown";
 import { Tabs, titled } from "../../../components/Tabs";
+import { Actions } from "../Actions";
 import { AdapterTab } from "../AdapterTab";
 import { Controls } from "../controls/Controls";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
@@ -25,8 +26,9 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   onGone: () => void;
 }) {
   const [tab, setTab] =
-    useState<"properties" | "controls" | "info" | "adapter" | "connections" | "docs">(
-      "properties");
+    useState<
+      "properties" | "controls" | "actions" | "info" | "adapter" | "connections" | "docs"
+    >("properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
   const own = Object.keys(device.properties);
@@ -54,10 +56,25 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   const hasWiring = (!!wiring && (wiring.control.length > 0 || wiring.signal.length > 0))
     || device.bindings.some((b) => canSource(b) || DRIVABLE.has(b.kind));
 
+  // Whether this driver declares anything beyond its contract. Asked per device rather than
+  // read off the project, because the project's driver list does not carry the manifest's
+  // actions and two devices sharing a driver can still differ — a Zigbee coordinator offers
+  // `permit_join`, a sensor behind it offers a hold time, and both are `juno.zigbee`.
+  const [hasActions, setHasActions] = useState(false);
+  useEffect(() => {
+    let live = true;
+    setHasActions(false);
+    api.deviceActions(device.id)
+      .then((r) => { if (live) setHasActions((r.actions?.length ?? 0) > 0); })
+      .catch(() => { /* no actions rather than a red box; the tab simply does not appear */ });
+    return () => { live = false; };
+  }, [device.id]);
+
   const tabs = [
     "properties",
     ...(isCoordinator ? ["adapter"] as const : []),
     "controls",
+    ...(hasActions ? ["actions"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
     "info",
     // The driver's own documentation — how to pair it, what its properties mean, what it does
@@ -178,17 +195,29 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
             {isBridge && (
               <>
                 <div className="section">Devices behind it</div>
-                <p className="hint">
-                  Lights, remotes and sensors — read straight off the bridge. Adding another
-                  does not need pairing again.
-                </p>
-                <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
-                  <button className="act primary"
-                          disabled={!room && project.rooms.length === 0}
-                          onClick={() => driver && onBrowse(device.id, driver)}>
-                    Add devices from this bridge
-                  </button>
-                </div>
+                {isCoordinator ? (
+                  // A mesh has nothing to browse. Its devices arrive by being paired, one at a
+                  // time, and they show up under Adapter — so sending somebody to a browse
+                  // dialog here would offer them an empty list and no way to fill it.
+                  <p className="hint">
+                    This one pairs rather than browses: open the network on the Adapter tab,
+                    put the device into pairing mode, and it appears there to be added.
+                  </p>
+                ) : (
+                  <>
+                    <p className="hint">
+                      Lights, remotes and sensors — read straight off the bridge. Adding another
+                      does not need pairing again.
+                    </p>
+                    <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
+                      <button className="act primary"
+                              disabled={!room && project.rooms.length === 0}
+                              onClick={() => driver && onBrowse(device.id, driver)}>
+                        Add devices from this bridge
+                      </button>
+                    </div>
+                  </>
+                )}
               </>
             )}
 
@@ -203,6 +232,17 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
 
         {tab === "adapter" && (
           <AdapterTab device={device} project={project} refresh={refresh} />
+        )}
+
+        {tab === "actions" && (
+          <>
+            <p className="hint">
+              What this driver can do beyond its contract — pairing, calibration, and the things
+              only this kind of system has. Read from the driver, so it stays right when the
+              driver changes.
+            </p>
+            <Actions device={device.id} onRan={refresh} />
+          </>
         )}
 
         {tab === "connections" && (
