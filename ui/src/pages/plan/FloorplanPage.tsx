@@ -34,25 +34,30 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
-  api, type Floorplan, type OpeningKind, type PlanItem, type PlanOpening, type PlanRoom,
-  type Project, type Storey,
+  api, type Binding, type Floorplan, type OpeningKind, type PlanItem, type PlanOpening,
+  type PlanRoom, type Project, type Room, type Storey,
 } from "../../api";
+import { Segmented } from "../../components/fields";
 import { dots as guess, type Adrift, type Dot } from "../../lib/place";
 import {
   DEFAULT_CUT, MIN_ITEM, MIN_ROOM, clamp, clampItem, clampOpening, clampPlan, clampRoom, contains,
-  lowest, polygon,
+  lowest, openSpace, polygon,
 } from "../../lib/plan";
 import { planDrop, type PlanDrop } from "../../lib/plandrop";
+import {
+  heldPreview, holdPreview, lit, type Composed, type Lit, type Step,
+} from "../../lib/scene";
 import { snap, wallHit, type SnapWorld } from "../../lib/snap";
 import {
   length as showLength, loadUnit, saveUnit, step as unitStep, type Unit,
 } from "../../lib/units";
 import { cx } from "../../lib/ui";
 import {
-  Canvas, boxOf, fit, type Box, type Draft, type Mods, type Spot, type Target,
+  Canvas, boxOf, fit, type Box, type Draft, type LightLayer, type Mods, type Spot, type Target,
 } from "./Canvas";
-import type { Sel, Tool } from "./draw";
+import type { Fixture, Layer, Sel, Tool } from "./draw";
 import { Inspector } from "./Inspector";
+import { Lighting, type Space } from "./Lighting";
 import { TOOLS, Tools } from "./Tools";
 
 /** How long after the last edit the drawing goes to the controller. Long enough that a run of
@@ -154,6 +159,29 @@ export function FloorplanPage({ project }: { project: Project }) {
   const [problems, setProblems] = useState<string[]>([]);
   const [fatal, setFatal] = useState<string | null>(null);
 
+  /**
+   * The lighting layer's whole session, held here rather than in `Lighting.tsx`.
+   *
+   * The canvas needs the composition — the wash on a room *is* the composed level, which is the
+   * only reason this is a plan and not a list — so it has to live above both panels. Once it does,
+   * the name belongs beside it: the panel unmounts every time somebody flicks back to the draw
+   * layer to move a wall.
+   *
+   * The undo-the-preview snapshot does not stop there. This page unmounts too, on an ordinary
+   * click on the System Design tab, and a snapshot lost there is a house left showing a preview
+   * with no button anywhere that puts it back — so it lives in `lib/scene.ts` and this is a
+   * mirror of it. Finding one on mount also decides the layer: coming back to a lit house on the
+   * draw layer would hide the only **Put it back** there is.
+   */
+  const [layer, setLayer] = useState<Layer>(() => (heldPreview() ? "light" : "draw"));
+  const [composed, setComposed] = useState<Composed>({});
+  const [sceneName, setSceneName] = useState("");
+  const [preview, showPreview] = useState<Step[] | null>(heldPreview);
+  const setPreview = useCallback((back: Step[] | null) => {
+    holdPreview(back);
+    showPreview(back);
+  }, []);
+
   /* ---------------------------------------------------------------- the live document */
 
   // Handlers built on one render must still write against the document as it is now, not the one
@@ -227,6 +255,84 @@ export function FloorplanPage({ project }: { project: Project }) {
   dotRef.current = new Map(
     placed.filter((d) => d.storey === storey?.id).map((d) => [String(d.binding), d]),
   );
+
+  /* ---------------------------------------------------------------- the lighting layer */
+
+  /** Which core room a binding is in, off `Room.bindings` rather than off `Binding.room` — the ids
+   *  are the join and the title is prose two rooms are allowed to share. The same reading
+   *  `lib/place.ts` does, for the same reason. */
+  const roomsByBinding = useMemo(() => {
+    const at = new Map<number, Room>();
+    for (const room of project.rooms) for (const id of room.bindings) at.set(id, room);
+    return at;
+  }, [project]);
+  const roomOf = useCallback((binding: number) => roomsByBinding.get(binding), [roomsByBinding]);
+
+  /**
+   * What a capture would cover, from the selected fixture's room outward.
+   *
+   * Naming one room to `/scene/capture` silently widens to the whole open space — `capture_scene`
+   * calls `open_space_of` on a one-room list — so a kitchen open to a living room comes back as a
+   * scene covering both. That is right, and until now it was invisible: the only way to find out
+   * was to save one and read the scene back. The plan is the one screen that already knows which
+   * rooms the archways join, so the button names them and the canvas highlights them.
+   */
+  const space = useMemo((): (Space & { shapes: Set<string> }) | null => {
+    if (layer !== "light" || !plan || !storey || sel?.kind !== "device") return null;
+    const room = roomsByBinding.get(Number(sel.id));
+    const shape = room && storey.rooms.find((r) => r.roomId === room.id);
+    if (!room || !shape) return null;
+    const ids = openSpace(storey, plan.wall, shape.id);
+    const also = ids
+      .filter((id) => id !== shape.id)
+      .map((id) => storey.rooms.find((r) => r.id === id)?.roomId)
+      .map((rid) => project.rooms.find((r) => r.id === rid))
+      .filter((r): r is Room => r != null);
+    return { room, also, shapes: new Set(ids) };
+  }, [layer, plan, storey, sel, roomsByBinding, project]);
+
+  /**
+   * Every light on this floor, coloured by what it has been told or — where nobody has told it
+   * anything — by what it is reporting, and what each room adds up to.
+   *
+   * Off `placed`, so the two layers agree about where a fixture is down to the last centimetre and
+   * groups are already dropped: a group binding is an ordinary `light` binding on a group device,
+   * and drawing both shows three cans four times while telling both in one scene sends the same
+   * bulb two levels.
+   */
+  const light = useMemo((): LightLayer | null => {
+    if (layer !== "light" || !storey) return null;
+    const bindings = new Map<number, Binding>();
+    for (const d of project.devices) for (const b of d.bindings) bindings.set(b.id, b);
+
+    const fixtures: Fixture[] = [];
+    for (const d of placed) {
+      if (d.storey !== storey.id || d.kind !== "light") continue;
+      const b = bindings.get(d.binding);
+      if (b) fixtures.push({ binding: d.binding, name: d.name, x: d.x, y: d.y,
+                             ...lit(b, composed[d.binding]) });
+    }
+
+    // One wash per drawn shape, over the lights that are *in that core room* rather than over the
+    // ones standing inside its outline: a dot dragged a foot past a wall is still the kitchen's
+    // bulb, because which room a device belongs to is System Design's to say and not the drawing's.
+    // Mean level, and the colour of the brightest — an average of two hexes is a colour neither
+    // lamp is showing.
+    const wash: Record<string, Lit> = {};
+    for (const shape of storey.rooms) {
+      if (shape.roomId == null) continue;
+      const known = fixtures.filter(
+        (f) => roomsByBinding.get(f.binding)?.id === shape.roomId && f.level !== null,
+      );
+      if (!known.length) continue;
+      wash[shape.id] = {
+        level: known.reduce((n, f) => n + (f.level ?? 0), 0) / known.length,
+        hex: known.reduce((a, b) => ((b.level ?? 0) > (a.level ?? 0) ? b : a)).hex,
+      };
+    }
+
+    return { fixtures, wash, space: space?.shapes ?? new Set<string>() };
+  }, [layer, storey, placed, project, composed, roomsByBinding, space]);
 
   const setGesture = useCallback((g: Gesture | null) => {
     grip.current = g;
@@ -448,6 +554,16 @@ export function FloorplanPage({ project }: { project: Project }) {
    * nothing.
    */
   useEffect(() => { setSel(null); }, [storeyId]);
+
+  /**
+   * Switching layers drops the selection and puts the pointer back to Select.
+   *
+   * A room selected on the draw layer is not a fixture, so carrying it across would leave the
+   * lighting panel describing something it has no controls for; and a tool left up — Door, say —
+   * would turn the first press on a lit drawing into an opening nobody wanted, with the tool strip
+   * that would have explained it hidden on this layer.
+   */
+  useEffect(() => { setSel(null); setTool("select"); }, [layer]);
 
   /* ---------------------------------------------------------------- geometry */
 
@@ -711,6 +827,13 @@ export function FloorplanPage({ project }: { project: Project }) {
     const doc = planRef.current;
     const here = now();
     if (!doc || !here) return;
+    // The lighting layer picks fixtures; it does not draw. Everything below this line writes the
+    // document and saves it — a press inside a room starts a move, the corner handles resize —
+    // while the tool strip, the handles, the extents and the Inspector are all hidden, so the
+    // edit happens with nothing on screen that could explain it and no panel to undo it from.
+    // `Lighting.tsx` says in its first paragraph that nothing there touches the drawing; this is
+    // what makes that true of the canvas underneath it as well.
+    if (layer === "light") { if (target?.kind !== "handle") setSel(target); return; }
     const opening = OPENING_TOOLS[tool];
     if (opening) {
       setGesture({ at: "open", opening, on: wallHit(here, doc.wall, at.x, at.y) });
@@ -745,7 +868,7 @@ export function FloorplanPage({ project }: { project: Project }) {
       return;
     }
     setSel(null);
-  }, [now, tool, sel, put, setGesture]);
+  }, [now, tool, sel, put, setGesture, layer]);
 
   const onMove = useCallback((at: Spot, mods: Mods) => {
     const doc = planRef.current;
@@ -868,6 +991,15 @@ export function FloorplanPage({ project }: { project: Project }) {
     if (s.kind === "device") {
       const d = dotRef.current.get(s.id);
       if (!d) return "";
+      // On the lighting layer the sentence is about the light rather than about the drawing: how
+      // bright it is, and whether this scene has anything to say about it. A screen reader gets
+      // nothing at all from a wash and a halo, so the label is the whole of that information.
+      const f = light?.fixtures.find((x) => String(x.binding) === s.id);
+      if (f) {
+        return `${f.name}, ${roomOf(f.binding)?.title ?? on.name}, `
+          + (f.level === null ? "not reporting" : `${Math.round(f.level)} percent`)
+          + (composed[f.binding] ? ", set in this scene" : "");
+      }
       // The sentence ends on whether it is a guess, because that is the one thing a screen reader
       // cannot get from the dashes.
       return `${d.name}, ${d.kind}, ${on.name}`
@@ -885,7 +1017,7 @@ export function FloorplanPage({ project }: { project: Project }) {
     }
     const o = on.openings.find((x) => x.id === s.id);
     return o ? `${o.kind}, ${say(o.width)} wide, ${on.name}` : "";
-  }, [storey, say]);
+  }, [storey, say, light, composed, roomOf]);
 
   const nudge = useCallback((dx: number, dy: number, big: boolean) => {
     const on = now();
@@ -1038,14 +1170,23 @@ export function FloorplanPage({ project }: { project: Project }) {
         setSel(null);
         return;
       }
-      if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); removeSel(); return; }
-      if (e.key === "[") { rotate(-1); return; }
-      if (e.key === "]") { rotate(1); return; }
       if (e.key === "0") {
         const on = now();
         if (planRef.current && on) setView(fit(planRef.current, on));
         return;
       }
+      // Nothing below this line on the lighting layer. Every one of them edits the drawing and
+      // saves it — Delete forgets a fixture's placement or removes a room outright, an arrow
+      // promotes a guessed dot into a pinned one, `[` turns a room a quarter — and none of them
+      // has an affordance there: the tool strip is hidden, the handles and the dimension chain
+      // are suppressed, and the panel that would explain the edit has been replaced by the
+      // lighting one, whose first paragraph says nothing here writes `PUT /floorplan`. The tool
+      // letters were the only part of this that was guarded, and they were the part that showed.
+      // ⌘S, ⌘Z, Escape and `0` stay live above: saving, undoing and framing are not drawing.
+      if (layer === "light") return;
+      if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); removeSel(); return; }
+      if (e.key === "[") { rotate(-1); return; }
+      if (e.key === "]") { rotate(1); return; }
       if (e.key.startsWith("Arrow")) {
         e.preventDefault();
         const [dx, dy] = e.key === "ArrowLeft" ? [-1, 0] : e.key === "ArrowRight" ? [1, 0]
@@ -1059,7 +1200,7 @@ export function FloorplanPage({ project }: { project: Project }) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [save, undo, redo, removeSel, rotate, nudge, place, now, schedule, setGesture]);
+  }, [save, undo, redo, removeSel, rotate, nudge, place, now, schedule, setGesture, layer]);
 
   /* ---------------------------------------------------------------- rendering */
 
@@ -1108,7 +1249,7 @@ export function FloorplanPage({ project }: { project: Project }) {
 
   return (
     <div className="pl">
-      <Tools plan={plan} storey={storey.id} setStorey={setStorey} edit={edit}
+      <Tools plan={plan} storey={storey.id} setStorey={setStorey} edit={edit} layer={layer}
              tool={tool} setTool={setTool} unit={unit} setUnit={setUnit}
              grid={grid} setGrid={setGrid} adrift={adrift} putOnFloor={putOnFloor}
              startDrag={setCarry}
@@ -1121,10 +1262,17 @@ export function FloorplanPage({ project }: { project: Project }) {
         <div className="pl-strap">
           <span className="pl-floorname">{storey.name}</span>
           <span className={cx("pl-status", status)}>{word[status]}</span>
+          {/* A layer of the same drawing, not a second page. The walls dim, the fixtures light up,
+              and the storey, the selection, the undo stack and the save carry straight across. */}
+          <Segmented value={layer} onChange={setLayer} label="Layer"
+                     options={[{ id: "draw", label: "Draw" }, { id: "light", label: "Lighting" }]} />
           <span className="spread" />
           <span className="sub">
-            {storey.rooms.length} rooms · {storey.openings.length} openings · {storey.items.length} items
-            {" · "}wheel zooms, space drags, 0 fits
+            {layer === "light"
+              ? `${light?.fixtures.length ?? 0} lights · nothing here moves the house until you `
+                + "press Try it"
+              : `${storey.rooms.length} rooms · ${storey.openings.length} openings · `
+                + `${storey.items.length} items · wheel zooms, space drags, 0 fits`}
           </span>
         </div>
 
@@ -1156,6 +1304,7 @@ export function FloorplanPage({ project }: { project: Project }) {
         )}
 
         <Canvas plan={plan} storey={storey} sel={sel} tool={tool} unit={unit}
+                layer={layer} light={light}
                 dots={placed.filter((d) => d.storey === storey.id)}
                 view={view} setView={setView} draft={draft} grid={grid}
                 setNear={(m) => { near.current = m; }}
@@ -1170,9 +1319,20 @@ export function FloorplanPage({ project }: { project: Project }) {
         <p className="sr-only" aria-live="polite">{sel ? describe(sel) : "Nothing selected"}</p>
       </div>
 
-      <Inspector plan={plan} storey={storey} sel={sel} project={project} unit={unit}
-                 dot={sel?.kind === "device" ? dotRef.current.get(sel.id) : undefined}
-                 moveDot={moveDot} patch={patch} remove={removeSel} />
+      {layer === "light"
+        ? (
+          <Lighting project={project} fixtures={light?.fixtures ?? []} roomOf={roomOf}
+                    sel={sel?.kind === "device" ? Number(sel.id) : null}
+                    setSel={(b) => setSel({ kind: "device", id: String(b) })}
+                    composed={composed} setComposed={setComposed}
+                    name={sceneName} setName={setSceneName}
+                    space={space} preview={preview} setPreview={setPreview} />
+        )
+        : (
+          <Inspector plan={plan} storey={storey} sel={sel} project={project} unit={unit}
+                     dot={sel?.kind === "device" ? dotRef.current.get(sel.id) : undefined}
+                     moveDot={moveDot} patch={patch} remove={removeSel} />
+        )}
     </div>
   );
 }

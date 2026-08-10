@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { Toaster } from "sonner";
 import { api, type Project } from "./api";
+import { heldPreview } from "./lib/scene";
 import { usePoll } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
@@ -77,6 +78,18 @@ export default function App() {
       </div>
 
       <footer className="status">
+        {/* The lighting layer's **Try it** moves the real house, and its **Put it back** is on a
+            page that is not mounted from anywhere else in this app. The snapshot survives the tab
+            change — it is held in `lib/scene.ts`, not in the page — but a house left showing a
+            preview while somebody wires up a driver two tabs away has to say so somewhere that is
+            always on screen. Read on every render, which the two-second poll makes plentiful;
+            module state does not notify and does not need to for a line that appears within one
+            poll of the button being pressed. */}
+        {heldPreview() && view !== "plan" && (
+          <button className="status-warn" onClick={() => setView("plan")}>
+            The lights are showing a preview — put it back
+          </button>
+        )}
         <span>{project.rooms.length} rooms</span>
         <span>{project.devices.length} devices</span>
         <span>{project.drivers.length} drivers</span>

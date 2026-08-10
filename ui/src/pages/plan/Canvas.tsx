@@ -29,13 +29,14 @@ import {
 } from "react";
 import type { Floorplan, Storey } from "../../api";
 import type { Dot } from "../../lib/place";
-import { clamp, polygon } from "../../lib/plan";
+import { clamp, path, polygon } from "../../lib/plan";
 import { PLAN_MIME } from "../../lib/plandrop";
+import type { Lit } from "../../lib/scene";
 import type { Unit } from "../../lib/units";
 import { activate, cx } from "../../lib/ui";
 import {
-  Chain, DeviceMark, Extents, ItemMark, OpeningMark, PlanDefs, RoomLabel, RoomShape, type Sel,
-  type Tool,
+  Chain, DeviceMark, Extents, FixtureMark, ItemMark, OpeningMark, PlanDefs, RoomLabel, RoomShape,
+  RoomWash, type Fixture, type Layer, type Sel, type Tool,
 } from "./draw";
 
 export type Spot = { x: number; y: number };
@@ -56,6 +57,23 @@ export type Draft =
 /** Modifier state, read once at the source. Shift forces the axis lock in `lib/snap.ts`; alt is
  *  what suspends snapping for the one wall that genuinely is 7 cm off its neighbour. */
 export type Mods = { shift: boolean; alt: boolean };
+
+/**
+ * Everything the lighting layer adds to the same drawing. Worked out by the page, which is the
+ * only thing that holds both the composition and the live project; this file draws it.
+ */
+export type LightLayer = {
+  /** The lights on this floor, already coloured. Only `kind === "light"`, and groups already
+   *  dropped by `lib/place.ts` — drawing a group as well as its members shows three cans four
+   *  times, and telling both in one scene sends the same bulb two levels. */
+  fixtures: Fixture[];
+  /** What each drawn shape's lights add up to, by shape id. Absent means nothing lit in it. */
+  wash: Record<string, Lit>;
+  /** The shapes a capture would cover, by shape id: the room somebody picked plus everything an
+   *  archway joins it to. Highlighted *before* the button is pressed, because widening is what
+   *  core does silently and this is the one screen that can show it. */
+  space: Set<string>;
+};
 
 /** How far, in **pixels**, a snap reaches. Turned into metres against the live zoom before it
  *  reaches `snap()` — a fixed metre radius is a whole room at 3 m across and invisible at 60. */
@@ -102,11 +120,14 @@ function Pick({ kind, id, on, label, onSelect, children }: {
 }
 
 export function Canvas({
-  plan, storey, dots, sel, tool, unit, view, setView, draft, setNear, grid,
+  plan, storey, dots, sel, tool, unit, view, setView, draft, setNear, grid, layer, light,
   onDown, onMove, onUp, onDragTo, onDragOut, onDropAt, onSelect, describe,
 }: {
   plan: Floorplan;
   storey: Storey;
+  layer: Layer;
+  /** Null on the draw layer. Non-null is what makes this the lighting drawing. */
+  light: LightLayer | null;
   /** The devices standing on **this** floor, already filtered by the page. A dot on another
    *  storey is not drawn faintly or greyed — it is not drawn, because a plan is one floor and a
    *  bulb from upstairs hanging over the kitchen is a drawing that says something false. */
@@ -275,11 +296,16 @@ export function Canvas({
   };
 
   const handle = view.w * 0.012;
-  const selBox = sel && sel.kind !== "opening" ? boxOf(storey, sel) : null;
-  const selRoom = sel?.kind === "room" ? storey.rooms.find((r) => r.id === sel.id) : undefined;
+  // Nothing is resized, dimensioned or dragged out corner to corner on the lighting layer: the
+  // tool strip is not up, and handles on a room somebody is lighting are handles they can only
+  // press by accident.
+  const drawing = layer === "draw";
+  const selBox = drawing && sel && sel.kind !== "opening" ? boxOf(storey, sel) : null;
+  const selRoom = drawing && sel?.kind === "room"
+    ? storey.rooms.find((r) => r.id === sel.id) : undefined;
 
   return (
-    <svg ref={svg} className={cx("pl-canvas", `tool-${tool}`)}
+    <svg ref={svg} className={cx("pl-canvas", `tool-${tool}`, `layer-${layer}`)}
          viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`}
          onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
          onWheel={wheel}
@@ -343,22 +369,44 @@ export function Canvas({
           <ItemMark item={item} wall={plan.wall} />
         </Pick>
       ))}
+      {/* The light itself, over the floor and under everything that is drawn on it. A wash painted
+          over the room names and the door swings would read as fog rather than as light. */}
+      {light && storey.rooms.map((room) => {
+        const at = light.wash[room.id];
+        return at ? <RoomWash key={room.id} room={room} at={at} /> : null;
+      })}
+      {light && storey.rooms.filter((r) => light.space.has(r.id)).map((room) => (
+        <path key={room.id} className="pl-space" d={path(polygon(room))} pointerEvents="none" />
+      ))}
+
       {storey.rooms.map((room) => (
         <RoomLabel key={room.id} room={room} unit={unit}
                    accent={sel?.kind === "room" && sel.id === room.id} />
       ))}
 
       {/* Over the rooms and their labels: a device stands *in* a room, and a dot under the floor
-          is a dot nobody can grab. */}
-      {dots.map((d) => (
-        <Pick key={d.binding} kind="device" id={String(d.binding)} onSelect={onSelect}
-              on={sel?.kind === "device" && sel.id === String(d.binding)}
-              label={describe({ kind: "device", id: String(d.binding) })}>
-          <DeviceMark at={d} name={d.name} ghost={!d.arranged} />
-        </Pick>
-      ))}
+          is a dot nobody can grab.
 
-      <Extents rooms={storey.rooms} wall={plan.wall} unit={unit} />
+          On the lighting layer the lights replace the dots rather than joining them. A sensor and
+          a television drawn beside the fixtures are two more circles to miss when clicking one,
+          and this layer has nothing to say about either — that is what the draw layer is for. */}
+      {light
+        ? light.fixtures.map((f) => (
+          <Pick key={f.binding} kind="device" id={String(f.binding)} onSelect={onSelect}
+                on={sel?.kind === "device" && sel.id === String(f.binding)}
+                label={describe({ kind: "device", id: String(f.binding) })}>
+            <FixtureMark at={f} sel={sel?.kind === "device" && sel.id === String(f.binding)} />
+          </Pick>
+        ))
+        : dots.map((d) => (
+          <Pick key={d.binding} kind="device" id={String(d.binding)} onSelect={onSelect}
+                on={sel?.kind === "device" && sel.id === String(d.binding)}
+                label={describe({ kind: "device", id: String(d.binding) })}>
+            <DeviceMark at={d} name={d.name} ghost={!d.arranged} />
+          </Pick>
+        ))}
+
+      {drawing && <Extents rooms={storey.rooms} wall={plan.wall} unit={unit} />}
       {selRoom && <Chain room={selRoom} unit={unit} gap={Math.max(plan.wall * 3, 0.5)} />}
 
       {/* The corners of whatever is selected, sized off the view so they stay the same size on

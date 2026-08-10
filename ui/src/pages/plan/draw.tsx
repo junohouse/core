@@ -22,6 +22,7 @@
 
 import type { PlanItem, PlanOpening, PlanRoom } from "../../api";
 import { area, flight, label, path, polygon, round } from "../../lib/plan";
+import type { Lit } from "../../lib/scene";
 import { area as showArea, length as showLength, type Unit } from "../../lib/units";
 import { cx } from "../../lib/ui";
 
@@ -31,6 +32,17 @@ import { cx } from "../../lib/ui";
  */
 export type Tool =
   | "select" | "room" | "door" | "window" | "archway" | "halfwall" | "stairs" | "void";
+
+/**
+ * Which layer of the same drawing is showing.
+ *
+ * A layer rather than a second page, and that is the whole design of the lighting mode: the walls
+ * dim, the fixtures light up, and everything underneath — the storey, the selection, the undo
+ * stack, the save — is the one document it always was. A separate Lighting page would have needed
+ * its own copy of the canvas, the floor selector and the read-before-save guard, and would then
+ * have shown a plan drawn a minute ago.
+ */
+export type Layer = "draw" | "light";
 
 /** What the inspector is describing. Ids are unique per kind across the whole document — core's
  *  `check` refuses otherwise — so a selection never has to say which floor it is on.
@@ -230,6 +242,79 @@ export function DeviceMark({ at, name, ghost }: {
         {name}
       </text>
     </>
+  );
+}
+
+/* ------------------------------------------------------------------ the lighting layer */
+
+/** A light where it stands, and what it is showing there. `Lit` is composed-first: what the
+ *  fixture has been told for the scene being written, falling back to what it is reporting. */
+export type Fixture = Lit & { binding: number; name: string; x: number; y: number };
+
+/**
+ * One light, coloured by what it is doing.
+ *
+ * The same bare dot the draw layer uses, lit. There is still no fixture type, no mounting height
+ * and no beam angle anywhere in the document — a pendant and a downlight have nothing to draw
+ * differently with, and a downlight symbol buys nothing at all until there is a lux calculation
+ * behind it to consume the aim and the throw. `Placement.fixtures` is the named upgrade path.
+ *
+ * ponytail: a dot with a halo. Add `Placement.fixtures` — a type, a mounting height and an aim per
+ * binding, `#[serde(default, skip_serializing_if)]` beside `devices` so every plan drawn before it
+ * round-trips byte for byte — the day something computes lux from it. Not before: a symbol that
+ * implies a beam nothing has calculated is a drawing that lies.
+ *
+ * Three states, and they are three because "off" and "nothing reported" are different answers. A
+ * lit fixture is filled and haloed; one that is off is a hollow ring; one that has never said
+ * anything is a dashed ring, the same grammar the draw layer already uses for a guessed position.
+ */
+export function FixtureMark({ at, sel }: { at: Fixture; sel: boolean }) {
+  const level = at.level;
+  const lit = (level ?? 0) > 0;
+  return (
+    <>
+      {/* The halo is what makes the drawing read as a lit room rather than as a chart of dots, and
+          it is the only thing on this page blurred in screen pixels rather than in metres — which
+          is right: a glow is a property of the picture, not of the house, so it should not grow
+          when somebody zooms in on one lamp. */}
+      {lit && (
+        <circle className="pl-glow" cx={round(at.x)} cy={round(at.y)} r={0.8} fill={at.hex}
+                opacity={0.12 + (level! / 100) * 0.45} />
+      )}
+      {/* Something to press. The ring is 34 cm across and hollow when the fixture is off, so on a
+          whole-house view its only hit area is a stroke a few pixels wide — and a fixture nobody
+          can click is a fixture nobody can put in a scene. */}
+      <circle cx={round(at.x)} cy={round(at.y)} r={0.34} fill="transparent" />
+      <circle className={cx("pl-fixture", sel && "sel", !lit && (level === null ? "mute" : "out"))}
+              cx={round(at.x)} cy={round(at.y)} r={0.17}
+              fill={lit ? at.hex : "none"} stroke={at.hex}
+              fillOpacity={lit ? 0.3 + (level! / 100) * 0.7 : 0} />
+      <text className="pl-fixture-name" x={round(at.x)} y={round(at.y)} dy={0.44}
+            textAnchor="middle" fontSize={0.19} pointerEvents="none">
+        {at.name}{level === null ? "" : ` ${Math.round(level)}%`}
+      </text>
+    </>
+  );
+}
+
+/**
+ * The room filled with what its lights add up to.
+ *
+ * This is the whole reason lighting is designed on a plan and not in a list: the wash tracks the
+ * **composed** level, so the drawing shows the scene before anything in the house has moved. There
+ * is no dry run anywhere in core — every command goes out to the hardware — so a picture is the
+ * only preview there can be that does not switch somebody's lights on.
+ *
+ * Screen-blended rather than laid over the floor at an opacity, so two washes of different colours
+ * meeting in an open plan brighten each other the way light does instead of the later one hiding
+ * the earlier.
+ */
+export function RoomWash({ room, at }: { room: PlanRoom; at: Lit }) {
+  const level = at.level ?? 0;
+  if (level <= 0) return null;
+  return (
+    <path className="pl-wash" d={path(polygon(room))} fill={at.hex}
+          opacity={0.05 + (level / 100) * 0.28} pointerEvents="none" />
   );
 }
 

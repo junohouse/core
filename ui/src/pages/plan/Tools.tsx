@@ -21,7 +21,7 @@ import {
 import { PLAN_MIME, planDrag, type PlanDrop } from "../../lib/plandrop";
 import { fromMetres, inputUnit, toMetres, type Unit } from "../../lib/units";
 import { cx } from "../../lib/ui";
-import type { Tool } from "./draw";
+import type { Layer, Tool } from "./draw";
 import { Field } from "./Inspector";
 
 /** Every tool, with the letter that reaches it from the canvas. The letters are also what the
@@ -42,12 +42,17 @@ export const TOOLS: { id: Tool; label: string; key: string }[] = [
 const GRIDS = [0, 0.05, 0.1, 0.25, 0.5, 1];
 
 export function Tools({
-  plan, storey, setStorey, edit, tool, setTool, unit, setUnit, grid, setGrid, adrift, putOnFloor,
-  startDrag, dim, axis, setAxis, live, onDim, onCancel, undo, redo, canUndo, canRedo,
+  plan, storey, setStorey, edit, layer, tool, setTool, unit, setUnit, grid, setGrid, adrift,
+  putOnFloor, startDrag, dim, axis, setAxis, live, onDim, onCancel, undo, redo, canUndo, canRedo,
 }: {
   plan: Floorplan;
   storey: string;
   setStorey: (id: string) => void;
+  /** On the lighting layer the drawing half of this panel is put away rather than left inert. A
+   *  tool strip that places nothing is a strip somebody presses twice and then distrusts, and the
+   *  page size is not a thing anybody adjusts while setting the lights. The floors and the devices
+   *  with nowhere to go stay: both are as useful under a wash as over one. */
+  layer: Layer;
   /** Devices the drawing has nowhere to put, and why. Never guessed at — see `lib/place.ts`. */
   adrift: Adrift[];
   putOnFloor: (binding: number) => void;
@@ -178,7 +183,7 @@ export function Tools({
   return (
     <div className="panel pl-tools">
       <div className="panel-head">
-        <span className="panel-title">Draw</span>
+        <span className="panel-title">{layer === "draw" ? "Draw" : "Floors"}</span>
         <span className="spread" />
         <button className="icon-btn" onClick={undo} disabled={!canUndo} title="Undo (⌘Z)"
                 aria-label="Undo"><Undo size={15} /></button>
@@ -187,6 +192,7 @@ export function Tools({
       </div>
 
       <div className="panel-body">
+        {layer === "draw" && <>
         {/* Drag a tool onto the board and it is placed where you let go; click one and the next
             press on the board places it. Both, in that order of preference, because that is the
             rule `pages/design/connections/Palette.tsx` already writes down for the same gesture:
@@ -270,6 +276,7 @@ export function Tools({
                      options={[{ id: "metric", label: "Metric" },
                                { id: "imperial", label: "Imperial" }]} />
         </div>
+        </>}
 
         <div className="pl-section">
           <div className="group">

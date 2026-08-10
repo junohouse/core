@@ -1,11 +1,22 @@
 import { useEffect, useState } from "react";
-import type { Binding, Command, Param } from "../../../api";
-import { Tip } from "../../../components/Dialogs";
+import type { Binding, Command, Param } from "../api";
+import { Tip } from "./Dialogs";
 
 /** One command, and the widget for one of its parameters.
  *
  *  Chosen from the parameter's resolved shape rather than from the device's class, which is
  *  what keeps a proxy written tomorrow controllable without anybody touching this file.
+ *
+ *  In `components/` rather than beside `pages/design/controls/`, where it was written, because
+ *  the lighting layer on the Floorplan page builds its fixture controls out of the same contract
+ *  and a page may not import from another page. Copying it would have meant two answers to "what
+ *  widget does a `u8` with a stated range get", and the second one would have been the one that
+ *  stopped tracking the contract.
+ *
+ *  Nothing here talks to the controller. `onCommit`/`onSend` hand the value back and the caller
+ *  decides what it means — System Design sends it at the device, the drawing board writes it into
+ *  a scene without touching the house. The commit-on-release in `Slider` below is why both work:
+ *  a value arrives once, when somebody has finished choosing it.
  */
 
 /** The commands worth reaching for first. Everything else is a plain button. */

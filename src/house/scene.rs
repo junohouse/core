@@ -31,6 +31,22 @@ use serde_json::Value;
 pub type SceneId = u32;
 
 /// One device, told one thing.
+///
+/// # Two rules for anything composing these by hand
+///
+/// A capture obeys both by construction; a drawing board where somebody sets each fixture has to
+/// be told, and the place to write it down is here rather than in the one screen that happens to
+/// exist today.
+///
+/// **Never an `on` step beside a `set_level` step for the same binding.** `on` is `truthy_of =
+/// "level"`, so a light at 40% has both, and [`capture_binding`] leaves the derived one out on
+/// purpose — see [`derived`]. Two steps deciding one thing race on the way back out, and which
+/// wins depends on the order the list happens to be in. A fixture given a level emits `set_level`
+/// alone.
+///
+/// **A fixture explicitly off emits `off` alone.** Not `set_level{0}`, which asks the contract
+/// whether zero is off or the dimmest on and gets a different answer per device, and not `off`
+/// with a level beside it, which is the first rule again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneStep {
     pub binding: BindingId,
@@ -100,20 +116,45 @@ impl Project {
         .map(|s| s.id)
     }
 
-    /// Keep a scene, replacing one of the same name in the same room.
+    /// Keep a scene, replacing one of the same name over any of the same rooms.
     ///
     /// Replacing rather than adding a second: "save this as Relax" said twice in one room is
     /// somebody adjusting the lamp and saving again, not asking for two scenes with one name.
-    pub fn put_scene(&mut self, title: &str, rooms: Vec<RoomId>, steps: Vec<SceneStep>) -> SceneId {
+    pub fn put_scene(
+        &mut self,
+        title: &str,
+        mut rooms: Vec<RoomId>,
+        steps: Vec<SceneStep>,
+    ) -> SceneId {
+        // Ordered and deduplicated here rather than at each caller, because the three callers
+        // build this list three different ways: a capture takes it from open-space order, an
+        // adopted import takes it from whatever a foreign file listed, and a drawing board takes
+        // it from the order somebody clicked the rooms. It is one list however it was arrived at,
+        // and what gets stored should not record which route it came by. Sorting one caller would
+        // only move the disagreement to the other two.
+        rooms.sort_unstable();
+        rooms.dedup();
         let key = title.trim().to_lowercase().replace(' ', "_");
-        // Matched on the name and the rooms together. "Relax" in the kitchen and "Relax" in the
-        // bedroom are two scenes; saving over the kitchen one twice is one.
-        if let Some(existing) = self
-            .scenes
-            .iter_mut()
-            .find(|s| s.rooms == rooms && s.key == key)
-        {
+        // Matched on the name and an *overlap* in the rooms, not on the exact list. "Relax" in
+        // the kitchen and "Relax" in the bedroom are two scenes and stay two. But "Evening" over
+        // the kitchen and "Evening" over the kitchen and the living room are one scene somebody
+        // widened, and exact equality leaves the house holding both: `scenes_in` offers each of
+        // them in the kitchen and `scene_named` picks between them by array position, so which
+        // one a keypad reaches is which one happens to be earlier in the file.
+        //
+        // Nobody types that room list. A capture derives it from the open space and the drawing
+        // board derives it from which fixtures were touched, so adding one more bulb to a
+        // composition and saving the same name again is the ordinary way to arrive at a second
+        // set — the sort above settles the order of a list, and only this settles its membership.
+        //
+        // The whole set is then replaced by the incoming one, which is also what brings a scene
+        // stored before the sort existed (`open_space_of` answers in plan order, so an open-plan
+        // capture stored [2, 1]) into the settled order rather than leaving it unmatchable.
+        if let Some(existing) = self.scenes.iter_mut().find(|s| {
+            s.key == key && (s.rooms == rooms || s.rooms.iter().any(|r| rooms.contains(r)))
+        }) {
             existing.title = title.trim().to_string();
+            existing.rooms = rooms;
             existing.steps = steps;
             return existing.id;
         }

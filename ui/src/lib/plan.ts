@@ -351,6 +351,43 @@ export function touches(room: PlanRect, x: number, y: number, wall: number): boo
   return nearV || nearH;
 }
 
+/** The kinds sight and sound pass through when nobody is touching them, which is core's
+ *  `OpeningKind::is_open`. A door is shut unless somebody opened it and a window between two rooms
+ *  is glass in a wall; these two are permanently open, and that is the fact an open plan turns on. */
+const OPEN = new Set(["archway", "halfwall"]);
+
+/**
+ * The shapes that are one space with this one, transitively. Core's `Floorplan::open_spaces`,
+ * asked from one room's end instead of listing every space at once.
+ *
+ * Here because the plan is the one screen that can *show* what capturing a scene does. Naming a
+ * single room silently widens to the whole open space — `Runtime::capture_scene` calls
+ * `open_space_of` on a one-room list — so a kitchen open to a living room comes back as a scene
+ * covering both, and until now the only way to find that out was to save one and read it back.
+ * Answering the same question here is what lets the button say so before it is pressed.
+ *
+ * Per storey, because an archway cannot join floor 0 to floor 1 and core's union-find is per floor
+ * too. Shape ids, in plan order; the caller maps them to core rooms through `roomId`, which is the
+ * same `filter_map` `open_space_of` does and drops an unlinked shape just as silently.
+ *
+ * O(openings × rooms) per pass and it re-passes until nothing grows, which is fine at plan sizes:
+ * `MAX_PLAN` is 60 m, so this is tens crossed with tens. Union-find, which is what core uses,
+ * would be more code than the thing it speeds up.
+ */
+export function openSpace(storey: Storey, wall: number, id: string): string[] {
+  const joined = new Set([id]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const o of storey.openings) {
+      if (!OPEN.has(o.kind)) continue;
+      const on = storey.rooms.filter((r) => touches(r, o.x, o.y, wall));
+      if (on.length < 2 || !on.some((r) => joined.has(r.id))) continue;
+      for (const r of on) if (!joined.has(r.id)) { joined.add(r.id); grew = true; }
+    }
+  }
+  return storey.rooms.filter((r) => joined.has(r.id)).map((r) => r.id);
+}
+
 /* ------------------------------------------------------------------ which floor */
 
 /**
@@ -706,6 +743,35 @@ export function check(): string {
     moved3.placement.rooms[3].storey === "1",
     `an arrangement stayed on ${moved3.placement.rooms[3].storey} while its shape moved to 1`,
   );
+
+  // The open plan, which is what the capture button on the lighting layer has to name before it
+  // is pressed. Three rooms in a row: an archway between the first two, a door between the first
+  // and the third. Core widens across the archway and not across the door, and getting that
+  // backwards means a button that promises to keep half of what somebody is looking at.
+  const terrace: Storey = {
+    ...ground(),
+    rooms: [
+      { ...box, id: "r1", shape: "rect", x: 1, y: 1, w: 4, h: 3 },
+      { ...box, id: "r2", shape: "rect", x: 5, y: 1, w: 4, h: 3 },
+      { ...box, id: "r3", shape: "rect", x: 1, y: 4, w: 4, h: 2 },
+    ],
+    openings: [
+      { id: "o1", kind: "archway", x: 5, y: 2.5, width: 1.6, along: "v" },
+      { id: "o2", kind: "door", x: 3, y: 4, width: 0.9, along: "h" },
+    ],
+  };
+  ok(JSON.stringify(openSpace(terrace, 0.2, "r1")) === JSON.stringify(["r1", "r2"]),
+     `an archway did not make one space: ${JSON.stringify(openSpace(terrace, 0.2, "r1"))}`);
+  ok(!openSpace(terrace, 0.2, "r1").includes("r3"), "a door widened a capture across it");
+  ok(JSON.stringify(openSpace(terrace, 0.2, "r3")) === JSON.stringify(["r3"]),
+     "a room with only a door to its neighbour was widened");
+  // Transitive, which is the half a single pass would get wrong: r3 reaches r2 only through r1.
+  const run: Storey = {
+    ...terrace,
+    openings: [terrace.openings[0], { id: "o2", kind: "halfwall", x: 3, y: 4, width: 1.6, along: "h" }],
+  };
+  ok(JSON.stringify(openSpace(run, 0.2, "r3")) === JSON.stringify(["r1", "r2", "r3"]),
+     `a half wall two rooms away did not join the space: ${JSON.stringify(openSpace(run, 0.2, "r3"))}`);
 
   return "plan ok";
 }

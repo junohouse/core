@@ -98,6 +98,74 @@
 .pl-pick.sel .pl-dot { stroke: #fff; stroke-width: .05; }
 .pl-pick.sel .pl-dot-name { fill: var(--accent); }
 
+/* ---------------------------------------------------------------- the lighting layer
+
+   A layer of the same drawing. The walls go quiet so the light is the only thing with any
+   contrast left, which is the entire visual argument for designing a scene on a plan: a room's
+   wash *is* its composed level, so the picture shows the scene without a single command leaving
+   the controller.
+
+   The dimming is written as rules that *miss* the lighting marks rather than as a blanket rule
+   with the marks exempted afterwards, and that is not a style preference: a CSS `opacity` beats
+   an SVG `opacity=` presentation attribute at any specificity, so an exemption saying `opacity:
+   1` would silently pin every wash and every halo to full whatever level they were computing —
+   which is precisely a drawing that no longer shows the scene. */
+
+.pl-canvas.layer-light .pl-pick path,
+.pl-canvas.layer-light .pl-pick rect,
+.pl-canvas.layer-light .pl-pick line { opacity: .42; }
+.pl-canvas.layer-light text:not(.pl-fixture-name) { opacity: .45; }
+.pl-canvas.layer-light .pl-pick.sel .pl-fixture-name { fill: var(--text); }
+
+/* Screen-blended, so two washes meeting in an open plan brighten each other the way light does
+   rather than the later one painting over the earlier. */
+.pl-wash { mix-blend-mode: screen; }
+
+/* Blurred in **screen** pixels, deliberately, and it is the only thing on this page that is. A
+   halo is a property of the picture and not of the house, so it must not grow into a five-metre
+   cloud when somebody zooms in on one lamp. */
+.pl-glow { filter: blur(9px); mix-blend-mode: screen; pointer-events: none; }
+
+.pl-fixture { stroke-width: .045; }
+/* Off, and known to be off: a hollow ring. Never reported anything: dashed, the same grammar the
+   draw layer uses for a position nobody has confirmed. The two are different answers and a plan
+   that draws them alike is one nobody trusts. */
+.pl-fixture.out { opacity: .55; }
+.pl-fixture.mute { opacity: .4; stroke-dasharray: .07 .06; }
+.pl-fixture.sel { stroke: #fff; stroke-width: .06; }
+.pl-fixture-name { fill: var(--plan-muted); }
+
+/* What a capture would widen to, drawn before the button is pressed. */
+.pl-space { fill: none; stroke: var(--on); stroke-width: .05; stroke-dasharray: .3 .18;
+            opacity: .8; }
+
+.pl-fixtures { list-style: none; margin: 6px 0 0; padding: 0; }
+.pl-fixtures li { display: flex; align-items: center; gap: 6px; border-radius: 7px;
+                  border-bottom: 1px solid var(--line); }
+.pl-fixtures li.on { background: #2a4d80; }
+.pl-fixtures .act { padding: 3px 7px; font-size: 11px; margin-right: 4px; }
+.pl-fixture-pick { flex: 1; min-width: 0; display: grid; grid-template-columns: auto 1fr;
+                   gap: 0 8px; background: none; border: 0; color: var(--text); font: inherit;
+                   padding: 5px 6px; cursor: pointer; text-align: left; }
+.pl-fixture-pick .swatch { grid-row: 1 / span 2; align-self: center; width: 14px; height: 14px;
+                           border-radius: 50%; border: 1px solid #04060c; }
+.pl-fixture-label { font-size: 12.5px; }
+.pl-fixture-pick .sub { color: var(--dim); font-size: 10.5px; }
+.pl-fixtures li.on .sub { color: #cbd6e8; }
+
+/* One command already in the scene, and the way back out of it. A chip rather than a row, because
+   a fixture usually has one or two and a list of one reads as a mistake. */
+.pl-chip { font: inherit; font-size: 10.5px; background: #2b3444; color: var(--text);
+           border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px;
+           margin: 0 4px 0 0; cursor: pointer; }
+.pl-chip:hover { border-color: var(--bad); }
+
+.pl-wide { width: 100%; margin-top: 6px; }
+.pl-try { display: flex; gap: 6px; margin-top: 8px; }
+.pl-try .act { flex: 1; }
+.pl-hint.warn { color: var(--warn); }
+.pl-hint strong { color: var(--text); }
+
 .pl-adrift { list-style: none; margin: 6px 0 0; padding: 0; }
 /* `grab` is the only thing on screen that says a row can be dragged onto the drawing; the button
    inside it keeps the pointer `button.act` gives it, because it does something else. */

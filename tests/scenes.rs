@@ -9,7 +9,11 @@ mod common;
 use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::Args;
 use junod::runtime::Runtime;
-use serde_json::json;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 
 /// A light that dims and tunes, and one that only switches — the asymmetry a capture has to cope
 /// with. "Downlights off" is a real part of a scene, and a switch has no level to remember.
@@ -327,4 +331,282 @@ fn capturing_a_silent_room_is_refused() {
     junod::demo::load(&mut rt).expect("virtual drivers load");
     let empty = rt.project.add_room("spare", "Spare Room");
     assert!(rt.capture_scene(&[empty], "Nothing").is_err());
+}
+
+// -- written, not captured ------------------------------------------------------------------
+//
+// `POST /scene` over a real socket, because the interesting half of it is the refusals and they
+// are not in `put_scene`: whether a binding exists and whether its resolved contract takes the
+// command are questions only the runtime can answer, and this is an unauthenticated LAN service
+// where the body is whatever a browser felt like sending. A scene stored with a step no device
+// can take is a keypad button that fails silently for a year.
+
+fn start(rt: Runtime) -> u16 {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .unwrap()
+        .port();
+    let rt = Arc::new(Mutex::new(rt));
+    std::thread::spawn(move || {
+        let _ = junod::api::serve_with(rt, &format!("127.0.0.1:{port}"), None);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("core never came up on {port}");
+}
+
+fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Value {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let payload = body.unwrap_or("");
+    write!(
+        sock,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .expect("write");
+    let mut raw = String::new();
+    sock.read_to_string(&mut raw).expect("read");
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    serde_json::from_str(body)
+        .unwrap_or_else(|e| panic!("{method} {path} sent non-JSON: {e}\n{raw}"))
+}
+
+fn post_scene(port: u16, body: Value) -> Value {
+    request(port, "POST", "/scene", Some(&body.to_string()))
+}
+
+/// Every scene the configurator would draw, read back the way it reads it.
+fn saved_scenes(port: u16) -> Vec<Value> {
+    request(port, "GET", "/project", None)["scenes"]
+        .as_array()
+        .expect("/project always carries a scene list")
+        .clone()
+}
+
+/// The drawing board's half: nothing is switched on, and a scene comes out of it anyway.
+///
+/// This is the endpoint gap the plan closed — every other way into `put_scene` is a capture of
+/// what a room is already doing, and there is no way to arrive at "the downlights are off" by
+/// standing in the room unless you first turn the downlights off.
+#[test]
+fn a_scene_can_be_written_rather_than_captured() {
+    let (rt, lounge, lamp, downlight) = house();
+    let port = start(rt);
+
+    let answer = post_scene(
+        port,
+        json!({
+            "title": "Reading",
+            "rooms": [lounge],
+            "steps": [
+                { "binding": lamp, "command": "set_level", "args": { "level": 35 } },
+                // Off alone, not `set_level: 0` and not beside an `on` — the two composer rules
+                // on `SceneStep`. Nothing here enforces them; this is the shape they produce.
+                { "binding": downlight, "command": "off" },
+            ],
+        }),
+    );
+    assert_eq!(answer["ok"], json!(true), "{answer}");
+
+    let scenes = saved_scenes(port);
+    assert_eq!(scenes.len(), 1, "{scenes:?}");
+    assert_eq!(scenes[0]["title"], json!("Reading"));
+    assert_eq!(scenes[0]["rooms"], json!([lounge]));
+    assert_eq!(
+        scenes[0]["steps"],
+        json!([
+            { "binding": lamp, "command": "set_level", "args": { "level": 35 } },
+            { "binding": downlight, "command": "off", "args": {} },
+        ]),
+        "the steps come back as they were written",
+    );
+}
+
+/// The ordering bug, from the outside. Two rooms clicked in the other order is the same scene.
+///
+/// `put_scene` matches on exact vector equality, and the drawing board's room list is whatever
+/// order somebody clicked in. Unsorted, saving over your own scene by re-clicking the rooms the
+/// other way round leaves the house with two "Evening"s and no way to say which a keypad reaches.
+#[test]
+fn writing_one_scene_with_its_rooms_the_other_way_round_does_not_make_a_second() {
+    let (mut rt, lounge, lamp, _) = house();
+    let study = rt.project.add_room("study", "Study");
+    let device = rt.add_device("juno.virtual.light", "Desk Lamp").expect("adds");
+    let desk = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
+    rt.project.assign(study, desk);
+    let port = start(rt);
+
+    let written = |rooms: Value, level: u64| {
+        json!({
+            "title": "Evening",
+            "rooms": rooms,
+            "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": level } }],
+        })
+    };
+    assert_eq!(post_scene(port, written(json!([lounge, study]), 30))["ok"], json!(true));
+    assert_eq!(post_scene(port, written(json!([study, lounge]), 60))["ok"], json!(true));
+
+    let scenes = saved_scenes(port);
+    assert_eq!(scenes.len(), 1, "one scene, brought up to date: {scenes:?}");
+    assert_eq!(scenes[0]["rooms"], json!([lounge, study]), "and in a settled order");
+    assert_eq!(scenes[0]["steps"][0]["args"]["level"], json!(60), "the newer arrangement");
+}
+
+/// A binding id nobody issued is refused, and nothing is stored.
+///
+/// The id comes off a page that may have been open since before a device was removed. Storing it
+/// would be a step that fails every activation from now on, reported nowhere anybody is looking.
+#[test]
+fn a_scene_naming_a_binding_that_does_not_exist_is_refused() {
+    let (rt, lounge, _, _) = house();
+    let port = start(rt);
+
+    let answer = post_scene(
+        port,
+        json!({
+            "title": "Ghost",
+            "rooms": [lounge],
+            "steps": [{ "binding": 9999, "command": "on" }],
+        }),
+    );
+    assert!(answer.get("error").is_some(), "{answer}");
+    assert!(saved_scenes(port).is_empty(), "and nothing was written");
+}
+
+/// A command the resolved contract does not carry is refused — capability, not device class.
+///
+/// The plain light declares `dimmer = false`, so `set_level` is not in its contract at all. A
+/// composer offering a slider for every fixture in the room is exactly how this arrives.
+#[test]
+fn a_scene_asking_a_fixture_for_something_it_cannot_do_is_refused() {
+    let (rt, lounge, _, downlight) = house();
+    let port = start(rt);
+
+    let answer = post_scene(
+        port,
+        json!({
+            "title": "Dimmed",
+            "rooms": [lounge],
+            "steps": [{ "binding": downlight, "command": "set_level", "args": { "level": 40 } }],
+        }),
+    );
+    assert!(answer.get("error").is_some(), "a switch has no level: {answer}");
+    assert!(saved_scenes(port).is_empty());
+}
+
+/// A scene with no steps is a name on a keypad that does nothing when pressed.
+#[test]
+fn a_scene_with_no_steps_is_refused() {
+    let (rt, lounge, _, _) = house();
+    let port = start(rt);
+
+    let answer = post_scene(port, json!({ "title": "Nothing", "rooms": [lounge], "steps": [] }));
+    assert!(answer.get("error").is_some(), "{answer}");
+    assert!(saved_scenes(port).is_empty());
+}
+
+/// Arguments are checked on the way in, not only on the way out.
+///
+/// `supports` answers "is there such a command" and nothing about what it is being handed, so
+/// without the contract's own validator a step out of range — or missing the argument it cannot
+/// work without, or carrying one nobody declared — is stored for good and refused by the same
+/// contract on every activation from then on. Nothing surfaces that: a keypad, a rule and a voice
+/// command all drop the `problems` list.
+#[test]
+fn a_step_the_contract_would_refuse_on_the_way_out_is_refused_on_the_way_in() {
+    let (rt, lounge, lamp, _) = house();
+    let port = start(rt);
+
+    let written = |args: Value| {
+        json!({
+            "title": "Impossible",
+            "rooms": [lounge],
+            "steps": [{ "binding": lamp, "command": "set_level", "args": args }],
+        })
+    };
+    for args in [
+        json!({}),                        // `level` is required
+        json!({ "level": 999 }),          // and bounded 0..=100
+        json!({ "level": "banana" }),     // and a number
+        json!({ "level": 10, "bogus": 1 }), // and the only one there is
+    ] {
+        let answer = post_scene(port, written(args.clone()));
+        assert!(answer.get("error").is_some(), "{args} was accepted: {answer}");
+    }
+    assert!(saved_scenes(port).is_empty(), "and none of them was written");
+
+    // The same command with arguments the contract does take still goes through, so the check is
+    // refusing the arguments rather than the route.
+    assert_eq!(post_scene(port, written(json!({ "level": 40 })))["ok"], json!(true));
+    assert_eq!(saved_scenes(port).len(), 1);
+}
+
+/// The same name saved twice while the composition grew is one scene, not two.
+///
+/// Nobody types the room list. On the drawing board it is derived from which fixtures were
+/// touched, so setting a lamp, saving "Evening", then setting a second lamp in the next room and
+/// saving "Evening" again is the ordinary way to arrive at two different sets — and left as two
+/// scenes both are offered in the lounge with no way to tell them apart.
+#[test]
+fn saving_the_same_name_over_a_wider_set_of_rooms_replaces_it() {
+    let (mut rt, lounge, lamp, _) = house();
+    let study = rt.project.add_room("study", "Study");
+    let device = rt.add_device("juno.virtual.light", "Desk Lamp").expect("adds");
+    let desk = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
+    rt.project.assign(study, desk);
+    let port = start(rt);
+
+    let written = |rooms: Value, steps: Value| json!({ "title": "Evening", "rooms": rooms, "steps": steps });
+    let one = json!([{ "binding": lamp, "command": "set_level", "args": { "level": 30 } }]);
+    let two = json!([
+        { "binding": lamp, "command": "set_level", "args": { "level": 30 } },
+        { "binding": desk, "command": "set_level", "args": { "level": 15 } },
+    ]);
+    assert_eq!(post_scene(port, written(json!([lounge]), one))["ok"], json!(true));
+    assert_eq!(post_scene(port, written(json!([lounge, study]), two))["ok"], json!(true));
+
+    let scenes = saved_scenes(port);
+    assert_eq!(scenes.len(), 1, "one scene, widened: {scenes:?}");
+    assert_eq!(scenes[0]["rooms"], json!([lounge, study]));
+    assert_eq!(scenes[0]["steps"].as_array().map(Vec::len), Some(2));
+}
+
+/// A scene stored before the room list was sorted is still the same scene.
+///
+/// `open_space_of` answers in plan order rather than id order, so an open-plan capture written
+/// before that sort existed holds its rooms descending. Matched on the exact vector it would never
+/// be found again, and the first re-save would mint the second scene the sort exists to prevent.
+#[test]
+fn re_saving_a_scene_stored_before_the_rooms_were_sorted_replaces_it() {
+    let (mut rt, lounge, lamp, _) = house();
+    let study = rt.project.add_room("study", "Study");
+    rt.project.scenes.push(junod::house::scene::Scene {
+        id: 1,
+        key: "evening".into(),
+        title: "Evening".into(),
+        rooms: vec![study, lounge],
+        steps: Vec::new(),
+    });
+    let port = start(rt);
+
+    let answer = post_scene(
+        port,
+        json!({
+            "title": "Evening",
+            "rooms": [lounge, study],
+            "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 30 } }],
+        }),
+    );
+    assert_eq!(answer["ok"], json!(true), "{answer}");
+    assert_eq!(answer["scene"], json!(1), "the one already there, not a new one");
+
+    let scenes = saved_scenes(port);
+    assert_eq!(scenes.len(), 1, "{scenes:?}");
+    assert_eq!(scenes[0]["rooms"], json!([lounge, study]), "and settled on the way through");
 }

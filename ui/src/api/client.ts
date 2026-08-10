@@ -229,6 +229,20 @@ export const api = {
     post<{ ok?: boolean; scene?: number; error?: string }>(
       "/scene/capture", { title, room, rooms }),
 
+  /** Write a scene out, rather than keep the one a room is already in.
+   *
+   *  The other way round from `captureScene`: somebody at a drawing board deciding what a room
+   *  *should* be, one fixture at a time, with nothing switched on. Same `put_scene` underneath, so
+   *  the same name over the same rooms replaces rather than doubling — and core sorts the room
+   *  list, so it does not matter which order the fixtures were clicked in.
+   *
+   *  `rooms` is room **ids** here and titles in `captureScene`. Not a slip: capture is the door a
+   *  person's words come through and resolves names the way the assistant does, while this one is
+   *  handed ids the drawing already knows. */
+  saveScene: (title: string, rooms: number[],
+              steps: { binding: number; command: string; args: Record<string, unknown> }[]) =>
+    post<{ ok?: boolean; scene?: number; error?: string }>("/scene", { title, rooms, steps }),
+
   activateScene: (scene: number) =>
     post<{ ok?: boolean; did?: string[]; problems?: string[]; error?: string }>(
       "/scene/activate", { scene }),

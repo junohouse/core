@@ -38,6 +38,8 @@
 //!   GET  /project               everything the configurator draws
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
+//!   POST /scene                 write one out: {title, rooms, steps}; /scene/capture keeps
+//!                               what a room is already doing, /activate, /remove
 //!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
@@ -2409,6 +2411,84 @@ fn route(
             }
             rt.forget_device(device);
             json!({ "ok": true })
+        }
+
+        // Write a scene out, rather than keep the one a room is already in.
+        //
+        // `/scene/capture` below is still how anybody arrives at a scene by feel: get the room
+        // right, then keep it. This is the other way round — somebody at a drawing board saying
+        // what the room *should* be, one fixture at a time, with nothing switched on. Same
+        // `put_scene`, so the same name over rooms that overlap replaces rather than doubles,
+        // and the two ways of making a scene cannot produce two scenes. Overlap rather than the
+        // same list, because neither caller types that list: a capture derives it from the open
+        // space and the drawing board from which fixtures were touched, so the same name saved
+        // twice with a bulb added in between would otherwise be two.
+        //
+        // Note what is missing: there is no way to name a room in a step. `SceneStep` carries a
+        // binding and nothing else, so a scene that activates a scene — the stack overflow in
+        // the middle of somebody's evening — is unrepresentable on this route rather than
+        // refused by a check here that could be forgotten. See `house::scene`'s module docs.
+        ("POST", "/scene") => {
+            // Typed rather than picked out of a `Value`, so a step missing its command is
+            // refused by the parser instead of arriving as a `null` for a check further down to
+            // remember. Parsed with the lock not held: a malformed body is the common case at an
+            // unauthenticated boundary, and nothing about it needs the house stopped.
+            #[derive(serde::Deserialize)]
+            struct Written {
+                title: String,
+                #[serde(default)]
+                rooms: Vec<crate::house::project::RoomId>,
+                steps: Vec<crate::house::scene::SceneStep>,
+            }
+            let Ok(req) = serde_json::from_slice::<Written>(body) else {
+                return json!({ "error":
+                    "body is {title, rooms: [room id], steps: [{binding, command, args}]}" });
+            };
+            if req.title.trim().is_empty() {
+                return json!({ "error": "a scene needs a name" });
+            }
+            // Not saved empty, for the same reason a capture of a silent room is not: an empty
+            // scene is a name on a keypad that does nothing, and the button gives no clue why.
+            if req.steps.is_empty() {
+                return json!({ "error": "a scene with no steps is not a scene" });
+            }
+
+            let mut rt = rt.lock();
+            for room in &req.rooms {
+                if rt.project.room(*room).is_none() {
+                    return json!({ "error": format!("no room {room}") });
+                }
+            }
+            for step in &req.steps {
+                if rt.project.binding(step.binding).is_none() {
+                    return json!({ "error": format!("no binding {}", step.binding) });
+                }
+                let Some(contract) = rt.contract_of(step.binding) else {
+                    return json!({ "error":
+                        format!("binding {}'s driver is not loaded", step.binding) });
+                };
+                // The gate `Runtime::dispatch` puts every command through, applied one step
+                // earlier — the resolved contract, which is the same test `capture_binding`
+                // applies, and deliberately not the `caps` map, which carries every key at its
+                // contract default whether the device meant it or not.
+                //
+                // `supports` alone is not enough and this is the whole reason the arm calls the
+                // real validator instead: it answers "is there such a command" and says nothing
+                // about the arguments, so a step missing a required param, or carrying a level
+                // of 999, or naming a param nobody declared, is stored for good and then refused
+                // by this same contract on every single activation — in a `problems` list a
+                // keypad, a rule and a voice command all discard. Refusing here means the route
+                // refuses exactly what activation would.
+                let Some(proxy) = rt.proxies.get(&contract.proxy_type) else {
+                    return json!({ "error":
+                        format!("binding {}'s driver is not loaded", step.binding) });
+                };
+                if let Err(e) = proxy.validate_call(contract, &step.command, &step.args) {
+                    return json!({ "error": format!("binding {}: {e}", step.binding) });
+                }
+            }
+            let id = rt.project.put_scene(&req.title, req.rooms, req.steps);
+            json!({ "ok": true, "scene": id })
         }
 
         // Save what a room is doing now, under a name.

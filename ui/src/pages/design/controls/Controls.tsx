@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, type Binding } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
-import { CommandControl, Widget, label, primary } from "./widgets";
+import { CommandControl, Widget, label, primary } from "../../../components/widgets";
 
 /** Controls are generated from the proxy contract, never written per device class.
  *
