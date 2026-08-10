@@ -75,10 +75,3 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 
 [dev-dependencies]
 tower = "0.5.3"
-
-# TEMPORARY, remove before merge: the contract change this branch needs is committed to
-# driver-sdk but not yet on `main`, which is what the dependency above tracks. Building
-# against the local checkout proves core survives it before it is pushed to a branch every
-# other checkout of this repo follows.
-[patch."https://github.com/junohouse/driver-sdk"]
-driver-sdk = { path = "../../../../driver-sdk" }
