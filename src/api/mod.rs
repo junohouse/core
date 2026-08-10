@@ -880,6 +880,53 @@ fn route(
         // lives in the `ai` layer, reads these two endpoints, and posts a verdict back. Core
         // still does not know an LLM exists — it knows only that something looked at a routine
         // and said yes, no, or yes-with-changes.
+        // What one device has actually said, newest first.
+        //
+        // Bringing a driver up is mostly asking "did anything come back", and until now the
+        // answer lived only in the log the controller prints. The two store reads behind this
+        // were written and never called from anywhere — a history nobody could see.
+        //
+        // State and events together and interleaved, because the question is chronological. A
+        // device that reported a level and then a button press did those in an order, and two
+        // separate lists make somebody reconstruct it.
+        ("GET", "/device/activity") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Some(binding) = param("binding")
+                .and_then(|b| b.parse::<crate::house::project::BindingId>().ok())
+            else {
+                return json!({ "error": "binding is required" });
+            };
+            let limit = param("limit")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(40)
+                .min(200);
+
+            let store = store.lock();
+            let mut rows: Vec<Value> = Vec::new();
+            if let Ok(states) = store.recent(binding, limit) {
+                rows.extend(states.into_iter().map(|(at, key, value)| {
+                    json!({ "at": at, "kind": "state", "name": key, "value": value })
+                }));
+            }
+            if let Ok(events) = store.recent_events(binding, limit) {
+                rows.extend(events.into_iter().map(|(at, name, args)| {
+                    json!({ "at": at, "kind": "event", "name": name, "value": args })
+                }));
+            }
+            // Newest first, and the two reads arrive already sorted within themselves — this is
+            // the merge, not a sort of unordered data.
+            rows.sort_by(|a, b| {
+                b["at"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["at"].as_i64().unwrap_or(0))
+            });
+            rows.truncate(limit);
+            json!({ "activity": rows })
+        }
+
         ("GET", "/suggestions/unreviewed") => {
             let Some(store) = store else {
                 return json!({ "error": "no store" });

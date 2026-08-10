@@ -92,6 +92,8 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
       <Results binding={binding} busy={busy !== null} onPlay={(id) => send("play_item", { id })} />
 
       <Report binding={binding} />
+
+      <Activity binding={binding} />
     </div>
   );
 }
@@ -133,6 +135,77 @@ function Readings({ binding }: { binding: Binding }) {
 function show(v: unknown) {
   if (typeof v === "boolean") return v ? "yes" : "no";
   return String(v);
+}
+
+/** What this device has actually said, newest first.
+ *
+ *  The question a driver bring-up asks over and over — did anything come back — and the answer
+ *  lived only in the log the controller prints. The readings above show where a value ended up;
+ *  this shows that it moved, and when, and what else happened around it. A driver that reports
+ *  the same level four times looks identical to one that reported once, until you look here.
+ *
+ *  Collapsed, because it is the third thing somebody wants and the panel is already long. Read
+ *  on open and on demand rather than polled: history that is seconds stale is still history, and
+ *  a request per second per open device is a real cost for a screen nobody is reading.
+ */
+function Activity({ binding }: { binding: Binding }) {
+  const [rows, setRows] = useState<Awaited<ReturnType<typeof api.activity>>["activity"]>([]);
+  const [open, setOpen] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function load() {
+    setErr(null);
+    try {
+      setRows((await api.activity(binding.id)).activity ?? []);
+    } catch (e) {
+      setErr(String(e));
+    }
+  }
+
+  return (
+    <div className="ctl" style={{ marginTop: 14 }}>
+      <details onToggle={(e) => {
+        const isOpen = (e.target as HTMLDetailsElement).open;
+        setOpen(isOpen);
+        if (isOpen) load();
+      }}>
+        <summary className="section" style={{ marginTop: 0, cursor: "pointer" }}>
+          Recent activity
+        </summary>
+
+        {err && <p className="err">{err}</p>}
+
+        <div className="ctl-row" style={{ marginTop: 6 }}>
+          <button className="act" onClick={load} disabled={!open}>Refresh</button>
+        </div>
+
+        {/* Never having said anything is a real answer, and the one a driver that is not
+            working gives. Saying so beats an empty box that could equally mean "still loading". */}
+        {rows.length === 0
+          ? <p className="hint">Nothing recorded for this one yet.</p>
+          : (
+            <table className="pg" style={{ marginTop: 6 }}>
+              <tbody>
+                {rows.map((r, i) => (
+                  <tr key={`${r.at}-${i}`}>
+                    <td className="sub" style={{ whiteSpace: "nowrap" }}>
+                      {new Date(r.at * 1000).toLocaleTimeString()}
+                    </td>
+                    <td className="sub">{r.kind}</td>
+                    <td className="k">{r.name}</td>
+                    <td>{r.value === null || r.value === undefined
+                      ? <i className="sub">—</i>
+                      : typeof r.value === "object"
+                        ? JSON.stringify(r.value)
+                        : String(r.value)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+      </details>
+    </div>
+  );
 }
 
 /** What came back from the last browse or search.
