@@ -16,9 +16,14 @@ fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in entries.filter_map(Result::ok) {
         let p = e.path();
         if p.is_dir() {
-            if p.file_name()
-                .is_some_and(|n| n == "target" || n == "node_modules" || n == ".git")
-            {
+            // `.claude` holds git worktrees — somebody else's checkout of this repo, with
+            // their uncommitted edits in it. Walking into one makes this suite report on work
+            // that is not in this tree: it went red here because a branch nobody had merged
+            // still wrote a field the contract had dropped, and no amount of reading the diff
+            // explained it. A test may only judge the files it is checked out beside.
+            if p.file_name().is_some_and(|n| {
+                n == "target" || n == "node_modules" || n == ".git" || n == ".claude"
+            }) {
                 continue;
             }
             markdown_files(&p, out);

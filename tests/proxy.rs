@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 
 const LIGHT: &str = r#"
 name = "light"
-version = 1
 title = "Light"
 
 [capabilities]
@@ -169,7 +168,6 @@ fn contract_errors_are_caught_statically() {
     let bad = Proxy::parse(
         r#"
 name = "bad"
-version = 1
 title = "Bad"
 [capabilities]
 dimmer = { type = "bool", default = 7 }
