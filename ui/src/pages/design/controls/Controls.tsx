@@ -89,6 +89,8 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
                         busy={busy === c.name} onSend={(a) => send(c.name, a)} />
       ))}
 
+      <Results binding={binding} busy={busy !== null} onPlay={(id) => send("play_item", { id })} />
+
       <Report binding={binding} />
     </div>
   );
@@ -131,6 +133,68 @@ function Readings({ binding }: { binding: Binding }) {
 function show(v: unknown) {
   if (typeof v === "boolean") return v ? "yes" : "no";
   return String(v);
+}
+
+/** What came back from the last browse or search.
+ *
+ *  The half of `browse` that no other control can show. A command cannot return anything, so
+ *  the page arrives later as a notification — and without somewhere for it to land, pressing
+ *  Browse looks exactly like pressing a button that does nothing. Bringing up a media driver is
+ *  mostly finding out whether anything came back and whether the ids are usable.
+ *
+ *  Every item plays with the id the driver gave it, which is also the check that matters: an id
+ *  that does not round-trip through `play_item` is a driver bug, and this is where it shows.
+ */
+function Results({ binding, busy, onPlay }: {
+  binding: Binding; busy: boolean; onPlay: (id: string) => void;
+}) {
+  const page = binding.results;
+  if (!page) return null;
+
+  const items = page.items ?? [];
+  return (
+    <div className="ctl" style={{ marginTop: 14 }}>
+      <div className="section" style={{ marginTop: 0 }}>
+        {page.searched ? "Search results" : "Browse results"}
+        {page.total !== null && page.total > items.length && (
+          <i style={{ fontWeight: 400 }}> — {items.length} of {page.total}</i>
+        )}
+      </div>
+
+      {/* A driver that answered with nothing has still answered, and saying so is the whole
+          difference between "no results" and "the command never arrived". */}
+      {items.length === 0 && <p className="hint">Answered, with nothing in it.</p>}
+
+      {items.map((item, i) => (
+        <div className="ctl-row" key={`${item.id}-${i}`} style={{ marginBottom: 4 }}>
+          {item.art
+            ? <img src={item.art} alt="" width={28} height={28}
+                   style={{ borderRadius: 3, objectFit: "cover" }} />
+            : <span style={{ width: 28 }} />}
+          <span style={{ flex: 1, minWidth: 0 }}>
+            <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {item.name || <i>unnamed</i>}
+            </span>
+            {item.subtitle && <span className="sub">{item.subtitle}</span>}
+          </span>
+          {item.container && <span className="sub">container</span>}
+          <button className="act" disabled={busy || item.playable === false}
+                  onClick={() => onPlay(item.id)}>
+            Play
+          </button>
+        </div>
+      ))}
+
+      {/* The ids are the part worth reading when something is wrong — a name looks fine while
+          the id it plays with is empty. */}
+      <details style={{ marginTop: 6 }}>
+        <summary className="sub">Raw</summary>
+        <pre className="sub" style={{ overflowX: "auto", maxHeight: 200 }}>
+          {JSON.stringify(items, null, 2)}
+        </pre>
+      </details>
+    </div>
+  );
 }
 
 /** Commands a bespoke surface draws itself, so the generic renderer leaves them alone. */

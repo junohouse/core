@@ -12,7 +12,7 @@ import type { Doc } from "../lib/doc";
  *  the hardware will refuse. */
 export type Param = {
   name: string;
-  type: "bool" | "u8" | "u32" | "i32" | "f32" | "string" | "string_list" | "bytes";
+  type: "bool" | "u8" | "u32" | "i32" | "f32" | "string" | "string_list" | "bytes" | "json";
   optional: boolean;
   min: number | null;
   max: number | null;
@@ -48,6 +48,16 @@ export type Binding = {
   /** The contract as resolved for this device: how many keys a keypad has, what is printed
    *  on them, whether a bulb does colour. What button links and controls are built from. */
   capabilities?: Record<string, unknown>;
+  /** The last page this binding was asked to list.
+   *
+   *  Results come back as a notification rather than as an answer to the `browse` that asked
+   *  for them, because a command cannot return anything. Null until something has asked. */
+  results?: {
+    items: { id: string; name: string; subtitle?: string; art?: string;
+             playable?: boolean; container?: boolean }[] | null;
+    total: number | null;
+    searched: boolean;
+  } | null;
   room: string | null;
 };
 

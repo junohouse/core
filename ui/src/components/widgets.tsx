@@ -118,6 +118,14 @@ export function Widget({ param, binding, busy, value, onCommit }: {
     );
   }
 
+  // A structure the contract deliberately does not describe — a page of browse results. There
+  // is no widget for "whatever a music service returns", so this is a box to paste one into,
+  // which is what commissioning a driver actually needs. Refuses to send anything that is not
+  // valid JSON rather than handing the controller a string it will reject less clearly.
+  if (param.type === "json") {
+    return <JsonBox param={param} busy={busy} onCommit={onCommit} />;
+  }
+
   // Stated bounds mean a slider. A parameter with none — `ramp_ms`, which is a u32 spanning
   // the whole type — gets a box to type in, because a slider across four billion values is
   // not a control.
@@ -143,6 +151,45 @@ export function Widget({ param, binding, busy, value, onCommit }: {
  *  sixty intermediate levels is sixty round trips, and the bridges rate-limit long before the
  *  slider stops moving.
  */
+/** A box for a structure, validated before it is allowed out.
+ *
+ *  Parsed on every keystroke so the error appears while somebody is still looking at the line
+ *  that caused it. Committed on blur like every other widget here — a partially typed object is
+ *  not something to send at a device.
+ */
+function JsonBox({ param, busy, onCommit }: {
+  param: Param; busy: boolean; onCommit: (v: unknown) => void;
+}) {
+  const [text, setText] = useState("");
+  const [bad, setBad] = useState<string | null>(null);
+
+  const parse = (s: string) => {
+    if (s.trim() === "") return { ok: null, err: null as string | null };
+    try {
+      const v = JSON.parse(s);
+      // The contract takes arrays and objects; a bare number satisfies JSON.parse and would be
+      // refused by the controller with a less specific complaint than this one.
+      if (typeof v !== "object" || v === null) {
+        return { ok: null, err: "a list or an object, not a single value" };
+      }
+      return { ok: v, err: null };
+    } catch (e) {
+      return { ok: null, err: (e as Error).message };
+    }
+  };
+
+  return (
+    <div>
+      <textarea rows={3} style={{ width: 260, fontFamily: "var(--mono, monospace)" }}
+                disabled={busy} placeholder={param.doc || '[{"id": "…"}]'}
+                value={text}
+                onChange={(e) => { setText(e.target.value); setBad(parse(e.target.value).err); }}
+                onBlur={() => { const { ok } = parse(text); if (ok !== null) onCommit(ok); }} />
+      {bad && <p className="err" style={{ margin: "2px 0 0" }}>{bad}</p>}
+    </div>
+  );
+}
+
 function Slider({ param, busy, live, value, onCommit }: {
   param: Param; busy: boolean; live?: number; value?: number;
   onCommit: (v: number) => void;

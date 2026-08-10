@@ -3611,6 +3611,16 @@ fn project_json(rt: &Runtime) -> Value {
                         // numbers behind it, so a slider opens where the load actually sits
                         // rather than snapping there on first drag.
                         "values": rt.state_of(b.id).cloned().unwrap_or_default(),
+                        // The last page this binding was asked to list, if it has been asked.
+                        // Results arrive as a notification rather than as an answer to the
+                        // command, so without this there is nowhere for a screen to see what
+                        // came back — and bringing up a media driver means finding out whether
+                        // anything did.
+                        "results": rt.browse_results(b.id).map(|p| json!({
+                            "items": p.items,
+                            "total": p.total,
+                            "searched": p.from_search,
+                        })),
                         // What this device can be triggered on: the state keys its contract
                         // declares, and the notifications it actually emits. Each carries the
                         // name a person uses for it — nobody should have to read
