@@ -82,26 +82,53 @@ fn demo_house() -> Runtime {
         .expect("the dummy house builds")
 }
 
-/// A two-room plan drawn against the dummy house's own room ids.
+/// A two-room bungalow drawn against the dummy house's own room ids.
 fn a_plan(living: u32, kitchen: u32) -> Value {
     json!({
         "w": 10.4, "h": 7.3, "wall": 0.2,
-        "rooms": [
-            { "id": "r1", "name": "Living Room", "shape": "rect", "x": 0.2, "y": 0.2,
-              "w": 5.0, "h": 4.0, "cut": { "w": 0.4, "h": 0.4 }, "turn": 0, "roomId": living },
-            { "id": "r2", "name": "Kitchen", "shape": "l", "x": 5.4, "y": 0.2,
-              "w": 4.0, "h": 3.5, "cut": { "w": 0.4, "h": 0.4 }, "turn": 1, "roomId": kitchen },
-        ],
-        "openings": [
-            { "id": "o1", "kind": "door", "x": 5.3, "y": 2.0, "width": 0.9, "along": "v" },
-        ],
-        "items": [
-            { "id": "i1", "kind": "stairs", "x": 6.0, "y": 4.5, "w": 1.0, "h": 3.0,
-              "turn": 0, "steps": 13, "going": "up" },
-        ],
+        "storeys": [{
+            "id": "0", "name": "Ground", "level": 0,
+            "rooms": [
+                { "id": "r1", "name": "Living Room", "shape": "rect", "x": 0.2, "y": 0.2,
+                  "w": 5.0, "h": 4.0, "cut": { "w": 0.4, "h": 0.4 }, "turn": 0, "roomId": living },
+                { "id": "r2", "name": "Kitchen", "shape": "l", "x": 5.4, "y": 0.2,
+                  "w": 4.0, "h": 3.5, "cut": { "w": 0.4, "h": 0.4 }, "turn": 1, "roomId": kitchen },
+            ],
+            "openings": [
+                { "id": "o1", "kind": "door", "x": 5.3, "y": 2.0, "width": 0.9, "along": "v" },
+            ],
+            "items": [
+                { "id": "i1", "kind": "stairs", "x": 6.0, "y": 4.5, "w": 1.0, "h": 3.0,
+                  "turn": 0, "steps": 13, "going": "up" },
+            ],
+        }],
+        "placement": { "rooms": { living.to_string():
+                           { "storey": "0", "x": 0.2, "y": 0.2, "w": 5.0, "h": 4.0 } },
+                       "devices": {} }
+    })
+}
+
+/// The same house as `a_plan`, in the shape it was drawn in before storeys existed: no
+/// `storeys` key, the rooms and openings and stairs at the top, and an arrangement that says
+/// where without saying which floor.
+///
+/// This is not a museum piece. It is what is sitting in every `config.db` that has ever had a
+/// plan drawn on it, and what the next `PUT` from an old drawing tool still sends.
+fn a_plan_as_drawn_before_storeys(living: u32, kitchen: u32) -> Value {
+    let ground = a_plan(living, kitchen)["storeys"][0].clone();
+    json!({
+        "w": 10.4, "h": 7.3, "wall": 0.2,
+        "rooms": ground["rooms"],
+        "openings": ground["openings"],
+        "items": ground["items"],
         "placement": { "rooms": { living.to_string(): { "x": 0.2, "y": 0.2, "w": 5.0, "h": 4.0 } },
                        "devices": {} }
     })
+}
+
+/// The rooms of the one floor a bungalow has.
+fn ground_rooms(plan: &Value) -> &Vec<Value> {
+    plan["storeys"][0]["rooms"].as_array().expect("a ground floor with rooms on it")
 }
 
 fn rooms_of(rt: &Runtime) -> (u32, u32) {
@@ -117,7 +144,11 @@ fn a_fresh_house_has_a_blank_canvas_rather_than_nothing() {
     // should get a canvas to draw on, with the defaults already in it.
     assert_eq!(plan["w"], json!(10.4));
     assert_eq!(plan["wall"], json!(0.2));
-    assert_eq!(plan["rooms"].as_array().unwrap().len(), 0);
+    // One floor with nothing on it, rather than a building with no floors. A drawing tool that
+    // opened onto no storey at all would have no canvas to put the first wall on.
+    assert_eq!(plan["storeys"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["storeys"][0]["level"], json!(0));
+    assert_eq!(ground_rooms(&plan).len(), 0);
 }
 
 #[test]
@@ -136,6 +167,45 @@ fn a_plan_comes_back_exactly_as_it_was_drawn() {
     // dimension chains from these numbers, and a value that came back as 4 instead of 4.0 or
     // lost its `roomId` would move a wall.
     assert_eq!(request(port, "GET", "/floorplan", None), drawn);
+}
+
+/// The one that matters, over the wire this time.
+///
+/// A plan drawn before storeys existed has no `storeys` key, and reading it as a building with
+/// no floors would take somebody's house out of `config.db` on the next request that saved the
+/// project — which is nearly all of them. Nothing journals a plan edit, so there would be no
+/// copy to put back.
+///
+/// It does *not* come back byte-for-byte, and that is deliberate: it comes back as the same
+/// house on a ground floor. Re-emitting the old shape for single-storey plans would be a second
+/// serialiser free to disagree with the first, silently.
+#[test]
+fn a_plan_drawn_before_storeys_existed_keeps_its_rooms() {
+    let rt = demo_house();
+    let (living, kitchen) = rooms_of(&rt);
+    let port = start(rt, None);
+
+    let legacy = a_plan_as_drawn_before_storeys(living, kitchen);
+    assert_eq!(
+        request(port, "PUT", "/floorplan", Some(&legacy.to_string()))["ok"],
+        json!(true),
+        "an old drawing tool's PUT is still a drawable plan",
+    );
+
+    let back = request(port, "GET", "/floorplan", None);
+    assert_eq!(back, a_plan(living, kitchen), "the same house, now on a floor");
+
+    // Spelled out as well as compared whole, so a failure says which half was lost rather than
+    // printing two plans side by side and leaving somebody to diff them.
+    assert_eq!(back["storeys"].as_array().unwrap().len(), 1);
+    assert_eq!(back["storeys"][0]["name"], json!("Ground"));
+    assert_eq!(ground_rooms(&back).len(), 2, "both rooms");
+    assert_eq!(back["storeys"][0]["rooms"][1]["roomId"], json!(kitchen));
+    assert_eq!(back["storeys"][0]["openings"].as_array().unwrap().len(), 1);
+    assert_eq!(back["storeys"][0]["items"][0]["id"], json!("i1"));
+    // And the arrangement, which is the half that could not survive unaltered: it said where
+    // without saying which floor, and there was only one floor for it to have meant.
+    assert_eq!(back["placement"]["rooms"][living.to_string()]["storey"], json!("0"));
 }
 
 #[test]
@@ -174,14 +244,10 @@ fn a_shape_claiming_a_room_that_does_not_exist_is_unlinked_not_refused() {
     assert_eq!(reply["unlinked"], json!([9999]));
 
     let back = request(port, "GET", "/floorplan", None);
-    assert_eq!(
-        back["rooms"].as_array().unwrap().len(),
-        2,
-        "both shapes kept"
-    );
-    assert_eq!(back["rooms"][0]["roomId"], json!(living));
+    assert_eq!(ground_rooms(&back).len(), 2, "both shapes kept");
+    assert_eq!(back["storeys"][0]["rooms"][0]["roomId"], json!(living));
     assert!(
-        back["rooms"][1].get("roomId").is_none(),
+        back["storeys"][0]["rooms"][1].get("roomId").is_none(),
         "the orphan link is gone"
     );
 }
@@ -236,9 +302,9 @@ fn deleting_a_room_unlinks_its_shape_and_leaves_the_walls() {
     );
 
     let back = request(port, "GET", "/floorplan", None);
-    assert_eq!(back["rooms"].as_array().unwrap().len(), 2);
-    assert_eq!(back["rooms"][0]["roomId"], json!(living));
-    assert!(back["rooms"][1].get("roomId").is_none());
+    assert_eq!(ground_rooms(&back).len(), 2);
+    assert_eq!(back["storeys"][0]["rooms"][0]["roomId"], json!(living));
+    assert!(back["storeys"][0]["rooms"][1].get("roomId").is_none());
 }
 
 #[test]

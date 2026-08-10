@@ -309,6 +309,13 @@ fn coerce(value: &Value, param: &Param) -> Value {
             _ => json!([]),
         },
         ValueType::Bytes => json!(""),
+        // A structure only the driver knows the shape of, so pass one through if we were given
+        // one and otherwise answer with the empty page. `{}` would satisfy the type and then
+        // fail to render anywhere: every consumer of a `json` parameter draws it as a list.
+        ValueType::Json => match value {
+            Value::Array(_) | Value::Object(_) => value.clone(),
+            _ => json!([]),
+        },
     }
 }
 

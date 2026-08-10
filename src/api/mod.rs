@@ -38,6 +38,8 @@
 //!   GET  /project               everything the configurator draws
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
+//!   POST /scene                 write one out: {title, rooms, steps}; /scene/capture keeps
+//!                               what a room is already doing, /activate, /remove
 //!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
@@ -1028,6 +1030,53 @@ fn route(
         // lives in the `ai` layer, reads these two endpoints, and posts a verdict back. Core
         // still does not know an LLM exists — it knows only that something looked at a routine
         // and said yes, no, or yes-with-changes.
+        // What one device has actually said, newest first.
+        //
+        // Bringing a driver up is mostly asking "did anything come back", and until now the
+        // answer lived only in the log the controller prints. The two store reads behind this
+        // were written and never called from anywhere — a history nobody could see.
+        //
+        // State and events together and interleaved, because the question is chronological. A
+        // device that reported a level and then a button press did those in an order, and two
+        // separate lists make somebody reconstruct it.
+        ("GET", "/device/activity") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Some(binding) = param("binding")
+                .and_then(|b| b.parse::<crate::house::project::BindingId>().ok())
+            else {
+                return json!({ "error": "binding is required" });
+            };
+            let limit = param("limit")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(40)
+                .min(200);
+
+            let store = store.lock();
+            let mut rows: Vec<Value> = Vec::new();
+            if let Ok(states) = store.recent(binding, limit) {
+                rows.extend(states.into_iter().map(|(at, key, value)| {
+                    json!({ "at": at, "kind": "state", "name": key, "value": value })
+                }));
+            }
+            if let Ok(events) = store.recent_events(binding, limit) {
+                rows.extend(events.into_iter().map(|(at, name, args)| {
+                    json!({ "at": at, "kind": "event", "name": name, "value": args })
+                }));
+            }
+            // Newest first, and the two reads arrive already sorted within themselves — this is
+            // the merge, not a sort of unordered data.
+            rows.sort_by(|a, b| {
+                b["at"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["at"].as_i64().unwrap_or(0))
+            });
+            rows.truncate(limit);
+            json!({ "activity": rows })
+        }
+
         ("GET", "/suggestions/unreviewed") => {
             let Some(store) = store else {
                 return json!({ "error": "no store" });
@@ -2211,7 +2260,7 @@ fn route(
             // A shape claiming to be a room that does not exist would be drawn live and
             // never filled in. Unlink it and say so rather than refusing the drawing.
             let mut orphans = Vec::new();
-            for shape in &mut plan.rooms {
+            for shape in plan.storeys.iter_mut().flat_map(|s| &mut s.rooms) {
                 if let Some(id) = shape.room_id
                     && !known.contains(&id)
                 {
@@ -2633,6 +2682,84 @@ fn route(
             }
             rt.forget_device(device);
             json!({ "ok": true })
+        }
+
+        // Write a scene out, rather than keep the one a room is already in.
+        //
+        // `/scene/capture` below is still how anybody arrives at a scene by feel: get the room
+        // right, then keep it. This is the other way round — somebody at a drawing board saying
+        // what the room *should* be, one fixture at a time, with nothing switched on. Same
+        // `put_scene`, so the same name over rooms that overlap replaces rather than doubles,
+        // and the two ways of making a scene cannot produce two scenes. Overlap rather than the
+        // same list, because neither caller types that list: a capture derives it from the open
+        // space and the drawing board from which fixtures were touched, so the same name saved
+        // twice with a bulb added in between would otherwise be two.
+        //
+        // Note what is missing: there is no way to name a room in a step. `SceneStep` carries a
+        // binding and nothing else, so a scene that activates a scene — the stack overflow in
+        // the middle of somebody's evening — is unrepresentable on this route rather than
+        // refused by a check here that could be forgotten. See `house::scene`'s module docs.
+        ("POST", "/scene") => {
+            // Typed rather than picked out of a `Value`, so a step missing its command is
+            // refused by the parser instead of arriving as a `null` for a check further down to
+            // remember. Parsed with the lock not held: a malformed body is the common case at an
+            // unauthenticated boundary, and nothing about it needs the house stopped.
+            #[derive(serde::Deserialize)]
+            struct Written {
+                title: String,
+                #[serde(default)]
+                rooms: Vec<crate::house::project::RoomId>,
+                steps: Vec<crate::house::scene::SceneStep>,
+            }
+            let Ok(req) = serde_json::from_slice::<Written>(body) else {
+                return json!({ "error":
+                    "body is {title, rooms: [room id], steps: [{binding, command, args}]}" });
+            };
+            if req.title.trim().is_empty() {
+                return json!({ "error": "a scene needs a name" });
+            }
+            // Not saved empty, for the same reason a capture of a silent room is not: an empty
+            // scene is a name on a keypad that does nothing, and the button gives no clue why.
+            if req.steps.is_empty() {
+                return json!({ "error": "a scene with no steps is not a scene" });
+            }
+
+            let mut rt = rt.lock();
+            for room in &req.rooms {
+                if rt.project.room(*room).is_none() {
+                    return json!({ "error": format!("no room {room}") });
+                }
+            }
+            for step in &req.steps {
+                if rt.project.binding(step.binding).is_none() {
+                    return json!({ "error": format!("no binding {}", step.binding) });
+                }
+                let Some(contract) = rt.contract_of(step.binding) else {
+                    return json!({ "error":
+                        format!("binding {}'s driver is not loaded", step.binding) });
+                };
+                // The gate `Runtime::dispatch` puts every command through, applied one step
+                // earlier — the resolved contract, which is the same test `capture_binding`
+                // applies, and deliberately not the `caps` map, which carries every key at its
+                // contract default whether the device meant it or not.
+                //
+                // `supports` alone is not enough and this is the whole reason the arm calls the
+                // real validator instead: it answers "is there such a command" and says nothing
+                // about the arguments, so a step missing a required param, or carrying a level
+                // of 999, or naming a param nobody declared, is stored for good and then refused
+                // by this same contract on every single activation — in a `problems` list a
+                // keypad, a rule and a voice command all discard. Refusing here means the route
+                // refuses exactly what activation would.
+                let Some(proxy) = rt.proxies.get(&contract.proxy_type) else {
+                    return json!({ "error":
+                        format!("binding {}'s driver is not loaded", step.binding) });
+                };
+                if let Err(e) = proxy.validate_call(contract, &step.command, &step.args) {
+                    return json!({ "error": format!("binding {}: {e}", step.binding) });
+                }
+            }
+            let id = rt.project.put_scene(&req.title, req.rooms, req.steps);
+            json!({ "ok": true, "scene": id })
         }
 
         // Save what a room is doing now, under a name.
@@ -3768,7 +3895,15 @@ fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<St
     let mut missing: Vec<String> = manifest
         .property
         .iter()
-        .filter(|p| !answered.contains_key(&p.name))
+        .filter(|p| match answered.get(&p.name) {
+            None => true,
+            // A required property that is present but blank is not answered. A Sonos API key
+            // ships with its default stamped in by CI, so the field exists from the moment the
+            // driver is installed — and when no key was stamped it is an empty string, which
+            // would otherwise read as "set up" and leave somebody looking at a player that
+            // never connects and never says why.
+            Some(v) => p.required && v.as_str().is_some_and(str::is_empty),
+        })
         .map(|p| p.name.clone())
         .collect();
     // The same kind of unfinished and the worse one: without a bridge there is nothing on the
@@ -3806,6 +3941,16 @@ fn project_json(rt: &Runtime) -> Value {
                         // numbers behind it, so a slider opens where the load actually sits
                         // rather than snapping there on first drag.
                         "values": rt.state_of(b.id).cloned().unwrap_or_default(),
+                        // The last page this binding was asked to list, if it has been asked.
+                        // Results arrive as a notification rather than as an answer to the
+                        // command, so without this there is nowhere for a screen to see what
+                        // came back — and bringing up a media driver means finding out whether
+                        // anything did.
+                        "results": rt.browse_results(b.id).map(|p| json!({
+                            "items": p.items,
+                            "total": p.total,
+                            "searched": p.from_search,
+                        })),
                         // What this device can be triggered on: the state keys its contract
                         // declares, and the notifications it actually emits. Each carries the
                         // name a person uses for it — nobody should have to read
@@ -3858,9 +4003,10 @@ fn project_json(rt: &Runtime) -> Value {
                 // project before its setup does — skipped, or dropped in while the hardware is
                 // still in a box — and this is what the tree hangs its warning off.
                 //
-                // Declared with no default and no value is the whole test: a property worth
-                // declaring without one is a property the driver cannot work without. Resolved,
-                // so a bulb counts its bridge's address as answered rather than asking twice.
+                // Declared with no default and no value is most of the test — a property worth
+                // declaring without one is a property the driver cannot work without — and a
+                // property marked `required` also counts when its value is blank. Resolved, so
+                // a bulb counts its bridge's address as answered rather than asking twice.
                 "missing": missing_setup(rt, d),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),

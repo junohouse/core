@@ -18,7 +18,7 @@ export default defineConfig({
       ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/automation",
        "/automations", "/simulate", "/dev", "/health", "/discover", "/catalog", "/setup",
        "/adapter", "/adapters", "/device", "/group", "/scene", "/position", "/suggestions",
-       "/export", "/import", "/job", "/artwork", "/connections"]
+       "/export", "/import", "/job", "/artwork", "/connections", "/floorplan"]
         // JUNO_CORE points the dev UI at a controller somewhere else — another port while
         // one is already running, or a real box on the LAN.
         .map((p) => [p, {

@@ -67,6 +67,7 @@ tower-http = { version = "0.7.0", features = ["fs"] }
 hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "http1", "tokio"] }
 hyper = { version = "1.11.0", features = ["client", "http1"] }
 parking_lot = "0.12.5"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 tower = "0.5.3"

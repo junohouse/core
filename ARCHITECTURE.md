@@ -489,7 +489,6 @@ consumers, no drift.
 ```toml
 # proxies/light.toml
 name = "light"
-version = 1
 title = "Light"
 category = "lighting"
 

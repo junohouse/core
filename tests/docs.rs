@@ -5,6 +5,8 @@
 //! header is perfectly good TOML that silently binds to the wrong table. Syntax checking
 //! passed; the example was still wrong. So we deserialize into the real types.
 
+mod common;
+
 use driver_sdk::proxy::Proxy;
 use junod::driver::manifest::Manifest;
 use std::path::{Path, PathBuf};
@@ -16,9 +18,14 @@ fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in entries.filter_map(Result::ok) {
         let p = e.path();
         if p.is_dir() {
-            if p.file_name()
-                .is_some_and(|n| n == "target" || n == "node_modules" || n == ".git")
-            {
+            // `.claude` holds git worktrees — somebody else's checkout of this repo, with
+            // their uncommitted edits in it. Walking into one makes this suite report on work
+            // that is not in this tree: it went red here because a branch nobody had merged
+            // still wrote a field the contract had dropped, and no amount of reading the diff
+            // explained it. A test may only judge the files it is checked out beside.
+            if p.file_name().is_some_and(|n| {
+                n == "target" || n == "node_modules" || n == ".git" || n == ".claude"
+            }) {
                 continue;
             }
             markdown_files(&p, out);
@@ -56,7 +63,7 @@ fn all_blocks() -> Vec<(String, usize, String)> {
 
     // The SDK guides live in the sibling `docs` repo. Check them too when it is checked out
     // beside us, which is the normal layout — skip quietly when it is not.
-    let sdk = root.join("../docs/content");
+    let sdk = common::beside("docs").join("content");
     if sdk.is_dir() {
         markdown_files(&sdk, &mut files);
     }

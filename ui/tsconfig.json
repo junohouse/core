@@ -9,7 +9,12 @@
     "noUnusedLocals": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "isolatedModules": true
+    "isolatedModules": true,
+    // `snap.ts` imports `plan.ts` by its real filename. Node's own ESM resolution needs the
+    // extension, and both of those modules are run directly by `npm run check` as well as
+    // bundled — an extensionless specifier works in one and not the other. Safe here because
+    // nothing is emitted; vite resolves it the same way.
+    "allowImportingTsExtensions": true
   },
   "include": ["src"],
   // Run under node (`npm run check`), not in the browser build.

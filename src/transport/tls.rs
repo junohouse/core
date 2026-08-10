@@ -199,6 +199,15 @@ impl Tls {
     /// Read whatever is waiting, up to a short deadline — a persistent LEAP connection stays
     /// open past any one reply, so `read_to_end` (which wants EOF) is the wrong tool here.
     pub fn read_available(&mut self, wait: Duration) -> String {
+        String::from_utf8_lossy(&self.read_bytes_available(wait)).into_owned()
+    }
+
+    /// The same read without the lossy conversion.
+    ///
+    /// A websocket frame header is not text — `81 7E 01 2C` is a perfectly ordinary one — and
+    /// `from_utf8_lossy` would replace every byte of it that is not valid UTF-8 with U+FFFD,
+    /// destroying the length field before anything could read it.
+    pub fn read_bytes_available(&mut self, wait: Duration) -> Vec<u8> {
         self.socket.set_read_timeout(Some(wait)).ok();
         let mut out = Vec::new();
         let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
@@ -210,6 +219,33 @@ impl Tls {
                 Err(_) => break, // timeout or closed: nothing more waiting right now
             }
         }
-        String::from_utf8_lossy(&out).into_owned()
+        out
+    }
+
+    /// Set the read deadline for the reads a borrowed `Read` impl will do.
+    pub fn set_read_timeout(&mut self, wait: Duration) {
+        self.socket.set_read_timeout(Some(wait)).ok();
+    }
+}
+
+/// So a protocol implementation can sit directly on the socket.
+///
+/// [`super::ws`] hands this to `tungstenite`, which frames over any `Read + Write`. Doing it
+/// this way rather than letting that crate open its own TLS is what keeps [`Tls::LOCAL`] in
+/// the path: a Sonos player, like every other LAN device here, presents a certificate no
+/// public CA has heard of.
+impl Read for Tls {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        rustls::Stream::new(&mut self.connection, &mut self.socket).read(buf)
+    }
+}
+
+impl Write for Tls {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        rustls::Stream::new(&mut self.connection, &mut self.socket).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        rustls::Stream::new(&mut self.connection, &mut self.socket).flush()
     }
 }

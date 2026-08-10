@@ -153,9 +153,8 @@ fn main() -> Result<()> {
             let reg = registry(proxies.as_deref())?;
             for p in reg.iter() {
                 println!(
-                    "{:<14} v{}  {:<12} {:>2} commands  {:>2} notifications",
+                    "{:<14} {:<12} {:>2} commands  {:>2} notifications",
                     p.name,
-                    p.version,
                     p.category,
                     p.commands.len(),
                     p.notifications.len()

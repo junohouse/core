@@ -1,6 +1,6 @@
 import type { Binding } from "../../../api";
 import { Tip } from "../../../components/Dialogs";
-import { label } from "./widgets";
+import { label } from "../../../components/widgets";
 
 /** Where each d-pad key sits on a three-by-three cross.
  *

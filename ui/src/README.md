@@ -1,6 +1,6 @@
 # The configurator, by folder
 
-Two pages, some shared parts, and no framework between them. Where a thing lives says what it
+Three pages, some shared parts, and no framework between them. Where a thing lives says what it
 is allowed to know:
 
 ```
@@ -17,16 +17,22 @@ lib/              things that are not React
   links.ts          a button link: what one is, how it reads back, what it is written as
   project.ts        the questions every pane asks of a project (which room, which device…)
   layout.ts         where a box goes when nobody has said where it goes
+  plan.ts           the floorplan's geometry, and every bound core refuses a drawing for
+  place.ts          where a device probably is, until somebody drags it and says
+  snap.ts           what the pointer really meant, and which wall an opening is on
+  scene.ts          a scene composed by hand, and what puts the room back afterwards
+  units.ts          metres in, centimetres or feet and inches out
   color.ts          kelvin, and the colours this house already uses
   dragsel.ts        what a drag out of the device tree carries
   ui.ts             cx, toggleIn, usePoll, activate
-  *.check.ts        run by `npm run check` — these four have no DOM and are tested
+  *.check.ts        run by `npm run check` — these have no DOM and are tested
 
 components/       used by both pages
   Dialogs.tsx       Tip, and ask/confirm as real dialogs
   ContextMenu.tsx   the right-click menu
   Tabs.tsx          a tab strip, four of which used to be written out by hand
   fields.tsx        Segmented, LevelField, ColourField
+  widgets.tsx       one control per contract parameter — System Design and the lighting layer
   icons.tsx         an icon per device class and per kind of room
   CodeEditor.tsx    Monaco — loaded lazily, it is most of this app's weight
   Markdown.tsx      third-party markdown, sanitised
@@ -41,7 +47,7 @@ pages/design/     System Design — the tree, the properties, the catalogue
   SetupWizard.tsx   whatever a driver's own setup flow returns
   AdapterTab.tsx    a whole foreign system behind a child process
   properties/       one pane per kind of selection
-  controls/         control surfaces, generated from the proxy contract
+  controls/         control surfaces, generated from the proxy contract (widgets.tsx moved up)
   connections/      the wiring canvas — see below
 
 pages/design/connections/
@@ -65,6 +71,14 @@ pages/automations/  Automations — rules, and what the house has noticed
   conditions.ts     list and condition-tree surgery
   bindings.ts       what a binding's keys are called and what type they are
 
+pages/plan/       Floorplan — the drawing board
+  FloorplanPage.tsx the document, the gestures, undo, and the debounced save
+  Canvas.tsx        the one `<svg viewBox>` in metres; the only file here that knows a pixel
+  draw.tsx          the ink: rooms, openings, stairs, dimension chains, lit fixtures
+  Tools.tsx         the tool strip, the numeric field, the page size, the floor selector
+  Inspector.tsx     every parameter of the selection, as a real form field
+  Lighting.tsx      the other layer of the same canvas: set the fixtures, keep it as a scene
+
 styles/           one file per area, loaded base-first by main.tsx
 ```
 
@@ -72,5 +86,5 @@ Two rules worth keeping:
 
 - **A page never imports from another page.** Anything two pages need moves to `lib/` or
   `components/` — that is what those folders are for.
-- **`lib/` holds no components.** The four modules with a `check.ts` beside them touch no DOM
-  at all, which is what makes them runnable under node — that is why those checks exist.
+- **`lib/` holds no components.** The modules with a `check.ts` beside them touch no DOM at all,
+  which is what makes them runnable under node — that is why those checks exist.

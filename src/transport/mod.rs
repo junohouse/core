@@ -9,6 +9,7 @@
 //! | [`http`] | HTTP and HTTPS, for drivers and for reaching the driver registry |
 //! | [`tls`]  | the handshake, and the one place a certificate is deliberately not verified |
 //! | [`line`] | a connection held open, for devices that push unsolicited status |
+//! | [`ws`]   | websocket framing over one, via `tungstenite` |
 //! | [`hap`]  | HomeKit |
 //!
 //! Two things worth stating plainly:
@@ -27,11 +28,13 @@ pub mod http;
 pub mod line;
 pub mod sse;
 pub mod tls;
+pub mod ws;
 
 pub use http::{Http, HttpResponse};
 pub use line::Line;
 pub use sse::Sse;
 pub use tls::Tls;
+pub use ws::Ws;
 
 use crate::driver::{Args, DeviceId};
 use crate::house::command::{Command, Issued};
@@ -67,6 +70,9 @@ pub(crate) fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
 #[derive(Default)]
 pub struct Io {
     lines: BTreeMap<DeviceId, Line>,
+    /// Websockets, which are held apart from `lines` because [`Ws`] owns the socket it framed
+    /// over — there is no `Line` left to keep beside it.
+    sockets: BTreeMap<DeviceId, Ws>,
     /// Event-stream reassembly, for the connections that turned out to be one. Absent for a
     /// telnet or LEAP socket, which is how those go past untouched.
     streams: BTreeMap<DeviceId, Sse>,
@@ -137,7 +143,7 @@ impl Io {
         self.reopen
             .keys()
             .copied()
-            .filter(|d| !self.lines.contains_key(d))
+            .filter(|d| !self.lines.contains_key(d) && !self.sockets.contains_key(d))
             .collect()
     }
 
@@ -146,8 +152,12 @@ impl Io {
         let Some(request) = self.reopen.get(&device).cloned() else {
             return Ok(());
         };
-        // A fresh socket means fresh headers, so the framing starts over.
-        self.streams.insert(device, Sse::new());
+        // A fresh socket means fresh headers, so the framing starts over. A websocket
+        // redials through the same path — `send_and_hear` sees the handshake again and
+        // performs it, rather than writing it as bytes.
+        if !ws::is_handshake(&String::from_utf8_lossy(&request)).is_some() {
+            self.streams.insert(device, Sse::new());
+        }
         self.send_and_hear(device, spec, &request).map(|_| ())
     }
 
@@ -155,7 +165,7 @@ impl Io {
     /// while the runtime lock is held — so that opening it does not need the runtime, and the
     /// lock can be dropped before anything touches a socket.
     fn spec_for(&self, rt: &Runtime, device: DeviceId) -> Result<Option<LineSpec>, String> {
-        if self.lines.contains_key(&device) {
+        if self.lines.contains_key(&device) || self.sockets.contains_key(&device) {
             return Ok(None);
         }
         let inst = rt
@@ -203,12 +213,38 @@ impl Io {
         spec: Option<LineSpec>,
         data: &[u8],
     ) -> Result<Vec<Args>, String> {
+        let text = String::from_utf8_lossy(data).into_owned();
+
+        // Already a websocket: this is a message, not bytes to write. The protocol owns the
+        // framing from the handshake onwards, so nothing below may touch this socket.
+        if let Some(sock) = self.sockets.get_mut(&device) {
+            sock.send(&text).map_err(|e| {
+                self.sockets.remove(&device); // force a reconnect next time
+                e
+            })?;
+            return Ok(Vec::new());
+        }
+
         if let Some(spec) = spec {
             let line = match &spec.secure {
                 Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
                 Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
                 Secure::No => Line::connect(&spec.host, spec.port)?,
             };
+
+            // A driver opens a websocket by sending the handshake it wants made — the same way
+            // it opens an event stream. Core recognises it and takes the protocol over from
+            // there, so the vendor's path, subprotocol and key stay in the driver.
+            if let Some(h) = ws::is_handshake(&text) {
+                let host = format!("{}:{}", spec.host, spec.port);
+                let sock =
+                    Ws::connect(line, &host, &h.path, h.subprotocol.as_deref(), &h.headers)?;
+                self.sockets.insert(device, sock);
+                // Kept so a dropped socket is dialled again exactly as it first was.
+                self.reopen.insert(device, data.to_vec());
+                return Ok(Vec::new());
+            }
+
             self.lines.insert(device, line);
         }
         let line = self
@@ -242,6 +278,25 @@ impl Io {
     /// front-panel volume change. No runtime, so nothing here can stall the house.
     fn listen(&mut self) -> Vec<(DeviceId, Args)> {
         let mut heard = Vec::new();
+
+        // Websockets first. Already framed, so nothing here reassembles them — a whole
+        // message is what `Ws` hands back or it hands back nothing.
+        let sockets: Vec<DeviceId> = self.sockets.keys().copied().collect();
+        for device in sockets {
+            let Some(sock) = self.sockets.get_mut(&device) else {
+                continue;
+            };
+            for text in sock.read_available(Duration::from_millis(50)) {
+                let mut args = Args::new();
+                args.insert("data".into(), json!(text));
+                heard.push((device, args));
+            }
+            // Dropped rather than left half-open, so `dropped_streams` dials it again.
+            if sock.is_closed() {
+                self.sockets.remove(&device);
+            }
+        }
+
         let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
         for device in devices {
             let Some(line) = self.lines.get_mut(&device) else {
@@ -262,11 +317,21 @@ impl Io {
     }
 
     pub fn connected(&self) -> Vec<DeviceId> {
-        self.lines.keys().copied().collect()
+        self.lines
+            .keys()
+            .chain(self.sockets.keys())
+            .copied()
+            .collect()
     }
 
     pub fn disconnect(&mut self, device: DeviceId) {
         self.lines.remove(&device);
+        // Closed rather than dropped: the far end is entitled to know, and a Sonos player that
+        // never hears the close keeps the session open until it times out.
+        if let Some(mut sock) = self.sockets.remove(&device) {
+            sock.close();
+        }
+        self.reopen.remove(&device);
     }
 }
 

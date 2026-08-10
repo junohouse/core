@@ -363,6 +363,95 @@ fn what_is_outside_reads_as_a_sentence_not_a_state_object() {
     );
 }
 
+// ---------------------------------------------------------------------------------------
+//
+// The one spatial fact the model is given. Everything else in a room card is about what is
+// plugged in; this is about the building, and without it the assistant cannot answer the
+// commonest question anybody asks a house — "the room next door".
+
+/// A kitchen and a dining room joined by an archway, with a window on the kitchen's outside
+/// wall, and a cupboard nobody has drawn. Returns the three room ids in that order.
+fn open_plan() -> (Runtime, junod::house::project::RoomId, junod::house::project::RoomId, junod::house::project::RoomId) {
+    use junod::floorplan::{Along, Cut, Floorplan, Opening, OpeningKind, PlanRoom, Shape};
+
+    let mut rt = house();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let dining = rt.project.add_room("dining", "Dining");
+    let cupboard = rt.project.add_room("cupboard", "Cupboard");
+    // Free text somebody typed in System Design, saying the same thing as the storey's name.
+    rt.project.rooms.iter_mut().find(|r| r.id == kitchen).unwrap().floor = "Ground Floor".into();
+
+    let shape = |id: &str, x: f64, w: f64, room| PlanRoom {
+        id: id.into(),
+        name: id.into(),
+        shape: Shape::Rect,
+        x,
+        y: 0.0,
+        w,
+        h: 3.1,
+        cut: Cut { w: 0.4, h: 0.4 },
+        turn: 0,
+        room_id: Some(room),
+    };
+    let opening = |id: &str, kind, x: f64| Opening {
+        id: id.into(),
+        kind,
+        x,
+        y: 1.5,
+        width: 2.4,
+        along: Along::V,
+        height: 0.0,
+    };
+
+    let mut plan = Floorplan::default();
+    plan.storeys[0].rooms = vec![shape("k", 0.0, 4.2, kitchen), shape("d", 4.2, 4.0, dining)];
+    plan.storeys[0].openings = vec![
+        opening("a1", OpeningKind::Archway, 4.2),
+        opening("w1", OpeningKind::Window, 0.0),
+    ];
+    assert!(plan.check().is_empty(), "{:?}", plan.check());
+    rt.project.floorplan = plan;
+    (rt, kitchen, dining, cupboard)
+}
+
+#[test]
+fn the_room_card_says_where_the_room_is_when_somebody_has_drawn_it() {
+    let (rt, kitchen, _, _) = open_plan();
+    let card = ai::room_digest(&rt, kitchen);
+    // Asserted whole rather than by keyword. This line is prompt content on every turn, so its
+    // wording and its cost are both the thing under test — a clause that grew a comma is a
+    // clause somebody should have to look at.
+    assert!(
+        card.contains("On the plan: 4.2 x 3.1 m on Ground, next to Dining (open), and a window outside.\n"),
+        "{card}"
+    );
+    // "Ground Floor" and "Ground" are the same floor said twice, and the room card does not pay
+    // for it twice.
+    assert!(!card.contains("Ground Floor"), "{card}");
+}
+
+/// Above the early return, not below it. A room with nothing plugged into it still has walls,
+/// and inserting the line after the device list would have lost them silently on exactly the
+/// rooms where the plan is the only thing there is to say.
+#[test]
+fn a_room_with_no_devices_still_says_where_it_is() {
+    let (rt, _, dining, _) = open_plan();
+    let card = ai::room_digest(&rt, dining);
+    assert!(card.contains("No devices."), "{card}");
+    assert!(card.contains("On the plan: 4.0 x 3.1 m on Ground, next to Kitchen (open)."), "{card}");
+}
+
+/// Silence, not "I don't know". A guess about what is next to a room nobody drew is worse than
+/// no answer, because the model acts on it and the first anyone hears is the wrong room going
+/// dark.
+#[test]
+fn a_room_nobody_drew_says_nothing_about_the_plan() {
+    let (rt, _, _, cupboard) = open_plan();
+    let card = ai::room_digest(&rt, cupboard);
+    assert!(!card.contains("On the plan"), "{card}");
+    assert!(!card.contains("next to"), "{card}");
+}
+
 /// Who did it has to survive to history, and it has to survive *per door*.
 ///
 /// Every command used to land as `Person(Unknown)` — not because anyone chose that, but because
@@ -432,5 +521,159 @@ fn a_command_reaches_history_as_the_surface_it_arrived_on() {
     assert!(
         wrote.iter().all(|c| *c == Cause::Person(Surface::Voice)),
         "a spoken command reached history as {wrote:?}"
+    );
+}
+
+/// "Underground" contains "Ground". The card's floor clause is the only vertical fact the model
+/// gets for a room, and a substring test threw the cellar's own name away and replaced it with
+/// the storey's — so the one thing said about where the room is was the opposite of true. A fact
+/// withheld is silence; this one was a contradiction.
+#[test]
+fn a_floor_whose_name_merely_contains_the_storeys_is_not_the_same_floor() {
+    let (mut rt, _, dining, _) = open_plan();
+    rt.project.rooms.iter_mut().find(|r| r.id == dining).unwrap().floor = "Underground".into();
+    let card = ai::room_digest(&rt, dining);
+    assert!(card.contains("on Ground (Underground)"), "{card}");
+}
+
+/// Three kinds of opening on outside walls, which is any through-room with a patio door and a
+/// conservatory arch. Joined on " and " throughout this read "2 windows and a door and an
+/// opening", in a clause that already begins ", and ".
+#[test]
+fn the_outside_openings_read_as_a_list_rather_than_a_chain_of_ands() {
+    use junod::floorplan::{Along, Opening, OpeningKind};
+
+    let (mut rt, kitchen, _, _) = open_plan();
+    let on_an_outside_wall = |id: &str, kind, x: f64, y: f64| Opening {
+        id: id.into(),
+        kind,
+        x,
+        y,
+        width: 1.0,
+        along: Along::H,
+        height: 0.0,
+    };
+    let ground = &mut rt.project.floorplan.storeys[0];
+    ground.openings.push(on_an_outside_wall("w2", OpeningKind::Window, 1.0, 0.0));
+    ground.openings.push(on_an_outside_wall("d2", OpeningKind::Door, 2.0, 3.1));
+    ground.openings.push(on_an_outside_wall("a2", OpeningKind::Archway, 3.0, 0.0));
+    let plan = &rt.project.floorplan;
+    assert!(plan.check().is_empty(), "{:?}", plan.check());
+
+    let card = ai::room_digest(&rt, kitchen);
+    assert!(
+        card.contains("next to Dining (open), and 2 windows, a door and an opening outside.\n"),
+        "{card}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// browse_media
+// ---------------------------------------------------------------------------------------
+
+/// A house with something that can be browsed.
+fn jukebox_house() -> Runtime {
+    use junod::driver::manifest::Manifest;
+    let mut rt = runtime();
+    rt.load_driver(
+        Manifest::parse(common::Jukebox::MANIFEST).unwrap(),
+        std::sync::Arc::new(common::Jukebox),
+    )
+    .expect("jukebox loads");
+    rt.add_device("test.jukebox", "Kitchen Speaker")
+        .expect("added");
+    rt
+}
+
+fn browse(rt: &mut Runtime, args: Value) -> Value {
+    let call = ai::ToolCall {
+        name: "browse_media".into(),
+        arguments: args,
+    };
+    ai::execute(rt, &call, &ai::Ctx::room_only(None))
+}
+
+/// The whole shape of the tool: it cannot return the page on the first call, because the reply
+/// arrives through the same lock this holds. Saying `pending` and answering on the next call is
+/// what that constraint looks like from outside.
+#[test]
+fn results_come_back_on_the_second_call() {
+    let mut rt = jukebox_house();
+
+    let first = browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    assert_eq!(first["pending"], true, "first call asks: {first}");
+    assert!(first["items"].is_null(), "and has nothing yet: {first}");
+
+    let second = browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    assert_eq!(second["count"], 2, "second call collects: {second}");
+    assert_eq!(second["items"][0]["id"], "fav:1");
+    assert_eq!(second["searched"], false);
+}
+
+/// A search is a different question from a browse, so a page cached for one must not be handed
+/// back as the answer to the other.
+#[test]
+fn a_search_does_not_collect_a_browses_page() {
+    let mut rt = jukebox_house();
+
+    browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    let page = browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    assert_eq!(page["count"], 2, "the browse landed: {page}");
+
+    // Same device, different question. Must ask again rather than answer from the browse.
+    let asked = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "taylor swift" }),
+    );
+    assert_eq!(asked["pending"], true, "a new question is asked: {asked}");
+
+    let hits = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "taylor swift" }),
+    );
+    assert_eq!(hits["searched"], true, "and answered as a search: {hits}");
+    assert_eq!(hits["items"][0]["name"], "taylor swift");
+}
+
+/// Two different searches in a row. The second must not collect the first's hits.
+#[test]
+fn a_second_search_asks_again() {
+    let mut rt = jukebox_house();
+
+    browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "abba" }),
+    );
+    let abba = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "abba" }),
+    );
+    assert_eq!(abba["items"][0]["name"], "abba");
+
+    let pending = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "blondie" }),
+    );
+    assert_eq!(pending["pending"], true, "a new query re-asks: {pending}");
+}
+
+/// A device that cannot browse says so, and says what it can do — a dead end the model can
+/// retry from rather than one it has to guess its way out of.
+#[test]
+fn a_device_that_cannot_browse_says_what_it_can_do() {
+    use junod::driver::manifest::Manifest;
+    let mut rt = runtime();
+    rt.load_driver(
+        Manifest::parse(common::Lamp::MANIFEST).unwrap(),
+        std::sync::Arc::new(common::Lamp),
+    )
+    .expect("lamp loads");
+    rt.add_device("test.lamp", "Hall Light").expect("a lamp");
+
+    let out = browse(&mut rt, serde_json::json!({ "device": "Hall Light" }));
+    assert!(ai::failed(&out), "a lamp cannot be browsed: {out}");
+    assert!(
+        out["available"].is_array(),
+        "and is told what it can do: {out}"
     );
 }
