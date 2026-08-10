@@ -16,8 +16,9 @@ import { useDialog } from "../../components/Dialogs";
 import { Segmented } from "../../components/fields";
 import type { Adrift } from "../../lib/place";
 import {
-  MAX_PLAN, MAX_STOREYS, MIN_PLAN, WALL_MAX, WALL_MIN, clampPlan, ground,
+  MAX_PLAN, MAX_STOREYS, MIN_PLAN, WALL_MAX, WALL_MIN, clampPlan, ground, lowest,
 } from "../../lib/plan";
+import { PLAN_MIME, planDrag, type PlanDrop } from "../../lib/plandrop";
 import { fromMetres, inputUnit, toMetres, type Unit } from "../../lib/units";
 import { cx } from "../../lib/ui";
 import type { Tool } from "./draw";
@@ -42,7 +43,7 @@ const GRIDS = [0, 0.05, 0.1, 0.25, 0.5, 1];
 
 export function Tools({
   plan, storey, setStorey, edit, tool, setTool, unit, setUnit, grid, setGrid, adrift, putOnFloor,
-  dim, axis, setAxis, live, onDim, onCancel, undo, redo, canUndo, canRedo,
+  startDrag, dim, axis, setAxis, live, onDim, onCancel, undo, redo, canUndo, canRedo,
 }: {
   plan: Floorplan;
   storey: string;
@@ -50,6 +51,10 @@ export function Tools({
   /** Devices the drawing has nowhere to put, and why. Never guessed at — see `lib/place.ts`. */
   adrift: Adrift[];
   putOnFloor: (binding: number) => void;
+  /** What has just been picked up, so the board can draw a ghost of it. Told rather than read off
+   *  the drop event: `dataTransfer.getData` is empty for the whole of a `dragover` by design, and
+   *  the ghost has to be drawn during exactly that window. */
+  startDrag: (what: PlanDrop) => void;
   /** One whole-document commit. The storey buttons below are ordinary edits — undoable, clamped
    *  and autosaved like a wall somebody dragged, because deleting a floor by mistake is the most
    *  expensive thing on this page and the undo stack is the only thing that gets it back. */
@@ -85,9 +90,16 @@ export function Tools({
       toast.error(`A house has at most ${MAX_STOREYS} floors.`);
       return;
     }
-    // The next level up, and an id nothing has ever used. Core never reuses a storey id: an
-    // arrangement pointing at a floor that was deleted and remade under the same id would put a
-    // room on a floor nobody put it on, and nothing about the document would look wrong.
+    // The next level up, and an id no floor currently has — which is not the same as one nothing
+    // has ever used, whatever `Storey`'s doc in floorplan.rs says: remove "First" and add a floor
+    // and it is "1" again. That is safe only because `clampPlan` re-homes every arrangement whose
+    // storey has gone on the very next write, so by the time an id can be minted a second time
+    // there is nothing left pointing at the first one for the new floor to inherit.
+    //
+    // ponytail: the honest fix is a counter over ids ever seen, which is a field this document
+    // does not have and core would have to carry. Mint `s${Date.now().toString(36)}` instead the
+    // moment anything holds a storey id across a delete — a second tab open on the same plan, or
+    // an undo stack that outlives the page.
     const level = Math.max(...plan.storeys.map((s) => s.level)) + 1;
     const id = String(Math.max(0, ...plan.storeys.map((s) => Number(s.id) || 0)) + 1);
     const name = level === 1 ? "First" : `Floor ${level}`;
@@ -120,21 +132,32 @@ export function Tools({
       toast.error("A building needs a floor. Add another before removing this one.");
       return;
     }
+    const left = plan.storeys.filter((x) => x.id !== s.id);
     const on = [
       s.rooms.length && `${s.rooms.length} room${s.rooms.length > 1 ? "s" : ""}`,
       s.openings.length && `${s.openings.length} opening${s.openings.length > 1 ? "s" : ""}`,
       s.items.length && `${s.items.length} item${s.items.length > 1 ? "s" : ""}`,
     ].filter(Boolean).join(", ");
+    // Arrangements are counted apart from the drawing because they do something else entirely.
+    // `clampPlan` re-homes an entry whose storey has gone rather than dropping it, so a bedside
+    // lamp placed by hand upstairs comes back as a hand-placed dot standing at bedroom coordinates
+    // in whatever room is under it on the bottom floor. It survives a reload, redrawing the
+    // bedroom does not bring it back, and nothing about the document looks wrong — the only way
+    // out is to find that dot and press Delete on it. Saying so beforehand is most of the fix.
+    const kept = Object.values(plan.placement.devices).filter((d) => d.storey === s.id).length;
     const ok = await dialog.confirm({
       title: `Remove ${s.name}?`,
       // Named, not counted vaguely: deleting a floor takes everything drawn on it, and the only
       // way back is the undo stack in this tab.
-      description: on ? `${on} drawn on it will go with it.` : "Nothing is drawn on it.",
+      description: [
+        on ? `${on} drawn on it will go with it.` : "Nothing is drawn on it.",
+        kept && `${kept} device${kept === 1 ? "" : "s"} placed on it by hand will move to `
+          + `${lowest(left).name}, keeping the same position.`,
+      ].filter(Boolean).join(" "),
       danger: true,
       confirmLabel: "Remove floor",
     });
     if (!ok) return;
-    const left = plan.storeys.filter((x) => x.id !== s.id);
     putStoreys(left);
     // `clampPlan` re-homes anything arranged on the floor that just went; this only has to move
     // the person looking at it.
@@ -164,10 +187,27 @@ export function Tools({
       </div>
 
       <div className="panel-body">
+        {/* Drag a tool onto the board and it is placed where you let go; click one and the next
+            press on the board places it. Both, in that order of preference, because that is the
+            rule `pages/design/connections/Palette.tsx` already writes down for the same gesture:
+            dragging says *where*, clicking says *what*, and clicking is the only one of the two a
+            keyboard can do. The letter in the corner of each button is the third path and reaches
+            the same placement with no pointer in the room at all. */}
         <div className="pl-strip" role="group" aria-label="Drawing tool">
           {TOOLS.map((t) => (
             <button key={t.id} className={cx("pl-tool", tool === t.id && "on")}
                     aria-pressed={tool === t.id} title={`${t.label} (${t.key.toUpperCase()})`}
+                    // Select places nothing, so there is nothing to carry out of it.
+                    draggable={t.id !== "select"}
+                    // Deliberately not `setTool` as well: a drag is one thing placed, and leaving
+                    // the strip switched to Door afterwards would turn the next press anywhere on
+                    // the drawing into a second door nobody asked for.
+                    onDragStart={(e) => {
+                      const what: PlanDrop = { kind: "tool", tool: t.id };
+                      e.dataTransfer.setData(PLAN_MIME, planDrag(what));
+                      e.dataTransfer.effectAllowed = "copy";
+                      startDrag(what);
+                    }}
                     onClick={() => setTool(t.id)}>
               {t.label}
               <kbd>{t.key.toUpperCase()}</kbd>
@@ -272,7 +312,18 @@ export function Tools({
             <div className="group">Not on the plan yet</div>
             <ul className="pl-adrift">
               {adrift.map((d) => (
-                <li key={d.binding}>
+                // Dragged onto the board it lands where you let go, which is the whole point of
+                // this list. The button beside it is the same placement in the middle of the view
+                // and it is not a convenience: a list a pointer is the only way out of is a list a
+                // keyboard cannot reach, and this is the only route onto the plan for a device
+                // whose room nobody has drawn.
+                <li key={d.binding} draggable
+                    onDragStart={(e) => {
+                      const what: PlanDrop = { kind: "device", binding: d.binding };
+                      e.dataTransfer.setData(PLAN_MIME, planDrag(what));
+                      e.dataTransfer.effectAllowed = "copy";
+                      startDrag(what);
+                    }}>
                   <span className="pl-adrift-name">{d.name}</span>
                   <span className="sub">{d.why}</span>
                   <button className="act" onClick={() => putOnFloor(d.binding)}
@@ -283,8 +334,9 @@ export function Tools({
               ))}
             </ul>
             <p className="pl-hint">
-              Draw the room and link it under <em>Is</em> and these place themselves. Putting one
-              here pins it to this floor by hand instead.
+              Draw the room and link it under <em>Is</em> and these place themselves. Drag one onto
+              the drawing, or press the button to put it in the middle of the view — either pins it
+              to this floor by hand instead.
             </p>
           </div>
         )}

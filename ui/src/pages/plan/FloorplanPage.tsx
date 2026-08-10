@@ -42,6 +42,7 @@ import {
   DEFAULT_CUT, MIN_ITEM, MIN_ROOM, clamp, clampItem, clampOpening, clampPlan, clampRoom, contains,
   lowest, polygon,
 } from "../../lib/plan";
+import { planDrop, type PlanDrop } from "../../lib/plandrop";
 import { snap, wallHit, type SnapWorld } from "../../lib/snap";
 import {
   length as showLength, loadUnit, saveUnit, step as unitStep, type Unit,
@@ -85,6 +86,27 @@ const OPENING_TOOLS: Partial<Record<Tool, OpeningKind>> = {
   door: "door", window: "window", archway: "archway", halfwall: "halfwall",
 };
 
+/** How big a thing is when it is placed at a *point* rather than dragged out corner to corner, in
+ *  metres, centred on that point. One table for the letter keys and for a drop, so pressing R and
+ *  dragging Room off the strip cannot start producing different rooms. Anything absent from here
+ *  is not placeable by a point at all — `select`, and the openings, which are placed by the wall
+ *  they land on and have no box. */
+const DEFAULT_SIZE: Partial<Record<Tool, { w: number; h: number }>> = {
+  room: { w: 3, h: 3 }, stairs: { w: 1, h: 3 }, void: { w: 1, h: 1 },
+};
+
+/** The tool a dropped payload names, if it names one at all. `lib/plandrop.ts` carries the tool as
+ *  a plain string — it may not import a type out of a page — so the strip's own table is what
+ *  decides, which is the same table that draws the buttons and binds the letters. A payload naming
+ *  anything else places nothing rather than being trusted. */
+const toolOf = (what: PlanDrop): Tool | undefined =>
+  what.kind === "tool" ? TOOLS.find((t) => t.id === what.tool)?.id : undefined;
+
+/** Said in one place because two paths refuse for it: a press with an opening tool up, and a drop.
+ *  An opening is never guessed onto a wall it is merely near — `wallHit` says yes or the gesture
+ *  is refused, because an opening off a wall is one core reads as joining nothing. */
+const WALL_ONLY = "An opening has to sit on a wall. Drop it on the edge of a room.";
+
 /** What a gesture is part-way through. `held` alongside it is the document as it was when the
  *  pointer went down, and that is what one undo step goes back to. */
 type Gesture =
@@ -113,6 +135,20 @@ export function FloorplanPage({ project }: { project: Project }) {
   const [grid, setGrid] = useState(0.05);
   const [view, setView] = useState<Box>({ x: 0, y: 0, w: 12, h: 9 });
   const [gesture, showGesture] = useState<Gesture | null>(null);
+  /**
+   * What is being dragged out of the tool strip or the adrift list, and where over the board it
+   * currently is. Either one missing means there is no ghost to draw — `carry` alone is a drag
+   * that has not reached the board yet — and neither outlives the `dragend` below.
+   *
+   * `carry` is set by the strip as the drag starts rather than read back out of the drop event,
+   * and that is forced: `dataTransfer.getData` answers `""` for the whole of a `dragover`, by
+   * design, so that a page cannot read what is being dragged across it until it is let go. The
+   * ghost has to be drawn during exactly that window. The payload still goes into the
+   * `dataTransfer` as well and the drop still reads it from there, which is what makes a drag out
+   * of anywhere else in the app fall through instead of placing whatever was last picked up here.
+   */
+  const [carry, setCarry] = useState<PlanDrop | null>(null);
+  const [over, setOver] = useState<{ at: Spot; mods: Mods } | null>(null);
   const [axis, setAxis] = useState(0);
   const [status, setStatus] = useState<Status>("loading");
   const [problems, setProblems] = useState<string[]>([]);
@@ -171,10 +207,26 @@ export function FloorplanPage({ project }: { project: Project }) {
       (plan ? guess(plan, project) : { placed: [], adrift: [] }),
     [plan, project],
   );
-  /** The dots by their `Sel` id, for the handlers — which read refs rather than state, because a
-   *  whole drag's worth of moves can share one render. */
+  /**
+   * The dots by their `Sel` id, for the handlers — which read refs rather than state, because a
+   * whole drag's worth of moves can share one render.
+   *
+   * **The floor being shown, not the building.** A device is the one kind of selection that does
+   * not resolve through the storey: a room, an item and an opening all go through `boxOf`, which
+   * answers `null` for a shape that is not on this floor, so a gesture aimed at a selection left
+   * behind on another floor quietly no-ops. A dot found in a building-wide map does not — and
+   * `moveDot` stamps the *visible* floor on whatever it writes, so one arrow press after clicking
+   * a different floor takes a bedroom light upstairs, puts it in the kitchen below at the
+   * bedroom's coordinates, and saves that. No toast, no drag, nothing on screen that moved.
+   *
+   * Filtered here rather than only by clearing `sel`, because this same map is what the Inspector's
+   * X and Y fields, Delete and the spoken description all read: one filter closes all four, and
+   * the next gesture added to this page gets the guard without having to know about it.
+   */
   const dotRef = useRef(new Map<string, Dot>());
-  dotRef.current = new Map(placed.map((d) => [String(d.binding), d]));
+  dotRef.current = new Map(
+    placed.filter((d) => d.storey === storey?.id).map((d) => [String(d.binding), d]),
+  );
 
   const setGesture = useCallback((g: Gesture | null) => {
     grip.current = g;
@@ -366,7 +418,36 @@ export function FloorplanPage({ project }: { project: Project }) {
     return () => { gone = true; };
   }, []);
 
-  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+  /**
+   * A pending save is **flushed** on the way out, never cancelled.
+   *
+   * `App.tsx` renders the three views with a ternary, so leaving this tab unmounts the page and
+   * runs this. Cancelling the timer here threw away every edit made in the last 800 ms — draw a
+   * room, click System Design, and the room is gone: core never received it, nothing journals a
+   * plan edit so there is no other copy, and the undo stack died with the component. The strap
+   * had already said `unsaved`, which is the affordance this page offers instead of a Save button,
+   * and it was telling the truth right up until the moment the edit was discarded.
+   *
+   * `save()` reads `planRef`/`stored`, both refs and both still populated during cleanup, and its
+   * `setStatus` calls on a component that is going away are no-ops — so the `PUT` completes on its
+   * own after the tab has changed, which is exactly what the debounce was always promising.
+   */
+  useEffect(() => () => {
+    if (!timer.current) return;
+    clearTimeout(timer.current);
+    saveRef.current();
+  }, []);
+
+  /**
+   * A change of floor drops the selection.
+   *
+   * `dotRef` above is what stops an off-floor selection from being *moved*; this is what stops it
+   * from being *announced*. Without it the live region reads out a device that is not on the
+   * drawing any more — with the new floor's name attached to it, which is a sentence that is
+   * simply false — and Delete on a room selected upstairs toasts "Room removed." having removed
+   * nothing.
+   */
+  useEffect(() => { setSel(null); }, [storeyId]);
 
   /* ---------------------------------------------------------------- geometry */
 
@@ -447,7 +528,7 @@ export function FloorplanPage({ project }: { project: Project }) {
     if (!doc || !on) return;
     const hit = wallHit(on, doc.wall, at.x, at.y);
     if (!hit) {
-      toast.error("An opening has to sit on a wall. Drop it on the edge of a room.");
+      toast.error(WALL_ONLY);
       return;
     }
     const id = freshId("o");
@@ -509,15 +590,16 @@ export function FloorplanPage({ project }: { project: Project }) {
   }, [now, write]);
 
   /**
-   * Put a device with nowhere to go in the middle of the view, selected.
+   * Put a device with nowhere to go on this floor, selected.
    *
-   * The keyboard half of "drag it in by hand", and the only way onto the plan for a device whose
-   * room nobody has drawn. One press rather than a second drag-and-drop path onto the canvas: a
-   * drop needs its own screen-to-metres conversion and cannot be reached without a pointer at all,
-   * and once the dot is on the floor it drags and nudges like every other.
+   * The only way onto the plan for a device whose room nobody has drawn, and it has two ends on
+   * purpose. Dropped, `at` is where the cursor let go. Pressed — the button on every row of the
+   * adrift list — it is the middle of the view, because a list you can only drag out of is a list
+   * a keyboard cannot reach at all. Once the dot is on the floor it drags and nudges like every
+   * other, so this is the whole of the difference between the two.
    */
-  const putOnFloor = useCallback((binding: number) => {
-    moveDot(binding, { x: view.x + view.w / 2, y: view.y + view.h / 2 }, false);
+  const putOnFloor = useCallback((binding: number, at?: Spot) => {
+    moveDot(binding, at ?? { x: view.x + view.w / 2, y: view.y + view.h / 2 }, false);
     setSel({ kind: "device", id: String(binding) });
   }, [moveDot, view]);
 
@@ -828,25 +910,100 @@ export function FloorplanPage({ project }: { project: Project }) {
     if (sel.kind === "item") patch(withItem(sel.id, (i) => clampItem({ ...i, turn: i.turn + by })));
   }, [sel, patch]);
 
+  /**
+   * A tool and a point in metres → that thing on the drawing. **The one gate.**
+   *
+   * A letter key, a drop out of the tool strip and — through `finish` below, which is the same
+   * three calls handed a box somebody dragged instead of a default one — a rubber band all end
+   * here. Adding the drop was what made this worth extracting: a second copy of "a room is 3 × 3
+   * centred on the point, an opening asks the wall" is a second place for the two to disagree
+   * about what dropping a Door does, and the drop is the one people will use.
+   *
+   * `at` is already decided — snapped by the caller, or the wall point an opening landed on. There
+   * is nothing left to infer here, which is what lets the ghost drawn during a drag be computed
+   * from the same `landing()` the drop uses and be a promise rather than a guess.
+   */
+  const placeAt = useCallback((want: Tool, at: Spot) => {
+    const opening = OPENING_TOOLS[want];
+    // Back through `addOpening` rather than writing the opening here: it re-asks `wallHit` and so
+    // refuses in the one voice, whether the point came from a press, a letter or a drop.
+    if (opening) { addOpening(opening, at); return; }
+    const size = DEFAULT_SIZE[want];
+    if (!size) return;
+    const box = { x: at.x - size.w / 2, y: at.y - size.h / 2, w: size.w, h: size.h };
+    if (want === "room") addRoom(box);
+    else addItem(want === "stairs" ? "stairs" : "void", box);
+  }, [addOpening, addRoom, addItem]);
+
   /** A letter puts one of that kind in the middle of the view, selected and ready to be typed at.
    *  The same letters the tool strip shows, off the same table, so the two cannot drift. */
   const place = useCallback((want: Tool) => {
     setTool(want);
     const centre = { x: view.x + view.w / 2, y: view.y + view.h / 2 };
-    const opening = OPENING_TOOLS[want];
-    if (opening) {
-      const hit = nearestWall(centre);
-      if (!hit) {
-        toast.error("Nothing on this floor to put an opening in yet. Draw a room first.");
-        return;
-      }
-      addOpening(opening, hit);
+    // The middle of the view is almost never on a wall, so an opening is offered the nearest one
+    // on the floor instead — the forgiveness a keyboard needs and a cursor does not, and the whole
+    // of what this path does differently. Nothing is snapped: a letter key has no pointer that
+    // could have meant somewhere near here, so there is nothing for the snap to infer from.
+    const at = OPENING_TOOLS[want] ? nearestWall(centre) : centre;
+    if (!at) {
+      toast.error("Nothing on this floor to put an opening in yet. Draw a room first.");
       return;
     }
-    if (want === "room") addRoom({ x: centre.x - 1.5, y: centre.y - 1.5, w: 3, h: 3 });
-    if (want === "stairs") addItem("stairs", { x: centre.x - 0.5, y: centre.y - 1.5, w: 1, h: 3 });
-    if (want === "void") addItem("void", { x: centre.x - 0.5, y: centre.y - 0.5, w: 1, h: 1 });
-  }, [view, nearestWall, addOpening, addRoom, addItem]);
+    placeAt(want, at);
+  }, [view, nearestWall, placeAt]);
+
+  /* ---------------------------------------------------------------- dragging things on */
+
+  /**
+   * Where a drop would land, in metres, or `null` when it would be refused.
+   *
+   * Asked twice for the same drag: by the ghost on every `dragover`, and by the drop itself. That
+   * is the whole reason it is a function — a preview that works out its own idea of where the
+   * thing goes is a preview that is eventually a few centimetres wrong, and then it is worse than
+   * no preview at all, because the only thing a ghost is for is making the drop predictable.
+   */
+  const landing = useCallback((what: PlanDrop, at: Spot, mods: Mods): Spot | null => {
+    const t = toolOf(what);
+    if (t && OPENING_TOOLS[t]) {
+      const doc = planRef.current;
+      const on = now();
+      // Raw, never snapped, exactly as a press with a door tool up is. Which wall an opening is on
+      // is the only thing that decides where it goes, and a grid step of half a metre would carry
+      // the point clean off the wall it was dropped on — refusing a drop that was on one.
+      return doc && on ? wallHit(on, doc.wall, at.x, at.y) : null;
+    }
+    return put(at, mods);
+  }, [now, put]);
+
+  const dropped = useCallback((at: Spot, mods: Mods, payload: string) => {
+    setOver(null);
+    setCarry(null);
+    // Anything not ours falls through untouched: a row out of the device tree, a driver id out of
+    // the catalogue, a file. `lib/plandrop.ts` is the one thing that decides, and it says no by
+    // default rather than reading whatever it was handed.
+    const what = planDrop(payload);
+    if (!what) return;
+    const to = landing(what, at, mods);
+    if (!to) { toast.error(WALL_ONLY); return; }
+    if (what.kind === "device") { putOnFloor(what.binding, to); return; }
+    const t = toolOf(what);
+    if (t) placeAt(t, to);
+  }, [landing, putOnFloor, placeAt]);
+
+  /**
+   * Cleaning up after a drag, however it ended.
+   *
+   * On `window` because `dragend` fires on the *source* — the button back in the strip — and is
+   * the only event that fires for every way a drag can finish: dropped on the board, dropped on
+   * the panel beside it, cancelled with Escape, let go over another window. Without it a drag
+   * abandoned anywhere but over the canvas leaves a ghost standing on the drawing that nothing
+   * will ever clear. One listener rather than a handler per draggable, because it bubbles.
+   */
+  useEffect(() => {
+    const end = () => { setCarry(null); setOver(null); };
+    window.addEventListener("dragend", end);
+    return () => window.removeEventListener("dragend", end);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -918,12 +1075,31 @@ export function FloorplanPage({ project }: { project: Project }) {
   }
   if (!plan || !storey) return <div className="pane"><p className="empty">Loading the plan…</p></div>;
 
+  /**
+   * The ghost under a drag: what the drop would make, drawn where it would make it.
+   *
+   * The rubber band and the opening spot over again rather than a third kind of preview, because a
+   * dropped room *is* a box and a dropped opening *is* a point on a wall. Refusal comes with it for
+   * free: `.pl-spot.bad` is already the red circle that means "not on a wall", so a door dragged
+   * over open floor says no while there is still time to move, instead of toasting after the fact.
+   */
+  const ghost = ((): Draft | null => {
+    if (!carry || !over) return null;
+    const to = landing(carry, over.at, over.mods);
+    if (!to) return { kind: "spot", x: over.at.x, y: over.at.y, ok: false };
+    const t = toolOf(carry);
+    const size = t && DEFAULT_SIZE[t];
+    return size
+      ? { kind: "box", x: to.x - size.w / 2, y: to.y - size.h / 2, ...size }
+      : { kind: "spot", x: to.x, y: to.y, ok: true };
+  })();
+
   const draft: Draft | null =
     gesture?.at === "make" ? { kind: "box", ...boxOfDraft(gesture) }
       : gesture?.at === "open"
         ? { kind: "spot", x: gesture.on?.x ?? view.x + view.w / 2,
             y: gesture.on?.y ?? view.y + view.h / 2, ok: !!gesture.on }
-        : null;
+        : ghost;
 
   const word: Record<Status, string> = {
     loading: "loading", saved: "saved", unsaved: "unsaved", saving: "saving…",
@@ -935,6 +1111,7 @@ export function FloorplanPage({ project }: { project: Project }) {
       <Tools plan={plan} storey={storey.id} setStorey={setStorey} edit={edit}
              tool={tool} setTool={setTool} unit={unit} setUnit={setUnit}
              grid={grid} setGrid={setGrid} adrift={adrift} putOnFloor={putOnFloor}
+             startDrag={setCarry}
              dim={dim} axis={axis} setAxis={setAxis} live={!!gesture} onDim={onDim}
              onCancel={() => setGesture(null)}
              undo={undo} redo={redo}
@@ -983,6 +1160,8 @@ export function FloorplanPage({ project }: { project: Project }) {
                 view={view} setView={setView} draft={draft} grid={grid}
                 setNear={(m) => { near.current = m; }}
                 onDown={onDown} onMove={onMove} onUp={onUp}
+                onDragTo={(at, mods) => setOver({ at, mods })}
+                onDragOut={() => setOver(null)} onDropAt={dropped}
                 onSelect={setSel} describe={describe} />
 
         {/* Without this a screen reader gets nothing at all out of a drawing board: the shapes are

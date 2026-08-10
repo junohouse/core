@@ -91,7 +91,11 @@ const APART = 0.3;
 const CLEAR = 0.4;
 
 /** Where along a wall a run of AV kit goes: the screen in the middle, the speakers out to the
- *  ends. Past five, whatever is left falls through to the grid. */
+ *  ends. Past five the index wraps rather than falling through to the grid: a sixth is offered the
+ *  first one's point, finds it taken, and is stepped aside onto another wall by `CLEAR`. Said out
+ *  loud because the comment used to promise a grid fallback that is not in the code, and the
+ *  maintainer who goes looking for it while wondering why a sixth speaker is on the wrong wall
+ *  will not find it. */
 const SPREAD = [0.5, 0.2, 0.8, 0.35, 0.65];
 
 /* ------------------------------------------------------------------ wall arithmetic */
@@ -362,9 +366,24 @@ export function dots(plan: Floorplan, project: Project): { placed: Dot[]; adrift
   for (const b of queue) counts.set(key(b), (counts.get(key(b)) ?? 0) + 1);
 
   const seen = new Map<string, number>();
-  /** What is already standing in each room, so a hint can step aside from it. Arranged dots go in
-   *  as they are met, which is why they are met first — see the `queue` order above. */
+  /**
+   * What is already standing in each room, so a hint can step aside from it.
+   *
+   * Every arranged dot goes in before the first guess is made, and the separate pass is the whole
+   * point. The queue is in device order with no sort, so filling this as bindings are met means a
+   * guess only steps aside from the arranged dots whose bindings happen to come *earlier* — the
+   * clearance rule then holds for one half of every pair and not the other. A television's screen
+   * and its player are two bindings on one device: drag the player onto the AV wall and the screen
+   * was guessed onto the identical point, one circle drawn under another, and the one underneath
+   * cannot be grabbed with a pointer at all. `CLEAR` exists to stop exactly that and never saw the
+   * point it had to step around.
+   */
   const taken = new Map<number, PlanPoint[]>();
+  for (const b of queue) {
+    const at = plan.placement.devices[b.id];
+    const room = home.get(b.id);
+    if (at && room) taken.set(room.id, [...(taken.get(room.id) ?? []), at]);
+  }
   const placed: Dot[] = [];
   const adrift: Adrift[] = [];
 
@@ -380,7 +399,6 @@ export function dots(plan: Floorplan, project: Project): { placed: Dot[]; adrift
       // second-guessing it — re-homing it onto the floor its room is drawn on, say — would undo a
       // deliberate drag every time somebody moved a shape.
       placed.push({ ...common, ...arranged, room: room?.id ?? null, arranged: true });
-      if (room) taken.set(room.id, [...(taken.get(room.id) ?? []), arranged]);
       continue;
     }
     if (!room) {
@@ -527,6 +545,25 @@ export function check(): string {
   const after = dots(dragged, project).placed.find((d) => d.binding === 11);
   ok(after?.arranged === true && after.storey === "1" && after.x === 2,
      `an arranged dot was overruled by a guess: ${JSON.stringify(after)}`);
+
+  // And the clearance rule against an arranged dot that comes *later* in the queue, which is the
+  // half of it that used to be missing. A television's screen and its player are two bindings on
+  // one device and both `tv`, so both are offered the same wall in the same order: drag the
+  // player onto it and the screen has to step aside from a point it has not met yet.
+  const av: Project = {
+    ...project,
+    rooms: [{ ...project.rooms[0], bindings: [10, 11, 14, 15] }, project.rooms[1]],
+    devices: [...project.devices,
+              device(5, "Television", [bind(14, "tv", "Screen"), bind(15, "tv", "Player")])],
+  };
+  /** The screen's own first choice: the middle of the longest wall with no door in it, stood off
+   *  the wall. Arranging the *player* there is what puts the two on the same point. */
+  const wall_ = { storey: "0", x: 3.5, y: 1 + OFF_WALL };
+  const drawn = dots({ ...plan, placement: { rooms: {}, devices: { 15: wall_ } } }, av).placed;
+  ok(drawn.some((d) => d.binding === 14), "the screen was not drawn at all");
+  const screen = drawn.find((d) => d.binding === 14) ?? { x: -99, y: -99 };
+  ok(Math.hypot(screen.x - wall_.x, screen.y - wall_.y) >= CLEAR,
+     `a guess landed on an arranged dot further down the queue: ${JSON.stringify(screen)}`);
 
   return "place ok";
 }

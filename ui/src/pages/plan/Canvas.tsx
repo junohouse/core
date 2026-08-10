@@ -24,11 +24,13 @@
  */
 
 import {
-  useEffect, useRef, type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent,
+  useEffect, useRef, type DragEvent as ReactDragEvent,
+  type PointerEvent as ReactPointerEvent, type ReactNode, type WheelEvent,
 } from "react";
 import type { Floorplan, Storey } from "../../api";
 import type { Dot } from "../../lib/place";
 import { clamp, polygon } from "../../lib/plan";
+import { PLAN_MIME } from "../../lib/plandrop";
 import type { Unit } from "../../lib/units";
 import { activate, cx } from "../../lib/ui";
 import {
@@ -101,7 +103,7 @@ function Pick({ kind, id, on, label, onSelect, children }: {
 
 export function Canvas({
   plan, storey, dots, sel, tool, unit, view, setView, draft, setNear, grid,
-  onDown, onMove, onUp, onSelect, describe,
+  onDown, onMove, onUp, onDragTo, onDragOut, onDropAt, onSelect, describe,
 }: {
   plan: Floorplan;
   storey: Storey;
@@ -123,6 +125,14 @@ export function Canvas({
   onDown: (at: Spot, target: Target, mods: Mods) => void;
   onMove: (at: Spot, mods: Mods) => void;
   onUp: (at: Spot, mods: Mods) => void;
+  /** A drag out of the tool strip or the device list, hovering, in metres. The page turns it into
+   *  a ghost; this file's whole part in it is the same screen-to-metres transform a press gets. */
+  onDragTo: (at: Spot, mods: Mods) => void;
+  /** The cursor has left the board. Whatever ghost is up has to go with it. */
+  onDragOut: () => void;
+  /** Let go over the board. The payload is handed over unread: what a drag means is
+   *  `lib/plandrop.ts`'s to say, and this file knows about pixels. */
+  onDropAt: (at: Spot, mods: Mods, payload: string) => void;
   onSelect: (sel: Sel | null) => void;
   /** The sentence a screen reader hears for an object. Built by the page, which is the only thing
    *  that knows the unit and the storey's name. */
@@ -245,6 +255,25 @@ export function Canvas({
     });
   };
 
+  /**
+   * A drag hovering over the board.
+   *
+   * `preventDefault` is not a nicety: the default action for a `dragover` is "refuse", so without
+   * it the cursor shows a no-entry sign and `drop` is never dispatched at all — the drag simply
+   * does nothing and there is no error anywhere to explain why. `dropEffect` is the other half of
+   * saying yes, and it is what makes the cursor say *copy* rather than *move*, which is what a
+   * drop out of a palette actually does: the strip keeps its buttons.
+   */
+  const over = (e: ReactDragEvent<SVGSVGElement>) => {
+    // Only ours. A `.junodrv` dragged in off the desktop belongs to `PackageDropZone`, which
+    // listens on the window, and a `preventDefault` here is this board claiming it.
+    if (!e.dataTransfer.types.includes(PLAN_MIME)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setNear(SNAP_PX * perPixel());
+    onDragTo(metres(e), { shift: e.shiftKey, alt: e.altKey });
+  };
+
   const handle = view.w * 0.012;
   const selBox = sel && sel.kind !== "opening" ? boxOf(storey, sel) : null;
   const selRoom = sel?.kind === "room" ? storey.rooms.find((r) => r.id === sel.id) : undefined;
@@ -254,6 +283,19 @@ export function Canvas({
          viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`}
          onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
          onWheel={wheel}
+         onDragOver={over}
+         // `dragleave` fires crossing from the page onto a room drawn on it, and again onto the
+         // next one — testing where the cursor went is what stops the ghost blinking off between
+         // every two shapes it passes over. `contains(null)` is false, so genuinely leaving the
+         // board still clears it.
+         onDragLeave={(e) => {
+           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onDragOut();
+         }}
+         onDrop={(e) => {
+           e.preventDefault();
+           onDropAt(metres(e), { shift: e.shiftKey, alt: e.altKey },
+                    e.dataTransfer.getData(PLAN_MIME));
+         }}
          // Native scrolling and the browser's own pan/zoom would fight every gesture here, and a
          // context menu on a middle-drag ends the pan halfway through it.
          style={{ touchAction: "none" }}
