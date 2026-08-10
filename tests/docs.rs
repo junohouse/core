@@ -5,6 +5,8 @@
 //! header is perfectly good TOML that silently binds to the wrong table. Syntax checking
 //! passed; the example was still wrong. So we deserialize into the real types.
 
+mod common;
+
 use driver_sdk::proxy::Proxy;
 use junod::driver::manifest::Manifest;
 use std::path::{Path, PathBuf};
@@ -61,7 +63,7 @@ fn all_blocks() -> Vec<(String, usize, String)> {
 
     // The SDK guides live in the sibling `docs` repo. Check them too when it is checked out
     // beside us, which is the normal layout — skip quietly when it is not.
-    let sdk = root.join("../docs/content");
+    let sdk = common::beside("docs").join("content");
     if sdk.is_dir() {
         markdown_files(&sdk, &mut files);
     }

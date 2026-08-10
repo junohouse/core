@@ -12,6 +12,29 @@ pub fn args(pairs: &[(&str, Value)]) -> Args {
         .collect()
 }
 
+/// A directory that lives beside this checkout — `dist`, `docs`, a sibling repo.
+///
+/// Found by walking up rather than by one `../name`, because a git worktree sits several
+/// levels below the checkout its siblings are beside. From `.claude/worktrees/x` the relative
+/// path resolves to nothing, and a test that loads packaged drivers then reports zero of them
+/// — which reads as "the driver is broken" rather than "this is not where you think it is",
+/// and costs an hour before anybody checks the path.
+///
+/// Resolved against the checkout, not against the nearest ancestor that happens to have a
+/// directory of that name — `core/dist` holds two fixtures and `../dist` holds the seven real
+/// driver packages, and picking the wrong one loads nothing while looking like it worked.
+pub fn beside(name: &str) -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // A worktree lives at `<checkout>/.claude/worktrees/<branch>`, so the checkout is the
+    // ancestor holding that directory. In an ordinary clone there is none and `root` already
+    // is the checkout, which is why this falls back to it rather than searching harder.
+    let checkout = root
+        .ancestors()
+        .find(|a| a.join(".claude/worktrees").is_dir())
+        .unwrap_or(root);
+    checkout.join("..").join(name)
+}
+
 /// A stand-in for real relay hardware. Keeps each relay's position in the *instance*, so two
 /// boards running this same module do not share state — which is the property we care about.
 pub struct RelayBoard;
