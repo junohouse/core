@@ -6,7 +6,7 @@
 //! to know which one a device uses.
 
 use super::{READ_TIMEOUT, Tls, connect_tcp};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -68,6 +68,64 @@ impl Line {
                 out
             }
             Line::Tls(tls) => tls.read_available(wait),
+        }
+    }
+
+    /// Read whatever is waiting, as bytes.
+    ///
+    /// [`Self::read_available`] is line-oriented and returns a `String`, which is right for
+    /// telnet and for SSE and wrong for anything framed. Both exist rather than one being
+    /// written in terms of the other: the line-oriented read stops on a newline, which is the
+    /// behaviour its callers rely on to frame a reply.
+    pub fn read_bytes_available(&mut self, wait: Duration) -> Vec<u8> {
+        self.set_read_timeout(wait);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break, // timeout: nothing more waiting
+            }
+        }
+        out
+    }
+
+    /// How long a read may block before it counts as "nothing waiting".
+    pub fn set_read_timeout(&mut self, wait: Duration) {
+        match self {
+            Line::Plain(stream) => {
+                stream.set_read_timeout(Some(wait)).ok();
+            }
+            Line::Tls(tls) => tls.set_read_timeout(wait),
+        }
+    }
+}
+
+/// So a protocol implementation can sit on the socket without caring which half it got.
+///
+/// [`super::ws`] hands this straight to `tungstenite`, which frames over any `Read + Write`.
+impl Read for Line {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Line::Plain(stream) => stream.read(buf),
+            Line::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Line {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Line::Plain(stream) => stream.write(buf),
+            Line::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Line::Plain(stream) => stream.flush(),
+            Line::Tls(tls) => tls.flush(),
         }
     }
 }
