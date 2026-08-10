@@ -67,6 +67,18 @@ tower-http = { version = "0.7.0", features = ["fs"] }
 hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "http1", "tokio"] }
 hyper = { version = "1.11.0", features = ["client", "http1"] }
 parking_lot = "0.12.5"
+# Sync and stream-based, which is this crate's I/O model exactly — it sits on any Read+Write,
+# so it frames over `Line` and inherits the self-signed-certificate handling a LAN device needs
+# rather than bringing its own TLS. Handshake, masking, fragmentation, close and the UTF-8
+# validation a text frame requires are all things RFC 6455 is fussy about and this is fuzzed for.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 tower = "0.5.3"
+
+# TEMPORARY, remove before merge: the contract change this branch needs is committed to
+# driver-sdk but not yet on `main`, which is what the dependency above tracks. Building
+# against the local checkout proves core survives it before it is pushed to a branch every
+# other checkout of this repo follows.
+[patch."https://github.com/junohouse/driver-sdk"]
+driver-sdk = { path = "../../../../driver-sdk" }

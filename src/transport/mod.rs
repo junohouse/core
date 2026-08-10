@@ -9,6 +9,7 @@
 //! | [`http`] | HTTP and HTTPS, for drivers and for reaching the driver registry |
 //! | [`tls`]  | the handshake, and the one place a certificate is deliberately not verified |
 //! | [`line`] | a connection held open, for devices that push unsolicited status |
+//! | [`ws`]   | websocket framing over one, via `tungstenite` |
 //! | [`hap`]  | HomeKit |
 //!
 //! Two things worth stating plainly:
@@ -27,11 +28,13 @@ pub mod http;
 pub mod line;
 pub mod sse;
 pub mod tls;
+pub mod ws;
 
 pub use http::{Http, HttpResponse};
 pub use line::Line;
 pub use sse::Sse;
 pub use tls::Tls;
+pub use ws::Ws;
 
 use crate::driver::{Args, DeviceId};
 use crate::house::command::{Command, Issued};
