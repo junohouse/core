@@ -1068,6 +1068,23 @@ pub const TOOLS: &[Tool] = &[
         run: device_command,
     },
     Tool {
+        name: "browse_media",
+        description: "List or search what a media device can play — favourites, playlists, a \
+                      music service. Returns items with an `id`; play one with device_command \
+                      `play_item` and that id. Results arrive from the device a moment later, \
+                      so a first call usually answers `pending` — call it again, unchanged, to \
+                      collect them.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "device": { "type": "string", "description": "Device name, or its [id] from a room listing" },
+                "query": { "type": "string", "description": "Search for this. Omit to browse instead." },
+                "node": { "type": "string", "description": "A container id from an earlier result, to look inside it" },
+                "room": { "type": "string", "description": "Room to disambiguate within. Defaults to the current room." } },
+              "required": ["device"] })
+        },
+        run: browse_media,
+    },
+    Tool {
         name: "room_command",
         description: "Act on a whole room at once, without needing to know what is in it. \
                       watch/listen select a source and route it (turning on and switching \
@@ -1571,6 +1588,116 @@ fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             "error": e,
             "available": rt.contract_of(binding).map(|c| c.commands.clone()),
         }),
+    }
+}
+
+/// Ask a media device what it can play, and collect the answer on a later call.
+///
+/// # Why this does not simply return the results
+///
+/// A command cannot hand anything back, so a driver answers a `browse` with a notification —
+/// and this holds `&mut Runtime`, which is the same lock [`crate::transport::Io`] needs to
+/// deliver one. Waiting here would not be slow, it would deadlock: the reply cannot arrive
+/// until this returns. `job.rs` states the rule and calls it load-bearing; this is what it
+/// looks like from a tool.
+///
+/// So the call is idempotent and answers `pending` until the page turns up. Calling again with
+/// the same arguments collects it; calling with different ones asks a new question. A model
+/// retrying a tool that said "call again" is the one thing models reliably do.
+fn browse_media(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(device) = str_arg(a, "device") else {
+        return json!({ "error": "which device?" });
+    };
+    let room = str_arg(a, "room")
+        .and_then(|q| resolve_room(&rt.project, &q).ok())
+        .or(cx.room);
+
+    let binding = match device.trim().parse::<BindingId>() {
+        Ok(id) if rt.project.binding(id).is_some() => Ok(id),
+        _ => resolve_device(rt, &device, room),
+    };
+    let binding = match binding {
+        Ok(b) => b,
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+
+    let query = str_arg(a, "query").unwrap_or_default();
+    let node = str_arg(a, "node").unwrap_or_default();
+    let searching = !query.trim().is_empty();
+
+    // The token *is* the request, so a cached page identifies which question it answers
+    // without core keeping a second map in step with the first.
+    let token = format!("ai:{}:{}", if searching { &query } else { "" }, node);
+
+    // A page whose token matches is the answer to exactly this. An empty one is accepted too:
+    // a driver need not echo the token — a Roku's `search` takes neither token nor query — and
+    // the page was cleared before asking, so anything present arrived since.
+    if let Some(page) = rt.browse_results(binding)
+        && (page.token == token || page.token.is_empty())
+    {
+        let count = page.items.as_array().map(Vec::len).unwrap_or(0);
+        return json!({
+            "device": rt.project.binding(binding).map(|b| b.name.clone()),
+            "items": page.items,
+            "count": count,
+            "total": page.total,
+            "searched": page.from_search,
+        });
+    }
+
+    let contract = rt.contract_of(binding);
+    let can = |c: &str| contract.is_some_and(|k| k.supports(c));
+    let command = if searching { "search" } else { "browse" };
+    if !can(command) {
+        return json!({
+            "error": format!("{device} cannot {command}"),
+            "available": contract.map(|c| c.commands.clone()),
+        });
+    }
+
+    // Cleared before asking, so a caller that gives up cannot read the previous answer on some
+    // later call and take it for this one.
+    rt.clear_browse(binding);
+
+    let mut args = Args::new();
+    args.insert("token".into(), json!(token));
+    if searching {
+        args.insert("query".into(), json!(query));
+    } else if !node.is_empty() {
+        args.insert("node".into(), json!(node));
+    }
+
+    let issued = Issued::new(
+        Command::Device {
+            binding,
+            command: command.to_string(),
+            args,
+        },
+        Cause::Person(cx.surface),
+        rt.now(),
+    );
+    match issued.apply(rt) {
+        Ok(outcome) => {
+            let refused: Vec<&str> = outcome
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    crate::runtime::Event::Log { level, msg, .. } if level == "warn" => {
+                        Some(msg.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !refused.is_empty() {
+                return json!({ "error": refused.join("; ") });
+            }
+            json!({
+                "pending": true,
+                "message": "asked the device — call browse_media again with the same arguments \
+                            to collect the results",
+            })
+        }
+        Err(e) => json!({ "error": e }),
     }
 }
 

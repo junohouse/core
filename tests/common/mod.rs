@@ -191,6 +191,74 @@ impl DriverModule for Lamp {
     }
 }
 
+/// A media player that answers `browse` and `search` the way a real one does — with a
+/// notification rather than a return value, because a command cannot hand anything back.
+///
+/// Answering *immediately* is the one thing it does that a real device cannot: a Sonos player
+/// replies over a websocket a moment later. That difference does not matter to what these
+/// tests check, which is that a page reaches whoever asked and is matched to the right
+/// question — and it lets the whole exchange happen inside one dispatch.
+pub struct Jukebox;
+
+impl Jukebox {
+    pub const MANIFEST: &'static str = r#"
+[driver]
+id = "test.jukebox"
+name = "Jukebox"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "media_player"
+capabilities = { has_browse = true, has_search = true, has_queue = true }
+"#;
+}
+
+impl DriverModule for Jukebox {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        call: &Args,
+    ) -> Vec<HostCall> {
+        let token = call
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let (name, items) = match cmd {
+            "browse" => (
+                "browse_results",
+                json!([
+                    { "id": "fav:1", "name": "Morning", "playable": true, "container": false },
+                    { "id": "fav:2", "name": "Dinner", "playable": true, "container": false },
+                ]),
+            ),
+            "search" => {
+                let q = call.get("query").and_then(Value::as_str).unwrap_or_default();
+                (
+                    "search_results",
+                    json!([{ "id": format!("hit:{q}"), "name": q, "playable": true }]),
+                )
+            }
+            "play_item" => return Vec::new(),
+            other => return vec![HostCall::warn(format!("jukebox: unknown `{other}`"))],
+        };
+        let count = items.as_array().map(Vec::len).unwrap_or(0) as u64;
+        vec![HostCall::Notify {
+            proxy,
+            name: name.into(),
+            args: args(&[
+                ("token", json!(token)),
+                ("items", items),
+                ("total", json!(count)),
+            ]),
+        }]
+    }
+}
+
 /// An occupancy sensor. `deliver`ing `motion` to its device makes it report — the same path a
 /// real one's network push takes, so anything it produces is attributed to the device rather
 /// than to whoever ran the test.
