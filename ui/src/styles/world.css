@@ -1,0 +1,48 @@
+/* The physical world editor: a drafting surface with only the controls that alter an
+   automation's real-world reach. It deliberately follows the configurator's three-pane shape. */
+.world-page { height:100%; display:grid; grid-template-columns:190px minmax(0,1fr) 274px; overflow:hidden; }
+.world-floors, .world-details { min-height:0; overflow:auto; background:var(--side); border-right:1px solid var(--line); }
+.world-details { border-right:0; border-left:1px solid var(--line); }
+.world-floors > button { width:100%; border:0; border-bottom:1px solid #ffffff08; background:transparent; color:var(--dim); padding:9px 12px; text-align:left; font:inherit; cursor:pointer; }
+.world-floors > button:hover, .world-floors > button.on { color:var(--text); background:#ffffff0a; }
+.world-floors > button.on { box-shadow:inset 2px 0 var(--accent); }
+.world-floors > button small { display:block; margin-top:1px; color:var(--dim); font-size:10px; }
+.world-actions { display:grid; grid-template-columns:1fr 1fr; gap:6px; padding:10px; border-top:1px solid var(--line); position:sticky; bottom:0; background:var(--side); }
+.world-actions .act { display:flex; justify-content:center; align-items:center; gap:5px; padding-inline:6px; }
+.world-actions .world-clear { grid-column:span 2; color:#ffb7b7; border-color:#d7686855; }
+.world-actions .primary { grid-column:span 2; }
+.world-canvas-pane { min-width:0; min-height:0; display:flex; flex-direction:column; background:#111216; }
+.world-toolbar { display:flex; gap:4px; flex-wrap:wrap; padding:8px 10px; border-bottom:1px solid var(--line); background:var(--bar); }
+.world-toolbar button { border:1px solid var(--line); border-radius:5px; background:transparent; color:var(--dim); font:inherit; font-size:11.5px; padding:4px 8px; cursor:pointer; }
+.world-toolbar button:hover, .world-toolbar button.on { color:var(--text); border-color:var(--accent); background:#6ea8ff19; }
+.world-place { align-self:center; margin-left:8px; color:var(--accent); font-size:11.5px; }
+.world-canvas { display:block; flex:1; min-height:0; width:100%; cursor:crosshair; background:#15171c; }
+.world-space { fill:#6ea8ff12; stroke:#6ea8ff44; stroke-width:.025; cursor:pointer; }
+.world-space:hover, .world-space.selected { fill:#6ea8ff24; stroke:#6ea8ff; }
+.world-boundary { stroke:#d7dbe3; stroke-width:.16; stroke-linecap:square; cursor:pointer; }
+.world-boundary.half_wall { stroke:#e9b75a; stroke-width:.11; stroke-dasharray:.16 .08; }
+.world-boundary.open { stroke:#66c7a5; stroke-width:.045; stroke-dasharray:.12 .1; }
+.world-boundary.selected { stroke:#6ea8ff; filter:drop-shadow(0 0 .08px #6ea8ff); }
+.world-opening { stroke:#15171c; stroke-width:.21; stroke-linecap:butt; pointer-events:none; }
+.world-opening.window { stroke:#83c3ff; stroke-width:.09; }
+.world-opening.archway { stroke:#66c7a5; stroke-width:.24; }
+.world-label { fill:#cbd1dd; font-size:.38px; text-anchor:middle; pointer-events:none; paint-order:stroke; stroke:#15171c; stroke-width:.08px; stroke-linejoin:round; }
+.world-connector { fill:#9275ce33; stroke:#bda5f0; stroke-width:.05; stroke-dasharray:.12 .07; cursor:pointer; }
+.world-connector.selected { fill:#9275ce66; stroke:#fff; }
+.world-furniture { cursor:pointer; }.world-furniture rect { fill:#b7803d4d; stroke:#d7a057; stroke-width:.04; }
+.world-furniture:hover rect, .world-furniture.selected rect { fill:#d7a05777; stroke:#fff1d0; stroke-width:.07; }
+.world-furniture-heading { fill:#fff1d0; pointer-events:none; }.world-furniture text { fill:#fff1d0; font-size:.19px; text-anchor:middle; pointer-events:none; paint-order:stroke; stroke:#15171c; stroke-width:.05px; }
+.world-coverage { fill:#6ea8ff13; stroke:#6ea8ff77; stroke-width:.025; pointer-events:none; }
+.world-device-dot { fill:#f6c766; stroke:#1d2027; stroke-width:.05; cursor:pointer; }
+.world-device-dot.selected { fill:#fff; stroke:#6ea8ff; stroke-width:.09; }
+.world-device-label { fill:#cdd6e7; font-size:.24px; pointer-events:none; }
+.world-preview { fill:#6ea8ff1a; stroke:#6ea8ff; stroke-width:.05; stroke-dasharray:.12 .08; pointer-events:none; }
+.world-hint { flex:none; margin:0; padding:7px 12px; border-top:1px solid var(--line); color:var(--dim); font-size:11px; background:var(--bar); }
+.world-blank { flex:1; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:6px; color:var(--dim); text-align:center; }
+.world-blank h2 { color:var(--text); font-size:17px; margin:7px 0 0; }.world-blank p { margin:0 0 10px; }
+.world-form { padding:12px; }.world-form h3 { margin:0 0 12px; }.world-form .act { margin:0 0 12px; }
+.world-delete { margin-left:auto; display:flex; align-items:center; gap:4px; color:#ffb7b7; border-color:#d7686855; font-size:11px; }
+.world-form label { margin-bottom:11px; }.world-form input, .world-form select { width:100%; margin-top:3px; }
+.world-device-list { padding:8px 0; }.world-device { display:flex; gap:8px; align-items:center; padding:8px 12px; border-bottom:1px solid #ffffff08; }
+.world-device span { min-width:0; flex:1; }.world-device b, .world-device small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.world-device small { color:var(--dim); font-size:10.5px; margin-top:2px; }
+@media (max-width:900px) { .world-page { grid-template-columns:150px minmax(0,1fr); }.world-details { display:none; } }

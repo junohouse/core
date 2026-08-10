@@ -863,6 +863,9 @@ impl Runtime {
                 }
             }
         }
+        if !record.problems.is_empty() {
+            self.journal_automation_failed(id, &a.name, &record.problems);
+        }
 
         // Raw, deliberately, and not through `rules_mut`: this runs every time any rule
         // fires, and a run counter changes nothing the trigger index is built from. Sending it

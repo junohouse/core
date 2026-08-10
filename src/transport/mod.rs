@@ -44,6 +44,12 @@ use std::time::Duration;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// A button click is an edge, not durable state. Hue repeats the last edge when a stream is
+/// opened, so accepting an old one would rerun an automation after Core reconnects. Five seconds
+/// is deliberately far wider than the 200 ms transport cadence while still refusing a delayed
+/// physical action that the bridge has already carried out itself.
+const MAX_HUE_BUTTON_REPORT_AGE_SECONDS: i64 = 5;
+
 pub(crate) fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     let addr = (host, port)
         .to_socket_addrs()
@@ -638,31 +644,437 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         // It is the failure that looks exactly like working. A light nobody adopted, a resource
         // type the driver does not parse, a firmware that renamed a field: in every one of them
         // the stream is connected, frames are arriving, and the house does not move.
-        let mut claimed = false;
-        for target in also_behind(&rt, device, "rx") {
-            let issued = Issued::new(
-                Command::Report {
-                    device: target,
-                    note: "rx".into(),
-                    args: args.clone(),
-                },
-                Cause::Device,
-                at,
-            );
-            match issued.apply(&mut rt) {
-                Ok(outcome) => claimed |= !outcome.events.is_empty(),
-                // `pump` already reports these; there was no reason for the streaming path to be
-                // quieter about the same failure.
-                Err(e) => eprintln!("device {target}: event stream frame: {e}"),
+        // Hue CLIP v2 wraps the resource records a driver needs in an event envelope:
+        // `[ { "creationtime": ..., "data": [ { "type": "light", ... } ] } ]`.
+        // Core owns this transport grammar, so its Hue driver always receives the resource list
+        // itself — exactly the shape a startup HTTP read has.  Crucially this is not a
+        // first-recognised-wins fallback: one SSE event can carry several lights, buttons, and
+        // sensors, and all of them must be read. There is no brightness/change threshold here;
+        // `Runtime::process` applies every value a device reports and journals each exact state
+        // transition.
+        let hue_bridge = is_hue_bridge(&rt, device);
+        let dispatched = if hue_bridge {
+            let Some(text) = args.get("data").and_then(Value::as_str) else {
+                rt.record_log(Some(device), "warn", "Hue SSE frame had no text payload");
+                continue;
+            };
+            if let Some(clip) = clip_resources(&args) {
+                if clip.partial_tail {
+                    // Never carry a truncated packet into the following independent event. A
+                    // scene can contain several complete update envelopes before a transport
+                    // cut; those are true state reports and are applied immediately, while the
+                    // unterminated tail is retained only in the diagnostic log.
+                    rt.record_log(
+                        Some(device),
+                        "warn",
+                        format!(
+                            "raw Hue SSE packet cut after {} complete update(s); applied them and discarded the incomplete tail ← {text}",
+                            clip.events
+                        ),
+                    );
+                }
+                trace_hue_sse(&mut rt, device, &args, &clip.resources);
+                clip.resources
+            } else if serde_json::from_str::<Value>(text).is_ok() {
+                // Preserve the established fallback for a valid, future Hue resource shape
+                // that is not the CLIP v2 update envelope.
+                trace_hue_sse(&mut rt, device, &args, &args);
+                args.clone()
+            } else {
+                // An incomplete payload is not necessarily a continuation. Treating the next
+                // valid event as its suffix was the source of the permanently stale lights.
+                trace_hue_sse(&mut rt, device, &args, &args);
+                rt.record_log(
+                    Some(device),
+                    "warn",
+                    "discarded incomplete Hue SSE payload; the next event will be parsed independently",
+                );
+                continue;
             }
-        }
-        if !claimed {
+        } else {
+            args.clone()
+        };
+        let claimed = deliver_stream_frame(&mut rt, device, &dispatched, at);
+        // The installed Hue driver owns its vendor vocabulary, but older builds did not emit a
+        // notification for every perfectly valid `light` resource (notably a colour-temperature
+        // only update). Keep a small, exact state reconciliation here as a compatibility net.
+        // It never samples, debounces, or applies a percentage threshold: the raw brightness is
+        // retained alongside Juno's whole-percent control value, so even a 0.01% SSE change is
+        // an observable committed state transition.
+        let reconciled = hue_bridge && reconcile_hue_lights(&mut rt, &dispatched);
+        // Hue dimmer and smart-button presses are their own `button` resources. The currently
+        // installed driver predates that CLIP v2 payload and therefore ignores it completely.
+        // Translate the documented button report at the bridge boundary so physical presses use
+        // the normal notification, journal, automation, and live-log paths immediately.
+        let buttons = hue_bridge && reconcile_hue_buttons(&mut rt, &dispatched);
+        if !claimed && !reconciled && !buttons {
             eprintln!(
                 "device {device}: nothing behind this stream recognised a frame: {}",
                 summarise(&args)
             );
         }
     }
+}
+
+/// Record each Hue resource at Core ingress, before any driver/parser state comparison sees it.
+/// A scene may contain dozens of resources, so logging resource-by-resource keeps every exact
+/// update readable and avoids one giant line burying the lights after it. If an envelope cannot
+/// be decoded, retain the untouched frame instead — that distinction is how a Logs page exposes
+/// protocol drift rather than making it look like the bridge fell silent.
+fn trace_hue_sse(rt: &mut Runtime, device: DeviceId, raw: &Args, resources: &Args) {
+    if let Some(items) = resources.get("data").and_then(Value::as_array) {
+        for item in items {
+            rt.record_log(Some(device), "debug", format!("raw Hue SSE ← {item}"));
+        }
+        return;
+    }
+    let payload = raw
+        .get("data")
+        .map(Value::to_string)
+        .unwrap_or_else(|| "null".into());
+    rt.record_log(
+        Some(device),
+        "debug",
+        format!("raw Hue SSE (unparsed) ← {payload}"),
+    );
+}
+
+/// The configured device identity is the stable answer to "is this the Hue bridge?" on the
+/// live data path. `manifest_of` is useful for driver metadata, but it can be temporarily absent
+/// while a package is being refreshed even though the already-configured bridge socket is still
+/// correctly delivering SSE frames. Dropping that narrow window made real Hue updates look like
+/// unrecognised data.
+fn is_hue_bridge(rt: &Runtime, device: DeviceId) -> bool {
+    rt.project
+        .device(device)
+        .is_some_and(|configured| configured.driver_id == "signify.hue.bridge")
+}
+
+/// Reconcile standard Hue CLIP v2 button reports that an older installed Hue driver does not
+/// claim. Each imported Hue remote stores `Button N id`; that is the stable link from the
+/// bridge resource to its keypad binding.
+fn reconcile_hue_buttons(rt: &mut Runtime, args: &Args) -> bool {
+    let Some(resources) = args.get("data").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut handled = false;
+    let mut events = Vec::new();
+
+    for resource in resources {
+        if resource.get("type").and_then(Value::as_str) != Some("button") {
+            continue;
+        }
+        let Some(resource_id) = resource.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(event) = resource.pointer("/button/button_report/event").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(notification) = hue_button_notification(event) else {
+            continue;
+        };
+        let Some((device, binding, key)) = hue_button_binding(rt, resource_id) else {
+            continue;
+        };
+        let updated = resource.pointer("/button/button_report/updated")
+            .and_then(Value::as_str)
+            .unwrap_or(event);
+        if let Some(age) = hue_button_age_seconds(updated, rt.now())
+            && age > MAX_HUE_BUTTON_REPORT_AGE_SECONDS
+        {
+            // Hue's initial stream snapshot contains the most recent button edge. It is useful
+            // provenance, but it did not happen now, so never let it toggle a light or look
+            // like a fresh press in the live activity log.
+            rt.record_log(
+                Some(device),
+                "debug",
+                format!("ignored stale Hue button `{event}` ({age}s old at stream receipt)"),
+            );
+            handled = true;
+            continue;
+        }
+        // The resource ID plus Hue's report timestamp is an event identity, not a debounce.
+        // A held button's repeated reports carry different timestamps and all pass through.
+        if !rt.accept_hue_button_report(format!("{resource_id}:{updated}")) {
+            handled = true;
+            continue;
+        }
+        let report = Args::from([("key".into(), Value::from(key))]);
+        match rt.report_from_device(binding, notification, &report) {
+            Ok(mut emitted) => {
+                handled = true;
+                events.append(&mut emitted);
+            }
+            Err(error) => {
+                rt.record_log(
+                    Some(device),
+                    "warn",
+                    format!("Hue button report `{event}` could not be applied: {error}"),
+                );
+                handled = true;
+            }
+        }
+    }
+    if !events.is_empty() {
+        rt.fire(&events);
+    }
+    handled
+}
+
+/// `None` means the driver did not include a RFC 3339 timestamp. In that case the report still
+/// goes through — silently inventing a clock would be less correct than accepting the bridge's
+/// live stream. Positive values mean the Hue report preceded Core's receipt by that many whole
+/// seconds; a future-dated bridge clock is treated as fresh.
+fn hue_button_age_seconds(updated: &str, now: i64) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(updated)
+        .ok()
+        .map(|stamp| (now - stamp.timestamp()).max(0))
+}
+
+/// Hue's press phases have a direct keypad meaning. A release is deliberately not another
+/// click: the click already happened on `initial_press`, and emitting both would run a rule
+/// twice. `repeat` remains an observable repeated event, with its own Hue `updated` identity.
+fn hue_button_notification(event: &str) -> Option<&'static str> {
+    match event {
+        "initial_press" => Some("clicked"),
+        "repeat" => Some("repeating"),
+        "long_press" => Some("held"),
+        _ => None,
+    }
+}
+
+/// Locate the device and keypad binding that owns a Hue CLIP button resource.
+fn hue_button_binding(rt: &Runtime, resource_id: &str) -> Option<(DeviceId, u32, u64)> {
+    for device in &rt.project.devices {
+        for (property, value) in &device.properties {
+            let Some(key_text) = property
+                .strip_prefix("Button ")
+                .and_then(|text| text.strip_suffix(" id"))
+            else {
+                continue;
+            };
+            let Ok(key) = key_text.parse::<u64>() else {
+                continue;
+            };
+            if value.as_str() != Some(resource_id) {
+                continue;
+            }
+            if let Some(binding) = rt.project.bindings_of(device.id)
+                .find(|binding| binding.proxy_type == "keypad")
+            {
+                return Some((device.id, binding.id, key));
+            }
+        }
+    }
+    None
+}
+
+/// Reconcile Hue's standard light resource fields when an installed driver does not surface
+/// them itself. This is intentionally narrow: it keys strictly on the paired `Light id`, only
+/// writes the state fields shared by the `light` contract, and hands generated state events to
+/// the normal automation engine.
+fn reconcile_hue_lights(rt: &mut Runtime, args: &Args) -> bool {
+    let Some(resources) = args.get("data").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut handled = false;
+    let mut events = Vec::new();
+    for resource in resources {
+        if resource.get("type").and_then(Value::as_str) != Some("light") {
+            continue;
+        }
+        let Some(id) = resource.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let updates = hue_light_updates(resource);
+        if updates.is_empty() {
+            continue;
+        }
+        let bindings: Vec<_> = rt.project.devices.iter()
+            .filter(|candidate| candidate.properties.get("Light id").and_then(Value::as_str) == Some(id))
+            .flat_map(|candidate| rt.project.bindings_of(candidate.id))
+            .filter(|binding| binding.proxy_type == "light")
+            .map(|binding| binding.id)
+            .collect();
+        for binding in bindings {
+            handled = true;
+            for (key, value) in &updates {
+                events.extend(rt.force_state(binding, key, value.clone()));
+            }
+        }
+    }
+    if !events.is_empty() {
+        // These are not a cache repair: they are exactly the updates the device pushed. Let the
+        // same rules, timers, journal, and revision stream see them as a driver notification.
+        rt.fire(&events);
+    }
+    handled
+}
+
+/// Hue brightness is a fraction-free percentage with two decimals. Juno's control contract
+/// remains integral, while `brightness` preserves Hue's exact reported value for live status.
+fn hue_light_updates(resource: &Value) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    if let Some(on) = resource.pointer("/on/on").and_then(Value::as_bool) {
+        out.push(("on".into(), Value::Bool(on)));
+        if !on {
+            // Hue remembers the last brightness while off. The canonical Juno `level` must be
+            // zero so an off light cannot render as on merely because it has a remembered level.
+            out.push(("level".into(), Value::from(0_u64)));
+        }
+    }
+    if let Some(brightness) = resource.pointer("/dimming/brightness").and_then(Value::as_f64) {
+        out.push(("brightness".into(), json!(brightness)));
+        out.push(("level".into(), Value::from(brightness.round().clamp(0.0, 100.0) as u64)));
+    }
+    if let Some(mirek) = resource.pointer("/color_temperature/mirek").and_then(Value::as_f64)
+        && mirek > 0.0
+    {
+        out.push(("mirek".into(), json!(mirek)));
+        out.push(("kelvin".into(), Value::from((1_000_000.0 / mirek).round() as u64)));
+    }
+    if let Some(status) = resource.get("status").and_then(Value::as_str) {
+        out.push(("online".into(), Value::Bool(status == "connected")));
+    }
+    out
+}
+
+/// Deliver one stream frame to the connection owner and every device behind its bridge.
+///
+/// The return value is deliberately about a driver producing an observable result, rather than
+/// merely accepting its input: the caller uses it to decide whether a compatibility fallback is
+/// needed for an older Hue driver.
+fn deliver_stream_frame(rt: &mut Runtime, device: DeviceId, args: &Args, at: i64) -> bool {
+    let mut claimed = false;
+    for target in also_behind(rt, device, "rx") {
+        let issued = Issued::new(
+            Command::Report {
+                device: target,
+                note: "rx".into(),
+                args: args.clone(),
+            },
+            Cause::Device,
+            at,
+        );
+        match issued.apply(rt) {
+            Ok(outcome) => claimed |= !outcome.events.is_empty(),
+            // `pump` already reports these; there was no reason for the streaming path to be
+            // quieter about the same failure.
+            Err(e) => eprintln!("device {target}: event stream frame: {e}"),
+        }
+    }
+    claimed
+}
+
+/// Pull the resources out of a Hue CLIP v2 SSE envelope.
+///
+/// `None` means the payload is not the wrapper at all; an empty resource list is still a real
+/// envelope and lets the caller keep its useful "nothing recognised" diagnostic.
+struct HueResources {
+    resources: Args,
+    /// Number of complete Hue update envelopes consumed from the wire packet.
+    events: usize,
+    /// The wire packet ended inside a later envelope. Earlier complete envelopes are safe to
+    /// apply; the remainder must not leak into the next independently framed SSE event.
+    partial_tail: bool,
+}
+
+fn clip_resources(args: &Args) -> Option<HueResources> {
+    let text = args.get("data")?.as_str()?;
+    let (events, partial_tail) = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Array(events)) => (events, false),
+        Ok(_) => return None,
+        Err(_) => {
+            let events = complete_hue_event_objects(text);
+            if events.is_empty() {
+                return None;
+            }
+            (events, true)
+        }
+    };
+    let mut resources = Vec::new();
+    let mut envelope = false;
+    for event in &events {
+        let Some(data) = event.get("data").and_then(Value::as_array) else {
+            continue;
+        };
+        envelope = true;
+        resources.extend(data.iter().cloned());
+    }
+    envelope.then(|| HueResources {
+        resources: Args::from([("data".into(), Value::Array(resources))]),
+        events: events.len(),
+        partial_tail,
+    })
+}
+
+/// Recover complete outer event objects from an otherwise incomplete Hue array. This is a
+/// deliberately narrow JSON scanner: it only starts at the outer `[` and accepts a complete
+/// `{...}` item, respecting nested arrays/objects and quoted strings. It is a safety net for a
+/// bad/truncated wire packet, not a replacement for the SSE/HTTP framing layer.
+fn complete_hue_event_objects(text: &str) -> Vec<Value> {
+    let trimmed = text.trim_start();
+    let mut cursor = text.len() - trimmed.len();
+    if !trimmed.starts_with('[') {
+        return Vec::new();
+    }
+    cursor += 1;
+    let mut events = Vec::new();
+
+    loop {
+        while let Some(ch) = text.get(cursor..).and_then(|tail| tail.chars().next()) {
+            if ch.is_whitespace() || ch == ',' {
+                cursor += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if text.get(cursor..).is_none() || text[cursor..].starts_with(']') {
+            break;
+        }
+        if !text[cursor..].starts_with('{') {
+            break;
+        }
+
+        let start = cursor;
+        let mut depth = 0_u32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = None;
+        for (offset, ch) in text[cursor..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(cursor + offset + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(&text[start..end]) else {
+            break;
+        };
+        events.push(event);
+        cursor = end;
+    }
+    events
 }
 
 /// A frame, short enough to put on one line of a log.
@@ -678,5 +1090,138 @@ fn summarise(args: &crate::driver::Args) -> String {
     match text.char_indices().nth(300) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use crate::house::project::{Binding, Device};
+    use driver_sdk::proxy::ProxyRegistry;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn hue_clip_event_envelope_falls_back_to_its_resources() {
+        let args = Args::from([(
+            "data".into(),
+            json!(r#"[{"creationtime":"2026-08-10T08:31:21Z","data":[
+                {"id":"first","type":"light","on":{"on":true}},
+                {"id":"second","type":"button","button":{"last_event":"initial_press"}}
+            ]}]"#),
+        )]);
+
+        let unpacked = clip_resources(&args).expect("the outer Hue event is recognised");
+        assert_eq!(
+            unpacked.resources.get("data"),
+            Some(&json!([
+                {"id":"first","type":"light","on":{"on":true}},
+                {"id":"second","type":"button","button":{"last_event":"initial_press"}}
+            ])),
+            "drivers receive the same resource list as the startup HTTP read"
+        );
+    }
+
+    #[test]
+    fn ordinary_stream_payloads_are_not_rewritten() {
+        let args = Args::from([("data".into(), json!(r#"[{"id":"light"}]"#))]);
+        assert!(clip_resources(&args).is_none());
+    }
+
+    #[test]
+    fn hue_reconciliation_retains_sub_percentage_brightness() {
+        let updates = hue_light_updates(&json!({
+            "type": "light", "id": "light-1", "on": { "on": true },
+            "dimming": { "brightness": 56.49 }
+        }));
+        assert!(updates.contains(&("brightness".into(), json!(56.49))),
+            "no rounding or threshold may discard Hue's reported brightness");
+        assert!(updates.contains(&("level".into(), json!(56))),
+            "the ordinary whole-percent control state remains usable");
+    }
+
+    #[test]
+    fn every_hue_sse_brightness_change_reaches_its_configured_light() {
+        let mut rt = Runtime::new(ProxyRegistry::bundled().expect("the standard contracts load"));
+        rt.project.devices.push(Device {
+            id: 1,
+            driver_id: "signify.hue.bridge".into(),
+            name: "Hue Bridge".into(),
+            properties: BTreeMap::new(),
+            parent: None,
+            group: None,
+        });
+        rt.project.devices.push(Device {
+            id: 2,
+            driver_id: "signify.hue.bulb".into(),
+            name: "Kitchen lamp".into(),
+            properties: BTreeMap::from([("Light id".into(), json!("light-1"))]),
+            parent: Some(1),
+            group: None,
+        });
+        rt.project.bindings.push(Binding {
+            id: 3,
+            device: 2,
+            local: 1,
+            proxy_type: "light".into(),
+            name: "Kitchen lamp".into(),
+        });
+        assert!(is_hue_bridge(&rt, 1));
+
+        for brightness in [59.68, 79.84, 100.0] {
+            assert!(reconcile_hue_lights(&mut rt, &Args::from([("data".into(), json!([
+                { "type": "light", "id": "light-1", "dimming": { "brightness": brightness } }
+            ]))])));
+            assert_eq!(
+                rt.state_of(3).and_then(|state| state.get("brightness")),
+                Some(&json!(brightness)),
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_hue_packet_recovers_complete_events_without_poisoning_the_next_one() {
+        let truncated = Args::from([(
+            "data".into(),
+            json!(r#"[{"creationtime":"now","data":[{"type":"light","id":"one"}]},{"creationtime":"later","data":[{"type":"light","id":"two""#),
+        )]);
+        let recovered = clip_resources(&truncated).expect("the first complete update is safe");
+        assert!(recovered.partial_tail);
+        assert_eq!(recovered.events, 1);
+        assert_eq!(recovered.resources.get("data"), Some(&json!([
+            {"type":"light", "id":"one"}
+        ])));
+
+        let next = Args::from([(
+            "data".into(),
+            json!(r#"[{"creationtime":"next","data":[{"type":"light","id":"three"}]}]"#),
+        )]);
+        let independently_parsed = clip_resources(&next).expect("a later event starts fresh");
+        assert!(!independently_parsed.partial_tail);
+        assert_eq!(independently_parsed.resources.get("data"), Some(&json!([
+            {"type":"light", "id":"three"}
+        ])));
+    }
+
+    #[test]
+    fn hue_button_phases_preserve_single_click_semantics() {
+        assert_eq!(hue_button_notification("initial_press"), Some("clicked"));
+        assert_eq!(hue_button_notification("repeat"), Some("repeating"));
+        assert_eq!(hue_button_notification("long_press"), Some("held"));
+        assert_eq!(hue_button_notification("short_release"), None);
+        assert_eq!(hue_button_notification("long_release"), None);
+    }
+
+    #[test]
+    fn hue_button_age_comes_from_the_bridge_timestamp() {
+        assert_eq!(
+            hue_button_age_seconds("2026-08-10T09:00:00Z", 1_786_352_405),
+            Some(5),
+        );
+        assert_eq!(
+            hue_button_age_seconds("2026-08-10T09:00:00Z", 1_786_352_399),
+            Some(0),
+            "a bridge clock slightly ahead remains fresh"
+        );
+        assert_eq!(hue_button_age_seconds("not-a-time", 0), None);
     }
 }

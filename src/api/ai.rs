@@ -645,13 +645,21 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
     let mut parts: Vec<String> = Vec::new();
 
     match kind {
-        "light" | "switch" => match get("level").and_then(Value::as_u64) {
-            Some(0) => parts.push("off".into()),
-            Some(l) => parts.push(format!("on {l}%")),
-            None => match get("on").and_then(Value::as_bool) {
-                Some(true) => parts.push("on".into()),
-                Some(false) => parts.push("off".into()),
-                None => {}
+        "light" | "switch" => match get("on").and_then(Value::as_bool) {
+            Some(false) => parts.push("off".into()),
+            _ => match get("brightness").and_then(Value::as_f64) {
+                // Hue's SSE reports hundredths of a percent. Preserve that precision in its
+                // live summary instead of hiding a real change behind a whole-percent display.
+                Some(brightness) => parts.push(format!("on {brightness:.2}%")),
+                None => match get("level").and_then(Value::as_u64) {
+                    Some(0) => parts.push("off".into()),
+                    Some(l) => parts.push(format!("on {l}%")),
+                    None => match get("on").and_then(Value::as_bool) {
+                        Some(true) => parts.push("on".into()),
+                        Some(false) => parts.push("off".into()),
+                        None => {}
+                    },
+                },
             },
         },
         "thermostat" => {
@@ -918,6 +926,48 @@ pub const TOOLS: &[Tool] = &[
                 "required": ["room"] })
         },
         run: get_room,
+    },
+    Tool {
+        name: "get_world_model",
+        description: "Physical layout context: floors, open-plan spaces, barriers, stairs, and placed light/sensor coverage. Use for questions about where something can see, reach, or affect.",
+        schema: || json!({ "type": "object", "properties": {
+            "floor": { "type": "string", "description": "Optional floor name to narrow the answer" }
+        } }),
+        run: get_world_model,
+    },
+    Tool {
+        name: "preview_automation",
+        description: "Preview a saved-format automation against the physical model. It reports sensor-observed and light-covered spaces and advisory geometry gaps; it never changes the house.",
+        schema: || json!({ "type": "object", "properties": {
+            "automation": { "type": "object", "description": "Automation document with trigger and action arrays" }
+        }, "required": ["automation"] }),
+        run: preview_automation,
+    },
+    Tool {
+        name: "verify_automation",
+        description: "Run the full no-change preflight for a saved-format automation: contract validation, conflicting enabled rules, historical replay when available, and advisory physical coverage. Use before creating or changing a rule when a person wants to understand its impact.",
+        schema: || json!({ "type": "object", "properties": {
+            "automation": { "type": "object", "description": "Automation document with trigger, condition and action arrays" }
+        }, "required": ["automation"] }),
+        run: verify_automation,
+    },
+    Tool {
+        name: "propose_automation",
+        description: "Submit an evidence-backed automation idea for review, without turning it on. Use for a suggested, inferred, or proactive rule — never create_automation — and include the exact historical claim core should measure. Core refuses unsupported ideas and holds verified ones for review and household approval.",
+        schema: || json!({ "type": "object", "properties": {
+            "because": { "type": "string", "description": "Why this might help; it is kept for the reviewer, not treated as evidence." },
+            "routine": { "type": "object", "description": "Draft rule in the same form as create_automation: name, when_device/time, optional condition fields, then actions." },
+            "claim": { "type": "object", "properties": {
+                "when_device": { "type": "string", "description": "Exact device that started the observed pattern" },
+                "when_key": { "type": "string" },
+                "when_becomes": {},
+                "then_device": { "type": "string", "description": "Exact device the person subsequently changed" },
+                "then_key": { "type": "string" },
+                "then_becomes": {},
+                "within_seconds": { "type": "integer", "description": "1–3600 seconds after the occasion" }
+            }, "required": ["when_device", "then_device"] }
+        }, "required": ["routine", "claim"] }),
+        run: propose_automation,
     },
     Tool {
         name: "device_command",
@@ -1348,6 +1398,68 @@ fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     }
 }
 
+fn get_world_model(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+    if rt.project.world.is_empty() {
+        return json!({ "ok": true, "reading": true, "world": null,
+            "note": "No physical world model has been drawn yet." });
+    }
+    let mut world = rt.project.world.context(&rt.project);
+    if let Some(query) = str_arg(a, "floor") {
+        let needle = query.to_lowercase();
+        if let Some(floors) = world.get_mut("floors").and_then(Value::as_array_mut) {
+            floors.retain(|floor| floor.get("name").and_then(Value::as_str)
+                .is_some_and(|name| name.to_lowercase().contains(&needle)));
+        }
+    }
+    json!({ "ok": true, "reading": true, "world": world })
+}
+
+fn preview_automation(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+    let Some(doc) = a.get("automation") else {
+        return json!({ "error": "automation is required" });
+    };
+    let mut preview = rt.project.world.preview_automation(&rt.project, doc);
+    preview["reading"] = json!(true);
+    preview
+}
+
+fn verify_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(doc) = a.get("automation") else {
+        return json!({ "error": "automation is required" });
+    };
+    let rule: crate::house::automation::Automation = match serde_json::from_value(doc.clone()) {
+        Ok(rule) => rule,
+        Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
+    };
+    let verification = crate::house::insight::verify(
+        rt, cx.store, &rule, crate::house::automation::unix_now(),
+    );
+    json!({ "ok": verification.ok, "verification": verification })
+}
+
+fn propose_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(store) = cx.store else {
+        return json!({ "error": "this controller has no history store, so it cannot verify a proposed routine" });
+    };
+    let proposal: crate::house::insight::Proposal = match serde_json::from_value(a.clone()) {
+        Ok(proposal) => proposal,
+        Err(e) => return json!({ "error": format!("a proposal needs a routine and a checkable claim: {e}") }),
+    };
+    match crate::house::insight::propose(rt, store, &proposal, crate::house::automation::unix_now()) {
+        Ok(suggestion) => json!({
+            "ok": true,
+            "routine": suggestion.id,
+            "rule": describe(rt, &suggestion.draft),
+            "evidence": suggestion.evidence,
+            "support": suggestion.support,
+            "days": suggestion.days,
+            "confidence": (suggestion.precision * 100.0).round() as i64,
+            "next": "verified against history and waiting for independent review; it has not been enabled",
+        }),
+        Err(refused) => json!({ "error": refused.because, "detail": refused.detail }),
+    }
+}
+
 fn list_devices(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let room = str_arg(a, "room").and_then(|q| resolve_room(&rt.project, &q).ok());
     let kind = str_arg(a, "kind");
@@ -1540,8 +1652,15 @@ fn create_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         Err(e) => return json!({ "error": e }),
     };
     let summary = describe(rt, &compiled);
+    let verification = crate::house::insight::verify(
+        rt, cx.store, &compiled, crate::house::automation::unix_now(),
+    );
+    if !verification.ok {
+        return json!({ "error": verification.problems.join("; "), "verification": verification });
+    }
     match rt.add_automation(compiled) {
-        Ok(id) => json!({ "ok": true, "automation": id, "summary": summary }),
+        Ok(id) => json!({ "ok": true, "automation": id, "summary": summary,
+            "verification": verification, "spatial": verification.spatial }),
         // Every action was checked against the proxy contracts, so this says exactly
         // what is wrong while the person who asked is still listening.
         Err(problems) => json!({ "error": problems.join("; ") }),
@@ -1723,13 +1842,20 @@ fn update_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         });
     }
 
+    let verification = crate::house::insight::verify(
+        rt, cx.store, &rule, crate::house::automation::unix_now(),
+    );
+    if !verification.ok {
+        return json!({ "error": verification.problems.join("; "), "verification": verification });
+    }
     match rt.replace_automation(id, rule) {
         Ok(()) => {
             let summary = rt
                 .automation(id)
                 .map(|r| describe(rt, r))
                 .unwrap_or_default();
-            json!({ "ok": true, "automation": id, "summary": summary })
+            json!({ "ok": true, "automation": id, "summary": summary,
+                "verification": verification, "spatial": verification.spatial })
         }
         Err(problems) => json!({ "error": problems.join("; ") }),
     }
@@ -2169,6 +2295,24 @@ const TRUTH: &str = "TRUTH\n\
          you were just given. Answering \"Kitchen's dark\" with no call is the worst thing \
          you can do here, because nobody finds out until they walk in.\n";
 
+const SPATIAL_GUIDANCE: &str = "SPATIAL CONTEXT\n\
+         When a question depends on layout, sight, coverage, a barrier, an open plan, stairs, \
+         or which light or sensor affects a place, call get_world_model before answering. It is \
+         a reading, not a command. If there is no model, say that rather than guessing.\n\
+         Before creating or changing an automation whose effect depends on where a sensor sees \
+         or a light reaches, use verify_automation when you have a rule document. It combines \
+         contract checks, conflicts, historical replay and the advisory spatial preview; explain \
+         any warning plainly.\n\
+         \n";
+
+const AUTOMATION_GUARDRAIL: &str = "AUTOMATION PROPOSALS\n\
+         A rule a person explicitly asks you to make may use create_automation or \
+         update_automation after verification. A rule you infer, recommend, or want to offer \
+         proactively must use propose_automation instead. It needs a routine and a checkable \
+         historical claim. Core measures that claim, replays the rule, and holds a verified \
+         proposal for review and household approval; never say it is enabled until that happened.\n\
+         \n";
+
 /// The system prompt. Deliberately byte-stable for a given room so the local runtime's KV
 /// cache survives between turns — anything volatile goes last, in the room card.
 ///
@@ -2181,6 +2325,8 @@ pub fn system_prompt(
     let mut p = String::from(PREAMBLE);
     p.push_str(SPEAKING);
     p.push_str(LOCAL_BODY);
+    p.push_str(SPATIAL_GUIDANCE);
+    p.push_str(AUTOMATION_GUARDRAIL);
     p.push_str(TRUTH);
     // Volatile from here down, so everything above stays byte-identical between turns and
     // the local runtime's KV cache survives. The daypart changes a handful of times a day;
@@ -2232,6 +2378,8 @@ pub fn house_prompt(
     let mut p = String::from(PREAMBLE);
     p.push_str(SPEAKING);
     p.push_str(HOUSE_BODY);
+    p.push_str(SPATIAL_GUIDANCE);
+    p.push_str(AUTOMATION_GUARDRAIL);
     p.push_str(TRUTH);
 
     if let Some(part) = daypart {

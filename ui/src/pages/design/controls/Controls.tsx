@@ -17,7 +17,14 @@ import { CommandControl, Widget, label, primary } from "./widgets";
  *  `transition` both draw a slider. Add a `ui` hint to the contract if that stops being good
  *  enough.
  */
-export function Controls({ binding, refresh }: { binding: Binding; refresh: () => void }) {
+export function Controls({
+  binding, refresh, hiddenCommands = [], showReadings = true, showCommands = true,
+  showReports = true,
+}: {
+  binding: Binding; refresh: () => void; hiddenCommands?: string[];
+  /** Device panes can place status, controls, and test events in separate ordered sections. */
+  showReadings?: boolean; showCommands?: boolean; showReports?: boolean;
+}) {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -41,13 +48,17 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
     }
   }
 
+  const commands = binding.commands.filter((c) => !hiddenCommands.includes(c.name));
+
   // A binding that only reports still has something to show, and showing nothing is how a
   // freshly paired sensor looks identical to a broken one. Its readings are the whole surface.
-  if (binding.commands.length === 0) {
+  // DeviceProperties can also render the three parts in a deliberate order: status, settings,
+  // event test, then a destructive mesh action.
+  if (!showCommands || commands.length === 0) {
     return (
       <>
-        <Readings binding={binding} />
-        <Report binding={binding} />
+        {showReadings && <Readings binding={binding} />}
+        {showReports && <Report binding={binding} />}
       </>
     );
   }
@@ -63,7 +74,7 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
       : null;
   const claimed = special ? CLAIMED[binding.kind] ?? [] : [];
 
-  const rest = binding.commands.filter((c) => !claimed.includes(c.name));
+  const rest = commands.filter((c) => !claimed.includes(c.name));
   const bare = rest.filter((c) => c.params.length === 0);
   const withArgs = rest.filter((c) => c.params.length > 0);
 
@@ -89,7 +100,7 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
                         busy={busy === c.name} onSend={(a) => send(c.name, a)} />
       ))}
 
-      <Report binding={binding} />
+      {showReports && <Report binding={binding} />}
     </div>
   );
 }
@@ -103,14 +114,18 @@ export function Controls({ binding, refresh }: { binding: Binding; refresh: () =
  *  question somebody standing next to it is trying to answer.
  */
 function Readings({ binding }: { binding: Binding }) {
-  if (!binding.states.length) {
+  const readings = binding.states.filter((s) => usefulReading(binding, s.key));
+  const illumination = binding.values.illumination;
+  const hasIllumination = binding.kind === "sensor" && illumination !== undefined && illumination !== null;
+  if (!readings.length) {
     return <p className="hint">This one only reports, and its contract declares no readings.</p>;
   }
   return (
     <div className="ctl">
+      {binding.kind === "sensor" && <SensorStatus binding={binding} />}
       <table className="pg">
         <tbody>
-          {binding.states.map((s) => {
+          {readings.map((s) => {
             const v = binding.values[s.key];
             const missing = v === undefined || v === null;
             return (
@@ -122,10 +137,60 @@ function Readings({ binding }: { binding: Binding }) {
               </tr>
             );
           })}
+          {hasIllumination && (
+            <tr>
+              <td className="k">Illumination</td>
+              <td>{show(illumination)}</td>
+            </tr>
+          )}
         </tbody>
       </table>
     </div>
   );
+}
+
+/** Do not call a mains-powered presence sensor's absent battery or numeric reading an error. */
+function usefulReading(binding: Binding, key: string) {
+  const caps = binding.capabilities ?? {};
+  if (key === "battery") return caps.has_battery === true;
+  if (key === "value") return caps.is_boolean !== true;
+  if (key === "hold_seconds") return caps.has_adjustable_hold === true;
+  return true;
+}
+
+/** The practical answer beside a presence sensor: is the controller hearing it right now? */
+function SensorStatus({ binding }: { binding: Binding }) {
+  const online = binding.values.online;
+  const detected = binding.values.detected;
+  const checkedAt = Number(binding.values.last_check_at);
+  const contactedAt = Number(binding.values.last_contact_at);
+  const reportedAt = Number(binding.values.last_report_at);
+  const hasCheck = Number.isFinite(checkedAt) && checkedAt > 0;
+  const hasContact = Number.isFinite(contactedAt) && contactedAt > 0;
+  const hasReport = Number.isFinite(reportedAt) && reportedAt > 0;
+  const checkFailed = binding.values.last_check_failed === true;
+  const live = online === true;
+  const status = live ? "Online" : "Checking sensor";
+  const activity = !hasContact && checkFailed && hasCheck ? `${ago(checkedAt)} · no response to status check`
+    : !hasContact ? "Awaiting a successful status check"
+    : !hasReport ? `${ago(contactedAt)} · awaiting a detection report`
+      : `${detected === true ? "Presence detected" : detected === false ? "Clear" : "Status received"} · ${ago(reportedAt)}`;
+
+  return (
+    <div className="ctl-row" role="status" style={{ gap: 8, marginBottom: 8 }}>
+      <span className={"dot " + (live ? "near" : "")} />
+      <b>{status}</b>
+      <span className="sub">{activity}</span>
+    </div>
+  );
+}
+
+function ago(seconds: number) {
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - seconds);
+  if (elapsed < 5) return "updated just now";
+  if (elapsed < 60) return `updated ${elapsed}s ago`;
+  const minutes = Math.floor(elapsed / 60);
+  return `updated ${minutes}m ago`;
 }
 
 function show(v: unknown) {

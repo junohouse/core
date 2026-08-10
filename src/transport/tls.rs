@@ -10,6 +10,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+/// Hue may send one scene recall as a single HTTP chunk containing updates for many lights.
+/// Four KiB is small enough to bisect those ordinary packets; keep a comfortably larger read
+/// buffer so the SSE decoder receives a useful amount of a burst at once. The decoder still
+/// handles arbitrary network segmentation below this size.
+const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
+
 // ---------------------------------------------------------------------------------------
 // TLS
 // ---------------------------------------------------------------------------------------
@@ -195,7 +201,7 @@ impl Tls {
     pub fn read_available(&mut self, wait: Duration) -> String {
         self.socket.set_read_timeout(Some(wait)).ok();
         let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
         loop {
             let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
             match stream.read(&mut buf) {

@@ -9,7 +9,8 @@ import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
   DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
-  SignalEnds, Suggestion, Unreviewed,
+  SignalEnds, SpatialPreview, Suggestion, Unreviewed, WorldModel, AutomationAudit,
+  AutomationVerification, LogEntry,
 } from "./types";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -77,6 +78,27 @@ async function setupJob(path: string, body: unknown) {
 export const api = {
   project: () => json<Project>("/project"),
 
+  logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
+
+  world: () => json<WorldModel>("/world-model"),
+
+  saveWorld: (world: WorldModel) =>
+    json<{ ok?: boolean; unplaced?: number[]; problems?: string[]; error?: string }>("/world-model", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(world),
+    }),
+
+  importWorld: (world: unknown) =>
+    post<{ ok?: boolean; report?: string[]; problems?: string[]; error?: string }>("/world-model/import", world),
+
+  previewAutomation: (doc: unknown) =>
+    post<SpatialPreview>("/automation/preview", doc),
+
+  /** The rule verifier does not install anything. It combines structural validation, enabled
+   *  rule conflicts, available historical replay, and the optional physical model in one result. */
+  verifyAutomation: (doc: unknown) =>
+    post<{ ok?: boolean; verification?: AutomationVerification; error?: string }>(
+      "/automation/verify", doc),
+
   /** Every command the assistant can issue also works from here — one gate, not two. */
   call: (name: string, args: unknown, room?: string) =>
     post<Record<string, unknown>>("/call", { name, arguments: args, room }),
@@ -91,9 +113,13 @@ export const api = {
 
   /** Save a rule. A `doc` carrying an id replaces that rule; without one it is new. */
   saveAutomation: (doc: Doc) =>
-    post<{ ok?: boolean; automation?: number; error?: string }>("/automation", doc),
+    post<{ ok?: boolean; automation?: number; verification?: AutomationVerification; error?: string }>("/automation", doc),
 
   automations: () => json<{ automations: Automation[]; regrets: Regret[] }>("/automations"),
+
+  /** Small, newest-first lifecycle trail for proposal/review/activation/debugging. */
+  automationAudit: (limit = 40) =>
+    json<{ entries: AutomationAudit[]; error?: string }>(`/automations/audit?limit=${limit}`),
 
   adapters: () => json<{ adapters: Adapter[] }>("/adapters"),
 
@@ -122,7 +148,12 @@ export const api = {
   /** Take offered nodes into the project. Omitting `nodes` takes everything that coordinator
    *  has, which is what importing a system somebody already commissioned means. */
   adapterAdopt: (coordinator: number, room?: string, nodes?: string[]) =>
-    post<{ ok?: boolean; adopted?: number; error?: string }>(
+    post<{
+      ok?: boolean;
+      added?: { device: number; name: string }[];
+      problems?: string[];
+      error?: string;
+    }>(
       "/adapter/adopt", { coordinator, room, nodes }),
 
   installDriver: (path: string) =>

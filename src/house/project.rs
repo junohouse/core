@@ -13,6 +13,7 @@
 use crate::driver::DeviceId;
 use crate::driver::manifest::{ControlKind, Direction, LocalId, Manifest};
 use crate::floorplan::Floorplan;
+use crate::world::WorldModel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -163,6 +164,11 @@ pub struct Project {
     /// lived here loads with an empty canvas rather than failing — see [`crate::floorplan`].
     #[serde(default)]
     pub floorplan: Floorplan,
+    /// The editable physical model used for floor-aware automation previews and spatial
+    /// assistant context. Kept separate from `floorplan`: existing designs are legacy
+    /// drawings, not a silently rewritten representation of somebody's house.
+    #[serde(default)]
+    pub world: WorldModel,
     /// Where the house is, for the rules that are really about daylight.
     ///
     /// One position for the whole project rather than one per room: a house does not span a

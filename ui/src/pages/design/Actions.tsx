@@ -24,7 +24,11 @@ import { Tip } from "../../components/Dialogs";
  *  SDK's `Node` has no field for it, so core drops it on the floor. Add `Node.settings`, keep
  *  it on the device at adopt time, and filter here.
  */
-export function Actions({ device, onRan }: { device: number; onRan?: () => void }) {
+export function Actions({ device, settings, mode = "all", onRan, onRemoved }: {
+  device: number; settings?: Record<string, unknown>; onRan?: () => void; onRemoved?: () => void;
+  /** Mesh removal is deliberately last, after everyday settings and test events. */
+  mode?: "all" | "regular" | "destructive";
+}) {
   const [actions, setActions] = useState<DriverAction[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -43,24 +47,54 @@ export function Actions({ device, onRan }: { device: number; onRan?: () => void 
 
   if (actions === null) return <p className="empty">Reading…</p>;
   if (err) return <p className="err">{err}</p>;
-  if (!actions.length) {
+  const visible = actions.filter((action) => mode === "all"
+    ? true
+    : mode === "destructive"
+      ? action.name === "remove_node"
+      : action.name !== "remove_node");
+
+  if (!visible.length) {
     return <p className="empty">This driver declares nothing beyond its contract.</p>;
   }
 
   return (
     <>
-      {actions.map((a) => (
-        <ActionRow key={a.name} device={device} action={a} onRan={onRan} />
+      {visible.map((a) => (
+        <ActionRow key={a.name} device={device} action={a} settings={settings}
+                   onRan={onRan} onRemoved={onRemoved} />
       ))}
     </>
   );
 }
 
-function ActionRow({ device, action, onRan }: {
-  device: number; action: DriverAction; onRan?: () => void;
+function ActionRow({ device, action, settings = {}, onRan, onRemoved }: {
+  device: number; action: DriverAction; settings?: Record<string, unknown>;
+  onRan?: () => void; onRemoved?: () => void;
 }) {
-  const [args, setArgs] = useState<Record<string, unknown>>(() => defaults(action.arg));
+  const [args, setArgs] = useState<Record<string, unknown>>(
+    () => defaults(action, settings),
+  );
+  // An arriving report should update an untouched form, but never move a slider out from under
+  // someone choosing a new value. Once they edit a field, their draft remains authoritative
+  // until they leave or send it.
+  const [changed, setChanged] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const current = defaults(action, settings);
+    setArgs((previous) => {
+      const next = { ...previous };
+      for (const arg of action.arg) {
+        if (!changed.has(arg.name)) next[arg.name] = current[arg.name];
+      }
+      return sameArgs(previous, next) ? previous : next;
+    });
+  }, [action, settings, changed]);
+
+  function setArg(name: string, value: unknown) {
+    setChanged((was) => new Set(was).add(name));
+    setArgs((was) => ({ ...was, [name]: value }));
+  }
 
   async function run() {
     // `confirm` is the driver's own flag, so the driver decides what deserves a question
@@ -77,8 +111,26 @@ function ActionRow({ device, action, onRan }: {
       const r = await api.runAction(device, action.name, args);
       // A driver that refused says why. Reporting it as success because the HTTP call worked
       // is how somebody ends up standing at a sensor waiting for a mesh that never opened.
-      if (r.error) toast.error(r.error, { id: t });
-      else { toast.success(action.label, { id: t }); onRan?.(); }
+      if (r.error) {
+        toast.error(r.error, { id: t });
+      } else if (action.name === "remove_node") {
+        // This is deliberately one user action: asking a mesh to forget a node but leaving the
+        // local device behind produces a dead, still-configured card. The manifest's confirmation
+        // already explains that this is destructive, so remove the project device immediately
+        // after the request has been accepted by its adapter.
+        const removed = await api.removeDevice(device);
+        if (removed.error) {
+          toast.error(`Mesh removal requested, but configurator removal failed: ${removed.error}`, { id: t });
+          onRan?.();
+        } else {
+          toast.success("Removed from mesh and configurator", { id: t });
+          onRemoved?.();
+          onRan?.();
+        }
+      } else {
+        toast.success(action.label, { id: t });
+        onRan?.();
+      }
     } catch (e) {
       toast.error(String(e), { id: t });
     } finally {
@@ -96,13 +148,13 @@ function ActionRow({ device, action, onRan }: {
           <div key={p.name} className="ctl-arg">
             <span className="ctl-argname">{p.label || p.name}</span>
             <ArgWidget arg={p} value={args[p.name]}
-                       onChange={(v) => setArgs((a) => ({ ...a, [p.name]: v }))} />
+                       onChange={(v) => setArg(p.name, v)} />
           </div>
         ))}
         <span className="grow" />
         <button className={"act " + (action.danger ? "danger" : "primary")}
                 disabled={busy} onClick={run}>
-          {busy ? "Working…" : action.label}
+          {busy ? "Sending…" : "Send"}
         </button>
       </div>
     </div>
@@ -112,10 +164,31 @@ function ActionRow({ device, action, onRan }: {
 /** Start where the driver said to start, so a form is never submitted empty on someone's
  *  behalf. An action whose argument is optional and unfilled sends nothing for it and lets the
  *  driver apply its own default — which is not the same as sending zero. */
-function defaults(args: DriverActionArg[]): Record<string, unknown> {
+function defaults(action: DriverAction, settings: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const a of args) if (a.default !== null && a.default !== undefined) out[a.name] = a.default;
+  for (const arg of action.arg) {
+    const current = settingFor(action.name, arg.name, settings);
+    if (current !== undefined && current !== null) out[arg.name] = current;
+    else if (arg.default !== null && arg.default !== undefined) out[arg.name] = arg.default;
+  }
   return out;
+}
+
+/** Action argument names describe the request; state names describe the device. Most match, and
+ * these two Zigbee settings are intentionally translated so every adapter need not expose its
+ * raw protocol property in a control label. */
+function settingFor(action: string, arg: string, settings: Record<string, unknown>) {
+  const names = action === "set_presence_hold" && arg === "seconds"
+    ? ["hold_seconds", "occupancy_timeout", "motion_timeout"]
+    : action === "set_presence_sensitivity" && arg === "sensitivity"
+      ? ["sensitivity", "occupancy_sensitivity"]
+      : [arg];
+  return names.map((name) => settings[name]).find((value) => value !== undefined && value !== null);
+}
+
+function sameArgs(a: Record<string, unknown>, b: Record<string, unknown>) {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].every((key) => a[key] === b[key]);
 }
 
 /** The widget follows the declared shape, as it does for command parameters. */
@@ -123,6 +196,24 @@ function ArgWidget({ arg, value, onChange }: {
   arg: DriverActionArg; value: unknown; onChange: (v: unknown) => void;
 }) {
   if (arg.values.length > 0) {
+    // Three sensitivity levels are choices someone reaches for, not a select hidden behind a
+    // click. The selected one is explicit, and the normal Send button still makes the write a
+    // deliberate action rather than changing hardware while a choice is being considered.
+    if (arg.values.length <= 4) {
+      const selected = String(value ?? arg.values[0]);
+      return (
+        <div className="ctl-row wrap" role="radiogroup" aria-label={arg.label || arg.name}>
+          {arg.values.map((option) => (
+            <button key={option} type="button"
+                    className={"act" + (selected === option ? " primary" : "")}
+                    aria-pressed={selected === option}
+                    onClick={() => onChange(option)}>
+              {option}
+            </button>
+          ))}
+        </div>
+      );
+    }
     return (
       <select value={String(value ?? arg.values[0])} onChange={(e) => onChange(e.target.value)}>
         {arg.values.map((v) => <option key={v} value={v}>{v}</option>)}
@@ -136,6 +227,9 @@ function ArgWidget({ arg, value, onChange }: {
     );
   }
   if (arg.type === "number") {
+    if (arg.min !== null && arg.max !== null) {
+      return <ActionSlider arg={arg} value={value} onChange={onChange} />;
+    }
     return (
       <input type="number" value={value === undefined ? "" : String(value)}
              min={arg.min ?? undefined} max={arg.max ?? undefined}
@@ -147,5 +241,34 @@ function ArgWidget({ arg, value, onChange }: {
   return (
     <input type="text" value={value === undefined ? "" : String(value)}
            onChange={(e) => onChange(e.target.value || undefined)} />
+  );
+}
+
+/** A driver action with bounded numeric input is a setting, not free-form text. */
+function ActionSlider({ arg, value, onChange }: {
+  arg: DriverActionArg; value: unknown; onChange: (v: number) => void;
+}) {
+  const min = arg.min ?? 0;
+  const max = arg.max ?? 100;
+  const initial = typeof value === "number" ? value : Number(arg.default ?? min);
+  const [draft, setDraft] = useState(() => Math.max(min, Math.min(max, initial)));
+
+  useEffect(() => {
+    if (typeof value !== "number") return;
+    setDraft(Math.max(min, Math.min(max, value)));
+  }, [value, min, max]);
+
+  const suffix = arg.name === "seconds" ? " s" : "";
+  return (
+    <div className="ctl-row" style={{ gap: 8 }}>
+      <input type="range" min={min} max={max} step={1} value={draft}
+             aria-label={arg.label || arg.name}
+             onChange={(e) => {
+               const next = Number(e.target.value);
+               setDraft(next);
+               onChange(next);
+             }} />
+      <output className="ctl-val ctl-num">{draft}{suffix}</output>
+    </div>
   );
 }

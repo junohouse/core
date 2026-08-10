@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, type Adapter, type AdapterNode, type Device, type Project } from "../../api";
 import { Tip } from "../../components/Dialogs";
-import { Actions } from "./Actions";
+import { useHouseEvents } from "../../lib/ui";
 
-/** Everything an adapter coordinator has to say about itself.
+/** The adapter-specific part of a coordinator's Controls pane.
  *
  *  An adapter is not a device with properties — it is a whole foreign system behind a child
  *  process, and none of what matters about one fits the properties table: whether the process
@@ -33,12 +33,12 @@ export function AdapterTab({ device, project, refresh }: {
   }, [device.driver_id, device.id]);
 
   useEffect(() => {
-    read();
-    // Offers arrive on the adapter's own schedule: a mesh finds a node when somebody pairs
-    // one, and a Control4 project changes when somebody is in Composer changing it.
-    const t = setInterval(read, 3000);
-    return () => clearInterval(t);
+    void read();
   }, [read]);
+  // Offers and reachability arrive through the adapter's pushed stream. Re-read only when core
+  // says that stream changed, never on a three-second timer that delays or misses a battery
+  // sensor waking on the Zigbee mesh.
+  useHouseEvents(read);
 
   const wanted = useMemo(() => nodes.filter((n) => !skip.has(n.node)), [nodes, skip]);
 
@@ -57,9 +57,16 @@ export function AdapterTab({ device, project, refresh }: {
         fallbackRoom || undefined,
         all ? undefined : wanted.map((n) => n.node),
       );
-      if (r.error) toast.error(r.error, { id: t });
+      if (r.error || r.ok === false) {
+        const detail = r.error ?? r.problems?.join("; ") ?? "The devices could not be added.";
+        const count = r.added?.length ?? 0;
+        if (count) toast.warning(`Added ${count}; ${detail}`, { id: t });
+        else toast.error(detail, { id: t });
+        refresh();
+        read();
+      }
       else {
-        toast.success(`Adopted ${r.adopted ?? wanted.length}`, { id: t });
+        toast.success(`Added ${r.added?.length ?? wanted.length}`, { id: t });
         setSkip(new Set());
         refresh();
         read();
@@ -89,17 +96,8 @@ export function AdapterTab({ device, project, refresh }: {
   }, [nodes]);
 
   return (
-    <div className="panel-body">
+    <div className="ctl">
       <Health adapter={adapter} coordinators={adapter?.coordinators.length ?? 0} />
-
-      {/* Pairing belongs here, next to the list it fills.
-        *
-        * A mesh is not a bridge: there is nothing to browse until somebody opens the network
-        * and presses a button on the device, so "found, not yet added" is empty by design
-        * until that happens. Putting the control anywhere else — or nowhere, which is where it
-        * was — leaves this pane reading "Nothing waiting" with no way to make anything wait. */}
-      <div className="section" style={{ marginTop: 0 }}>Pairing</div>
-      <Actions device={device.id} onRan={read} />
 
       {nodes.length > 0 && (
         <>
