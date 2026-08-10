@@ -28,6 +28,55 @@ use tungstenite::handshake::HandshakeError;
 use tungstenite::handshake::client::generate_key;
 use tungstenite::{Message, WebSocket};
 
+/// What a driver asked for, read out of the handshake bytes it sent.
+///
+/// A driver opens a websocket the same way it opens an event stream: by sending the request
+/// it wants made. [`super::Io`] recognises it and takes over the protocol from there, exactly
+/// as [`super::sse::is_stream_request`] does. Doing it this way rather than declaring it in
+/// the manifest keeps the vendor's specifics — Sonos's path, its subprotocol, its API key
+/// header — in the driver that knows them, and needs no new transport kind and no ABI change.
+#[derive(Debug, PartialEq)]
+pub struct Handshake {
+    pub path: String,
+    pub subprotocol: Option<String>,
+    /// Everything except the ones tungstenite mints itself.
+    pub headers: Vec<(String, String)>,
+}
+
+/// Is this an attempt to open a websocket, and if so what kind?
+pub fn is_handshake(request: &str) -> Option<Handshake> {
+    let mut lines = request.lines();
+    let path = lines.next()?.split_whitespace().nth(1)?.to_string();
+
+    let mut subprotocol = None;
+    let mut headers = Vec::new();
+    let mut upgrading = false;
+
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        match name.to_ascii_lowercase().as_str() {
+            "upgrade" if value.eq_ignore_ascii_case("websocket") => upgrading = true,
+            "sec-websocket-protocol" => subprotocol = Some(value.to_string()),
+            // Minted per connection by the handshake itself; carrying a driver's copy across
+            // would fail the accept check it exists to satisfy.
+            "connection" | "sec-websocket-key" | "sec-websocket-version" | "host" => {}
+            _ => headers.push((name.to_string(), value.to_string())),
+        }
+    }
+
+    upgrading.then_some(Handshake {
+        path,
+        subprotocol,
+        headers,
+    })
+}
+
 /// One open websocket.
 pub struct Ws {
     sock: WebSocket<Line>,
@@ -202,6 +251,37 @@ mod tests {
     fn client(port: u16) -> Ws {
         let line = Line::connect("127.0.0.1", port).unwrap();
         Ws::connect(line, &format!("127.0.0.1:{port}"), "/websocket/api", None, &[]).unwrap()
+    }
+
+    #[test]
+    fn a_sonos_handshake_is_recognised_and_taken_apart() {
+        let h = is_handshake(
+            "GET /websocket/api HTTP/1.1\r\n\
+             Host: 192.0.2.1:1443\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: v1.api.smartspeaker.audio\r\n\
+             X-Sonos-Api-Key: abc-123\r\n\r\n",
+        )
+        .expect("this is a websocket handshake");
+
+        assert_eq!(h.path, "/websocket/api");
+        assert_eq!(h.subprotocol.as_deref(), Some("v1.api.smartspeaker.audio"));
+        // The driver's key is carried; the per-connection ones are dropped so the handshake
+        // can mint its own and still pass its own accept check.
+        assert_eq!(h.headers, vec![("X-Sonos-Api-Key".into(), "abc-123".into())]);
+    }
+
+    #[test]
+    fn an_ordinary_request_is_not_a_handshake() {
+        assert_eq!(is_handshake("GET /status HTTP/1.1\r\nHost: h\r\n\r\n"), None);
+        assert_eq!(
+            is_handshake("GET /eventstream/clip/v2 HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n"),
+            None
+        );
+        assert_eq!(is_handshake("MAIN:VOL 40\r"), None);
     }
 
     #[test]
