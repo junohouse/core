@@ -16,7 +16,7 @@ use driver_sdk::proxy::{CallError, ProxyRegistry, Resolved};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 /// A chain of control connections deeper than this is a wiring loop, not a design.
@@ -28,6 +28,24 @@ const MAX_DEPTH: u32 = 16;
 /// the cases with nobody draining — a test, a `--no-store` run — where an unbounded journal is
 /// a slow leak in the one process that must not have any.
 const MAX_JOURNAL: usize = 10_000;
+
+/// Recent operational logs are intentionally bounded and live in core rather than the browser.
+/// They are the immediate diagnostic trail for a device stream or driver; durable automation
+/// decisions remain in the separate automation audit.
+const MAX_LOGS: usize = 5_000;
+
+/// Hue event streams may be replayed when a socket reconnects. A repeat of one physical button
+/// report must not turn into a second `clicked` automation, especially when it toggles a light.
+const MAX_SEEN_HUE_BUTTON_REPORTS: usize = 1_000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogEntry {
+    pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
+    pub level: String,
+    pub message: String,
+}
 
 /// Why something changed.
 ///
@@ -155,6 +173,14 @@ pub enum Journalled {
     Fired {
         automation: crate::house::automation::AutomationId,
         name: String,
+    },
+    /// A rule was eligible and began running, but one or more of its actions could not be
+    /// carried out. Kept separately from `Fired`: a fire count says the trigger/conditions
+    /// matched, while this is the operational error somebody needs to fix.
+    Failed {
+        automation: crate::house::automation::AutomationId,
+        name: String,
+        problems: Vec<String>,
     },
     /// Something happened that left nothing behind to read — a button was pressed, a lock
     /// jammed, a scene was recalled.
@@ -319,7 +345,26 @@ pub struct Runtime {
     /// 07:00 runs once and not five times a second.
     pub(crate) last_schedule_minute: Option<i64>,
     /// State changes and rule firings waiting for the store. See [`Journalled`].
-    journal: std::collections::VecDeque<Journalled>,
+    journal: VecDeque<Journalled>,
+    /// Recent driver, adapter, and wire diagnostics for the configurator's live Logs page.
+    logs: VecDeque<LogEntry>,
+    /// The identities of recent Hue button reports, kept only to make reconnection replay safe.
+    /// This is runtime state rather than project state: it is a delivery guard, not a record of
+    /// what happened in the home.
+    seen_hue_button_reports: std::collections::BTreeSet<String>,
+    hue_button_report_order: VecDeque<String>,
+    /// The last page of browse or search results each binding sent.
+    ///
+    /// Results arrive as a notification because a command cannot return one, so something has
+    /// to hold the answer between the driver sending it and whoever asked reading it. One page
+    /// per binding rather than a history: this is a person looking at a list, and the question
+    /// is always "what did I just ask for", never "what did I ask for before".
+    ///
+    /// Not state, and deliberately not journalled. A page of search results is not something
+    /// the house *did* — putting it in the history would teach the suggestion miner that
+    /// scrolling a music library is a habit, and put a Taylor Swift discography in the record
+    /// of what happened in the living room.
+    browse: BTreeMap<BindingId, BrowseResults>,
     /// Bumped whenever something a person could see has changed.
     ///
     /// Rendering the house to JSON is a pure function of it, and twenty wall panels polling
@@ -334,6 +379,10 @@ pub struct Runtime {
     /// cache that reads this also carries a short expiry: a bump that somebody forgets to add
     /// costs a fraction of a second of staleness, not a permanently wrong screen.
     revision: u64,
+    /// The API's live-event fanout. Keeping this as a callback rather than making the runtime
+    /// depend on HTTP means drivers, rules, and the normal in-process tests still know nothing
+    /// about sockets. It is invoked only after the new revision is committed.
+    revision_listener: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// Why whatever is happening right now is happening. Set for the duration of a call by
     /// [`Runtime::attributed`]; nested calls inherit it, so an automation's room command tags
     /// every device command it fans out to.
@@ -369,13 +418,18 @@ pub struct Runtime {
     clock: Option<i64>,
     /// Protocol stacks running in their own processes. See [`crate::driver::adapter`].
     pub adapters: crate::driver::Adapters,
-    /// Frames from every adapter's reader thread, waiting for a tick to apply them.
+    /// Frames from every adapter's reader thread, waiting to be applied.
     ///
     /// The queue exists to obey the lock rule at the top of [`crate::driver::adapter`]: a
     /// reader thread must never take the `Runtime` lock, because it is holding a pipe that
     /// dispatch may be trying to write to. So it parks owned frames here and returns, and
-    /// [`Runtime::tick_adapters`] — which already holds `Runtime` — drains them.
+    /// [`Runtime::tick_adapters`] — which already holds `Runtime` — drains them. The reader also
+    /// wakes the dedicated adapter-event thread, so a Zigbee AP report is not held until the
+    /// next housekeeping pass.
     inbox: Arc<Mutex<std::collections::VecDeque<crate::driver::Up>>>,
+    /// Set by an adapter reader after it has parked a frame in [`Self::inbox`]. Kept separate
+    /// from the queue lock so a reader never waits for core to finish applying another report.
+    adapter_wake: Arc<(Mutex<bool>, parking_lot::Condvar)>,
     /// Nodes an adapter reported that no device claims yet, per driver.
     ///
     /// Offered rather than adopted, because a coordinator listing something is not consent to
@@ -399,6 +453,24 @@ pub struct Runtime {
     /// declared, for the same reason `node_contracts` is: the manifest describes the kind of
     /// thing, and only the project knows which devices ended up inside this one.
     group_contracts: BTreeMap<BindingId, Resolved>,
+}
+
+/// One page of what a driver was asked to list.
+///
+/// `items` is passed through untouched. Its shape belongs to a music service rather than to
+/// us — a Sonos favourite, a Spotify album and a DLNA folder agree on almost nothing except a
+/// name and an id — and core's job is to hold the answer, not to understand it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowseResults {
+    /// Echoed from the `browse` that asked. Empty when the driver was given none, which is
+    /// legal: one person at one screen is asking one thing at a time.
+    pub token: String,
+    pub items: Value,
+    /// Across all pages, when the source knows it.
+    pub total: Option<u64>,
+    pub offset: Option<u64>,
+    /// Whether this answered a `search` rather than a `browse`.
+    pub from_search: bool,
 }
 
 /// A timer waiting for the clock, and what to do when it arrives.
@@ -444,8 +516,13 @@ impl Runtime {
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
             last_schedule_minute: None,
-            journal: std::collections::VecDeque::new(),
+            journal: VecDeque::new(),
+            logs: VecDeque::new(),
+            seen_hue_button_reports: std::collections::BTreeSet::new(),
+            hue_button_report_order: VecDeque::new(),
+            browse: BTreeMap::new(),
             revision: 0,
+            revision_listener: None,
             cause: Cause::PERSON,
             timers: Vec::new(),
             last_person_command: 0,
@@ -455,6 +532,7 @@ impl Runtime {
             clock: None,
             adapters: crate::driver::Adapters::new(),
             inbox: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            adapter_wake: Arc::new((Mutex::new(false), parking_lot::Condvar::new())),
             pending: BTreeMap::new(),
             node_contracts: BTreeMap::new(),
             group_contracts: BTreeMap::new(),
@@ -470,6 +548,15 @@ impl Runtime {
     /// When somebody last asked the house for something.
     pub(crate) fn last_person_command_at(&self) -> i64 {
         self.last_person_command
+    }
+
+    /// A signal that an adapter reader has received a pushed frame.
+    ///
+    /// The API owns the thread that waits on it. Returning the signal, rather than an adapter
+    /// callback that takes `Runtime`, preserves the lock rule: reader threads only park owned
+    /// frames and wake a waiter, then the waiter acquires the runtime lock to apply them.
+    pub(crate) fn adapter_waker(&self) -> Arc<(Mutex<bool>, parking_lot::Condvar)> {
+        Arc::clone(&self.adapter_wake)
     }
 
     /// When the house last went from empty to occupied after a real absence, if it has.
@@ -638,7 +725,14 @@ impl Runtime {
         if self.cause.is_person() {
             self.last_person_command = self.now();
         }
-        self.revision += 1;
+        // Adapter heartbeats move constantly and have their own fields in the device status;
+        // putting each one in the human log would bury the actual motion, light, and warning
+        // entries within seconds. Keep all other state transitions visible in real time.
+        if !matches!(key, "last_report_at" | "last_contact_at" | "last_check_at") {
+            let device = self.project.binding(binding).map(|item| item.device);
+            self.push_log(device, "info", format!("{key} → {value}"));
+        }
+        self.bump_revision();
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -693,7 +787,10 @@ impl Runtime {
         if self.cause.is_person() {
             self.last_person_command = self.now();
         }
-        self.revision += 1;
+        let device = self.project.binding(binding).map(|item| item.device);
+        let detail = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
+        self.push_log(device, "info", format!("event `{name}` {detail}"));
+        self.bump_revision();
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -728,13 +825,32 @@ impl Runtime {
         automation: crate::house::automation::AutomationId,
         name: &str,
     ) {
-        self.revision += 1;
+        self.bump_revision();
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
         self.journal.push_back(Journalled::Fired {
             automation,
             name: name.to_string(),
+        });
+    }
+
+    /// Keep an automation action failure beside its firing in the durable journal. It does not
+    /// bump the revision a second time — `journal_fired` already made the execution observable —
+    /// but the detailed failure must survive beyond stderr for the audit trail to be useful.
+    pub(crate) fn journal_automation_failed(
+        &mut self,
+        automation: crate::house::automation::AutomationId,
+        name: &str,
+        problems: &[String],
+    ) {
+        if self.journal.len() >= MAX_JOURNAL {
+            self.journal.pop_front();
+        }
+        self.journal.push_back(Journalled::Failed {
+            automation,
+            name: name.to_string(),
+            problems: problems.to_vec(),
         });
     }
 
@@ -1588,11 +1704,11 @@ impl Runtime {
                 Ok(e) => events.extend(e),
                 // A device that cannot be reached must not stop the ones that can, and it is
                 // already due to be tried again on its own schedule.
-                Err(e) => events.push(Event::Log {
-                    device,
-                    level: "warn".into(),
-                    msg: format!("poll failed: {e}"),
-                }),
+                Err(e) => {
+                    let msg = format!("poll failed: {e}");
+                    self.record_log(Some(device), "warn", msg.clone());
+                    events.push(Event::Log { device, level: "warn".into(), msg });
+                }
             }
         }
         events
@@ -1685,6 +1801,41 @@ impl Runtime {
         Ok(events)
     }
 
+    /// Commit a notification that was positively decoded from a device protocol envelope.
+    ///
+    /// Unlike [`report_as_device`](Self::report_as_device), this is a physical device report,
+    /// so it is attributed to [`Cause::Device`]. It is intentionally narrow: transports use it
+    /// only for a standard wire vocabulary that an installed driver did not yet understand.
+    pub(crate) fn report_from_device(
+        &mut self,
+        binding: BindingId,
+        name: &str,
+        args: &Args,
+    ) -> Result<Vec<Event>, DispatchError> {
+        let mut events = Vec::new();
+        self.attributed(Cause::Device, |rt| {
+            rt.emit(binding, name, args, 0, &mut events)
+        })?;
+        Ok(events)
+    }
+
+    /// Return whether this Hue report identity has not been applied in this process yet.
+    ///
+    /// Hue provides a per-report `updated` timestamp. We retain that exact identity, rather
+    /// than debouncing by a time window, so an intentional hold/repeat remains observable.
+    pub(crate) fn accept_hue_button_report(&mut self, identity: String) -> bool {
+        if !self.seen_hue_button_reports.insert(identity.clone()) {
+            return false;
+        }
+        self.hue_button_report_order.push_back(identity);
+        if self.hue_button_report_order.len() > MAX_SEEN_HUE_BUTTON_REPORTS
+            && let Some(oldest) = self.hue_button_report_order.pop_front()
+        {
+            self.seen_hue_button_reports.remove(&oldest);
+        }
+        true
+    }
+
     /// Installer-set values from the manifest's `property` blocks.
     pub fn set_property(&mut self, device: DeviceId, name: &str, value: Value) {
         if let Some(d) = self.project.devices.iter_mut().find(|d| d.id == device) {
@@ -1774,7 +1925,22 @@ impl Runtime {
     /// changes, never on the path of a press.
     pub(crate) fn recompile(&mut self) {
         self.program = crate::house::program::Program::build(&self.automations);
-        self.revision += 1;
+        self.bump_revision();
+    }
+
+    /// The last page of results this binding sent, if it has sent one.
+    ///
+    /// Whoever issued the `browse` reads it from here. Nothing expires it: a stale page is a
+    /// list somebody was looking at a minute ago, and showing that beats showing nothing while
+    /// a re-fetch runs.
+    pub fn browse_results(&self, binding: BindingId) -> Option<&BrowseResults> {
+        self.browse.get(&binding)
+    }
+
+    /// Forget a binding's page — on a fresh `browse`, so a caller that times out cannot read
+    /// the previous answer and believe it is the new one.
+    pub fn clear_browse(&mut self, binding: BindingId) {
+        self.browse.remove(&binding);
     }
 
     /// How many observable changes the house has been through.
@@ -1785,10 +1951,53 @@ impl Runtime {
         self.revision
     }
 
+    /// Arrange to be told the moment an observable change is committed.
+    ///
+    /// The adapter reader deliberately never takes the runtime lock. Its pushed reports reach
+    /// `journal_state` during normal runtime processing, which calls this listener after the
+    /// state is in place. A screen can therefore re-read a self-consistent project immediately,
+    /// with no interval probing either the controller or the Zigbee access point.
+    pub fn listen_for_revisions(&mut self, listener: impl Fn(u64) + Send + Sync + 'static) {
+        self.revision_listener = Some(Arc::new(listener));
+    }
+
+    /// Keep a concise, live diagnostic line for the configurator.
+    ///
+    /// This is deliberately separate from stderr (which remains useful to someone running the
+    /// service) and the durable automation audit (which records decisions rather than every
+    /// wire observation). A log line is observable operational state, so it wakes `/events` and
+    /// a Logs page can update without polling.
+    pub fn record_log(&mut self, device: Option<DeviceId>, level: impl Into<String>, message: impl Into<String>) {
+        self.push_log(device, level, message);
+        self.bump_revision();
+    }
+
+    fn push_log(&mut self, device: Option<DeviceId>, level: impl Into<String>, message: impl Into<String>) {
+        if self.logs.len() >= MAX_LOGS {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogEntry {
+            at: self.now(), device, level: level.into(), message: message.into(),
+        });
+    }
+
+    /// Newest-first bounded operational log. `limit` is capped so a dashboard cannot turn a
+    /// diagnostic request into a large render while a busy mesh is reporting.
+    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
+        self.logs.iter().rev().take(limit.min(MAX_LOGS)).cloned().collect()
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision += 1;
+        if let Some(listener) = &self.revision_listener {
+            listener(self.revision);
+        }
+    }
+
     /// Say that something a person could see has changed, where that is not already implied by
     /// a state change or a rule edit — a device renamed, a room created, a driver installed.
     pub fn touched(&mut self) {
-        self.revision += 1;
+        self.bump_revision();
     }
 
     pub(crate) fn bump_automation_counter(&mut self, seen: u32) {
@@ -2198,6 +2407,11 @@ impl Runtime {
         );
         self.project.assign(target, binding);
 
+        // An offered node already said whether the coordinator can reach it. Keep that answer
+        // when it becomes a device: otherwise a newly added battery sensor reads "not reported
+        // yet" until it happens to wake again, which makes a working device look unfinished.
+        let _ = self.force_state(binding, "online", Value::Bool(node.online));
+
         // Routable immediately, rather than from the next `Present`. Without this a device
         // works only after its coordinator happens to re-inventory, so the first thing anybody
         // does with a freshly adopted node silently does nothing.
@@ -2242,11 +2456,17 @@ impl Runtime {
             // start, and an adapter's identity and device database have to survive that.
             let state = self.adapter_state_dir.join(driver_id);
             let inbox = Arc::clone(&self.inbox);
+            let wake = Arc::clone(&self.adapter_wake);
             let started = self
                 .adapters
                 .ensure(driver_id, &decl, &cwd, &state, move |frame| {
-                    let mut q = inbox.lock();
-                    q.push_back(frame);
+                    inbox.lock().push_back(frame);
+                    // The frame is in the queue before notifying, so the worker can never wake
+                    // to an empty queue because of this reader. Coalescing is intentional: one
+                    // wake drains every report a busy Zigbee mesh delivered back-to-back.
+                    let (pending, ready) = &*wake;
+                    *pending.lock() = true;
+                    ready.notify_one();
                 })
                 .is_some();
             if !started {
@@ -2298,13 +2518,17 @@ impl Runtime {
     /// Turn one frame from an adapter into whatever it means here.
     fn apply_up(&mut self, frame: crate::driver::Up, events: &mut Vec<Event>) {
         use crate::driver::Up;
+        // This is the adapter ingress boundary. Keep the decoded wire frame before a converter,
+        // proxy contract, or state comparison can reject part of it: when a mesh device looks
+        // stale, the Logs page must be able to answer whether the radio reported anything at
+        // all. `Config` can contain a network key, so its contents are deliberately redacted.
+        self.trace_adapter_frame(&frame);
         match frame {
             Up::Hello { .. } | Up::Result { .. } => {}
-            Up::Log { level, message } => events.push(Event::Log {
-                device: 0,
-                level,
-                msg: message,
-            }),
+            Up::Log { level, message } => {
+                self.record_log(None, level.clone(), message.clone());
+                events.push(Event::Log { device: 0, level, msg: message });
+            }
             Up::Status { coord, online, .. } => {
                 // A coordinator is a device like any other, so this is an ordinary
                 // notification on its bridge binding rather than a second kind of state.
@@ -2372,6 +2596,19 @@ impl Runtime {
                         Self::SETTINGS_PROPERTY,
                         Value::from(node.settings.clone()),
                     );
+                    let binding = self.project.bindings_of(device).next().map(|b| b.id);
+                    if let Some(binding) = binding {
+                        // An adapter's inventory is its current answer about the far side.
+                        // Keep the resolved contract in step too: converters gain device
+                        // capabilities over time, and a node paired before that must not stay
+                        // permanently generic just because it was already adopted.
+                        if let Some(proxy) = self.proxies.get(&node.kind)
+                            && let Ok(resolved) = proxy.resolve(&node.capabilities)
+                        {
+                            self.node_contracts.insert(binding, resolved);
+                        }
+                        events.extend(self.force_state(binding, "online", Value::Bool(node.online)));
+                    }
                 }
                 // Rewritten rather than merged: a node that has left the mesh stops being
                 // offered, which a merge would never notice.
@@ -2383,6 +2620,11 @@ impl Runtime {
                 let entry = self.pending.entry(driver_id).or_default();
                 entry.retain(|(c, _)| *c != coord);
                 entry.extend(offers);
+                // Inventories carry the adapter's live answer about nodes that are not adopted
+                // yet as well as reachability and capabilities of those that are. There may be
+                // no state key to journal for a newly discovered sensor, but the configurator
+                // must still redraw the instant the Zigbee access point streams it in.
+                self.touched();
             }
             Up::Push { coord, node, calls } => {
                 let Some(device) = self.device_of_node(coord, &node) else {
@@ -2399,6 +2641,33 @@ impl Runtime {
                 self.cause = before;
             }
         }
+    }
+
+    /// Show the adapter frame that just entered Core, without exposing adapter configuration
+    /// secrets. `Up` is the exact protocol object received from the adapter's stdout pipe.
+    fn trace_adapter_frame(&mut self, frame: &crate::driver::Up) {
+        use crate::driver::Up;
+        let coord = match frame {
+            Up::Present { coord, .. }
+            | Up::Push { coord, .. }
+            | Up::Config { coord, .. }
+            | Up::Status { coord, .. } => Some(*coord),
+            Up::Hello { .. } | Up::Result { .. } | Up::Log { .. } => None,
+        };
+        let device = match frame {
+            Up::Push { coord, node, .. } => self.device_of_node(*coord, node).or(Some(*coord)),
+            _ => coord,
+        };
+        let source = coord
+            .and_then(|id| self.project.device(id))
+            .is_some_and(|item| item.driver_id == "juno.zigbee")
+            .then_some("Zigbee adapter")
+            .unwrap_or("adapter");
+        let payload = match frame {
+            Up::Config { coord, .. } => format!(r#"{{\"f\":\"config\",\"coord\":{coord},\"config\":\"[redacted]\"}}"#),
+            _ => serde_json::to_string(frame).unwrap_or_else(|_| "[could not serialise frame]".into()),
+        };
+        self.record_log(device, "debug", format!("raw {source} ← {payload}"));
     }
 
     /// The module and its driver id for a device. Returns an `Arc` clone so the caller can
@@ -2583,7 +2852,10 @@ impl Runtime {
                     self.outbox.push(e.clone());
                     events.push(e);
                 }
-                HostCall::Log { level, msg } => events.push(Event::Log { device, level, msg }),
+                HostCall::Log { level, msg } => {
+                    self.record_log(Some(device), level.clone(), msg.clone());
+                    events.push(Event::Log { device, level, msg });
+                }
                 HostCall::Http(request) => {
                     let e = Event::Http { device, request };
                     self.outbox.push(e.clone());
@@ -2656,6 +2928,38 @@ impl Runtime {
                 .unwrap_or(false);
             (state_keys, is_event)
         };
+
+        // A page of results is an answer to a question somebody asked, not something the house
+        // did. Held so whoever asked can read it, and returned from here before the journal —
+        // recording it would put a music library in the history of the living room and teach
+        // the suggestion miner that scrolling is a habit.
+        if let Some(from_search) = match name {
+            "browse_results" => Some(false),
+            "search_results" => Some(true),
+            _ => None,
+        } {
+            self.browse.insert(
+                binding,
+                BrowseResults {
+                    token: args
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    items: args.get("items").cloned().unwrap_or(Value::Null),
+                    total: args.get("total").and_then(Value::as_u64),
+                    offset: args.get("offset").and_then(Value::as_u64),
+                    from_search,
+                },
+            );
+            self.touched();
+            events.push(Event::Notification {
+                binding,
+                name: name.to_string(),
+                args: args.clone(),
+            });
+            return Ok(());
+        }
 
         events.push(Event::Notification {
             binding,

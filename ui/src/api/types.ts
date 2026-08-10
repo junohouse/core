@@ -12,7 +12,7 @@ import type { Doc } from "../lib/doc";
  *  the hardware will refuse. */
 export type Param = {
   name: string;
-  type: "bool" | "u8" | "u32" | "i32" | "f32" | "string" | "string_list" | "bytes";
+  type: "bool" | "u8" | "u32" | "i32" | "f32" | "string" | "string_list" | "bytes" | "json";
   optional: boolean;
   min: number | null;
   max: number | null;
@@ -48,6 +48,16 @@ export type Binding = {
   /** The contract as resolved for this device: how many keys a keypad has, what is printed
    *  on them, whether a bulb does colour. What button links and controls are built from. */
   capabilities?: Record<string, unknown>;
+  /** The last page this binding was asked to list.
+   *
+   *  Results come back as a notification rather than as an answer to the `browse` that asked
+   *  for them, because a command cannot return anything. Null until something has asked. */
+  results?: {
+    items: { id: string; name: string; subtitle?: string; art?: string;
+             playable?: boolean; container?: boolean }[] | null;
+    total: number | null;
+    searched: boolean;
+  } | null;
   room: string | null;
 };
 
@@ -127,6 +137,69 @@ export type Room = {
   bindings: number[];
 };
 
+export type WorldPoint = { x: number; y: number };
+export type WorldRect = { x: number; y: number; w: number; h: number };
+export type WorldOpening = {
+  id: string; kind: "door" | "window" | "archway"; at: number; width: number;
+};
+export type WorldBoundary = {
+  id: string; start: WorldPoint; end: WorldPoint;
+  kind: "wall" | "half_wall" | "open"; height: number; openings: WorldOpening[];
+};
+export type WorldSpace = {
+  id: string; name: string; room_id?: number; points: WorldPoint[];
+};
+export type WorldConnector = {
+  id: string; kind: "stairs" | "void" | "double_height"; rect: WorldRect; to_floor?: string;
+};
+export type WorldFurniture = {
+  id: string; kind: string; x: number; y: number; width: number; depth: number;
+  height: number; heading_deg: number;
+};
+export type WorldFloor = {
+  id: string; name: string; elevation: number; width: number; depth: number;
+  ceiling_height: number; spaces: WorldSpace[]; boundaries: WorldBoundary[];
+  connectors: WorldConnector[]; furniture: WorldFurniture[];
+};
+export type Coverage = {
+  kind: "omni" | "cone"; range: number; beam_deg: number;
+};
+export type DevicePose = {
+  floor_id: string; x: number; y: number; height: number; heading_deg: number; coverage: Coverage;
+};
+export type WorldModel = {
+  version: number; floors: WorldFloor[]; placements: Record<string, DevicePose>;
+};
+export type LogEntry = {
+  at: number; device?: number; level: string; message: string;
+};
+export type SpatialPreview = {
+  ok?: boolean; observed_spaces: string[]; illuminated_spaces: string[];
+  findings: { level: "warning" | "info"; binding?: number; spaces?: string[]; message: string }[];
+  error?: string;
+};
+
+/** What a rule would have done against the recorded household timeline. The counts are a
+ *  preflight, not a simulated promise: actions are never fed back into the history replay. */
+export type AutomationBacktest = {
+  fired: number; days: number; while_playing: number; small_hours: number; redundant: number;
+  observed_days: number; self_affecting: boolean; summary: string;
+};
+
+/** One consistent no-change rule preflight. `ok` is runtime validity; warnings are visible,
+ *  advisory decisions such as thin history, a conflict, or physical coverage uncertainty. */
+export type AutomationVerification = {
+  ok: boolean; status: "verified" | "advisory" | "invalid";
+  problems: string[]; warnings: string[]; conflicts: string[];
+  backtest: AutomationBacktest | null; spatial: SpatialPreview;
+};
+
+/** An append-only automation lifecycle record, newest first. */
+export type AutomationAudit = {
+  id: number; at: number; phase: string; source: string; automation: number | null;
+  suggestion: number | null; name: string; outcome: string; detail: Record<string, unknown> | null;
+};
+
 export type Driver = {
   driver_id: string;
   name: string;
@@ -177,6 +250,8 @@ export type Suggestion = {
   review_notes?: string;
   /** The sentence the house will say when it raises this out loud. */
   spoken?: string;
+  /** What this would have done against the actual recent house timeline. */
+  replay?: AutomationBacktest;
 };
 
 /** A routine the miner found that nothing has reviewed yet.

@@ -52,6 +52,14 @@ export function Palette({ project, wiring, roomCommands, showLogic, onPick, onCl
       }));
   }, [project, wiring, q]);
 
+  const roomControls = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    return project.rooms.flatMap((room) => roomCommands
+      .filter((command) => !needle ||
+        `${room.title} ${command.title} ${command.name}`.toLowerCase().includes(needle))
+      .map((command) => ({ room, command })));
+  }, [project.rooms, roomCommands, q]);
+
   const drag = (e: React.DragEvent, what: Dropped) => {
     e.dataTransfer.setData(PALETTE_MIME, JSON.stringify(what));
     e.dataTransfer.effectAllowed = "copy";
@@ -95,21 +103,28 @@ export function Palette({ project, wiring, roomCommands, showLogic, onPick, onCl
       )}
 
       {tab === "rooms" && showLogic && (
-        <div className="palette-body blocks scroll">
-          {project.rooms.flatMap((r) =>
-            roomCommands.map((c) => block(`${r.id}-${c.name}`,
-              { kind: "room", id: r.id, command: c.name, title: c.title },
-              <RoomNode id={`palette-room-${r.id}-${c.name}`} type="room" zIndex={0}
+        <>
+          <input className="palette-search" placeholder="Search room controls" value={q}
+                 onChange={(e) => setQ(e.target.value)} />
+          <div className="palette-body blocks scroll">
+          {roomControls.map(({ room, command }) =>
+            block(`${room.id}-${command.name}`,
+              { kind: "room", id: room.id, command: command.name, title: command.title },
+              <RoomNode id={`palette-room-${room.id}-${command.name}`} type="room" zIndex={0}
                         isConnectable={false} positionAbsoluteX={0} positionAbsoluteY={0}
                         dragging={false} selectable={false} deletable={false} draggable={false}
                         selected={false}
-                        data={{ onPick: () => {}, room: r.id, label: r.title,
-                                command: c.name, title: c.title,
-                                preview: true } satisfies RoomData as never} />)))}
+                        data={{ onPick: () => {}, room: room.id, label: room.title,
+                                command: command.name, title: command.title,
+                                preview: true } satisfies RoomData as never} />))}
           {project.rooms.length === 0 && (
             <p className="hint" style={{ padding: 0 }}>No rooms yet.</p>
           )}
-        </div>
+          {project.rooms.length > 0 && roomControls.length === 0 && (
+            <p className="hint" style={{ padding: 0 }}>Nothing matches.</p>
+          )}
+          </div>
+        </>
       )}
 
       {tab === "devices" && (

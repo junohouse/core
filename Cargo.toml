@@ -57,7 +57,7 @@ ureq = "3"
 sunrise = "3"
 chrono = { version = "0.4.45", default-features = false }
 strsim = "0.11"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 axum = "0.8.9"
 rmcp = { version = "3.1.2", features = ["server", "transport-streamable-http-server", "macros", "schemars"] }
 tower-service = "0.3.3"

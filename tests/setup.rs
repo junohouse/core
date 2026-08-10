@@ -38,6 +38,16 @@ primary = true
 name = "Bridge address"
 type = "string"
 tooltip = "IP or hostname of the bridge"
+
+# The other kind of unanswered: a key whose default ships blank because there was none to ship.
+# Present, so nothing is missing by absence, and `required` is the only thing that makes an
+# empty string count as unset.
+[[property]]
+name = "Api key"
+type = "password"
+default = ""
+required = true
+tooltip = "From the vendor"
 "#;
 
 /// A bridge that has to be asked several times before it admits the button was pressed. Three
@@ -270,10 +280,14 @@ fn a_skipped_device_is_added_and_marked_unfinished() {
         .as_array()
         .and_then(|d| d.first())
         .unwrap_or_else(|| panic!("the skipped device is not in the project: {project}"));
+    // Both kinds of unanswered. `Bridge address` has no value at all; `Api key` has one and it
+    // is empty, which only counts because the property says it is required — a driver ships
+    // before its vendor account exists, and a blank key that reads as "set up" leaves somebody
+    // looking at a device that never connects and never says why.
     assert_eq!(
         device["missing"],
-        serde_json::json!(["Bridge address"]),
-        "a device added without its address should name the field that is blank: {device}"
+        serde_json::json!(["Bridge address", "Api key"]),
+        "a device added without its address should name the fields that are blank: {device}"
     );
 
     // And answering it clears the mark — otherwise the warning is permanent, and a warning
@@ -288,10 +302,30 @@ fn a_skipped_device_is_added_and_marked_unfinished() {
     );
     assert!(!filled.contains("\"error\""), "setting the property failed: {filled}");
 
+    // One down, and the required-but-blank one still outstanding — otherwise answering the
+    // easy field would declare the device finished while the key it cannot work without is
+    // still empty.
+    let project: Value = serde_json::from_str(&get(port, "/project")).unwrap();
+    assert_eq!(
+        project["devices"][0]["missing"],
+        serde_json::json!(["Api key"]),
+        "the blank required key should still be outstanding: {project}"
+    );
+
+    let filled = post(
+        port,
+        "/device/property",
+        &format!(
+            r#"{{"device":{},"name":"Api key","value":"k-123"}}"#,
+            device["id"]
+        ),
+    );
+    assert!(!filled.contains("\"error\""), "setting the key failed: {filled}");
+
     let project: Value = serde_json::from_str(&get(port, "/project")).unwrap();
     assert_eq!(
         project["devices"][0]["missing"],
         serde_json::json!([]),
-        "filling the property in should finish the device: {project}"
+        "filling both in should finish the device: {project}"
     );
 }

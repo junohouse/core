@@ -1,6 +1,6 @@
-import { Fragment, Suspense, lazy, useState, type ReactNode } from "react";
+import { Fragment, Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { Braces, CalendarClock, Clock, Parentheses, Slash, Sunset } from "lucide-react";
-import { api, type Project } from "../../api";
+import { api, type AutomationVerification, type Project } from "../../api";
 import {
   fromYaml, isGroup, toYaml, type Condition, type Doc, type Trigger,
 } from "../../lib/doc";
@@ -29,6 +29,11 @@ export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onErro
   const [busy, setBusy] = useState(false);
   const [code, setCode] = useState<string | null>(null);
   const [codeError, setCodeError] = useState<string | null>(null);
+  const [verification, setVerification] = useState<AutomationVerification | null>(null);
+
+  // A verification is a statement about one exact document. Do not leave an old green result on
+  // screen after somebody changes the trigger or adds another action.
+  useEffect(() => { setVerification(null); }, [doc]);
 
   const bindings = allBindings(project);
   const bindingOf = (id: number) => bindings.find((b) => b.id === id);
@@ -174,8 +179,17 @@ export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onErro
     setBusy(true);
     try {
       const r = await api.saveAutomation({ ...doc, name: doc.name.trim() });
+      if (r.verification) setVerification(r.verification);
       if (r.error) onError(r.error); else onSaved();
     } catch (e) { onError(String(e)); } finally { setBusy(false); }
+  }
+
+  async function previewImpact() {
+    onError(null);
+    try {
+      const result = await api.verifyAutomation(doc);
+      if (result.error) onError(result.error); else if (result.verification) setVerification(result.verification);
+    } catch (e) { onError(String(e)); }
   }
 
   /** Which slot the pointer is between, so the drop lands where the line is drawn. */
@@ -274,7 +288,37 @@ export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onErro
           <button className="act primary" disabled={busy || codeError !== null} onClick={save}>
             {doc.id ? "Save changes" : "Save rule"}
           </button>
+          <button className="act" disabled={codeError !== null} onClick={() => void previewImpact()}>
+            Verify rule
+          </button>
         </div>
+
+        {verification && <div className="card" style={{ marginBottom: 12 }}>
+          <h3>
+            Verification
+            <span className={"tag " + (verification.status === "verified" ? "on" : "")}>{verification.status}</span>
+          </h3>
+          {verification.problems.map((problem, i) => <p className="err" key={`problem-${i}`} style={{ marginTop: 7 }}>{problem}</p>)}
+          {verification.warnings.map((warning, i) => <p key={`warning-${i}`} style={{ marginTop: 7, color: "var(--dim)" }}>{warning}</p>)}
+          {verification.problems.length === 0 && verification.warnings.length === 0 &&
+            <p style={{ marginTop: 7, color: "var(--on)" }}>Valid against the current device contracts and rule set.</p>}
+          {verification.backtest && <>
+            <h3 style={{ marginTop: 14 }}>History replay</h3>
+            <p>{verification.backtest.summary}</p>
+            <p style={{ marginTop: 6, fontSize: 12, color: "var(--dim)" }}>
+              {verification.backtest.redundant} redundant · {verification.backtest.while_playing} while media played
+              {verification.backtest.self_affecting ? " · upper-bound replay" : ""}
+            </p>
+          </>}
+          <h3 style={{ marginTop: 14 }}>Physical impact</h3>
+          <p>
+            Sensor reaches: {verification.spatial.observed_spaces.length ? verification.spatial.observed_spaces.join(", ") : "not modelled"}
+            {" · "}Light reaches: {verification.spatial.illuminated_spaces.length ? verification.spatial.illuminated_spaces.join(", ") : "not modelled"}
+          </p>
+          {verification.spatial.findings.map((finding, i) => <p key={i} className={finding.level === "warning" ? "err" : ""}
+            style={{ marginTop: 7 }}>{finding.message}</p>)}
+          {verification.spatial.findings.length === 0 && <p style={{ marginTop: 7, color: "var(--on)" }}>No spatial gaps found.</p>}
+        </div>}
 
         {code !== null ? (
           <>

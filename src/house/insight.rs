@@ -522,6 +522,13 @@ pub fn mine(rt: &Runtime, store: &Store, now: i64) -> Result<Mined> {
 /// Mine, then merge into the store — keeping every decision the household has already made.
 pub fn mine_and_save(rt: &Runtime, store: &Store, now: i64) -> Result<Vec<Suggestion>> {
     let mined = mine(rt, store, now)?;
+    // Re-mining refreshes evidence for an existing suggestion. That is useful, but logging it
+    // hourly would turn the decision trail into noise, so only the first discovery is recorded.
+    let known: std::collections::BTreeSet<String> = store
+        .suggestions()?
+        .into_iter()
+        .map(|row| row.fingerprint)
+        .collect();
     for s in &mined.suggestions {
         let doc = serde_json::to_string(&Stored {
             kind: s.kind.to_string(),
@@ -533,7 +540,24 @@ pub fn mine_and_save(rt: &Runtime, store: &Store, now: i64) -> Result<Vec<Sugges
             review_notes: String::new(),
             spoken: String::new(),
         })?;
-        store.save_suggestion(&s.fingerprint, &doc, Status::Proposed.tag())?;
+        let id = store.save_suggestion(&s.fingerprint, &doc, Status::Proposed.tag())?;
+        if !known.contains(&s.fingerprint) {
+            store.record_automation_audit(
+                "discovered",
+                "miner",
+                None,
+                Some(id),
+                &s.draft.name,
+                "awaiting_review",
+                &json!({
+                    "kind": s.kind,
+                    "evidence": s.evidence,
+                    "support": s.support,
+                    "days": s.days,
+                    "confidence": s.precision,
+                }),
+            )?;
+        }
     }
     pending(rt, store, now)
 }
@@ -670,6 +694,7 @@ pub fn record_review(
         return Err("an approved routine needs a sentence to say when offering it".into());
     }
 
+    let name = suggestion.draft.name.clone();
     let doc = serde_json::to_string(&Stored {
         kind: suggestion.kind.to_string(),
         draft: suggestion.draft,
@@ -685,6 +710,22 @@ pub fn record_review(
     store
         .set_suggestion_review(id, &doc, review.tag(), &verdict.notes)
         .map_err(|e| e.to_string())?;
+    if let Err(e) = store.record_automation_audit(
+        "reviewed",
+        "reviewer",
+        None,
+        Some(id),
+        &name,
+        review.tag(),
+        &json!({
+            "verdict": verdict.verdict,
+            "notes": verdict.notes,
+            "spoken": verdict.spoken,
+            "amended": verdict.amend.is_some(),
+        }),
+    ) {
+        eprintln!("automation audit: could not record review: {e:#}");
+    }
     Ok(review)
 }
 
@@ -1549,6 +1590,130 @@ pub struct Refused {
     pub detail: String,
 }
 
+/// A consistent preflight for a rule, whether it was authored in the configurator, requested of
+/// the assistant, or offered as a data-backed suggestion.
+///
+/// `ok` means the runtime can safely install the document. `advisory` is deliberately separate:
+/// a new house may not have enough history to replay a perfectly reasonable hand-authored rule,
+/// and an absent floor plan must not prevent a person from controlling their own home. Proposals
+/// take the stricter path below and require evidence plus a plausible replay before review.
+#[derive(Debug, Clone, Serialize)]
+pub struct Verification {
+    pub ok: bool,
+    /// `verified`, `advisory`, or `invalid`.
+    pub status: &'static str,
+    /// Contract and runtime failures which make the rule impossible to install.
+    pub problems: Vec<String>,
+    /// Things worth a person's attention before enabling it, never hidden in a generic warning.
+    pub warnings: Vec<String>,
+    /// Other enabled rules that would pull the same target in the opposite direction.
+    pub conflicts: Vec<String>,
+    /// A replay of the recorded history when it exists.
+    pub backtest: Option<crate::house::backtest::Backtest>,
+    /// Advisory coverage from the physical world model. It remains useful as `ok: true` even
+    /// when the model has not been drawn yet.
+    pub spatial: Value,
+}
+
+/// Verify one stored-format rule without changing the project.
+///
+/// The result is intentionally complete enough to persist as an audit record. That makes a
+/// later question — "why did we decide this rule was okay?" — answerable from the controller,
+/// instead of depending on an assistant's transient text response.
+pub fn verify(
+    rt: &Runtime,
+    store: Option<&Store>,
+    draft: &Automation,
+    now: i64,
+) -> Verification {
+    let problems = rt.check_automation(draft);
+    let conflicts = conflicts(rt, draft);
+    let mut warnings = conflicts
+        .iter()
+        .map(|name| format!("would fight the enabled rule `{name}`"))
+        .collect::<Vec<_>>();
+    let spatial = serde_json::to_value(draft)
+        .map(|doc| rt.project.world.preview_automation(&rt.project, &doc))
+        .unwrap_or_else(|_| json!({ "findings": [] }));
+    if let Some(findings) = spatial.get("findings").and_then(Value::as_array) {
+        warnings.extend(findings.iter().filter_map(|f| {
+            (f.get("level").and_then(Value::as_str) == Some("warning"))
+                .then(|| f.get("message").and_then(Value::as_str).unwrap_or_default().to_string())
+        }));
+    }
+
+    let backtest = if problems.is_empty() {
+        store.and_then(|store| match replay(rt, store, draft, now) {
+            Ok(result) => {
+                if let Some(reason) = result.plausible() {
+                    warnings.push(format!("history replay: {reason}"));
+                }
+                if result.self_affecting {
+                    warnings.push(
+                        "history replay is an upper bound because this rule changes state it also reads"
+                            .into(),
+                    );
+                }
+                Some(result)
+            }
+            Err(e) => {
+                warnings.push(format!("history replay was unavailable: {e}"));
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let status = if !problems.is_empty() {
+        "invalid"
+    } else if warnings.is_empty() {
+        "verified"
+    } else {
+        "advisory"
+    };
+    Verification {
+        ok: problems.is_empty(),
+        status,
+        problems,
+        warnings,
+        conflicts,
+        backtest,
+        spatial,
+    }
+}
+
+/// Enabled rules that use the same state transition and command the same device in opposite
+/// directions. This is intentionally narrow: it catches the real "hall sensor turns the same
+/// lamp on and off" conflict without calling complementary schedules contradictory.
+pub fn conflicts(rt: &Runtime, draft: &Automation) -> Vec<String> {
+    let trigger_of = |a: &Automation| -> Option<(u32, String)> {
+        a.triggers.iter().find_map(|t| match t {
+            Trigger::State { binding, key, .. } | Trigger::StateFor { binding, key, .. } => {
+                Some((*binding, key.clone()))
+            }
+            Trigger::Event { .. } | Trigger::Time { .. } | Trigger::Sun { .. } => None,
+        })
+    };
+    let opposite = |a: &str, b: &str| matches!((a, b), ("on", "off") | ("off", "on"));
+    let Some(mine) = trigger_of(draft) else { return Vec::new() };
+
+    rt.automations()
+        .iter()
+        .filter(|existing| existing.enabled && trigger_of(existing).as_ref() == Some(&mine))
+        .filter(|existing| {
+            draft.actions.iter().any(|new| match new {
+                Action::Device { binding, command, .. } => existing.actions.iter().any(|old| {
+                    matches!(old, Action::Device { binding: other, command: old_command, .. }
+                        if other == binding && opposite(command, old_command))
+                }),
+                Action::Room { .. } => false,
+            })
+        })
+        .map(|a| a.name.clone())
+        .collect()
+}
+
 /// Check a proposal against history and, if it holds up, store it for review.
 ///
 /// Returns the stored suggestion, or why it was refused. The order of the checks is the order of
@@ -1587,6 +1752,12 @@ pub fn propose(
     let problems = rt.check_automation(&draft);
     if !problems.is_empty() {
         return Err(refuse("that routine would not run", problems.join("; ")));
+    }
+    if let Some(clash) = conflicts(rt, &draft).into_iter().next() {
+        return Err(refuse(
+            "that routine would fight an existing rule",
+            format!("it conflicts with enabled rule `{clash}`"),
+        ));
     }
 
     // 3. Has it been asked about before? A proposer re-suggesting something the household already
@@ -1635,7 +1806,7 @@ pub fn propose(
         ));
     }
 
-    let suggestion = Suggestion {
+    let mut suggestion = Suggestion {
         id: 0,
         kind: "proposed",
         fingerprint: fingerprint.clone(),
@@ -1662,9 +1833,28 @@ pub fn propose(
         spoken: String::new(),
     })
     .map_err(|e| refuse("it could not be stored", e.to_string()))?;
-    store
+    let id = store
         .save_suggestion(&fingerprint, &doc, Status::Proposed.tag())
         .map_err(|e| refuse("it could not be stored", e.to_string()))?;
+    suggestion.id = id;
+    if let Err(e) = store.record_automation_audit(
+        "proposed",
+        "assistant",
+        None,
+        Some(id),
+        &suggestion.draft.name,
+        "verified",
+        &json!({
+            "because": proposal.because,
+            "evidence": suggestion.evidence,
+            "support": suggestion.support,
+            "days": suggestion.days,
+            "confidence": suggestion.precision,
+            "backtest": backtest,
+        }),
+    ) {
+        eprintln!("automation audit: could not record proposal: {e:#}");
+    }
 
     Ok(suggestion)
 }

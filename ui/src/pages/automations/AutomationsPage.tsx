@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type Automation, type Project, type Regret, type Unreviewed } from "../../api";
+import { api, type Automation, type AutomationAudit, type Project, type Regret, type Unreviewed } from "../../api";
 import { emptyDoc, fromServer, type Doc } from "../../lib/doc";
 import { RuleEditor } from "./RuleEditor";
 import { AwaitingReview, Noticing, type Noticed } from "./Suggestions";
@@ -20,6 +20,8 @@ export function AutomationsPage({ project, refresh }: {
   const [noticed, setNoticed] = useState<Noticed | null>(null);
   const [waiting, setWaiting] = useState<Unreviewed[]>([]);
   const [regrets, setRegrets] = useState<Regret[]>([]);
+  const [audit, setAudit] = useState<AutomationAudit[]>([]);
+  const auditKey = project.automations.map((a) => `${a.id}:${a.enabled}:${a.runs}:${a.last_run ?? ""}`).join("|");
 
   // What the house has noticed, and which existing rules keep being undone. Fetched here
   // rather than folded into `/project`, because mining reads a month of history and the
@@ -35,8 +37,11 @@ export function AutomationsPage({ project, refresh }: {
     api.unreviewed()
       .then((r) => live && setWaiting(r.routines ?? []))
       .catch(() => {});
+    api.automationAudit(12)
+      .then((r) => live && setAudit(r.entries ?? []))
+      .catch(() => {});
     return () => { live = false; };
-  }, [project.automations.length]);
+  }, [project.automations.length, auditKey]);
 
   async function remove(a: Automation) {
     const r = await api.call("delete_automation", { automation: String(a.id) });
@@ -87,10 +92,13 @@ export function AutomationsPage({ project, refresh }: {
                   onEdit={(d) => { setErr(null); setDoc(fromServer(d)); }}
                   onChanged={() => {
                     api.suggestions().then((r) => setNoticed(r.error ? null : r)).catch(() => {});
+                    api.automationAudit(12).then((r) => setAudit(r.entries ?? [])).catch(() => {});
                     refresh();
                   }}
                   onError={setErr} />
       )}
+
+      {!doc && audit.length > 0 && <AutomationTrail entries={audit} />}
 
       <div style={{ marginTop: 18 }}>
         {project.automations.length === 0 && !doc ? (
@@ -132,4 +140,40 @@ export function AutomationsPage({ project, refresh }: {
       </div>
     </>
   );
+}
+
+/** The human-scale record of how a rule got here. Raw state history is deliberately elsewhere;
+ * this stays small enough to use while deciding whether a proposal or a live rule is trustworthy. */
+function AutomationTrail({ entries }: { entries: AutomationAudit[] }) {
+  return (
+    <div className="card" style={{ marginTop: 18 }}>
+      <h3>Automation activity <span className="tag">logged</span></h3>
+      <p>Proposal, verification, review, activation, and each real run are kept here.</p>
+      <div style={{ marginTop: 10 }}>
+        {entries.map((entry) => (
+          <p key={entry.id} style={{ fontSize: 12, marginTop: 7 }}>
+            <strong>{entry.name || (entry.suggestion ? `Suggestion ${entry.suggestion}` : "Automation")}</strong>
+            {" · "}{entry.phase.replace(/_/g, " ")}
+            <span className={"tag " + (entry.outcome === "ok" || entry.outcome === "verified" ? "on" : "")}>{entry.outcome}</span>
+            <br />
+            <span style={{ color: "var(--dim)" }}>
+              {new Date(entry.at * 1000).toLocaleString()} · {entry.source}
+              {auditDetail(entry) ? ` · ${auditDetail(entry)}` : ""}
+            </span>
+          </p>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function auditDetail(entry: AutomationAudit) {
+  const detail = entry.detail ?? {};
+  if (typeof detail.error === "string") return detail.error;
+  if (typeof detail.evidence === "string") return detail.evidence;
+  if (typeof detail.summary === "string") return detail.summary;
+  const verification = detail.verification as { warnings?: unknown; problems?: unknown } | undefined;
+  if (Array.isArray(verification?.problems) && verification.problems[0]) return String(verification.problems[0]);
+  if (Array.isArray(verification?.warnings) && verification.warnings[0]) return String(verification.warnings[0]);
+  return "";
 }

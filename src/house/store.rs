@@ -31,13 +31,15 @@ use std::path::Path;
 /// 3 — a mined suggestion carries the reviewer's verdict, so nothing is offered unreviewed.
 /// 4 — history records what was *asked*, not only what changed. See [`Store::record_intent`].
 /// 5 — the house can be told things about itself, review-gated. See [`Store::record_note`].
+/// 6 — automation proposals, verification, review, activation and execution have an append-only
+///      audit trail in `history.db`.
 ///
 /// Deliberately **not** bumped for the `underlay` table. Every statement in [`Store::migrate`] is
 /// `IF NOT EXISTS` and runs on every open, so an older `config.db` comes forward with no migration
 /// step — while a bump is a one-way door, because the check below refuses a file written by a
 /// newer build by design. Bump this when a change would make an older controller *misread* what is
 /// already there; a table it has never heard of is not that.
-pub const SCHEMA: i64 = 5;
+pub const SCHEMA: i64 = 6;
 
 /// Every `cause` value that means a person did it.
 ///
@@ -122,6 +124,31 @@ pub struct StoredSuggestion {
     pub review: String,
     pub review_notes: String,
     pub reviewed_at: i64,
+}
+
+/// One step in the life of an automation or a suggested automation.
+///
+/// Rules are deliberately kept as documents in `config.db`; this is their operational record in
+/// the append-only history database.  Keeping the two separate means an export remains compact,
+/// while an installer can still answer the important questions: *why was this proposed, what did
+/// the verifier find, who approved it, and did it actually run?*
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AutomationAudit {
+    pub id: i64,
+    pub at: i64,
+    /// `discovered`, `proposed`, `verified`, `refused`, `reviewed`, `accepted`, `activated`,
+    /// `changed`, `disabled`, `removed`, or `ran`.
+    pub phase: String,
+    /// `miner`, `assistant`, `ui`, `reviewer`, or `runtime`.
+    pub source: String,
+    pub automation: Option<AutomationId>,
+    pub suggestion: Option<i64>,
+    pub name: String,
+    /// A compact machine-readable result such as `ok`, `advisory`, or `refused`.
+    pub outcome: String,
+    /// Structured evidence, replay, validation and caller context. Never interpreted when read
+    /// back, so the trail stays useful as the verifier grows new fields.
+    pub detail: Value,
 }
 
 impl Store {
@@ -337,7 +364,25 @@ impl Store {
                  outcome TEXT NOT NULL,
                  detail TEXT);
              CREATE INDEX IF NOT EXISTS intents_at ON intents (at);
-             CREATE INDEX IF NOT EXISTS intents_outcome ON intents (outcome, at);",
+             CREATE INDEX IF NOT EXISTS intents_outcome ON intents (outcome, at);
+
+             -- A durable explanation of every automation decision. This is intentionally not a
+             -- replacement for `events`: events are the raw house timeline; this table is the
+             -- small, human-readable decision trail that joins a proposal to its review and its
+             -- eventual execution.
+             CREATE TABLE IF NOT EXISTS automation_audit (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at INTEGER NOT NULL,
+                 phase TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 automation INTEGER,
+                 suggestion INTEGER,
+                 name TEXT NOT NULL DEFAULT '',
+                 outcome TEXT NOT NULL,
+                 detail TEXT NOT NULL DEFAULT '{}');
+             CREATE INDEX IF NOT EXISTS automation_audit_at ON automation_audit (at DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS automation_audit_rule ON automation_audit (automation, at DESC);
+             CREATE INDEX IF NOT EXISTS automation_audit_suggestion ON automation_audit (suggestion, at DESC);",
         )?;
 
         // A file written by schema 1 has the table without the two provenance columns. Adding
@@ -690,6 +735,27 @@ impl Store {
                              VALUES (?1, NULL, 'fired', NULL, ?2, 'automation', ?3)",
                             params![at, name, automation],
                         )?;
+                        self.history.execute(
+                            "INSERT INTO automation_audit
+                                (at, phase, source, automation, suggestion, name, outcome, detail)
+                             VALUES (?1, 'ran', 'runtime', ?2, NULL, ?3, 'ok', '{}')",
+                            params![at, automation, name],
+                        )?;
+                        written += 1;
+                    }
+                    Journalled::Failed {
+                        automation,
+                        name,
+                        problems,
+                    } => {
+                        self.history.execute(
+                            "INSERT INTO automation_audit
+                                (at, phase, source, automation, suggestion, name, outcome, detail)
+                             VALUES (?1, 'failed', 'runtime', ?2, NULL, ?3, 'error', ?4)",
+                            params![at, automation, name, serde_json::to_string(&serde_json::json!({
+                                "problems": problems,
+                            }))?],
+                        )?;
                         written += 1;
                     }
                     Journalled::Notification {
@@ -915,6 +981,65 @@ impl Store {
         Ok(self
             .history
             .execute("DELETE FROM intents WHERE at < ?1", params![cutoff])?)
+    }
+
+    // -- automation decision trail --------------------------------------------------------
+
+    /// Append one automation lifecycle record. Failure to write this is reported to the caller
+    /// but never turns a successful lighting command into a failed one; callers that are on the
+    /// interactive path log the failure and preserve the house action.
+    pub fn record_automation_audit(
+        &self,
+        phase: &str,
+        source: &str,
+        automation: Option<AutomationId>,
+        suggestion: Option<i64>,
+        name: &str,
+        outcome: &str,
+        detail: &Value,
+    ) -> Result<()> {
+        self.history.execute(
+            "INSERT INTO automation_audit
+                (at, phase, source, automation, suggestion, name, outcome, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                unix_now(), phase, source, automation, suggestion, name, outcome,
+                serde_json::to_string(detail)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Most recent automation decisions first. The UI deliberately asks for a small window: it
+    /// is a decision trail, not an event firehose.
+    pub fn automation_audit(&self, limit: usize) -> Result<Vec<AutomationAudit>> {
+        let mut stmt = self.history.prepare(
+            "SELECT id, at, phase, source, automation, suggestion, name, outcome, detail
+             FROM automation_audit ORDER BY at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], |r| {
+            let detail: String = r.get(8)?;
+            Ok(AutomationAudit {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                phase: r.get(2)?,
+                source: r.get(3)?,
+                automation: r.get(4)?,
+                suggestion: r.get(5)?,
+                name: r.get(6)?,
+                outcome: r.get(7)?,
+                detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Same retention policy as raw events and intents: this record includes names and reasons,
+    /// so keeping it longer than the house timeline would be both misleading and too invasive.
+    pub fn prune_automation_audit_before(&self, cutoff: i64) -> Result<usize> {
+        Ok(self.history.execute(
+            "DELETE FROM automation_audit WHERE at < ?1", params![cutoff],
+        )?)
     }
 
     // -- what the house has been told about itself -------------------------------------------
@@ -1320,13 +1445,14 @@ impl Store {
     /// `ON CONFLICT … DO UPDATE` on the fingerprint rather than an insert: re-mining the same
     /// pattern must refresh its evidence without resurrecting something that was dismissed.
     /// That single clause is what stops this feature from being an annoyance.
-    pub fn save_suggestion(&self, fingerprint: &str, doc: &str, status: &str) -> Result<()> {
-        self.config.execute(
+    pub fn save_suggestion(&self, fingerprint: &str, doc: &str, status: &str) -> Result<i64> {
+        Ok(self.config.query_row(
             "INSERT INTO suggestions (fingerprint, doc, status, until) VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(fingerprint) DO UPDATE SET doc = excluded.doc",
+             ON CONFLICT(fingerprint) DO UPDATE SET doc = excluded.doc
+             RETURNING id",
             params![fingerprint, doc, status],
-        )?;
-        Ok(())
+            |r| r.get(0),
+        )?)
     }
 
     /// Every suggestion, with its id and what was decided about it.
@@ -1383,6 +1509,77 @@ impl Store {
         self.config
             .execute("DELETE FROM suggestions WHERE id = ?1", params![id])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn automation_decisions_are_append_only_and_queryable() {
+        let store = Store::memory().expect("opens");
+        store
+            .record_automation_audit(
+                "verified",
+                "ui",
+                Some(7),
+                None,
+                "Hall light after motion",
+                "advisory",
+                &json!({ "warnings": ["history replay: not enough history"] }),
+            )
+            .expect("records");
+        store
+            .record_automation_audit(
+                "activated",
+                "ui",
+                Some(7),
+                None,
+                "Hall light after motion",
+                "advisory",
+                &json!({}),
+            )
+            .expect("records next step");
+
+        let entries = store.automation_audit(20).expect("reads");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].phase, "activated");
+        assert_eq!(entries[1].automation, Some(7));
+        assert_eq!(entries[1].detail["warnings"][0], "history replay: not enough history");
+    }
+
+    #[test]
+    fn saving_a_suggestion_returns_its_stable_identity() {
+        let store = Store::memory().expect("opens");
+        let first = store
+            .save_suggestion("the-rule", "{}", "proposed")
+            .expect("saves");
+        let refreshed = store
+            .save_suggestion("the-rule", "{\"new\":true}", "proposed")
+            .expect("refreshes");
+        assert_eq!(first, refreshed);
+    }
+
+    #[test]
+    fn a_fired_rule_action_error_reaches_the_audit_trail() {
+        let store = Store::memory().expect("opens");
+        store
+            .record_at(
+                123,
+                &[Journalled::Failed {
+                    automation: 9,
+                    name: "Porch after motion".into(),
+                    problems: vec!["Porch Light: unreachable".into()],
+                }],
+            )
+            .expect("writes runtime failure");
+
+        let entry = store.automation_audit(1).expect("reads").pop().expect("one entry");
+        assert_eq!(entry.phase, "failed");
+        assert_eq!(entry.outcome, "error");
+        assert_eq!(entry.detail["problems"][0], "Porch Light: unreachable");
     }
 }
 

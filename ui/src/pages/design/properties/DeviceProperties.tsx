@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import {
   api, type ControlConn, type Device, type Driver, type Project, type Room, type SignalConn,
@@ -27,7 +27,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
 }) {
   const [tab, setTab] =
     useState<
-      "properties" | "controls" | "actions" | "info" | "adapter" | "connections" | "docs"
+      "properties" | "controls" | "info" | "connections" | "docs"
     >("properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
@@ -50,31 +50,56 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
     } catch { setWiring({ control: [], signal: [] }); }
   }, [device.id]);
   useEffect(() => { loadWiring(); }, [loadWiring]);
-  // A keypad declares no connections, nor does a bulb or a motion sensor — and a button link
-  // runs between exactly those. So having something to draw is wider than the manifest: it is
-  // anything that can start a line or be driven by one.
+  // A sensor is a source even before its first report arrives: its Connections pane is where an
+  // installer wires "someone is here → turn the lights on". A keypad declares no connections,
+  // nor does a bulb — so having something to draw is wider than the manifest: it is anything
+  // that can start a line or be driven by one.
   const hasWiring = (!!wiring && (wiring.control.length > 0 || wiring.signal.length > 0))
-    || device.bindings.some((b) => canSource(b) || DRIVABLE.has(b.kind));
+    || device.bindings.some((b) => b.kind === "sensor" || canSource(b) || DRIVABLE.has(b.kind));
 
-  // Whether this driver declares anything beyond its contract. Asked per device rather than
-  // read off the project, because the project's driver list does not carry the manifest's
-  // actions and two devices sharing a driver can still differ — a Zigbee coordinator offers
-  // `permit_join`, a sensor behind it offers a hold time, and both are `juno.zigbee`.
-  const [hasActions, setHasActions] = useState(false);
+  // Whether this device has driver-specific controls. Asked per device rather than read off
+  // the project, because two devices sharing a driver can differ — a Zigbee coordinator offers
+  // pairing while a sensor behind it offers a hold time. They live in Controls beside normal
+  // proxy commands, rather than on a second, competing pane.
+  const [actionNames, setActionNames] = useState<string[]>([]);
   useEffect(() => {
     let live = true;
-    setHasActions(false);
+    setActionNames([]);
     api.deviceActions(device.id)
-      .then((r) => { if (live) setHasActions((r.actions?.length ?? 0) > 0); })
-      .catch(() => { /* no actions rather than a red box; the tab simply does not appear */ });
+      .then((r) => {
+        if (!live) return;
+        const names = (r.actions ?? []).map((a) => a.name);
+        setActionNames(names);
+      })
+      .catch(() => { /* no extra controls rather than a red box */ });
     return () => { live = false; };
   }, [device.id]);
 
+  // The sensor contract has protocol-neutral fallback commands. When a driver provides a
+  // device-specific version (with its own range, converter and Send action), show that one
+  // once rather than two controls that change the same setting.
+  const hiddenCommands = [
+    ...(actionNames.includes("set_presence_hold") ? ["set_hold_seconds"] : []),
+    ...(actionNames.includes("set_presence_sensitivity") ? ["set_sensitivity"] : []),
+  ];
+  // Driver actions such as a presence hold are settings rather than proxy commands. Their last
+  // reported values live on the binding, and Actions uses this merged view to open at the
+  // setting actually in the sensor instead of a manifest's factory-default placeholder.
+  const controlValues = useMemo(
+    () => Object.assign({}, ...device.bindings.map((binding) => binding.values)),
+    [device.bindings],
+  );
+  const sensorBindings = device.bindings.filter((binding) => binding.kind === "sensor");
+  const commandBindings = device.bindings.filter((binding) =>
+    binding.commands.some((command) => !hiddenCommands.includes(command.name)),
+  );
+  const reportBindings = device.bindings.filter((binding) => binding.events.length > 0);
+  const hasRegularActions = actionNames.some((name) => name !== "remove_node");
+  const hasMeshRemoval = actionNames.includes("remove_node");
+
   const tabs = [
     "properties",
-    ...(isCoordinator ? ["adapter"] as const : []),
     "controls",
-    ...(hasActions ? ["actions"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
     "info",
     // The driver's own documentation — how to pair it, what its properties mean, what it does
@@ -197,10 +222,10 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 <div className="section">Devices behind it</div>
                 {isCoordinator ? (
                   // A mesh has nothing to browse. Its devices arrive by being paired, one at a
-                  // time, and they show up under Adapter — so sending somebody to a browse
+                  // time, and they show up under Controls — so sending somebody to a browse
                   // dialog here would offer them an empty list and no way to fill it.
                   <p className="hint">
-                    This one pairs rather than browses: open the network on the Adapter tab,
+                    This one pairs rather than browses: open the network in Controls,
                     put the device into pairing mode, and it appears there to be added.
                   </p>
                 ) : (
@@ -230,21 +255,6 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
           </>
         )}
 
-        {tab === "adapter" && (
-          <AdapterTab device={device} project={project} refresh={refresh} />
-        )}
-
-        {tab === "actions" && (
-          <>
-            <p className="hint">
-              What this driver can do beyond its contract — pairing, calibration, and the things
-              only this kind of system has. Read from the driver, so it stays right when the
-              driver changes.
-            </p>
-            <Actions device={device.id} onRan={refresh} />
-          </>
-        )}
-
         {tab === "connections" && (
           <ConnectionsGraph project={project} focus={device}
                             onAddDriver={(driverId) => onAddDriver(driverId, room)} />
@@ -252,16 +262,56 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
 
         {tab === "controls" && (
           <>
-            {device.bindings.map((b) => (
-              <div key={b.id} className="ctl-block">
+            {/* A sensor answers its first question before it offers a setting: is it online and
+                what did it most recently see? Settings, test events, and finally mesh removal
+                follow below so a destructive action cannot sit between normal work. */}
+            {sensorBindings.map((b) => (
+              <div key={`status-${b.id}`} className="ctl-block">
+                <div className="section" style={{ marginTop: 0 }}>
+                  {classIcon(b.kind, 13)} {b.name}
+                  <span className="tag">Status</span>
+                  <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
+                </div>
+                <Controls binding={b} refresh={refresh} showCommands={false} showReports={false} />
+              </div>
+            ))}
+            {isCoordinator && (
+              <div className="ctl-block">
+                <AdapterTab device={device} project={project} refresh={refresh} />
+              </div>
+            )}
+            {hasRegularActions && (
+              <div className="ctl-block">
+                <div className="section" style={{ marginTop: 0 }}>
+                  Device controls
+                </div>
+                <Actions device={device.id} settings={controlValues} mode="regular" onRan={refresh}
+                         onRemoved={() => { onGone(); refresh(); }} />
+              </div>
+            )}
+            {commandBindings.map((b) => (
+              <div key={`controls-${b.id}`} className="ctl-block">
                 <div className="section" style={{ marginTop: 0 }}>
                   {classIcon(b.kind, 13)} {b.name}
                   <span className="tag">{b.kind}</span>
                   <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
                 </div>
-                <Controls binding={b} refresh={refresh} />
+                <Controls binding={b} refresh={refresh} hiddenCommands={hiddenCommands}
+                          showReadings={false} showReports={false} />
               </div>
             ))}
+            {reportBindings.map((b) => (
+              <div key={`reports-${b.id}`} className="ctl-block">
+                <Controls binding={b} refresh={refresh} showReadings={false} showCommands={false} />
+              </div>
+            ))}
+            {hasMeshRemoval && (
+              <div className="ctl-block">
+                <div className="section" style={{ marginTop: 0 }}>Leave mesh</div>
+                <Actions device={device.id} settings={controlValues} mode="destructive" onRan={refresh}
+                         onRemoved={() => { onGone(); refresh(); }} />
+              </div>
+            )}
           </>
         )}
 
@@ -279,6 +329,13 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 {bridge && <Row label="Behind" value={bridge.name} readOnly />}
                 {device.children.length > 0 &&
                   <Row label="Devices behind it" value={String(device.children.length)} readOnly />}
+                {device.driver_id === "juno.zigbee" && device.bindings.map((binding) => (
+                  <Row key={`linkquality-${binding.id}`}
+                       label={device.bindings.length === 1
+                         ? "Link quality"
+                         : `${binding.name} link quality`}
+                       value={linkQuality(binding.values.linkquality)} readOnly />
+                ))}
               </tbody>
             </table>
           </>
@@ -288,4 +345,13 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
       </div>
     </>
   );
+}
+
+/** Zigbee reports LQI on the radio frame, on a 0–255 scale. It is identity and connectivity
+ * telemetry, so it belongs in Info rather than beside controls or a simulated event. */
+function linkQuality(raw: unknown) {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) return "not reported yet";
+  const lqi = Math.min(255, Math.round(value));
+  return `${lqi}/255 (${Math.round((lqi / 255) * 100)}%)`;
 }

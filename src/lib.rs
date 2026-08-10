@@ -56,3 +56,4 @@ pub mod floorplan;
 pub mod house;
 pub mod runtime;
 pub mod transport;
+pub mod world;

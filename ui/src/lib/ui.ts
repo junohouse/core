@@ -1,6 +1,6 @@
 /** The three things every pane in here was writing out for itself. */
 
-import { useEffect, type KeyboardEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent } from "react";
 
 /** Class names, skipping the ones that are off. `cx("tw-row", sel && "sel")` rather than
  *  `"tw-row" + (sel ? " sel" : "")` three times in one JSX attribute. */
@@ -16,18 +16,36 @@ export function toggleIn<T>(set: Set<T>, value: T): Set<T> {
   return next;
 }
 
-/** Read now, and keep reading.
+/** Re-read when the controller commits a change.
  *
- *  Other things change the house — a rule firing, a voice command, a wall switch, another
- *  tab — so every pane that shows live state polls. `read` must be stable (`useCallback`) or
- *  this restarts the timer on every render.
+ * Zigbee adapters stream attribute reports from their access points into core. `/events` wakes
+ * this hook only after core has applied one, so the configurator never probes on a timer and a
+ * battery sensor's latest reading is visible as soon as its pushed report is committed. `read`
+ * must be stable (`useCallback`) or this reconnects on every render.
  */
-export function usePoll(read: () => void, ms: number) {
+export function useHouseEvents(read: () => void) {
+  const scheduled = useRef<number | null>(null);
   useEffect(() => {
-    read();
-    const t = setInterval(read, ms);
-    return () => clearInterval(t);
-  }, [read, ms]);
+    const events = new EventSource("/events");
+    // One Hue scene or mesh inventory can commit dozens of raw ingress records in the same
+    // instant. The controller's revision stream correctly wakes for every one, but issuing a
+    // full project/log fetch per byte burst makes the browser look delayed. Coalesce only the
+    // redraw, never the Core records: the next read still includes every committed entry.
+    events.onmessage = () => {
+      if (scheduled.current !== null) return;
+      scheduled.current = window.setTimeout(() => {
+        scheduled.current = null;
+        read();
+      }, 50);
+    };
+    // EventSource reconnects on its own. Closing here is important: a hidden configurator pane
+    // must not leave an extra live stream behind after it unmounts.
+    return () => {
+      events.close();
+      if (scheduled.current !== null) window.clearTimeout(scheduled.current);
+      scheduled.current = null;
+    };
+  }, [read]);
 }
 
 /** Enter and Space should do what a click does. Without this a tree is mouse-only, which in a

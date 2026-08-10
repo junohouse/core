@@ -42,6 +42,15 @@ pub struct Sse {
     /// The headers said something other than `text/event-stream`, so this is not a stream and
     /// never will be. Remembered so the bytes are handed on untouched rather than swallowed.
     refused: bool,
+    /// HTTP/1.1 allows a response body to be divided into length-prefixed chunks. Those are
+    /// transport framing, not SSE lines. In particular, a large Hue scene can cross a chunk
+    /// boundary in the middle of the JSON in one `data:` line.
+    chunked: bool,
+    /// Wire bytes that have not yet made one complete HTTP chunk.
+    chunk_buf: String,
+    /// A zero-sized HTTP chunk ends a response body. A Hue stream normally never reaches it,
+    /// but remembering it prevents a trailing trailer from being mistaken for another chunk.
+    chunk_finished: bool,
 }
 
 /// The blank line that ends an event. A server may use either ending, and a proxy in between
@@ -54,6 +63,18 @@ fn split_event(buf: &str) -> Option<(String, usize)> {
         (None, None) => return None,
     };
     Some((buf[..at].to_string(), at + len))
+}
+
+/// Return the byte position immediately following one HTTP line, accepting the usual CRLF and
+/// LF-only form. HTTP itself specifies CRLF; accepting LF keeps the streaming parser friendly
+/// to small test servers and local proxies.
+fn line_end(buf: &str) -> Option<(usize, usize)> {
+    match (buf.find("\r\n"), buf.find('\n')) {
+        (Some(crlf), Some(lf)) if crlf <= lf => Some((crlf, crlf + 2)),
+        (Some(crlf), None) => Some((crlf, crlf + 2)),
+        (_, Some(lf)) => Some((lf, lf + 1)),
+        (None, None) => None,
+    }
 }
 
 impl Sse {
@@ -71,6 +92,69 @@ impl Sse {
         self.refused
     }
 
+    /// Move all fully received HTTP chunks into the decoded SSE input buffer. The chunk length
+    /// counts bytes rather than Unicode scalar values, which is why this deliberately uses byte
+    /// offsets after the header has been parsed.
+    fn decode_chunks(&mut self) -> String {
+        let mut decoded = String::new();
+        while !self.chunk_finished {
+            let Some((header_at, body_at)) = line_end(&self.chunk_buf) else {
+                break;
+            };
+            let size_text = self.chunk_buf[..header_at]
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                // A chunked response with an invalid size is not a recoverable SSE document.
+                // Do not let it accumulate forever or reinterpret the framing as Hue data.
+                self.chunk_buf.clear();
+                self.chunk_finished = true;
+                break;
+            };
+            if size == 0 {
+                self.chunk_buf.drain(..body_at);
+                self.chunk_buf.clear(); // optional response trailers are immaterial to SSE
+                self.chunk_finished = true;
+                break;
+            }
+
+            let body_end = body_at.saturating_add(size);
+            if self.chunk_buf.len() <= body_end || !self.chunk_buf.is_char_boundary(body_end) {
+                break; // body, or its trailing CRLF, has not arrived yet
+            }
+            let terminator = match self.chunk_buf.as_bytes()[body_end] {
+                b'\n' => 1,
+                b'\r'
+                    if self.chunk_buf.len() > body_end + 1
+                        && self.chunk_buf.as_bytes()[body_end + 1] == b'\n' =>
+                {
+                    2
+                }
+                b'\r' => break,
+                _ => {
+                    self.chunk_buf.clear();
+                    self.chunk_finished = true;
+                    break;
+                }
+            };
+            decoded.push_str(&self.chunk_buf[body_at..body_end]);
+            self.chunk_buf.drain(..body_end + terminator);
+        }
+        decoded
+    }
+
+    fn push_body(&mut self, body: &str) {
+        if self.chunked {
+            self.chunk_buf.push_str(body);
+            let decoded = self.decode_chunks();
+            self.buf.push_str(&decoded);
+        } else {
+            self.buf.push_str(body);
+        }
+    }
+
     /// Feed what just arrived; take away whole events.
     ///
     /// Each returned string is the joined `data:` payload of one event — for Hue, a JSON array.
@@ -81,15 +165,12 @@ impl Sse {
         if self.refused {
             return Vec::new();
         }
-        self.buf.push_str(chunk);
-
         if !self.headers_done {
+            self.buf.push_str(chunk);
             let Some((headers, rest)) = split_event(&self.buf) else {
                 return Vec::new(); // still mid-headers
             };
-            self.event_stream = headers
-                .to_ascii_lowercase()
-                .contains("text/event-stream");
+            self.event_stream = headers.to_ascii_lowercase().contains("text/event-stream");
             self.headers_done = true;
             if !self.event_stream {
                 // Not a stream. Say so once and stop touching the bytes.
@@ -97,7 +178,14 @@ impl Sse {
                 self.buf.clear();
                 return Vec::new();
             }
-            self.buf = self.buf[rest..].to_string();
+            self.chunked = headers
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked");
+            let body = self.buf[rest..].to_string();
+            self.buf.clear();
+            self.push_body(&body);
+        } else {
+            self.push_body(chunk);
         }
 
         let mut out = Vec::new();
@@ -140,4 +228,31 @@ pub fn open_request(host: &str, path: &str, headers: &[(String, String)]) -> Str
 /// this from becoming a thing every held-open connection has to survive.
 pub fn is_stream_request(data: &str) -> bool {
     data.starts_with("GET ") && data.to_ascii_lowercase().contains("text/event-stream")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sse;
+
+    #[test]
+    fn chunked_hue_scene_is_not_emitted_until_its_http_chunks_are_complete() {
+        let json = format!(
+            r#"[{{"type":"update","data":[{{"type":"light","id":"{}"}}]}}]"#,
+            "x".repeat(5_000)
+        );
+        let event = format!("data: {json}\n\n");
+        let split = 4_073;
+        let (first, second) = event.split_at(split);
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut sse = Sse::new();
+
+        let first_wire = format!("{headers}{:X}\r\n{first}\r\n", first.len());
+        assert!(
+            sse.feed(&first_wire).is_empty(),
+            "a chunk boundary is not an SSE boundary"
+        );
+
+        let second_wire = format!("{:X}\r\n{second}\r\n", second.len());
+        assert_eq!(sse.feed(&second_wire), vec![json]);
+    }
 }

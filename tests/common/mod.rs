@@ -12,6 +12,29 @@ pub fn args(pairs: &[(&str, Value)]) -> Args {
         .collect()
 }
 
+/// A directory that lives beside this checkout — `dist`, `docs`, a sibling repo.
+///
+/// Found by walking up rather than by one `../name`, because a git worktree sits several
+/// levels below the checkout its siblings are beside. From `.claude/worktrees/x` the relative
+/// path resolves to nothing, and a test that loads packaged drivers then reports zero of them
+/// — which reads as "the driver is broken" rather than "this is not where you think it is",
+/// and costs an hour before anybody checks the path.
+///
+/// Resolved against the checkout, not against the nearest ancestor that happens to have a
+/// directory of that name — `core/dist` holds two fixtures and `../dist` holds the seven real
+/// driver packages, and picking the wrong one loads nothing while looking like it worked.
+pub fn beside(name: &str) -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // A worktree lives at `<checkout>/.claude/worktrees/<branch>`, so the checkout is the
+    // ancestor holding that directory. In an ordinary clone there is none and `root` already
+    // is the checkout, which is why this falls back to it rather than searching harder.
+    let checkout = root
+        .ancestors()
+        .find(|a| a.join(".claude/worktrees").is_dir())
+        .unwrap_or(root);
+    checkout.join("..").join(name)
+}
+
 /// A stand-in for real relay hardware. Keeps each relay's position in the *instance*, so two
 /// boards running this same module do not share state — which is the property we care about.
 pub struct RelayBoard;
@@ -164,6 +187,74 @@ impl DriverModule for Lamp {
             proxy,
             name: "level_changed".into(),
             args: args(&[("level", json!(level))]),
+        }]
+    }
+}
+
+/// A media player that answers `browse` and `search` the way a real one does — with a
+/// notification rather than a return value, because a command cannot hand anything back.
+///
+/// Answering *immediately* is the one thing it does that a real device cannot: a Sonos player
+/// replies over a websocket a moment later. That difference does not matter to what these
+/// tests check, which is that a page reaches whoever asked and is matched to the right
+/// question — and it lets the whole exchange happen inside one dispatch.
+pub struct Jukebox;
+
+impl Jukebox {
+    pub const MANIFEST: &'static str = r#"
+[driver]
+id = "test.jukebox"
+name = "Jukebox"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "media_player"
+capabilities = { has_browse = true, has_search = true, has_queue = true }
+"#;
+}
+
+impl DriverModule for Jukebox {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        call: &Args,
+    ) -> Vec<HostCall> {
+        let token = call
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let (name, items) = match cmd {
+            "browse" => (
+                "browse_results",
+                json!([
+                    { "id": "fav:1", "name": "Morning", "playable": true, "container": false },
+                    { "id": "fav:2", "name": "Dinner", "playable": true, "container": false },
+                ]),
+            ),
+            "search" => {
+                let q = call.get("query").and_then(Value::as_str).unwrap_or_default();
+                (
+                    "search_results",
+                    json!([{ "id": format!("hit:{q}"), "name": q, "playable": true }]),
+                )
+            }
+            "play_item" => return Vec::new(),
+            other => return vec![HostCall::warn(format!("jukebox: unknown `{other}`"))],
+        };
+        let count = items.as_array().map(Vec::len).unwrap_or(0) as u64;
+        vec![HostCall::Notify {
+            proxy,
+            name: name.into(),
+            args: args(&[
+                ("token", json!(token)),
+                ("items", items),
+                ("total", json!(count)),
+            ]),
         }]
     }
 }

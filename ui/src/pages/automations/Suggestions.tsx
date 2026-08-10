@@ -141,6 +141,10 @@ export function Noticing({ noticed, onEdit, onChanged, onError }: {
           <p style={{ marginTop: 6, fontSize: 12 }}>
             seen {s.support}× across {s.days} day{s.days === 1 ? "" : "s"} · {s.kind.replace(/_/g, " ")}
           </p>
+          {s.replay && <p style={{ marginTop: 6, fontSize: 12, color: "var(--dim)" }}>
+            Replay: {s.replay.summary}
+            {s.replay.self_affecting ? " (upper bound: it changes state it also reads)" : ""}
+          </p>}
         </div>
       ))}
     </div>

@@ -44,6 +44,14 @@ for line in sys.stdin:
         out({"f": "push", "coord": frame["coord"], "node": frame["node"], "calls": [
             {"call": "notify", "proxy": 1, "name": "level_changed",
              "args": {"level": frame.get("args", {}).get("level", 100)}}]})
+        # An inventory can change after adoption: a converter update may learn that the same
+        # node is not dimmable, and the coordinator may also report it offline.
+        out({"f": "present", "coord": frame["coord"], "nodes": [
+            {"node": "aa", "name": "Sofa Lamp", "kind": "light",
+             "capabilities": {"dimmer": False}, "room": "Snug", "online": False},
+            {"node": "bb", "name": "Porch Light", "kind": "light",
+             "capabilities": {"dimmer": False}},
+        ]})
 "#;
 
 const MANIFEST: &str = r#"
@@ -158,6 +166,11 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
         .expect("a node's own room is created at adopt time");
     let sofa_binding = rt.project.bindings_of(sofa_device).next().unwrap().id;
     let porch_binding = rt.project.bindings_of(porch_device).next().unwrap().id;
+    assert_eq!(
+        rt.state_of(sofa_binding).and_then(|state| state.get("online")),
+        Some(&Value::Bool(true)),
+        "adopting a node keeps the reachability its coordinator just reported"
+    );
     assert!(
         snug.bindings.contains(&sofa_binding),
         "Sofa Lamp belongs in the Snug"
@@ -203,6 +216,20 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
             .and_then(|s| s.get("level").cloned())
             == Some(Value::from(40))),
         "the level the adapter reported back should have become state"
+    );
+
+    assert_eq!(
+        rt.state_of(sofa_binding).and_then(|state| state.get("online")),
+        Some(&Value::Bool(false)),
+        "a later inventory refreshes an adopted node's reachability"
+    );
+    assert!(
+        !rt.contract_of(sofa_binding)
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c == "set_level"),
+        "an adopted node's contract refreshes when the adapter reports changed capabilities"
     );
 
     let seen =

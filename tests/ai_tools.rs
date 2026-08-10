@@ -566,3 +566,114 @@ fn the_outside_openings_read_as_a_list_rather_than_a_chain_of_ands() {
         "{card}"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// browse_media
+// ---------------------------------------------------------------------------------------
+
+/// A house with something that can be browsed.
+fn jukebox_house() -> Runtime {
+    use junod::driver::manifest::Manifest;
+    let mut rt = runtime();
+    rt.load_driver(
+        Manifest::parse(common::Jukebox::MANIFEST).unwrap(),
+        std::sync::Arc::new(common::Jukebox),
+    )
+    .expect("jukebox loads");
+    rt.add_device("test.jukebox", "Kitchen Speaker")
+        .expect("added");
+    rt
+}
+
+fn browse(rt: &mut Runtime, args: Value) -> Value {
+    let call = ai::ToolCall {
+        name: "browse_media".into(),
+        arguments: args,
+    };
+    ai::execute(rt, &call, &ai::Ctx::room_only(None))
+}
+
+/// The whole shape of the tool: it cannot return the page on the first call, because the reply
+/// arrives through the same lock this holds. Saying `pending` and answering on the next call is
+/// what that constraint looks like from outside.
+#[test]
+fn results_come_back_on_the_second_call() {
+    let mut rt = jukebox_house();
+
+    let first = browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    assert_eq!(first["pending"], true, "first call asks: {first}");
+    assert!(first["items"].is_null(), "and has nothing yet: {first}");
+
+    let second = browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    assert_eq!(second["count"], 2, "second call collects: {second}");
+    assert_eq!(second["items"][0]["id"], "fav:1");
+    assert_eq!(second["searched"], false);
+}
+
+/// A search is a different question from a browse, so a page cached for one must not be handed
+/// back as the answer to the other.
+#[test]
+fn a_search_does_not_collect_a_browses_page() {
+    let mut rt = jukebox_house();
+
+    browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    let page = browse(&mut rt, serde_json::json!({ "device": "Kitchen Speaker" }));
+    assert_eq!(page["count"], 2, "the browse landed: {page}");
+
+    // Same device, different question. Must ask again rather than answer from the browse.
+    let asked = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "taylor swift" }),
+    );
+    assert_eq!(asked["pending"], true, "a new question is asked: {asked}");
+
+    let hits = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "taylor swift" }),
+    );
+    assert_eq!(hits["searched"], true, "and answered as a search: {hits}");
+    assert_eq!(hits["items"][0]["name"], "taylor swift");
+}
+
+/// Two different searches in a row. The second must not collect the first's hits.
+#[test]
+fn a_second_search_asks_again() {
+    let mut rt = jukebox_house();
+
+    browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "abba" }),
+    );
+    let abba = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "abba" }),
+    );
+    assert_eq!(abba["items"][0]["name"], "abba");
+
+    let pending = browse(
+        &mut rt,
+        serde_json::json!({ "device": "Kitchen Speaker", "query": "blondie" }),
+    );
+    assert_eq!(pending["pending"], true, "a new query re-asks: {pending}");
+}
+
+/// A device that cannot browse says so, and says what it can do — a dead end the model can
+/// retry from rather than one it has to guess its way out of.
+#[test]
+fn a_device_that_cannot_browse_says_what_it_can_do() {
+    use junod::driver::manifest::Manifest;
+    let mut rt = runtime();
+    rt.load_driver(
+        Manifest::parse(common::Lamp::MANIFEST).unwrap(),
+        std::sync::Arc::new(common::Lamp),
+    )
+    .expect("lamp loads");
+    rt.add_device("test.lamp", "Hall Light").expect("a lamp");
+
+    let out = browse(&mut rt, serde_json::json!({ "device": "Hall Light" }));
+    assert!(ai::failed(&out), "a lamp cannot be browsed: {out}");
+    assert!(
+        out["available"].is_array(),
+        "and is told what it can do: {out}"
+    );
+}

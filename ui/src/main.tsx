@@ -10,6 +10,8 @@ import "./styles/design.css";
 import "./styles/graph.css";
 import "./styles/rules.css";
 import "./styles/controls.css";
+import "./styles/world.css";
+import "./styles/logs.css";
 import "./styles/plan.css";
 
 createRoot(document.getElementById("root")!).render(

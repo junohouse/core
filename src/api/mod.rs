@@ -112,6 +112,9 @@ pub(crate) struct App {
     /// Work too slow to answer inside a request — see [`job`].
     pub(crate) jobs: Arc<job::Jobs>,
     pub(crate) store: Option<Arc<Mutex<crate::house::store::Store>>>,
+    /// Latest revision of the house. Runtime writes this at the same instant it commits a
+    /// state change; every held SSE connection awaits it rather than probing the runtime.
+    pub(crate) revisions: tokio::sync::watch::Sender<u64>,
 }
 
 async fn serve_async(
@@ -119,6 +122,17 @@ async fn serve_async(
     addr: &str,
     store: Option<Arc<Mutex<crate::house::store::Store>>>,
 ) -> std::io::Result<()> {
+    let revision = rt.lock().revision();
+    let (revisions, _) = tokio::sync::watch::channel(revision);
+    {
+        let sender = revisions.clone();
+        rt.lock().listen_for_revisions(move |revision| {
+            // Retain the first update even if no screen is connected. A later subscriber gets
+            // the current revision in its opening SSE frame instead of having to poll to catch
+            // up.
+            sender.send_replace(revision);
+        });
+    }
     let app = App {
         rt: Arc::clone(&rt),
         io: Arc::new(Mutex::new(crate::transport::Io::new())),
@@ -129,6 +143,7 @@ async fn serve_async(
         renders: Arc::new(Mutex::new(Renders::default())),
         jobs: Arc::new(job::Jobs::default()),
         store: store.clone(),
+        revisions,
     };
 
     // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
@@ -139,6 +154,14 @@ async fn serve_async(
     {
         let (rt, io, store) = (Arc::clone(&rt), Arc::clone(&app.io), store.clone());
         std::thread::spawn(move || housekeeping_loop(rt, io, store));
+    }
+    // Protocol adapters already provide a pushed stream. Wait for that stream separately from
+    // the 200 ms housekeeping cadence used for scheduled rules and genuinely polled protocols,
+    // so a Zigbee AP report is applied and forwarded to SSE as soon as its pipe line arrives.
+    {
+        let wake = rt.lock().adapter_waker();
+        let rt = Arc::clone(&rt);
+        std::thread::spawn(move || adapter_event_loop(rt, wake));
     }
 
     let router = axum::Router::new()
@@ -385,12 +408,37 @@ fn housekeeping_loop(
         // own timeout here and nobody else's.
         for problem in crate::transport::pump(&rt, &io) {
             eprintln!("io: {problem}");
+            rt.lock().record_log(None, "warn", format!("transport: {problem}"));
         }
         crate::transport::listen(&rt, &io);
 
         // Locks released before touching the disk: writing history must never be the reason a
         // light takes a moment to come on.
         housekeeping.run(&rt, store.as_ref());
+    }
+}
+
+/// Apply frames from adapters that natively stream updates, without making the synchronous core
+/// or the adapter ABI asynchronous. A boolean plus condvar is sufficient: state is held in the
+/// runtime inbox, and coalescing wakeups means a busy mesh makes one prompt lock acquisition that
+/// drains every queued frame rather than one wake per packet.
+fn adapter_event_loop(
+    rt: Arc<Mutex<Runtime>>,
+    wake: Arc<(Mutex<bool>, parking_lot::Condvar)>,
+) {
+    let (pending, ready) = &*wake;
+    loop {
+        let mut pending = pending.lock();
+        while !*pending {
+            ready.wait(&mut pending);
+        }
+        *pending = false;
+        drop(pending);
+
+        // `tick_adapters` owns the only safe path from an adapter's `Up` frame to runtime state.
+        // It also performs normal lifecycle supervision, which is harmless here and keeps a
+        // process restart and the first pushed status frame in the same ordering as the tick.
+        rt.lock().tick_adapters();
     }
 }
 
@@ -462,6 +510,11 @@ impl Housekeeping {
                 Ok(0) => {}
                 Ok(n) => println!("history: pruned {n} request(s) past the retention window"),
                 Err(e) => eprintln!("history: could not prune requests: {e:#}"),
+            }
+            match store.prune_automation_audit_before(cutoff) {
+                Ok(0) => {}
+                Ok(n) => println!("history: pruned {n} automation audit record(s) past the retention window"),
+                Err(e) => eprintln!("history: could not prune automation audit: {e:#}"),
             }
         }
 
@@ -586,18 +639,6 @@ enum Which {
 // Telling a screen that something happened
 // ---------------------------------------------------------------------------------------
 
-/// How often a held stream looks to see whether the house has moved.
-///
-/// Reading a `u64` under the runtime lock, so twenty panels cost about twenty microseconds a
-/// second between them. The number is a latency budget rather than a load one: a wall panel
-/// should show a light coming on faster than a person can look up at it.
-const EVENT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Nothing has happened for this long, so say so. Idle streams get closed by anything in the
-/// middle — a proxy, a phone's radio going to sleep — and a comment line is the cheapest way
-/// to find out before a person does.
-const EVENT_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// `GET /events` — server-sent events, one line per change.
 ///
 /// **What it deliberately does not send is the change itself.** It sends the revision, and the
@@ -610,17 +651,20 @@ const EVENT_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(20);
 /// SSE rather than a websocket because the traffic is one-directional — commands already have
 /// a perfectly good POST — and because it reconnects by itself.
 ///
-/// ponytail: a thread per held stream, and it polls a counter rather than being woken. That is
-/// twenty threads asleep for twenty panels, which is nothing, and it keeps the notification out
-/// of the dispatch path entirely. Wake it with a condvar if the thread count ever matters.
+/// A [`tokio::sync::watch`] channel carries the latest committed revision. It is deliberately a
+/// level rather than a queue: a slow browser need only fetch the latest project, never replay a
+/// stale sequence of sensor readings. Unlike the old periodic revision check, waiting here does
+/// no work at all until the runtime receives and commits an event from a device stream.
 async fn events_route(
     axum::extract::State(app): axum::extract::State<App>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let rt = Arc::clone(&app.rt);
     // Told immediately what the house is at, so a screen that has just connected does not have
     // to wait for something to happen before it knows it is current.
-    let mut sent = rt.lock().revision();
+    let mut revisions = app.revisions.subscribe();
+    // Subscribe before reading so a report committed during connection setup cannot land in the
+    // gap between a runtime read and waiting for the next signal.
+    let mut sent = *revisions.borrow_and_update();
 
     let stream = async_stream::stream! {
         // `retry` tells the browser how soon to come back if this drops. Two seconds because
@@ -632,28 +676,23 @@ async fn events_route(
                 .data(json!({ "revision": sent }).to_string()),
         );
         loop {
-            tokio::time::sleep(EVENT_POLL).await;
-            // Reading a `u64`, so this is microseconds and cannot be the thing that stalls
-            // anybody. It is a lock rather than a channel because being woken would mean the
-            // dispatch path knowing about subscribers, and it does not need to.
-            let now = rt.lock().revision();
-            if now != sent {
-                sent = now;
-                yield Ok(axum::response::sse::Event::default()
-                    .data(json!({ "revision": now }).to_string()));
+            // Sleeps until the runtime commits a real state, notification, inventory, or
+            // configuration change. In particular, a Zigbee AP's pushed report wakes the page
+            // directly; there is no timer on this connection and no browser-side polling loop.
+            if revisions.changed().await.is_err() {
+                break;
             }
+            let now = *revisions.borrow_and_update();
+            if now == sent {
+                continue;
+            }
+            sent = now;
+            yield Ok(axum::response::sse::Event::default()
+                .data(json!({ "revision": now }).to_string()));
         }
     };
 
-    cors(
-        axum::response::Sse::new(stream)
-            .keep_alive(
-                axum::response::sse::KeepAlive::new()
-                    .interval(EVENT_HEARTBEAT)
-                    .text("still here"),
-            )
-            .into_response(),
-    )
+    cors(axum::response::Sse::new(stream).into_response())
 }
 
 /// Run a turn of a setup conversation as a job, and answer with what to watch.
@@ -706,6 +745,13 @@ fn route(
 ) -> Value {
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
+
+        // A bounded, newest-first live diagnostic trail. It lives in Runtime so this works for
+        // every transport/driver and the configurator never has to scrape a terminal.
+        ("GET", "/logs") => {
+            let limit = param("limit").and_then(|value| value.parse::<usize>().ok()).unwrap_or(250);
+            json!({ "entries": rt.lock().recent_logs(limit) })
+        }
 
         // What is going on that could not be answered inside a request.
         ("GET", "/jobs") => json!({ "jobs": jobs.list() }),
@@ -870,6 +916,23 @@ fn route(
             json!({ "automations": automations_json(&rt), "regrets": regrets })
         }
 
+        // The compact, durable explanation of how a rule got here. Raw state history remains on
+        // its own endpoint/table; this is the reviewable lifecycle — proposal through replay,
+        // review, activation and real executions.
+        ("GET", "/automations/audit") => {
+            let Some(store) = store else {
+                return json!({ "entries": [], "error": "no store" });
+            };
+            let limit = param("limit")
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(40)
+                .clamp(1, 200);
+            match store.lock().automation_audit(limit) {
+                Ok(entries) => json!({ "entries": entries }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
         // The editor posts the rule document itself — the same shape stored on disk and the
         // same shape the assistant will emit. An `id` means replace that rule rather than add
         // one, so reopening a rule and saving it does not leave a copy behind.
@@ -886,15 +949,96 @@ fn route(
                 Ok(a) => a,
                 Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
             };
+            let rule_name = rule.name.clone();
             let mut rt = rt.lock();
+            let held = store.map(|store| store.lock());
+            let verification = crate::house::insight::verify(
+                &rt,
+                held.as_deref(),
+                &rule,
+                crate::house::automation::unix_now(),
+            );
+            if !verification.ok {
+                record_automation_audit(
+                    held.as_deref(),
+                    "verified",
+                    "ui",
+                    replace,
+                    None,
+                    &rule_name,
+                    "invalid",
+                    json!({ "verification": verification }),
+                );
+                return json!({
+                    "error": verification.problems.join("; "),
+                    "verification": verification,
+                });
+            }
             let outcome = match replace {
                 Some(id) => rt.replace_automation(id, rule).map(|_| id),
                 None => rt.add_automation(rule),
             };
             match outcome {
-                Ok(id) => json!({ "ok": true, "automation": id }),
-                Err(problems) => json!({ "error": problems.join("; ") }),
+                Ok(id) => {
+                    let phase = if replace.is_some() { "changed" } else { "activated" };
+                    let name = rt.automation(id).map(|a| a.name.clone()).unwrap_or_default();
+                    record_automation_audit(
+                        held.as_deref(), phase, "ui", Some(id), None, &name,
+                        verification.status, json!({ "verification": verification }),
+                    );
+                    json!({ "ok": true, "automation": id, "verification": verification })
+                }
+                Err(problems) => {
+                    record_automation_audit(
+                        held.as_deref(), "activated", "ui", replace, None, &rule_name,
+                        "refused", json!({ "problems": problems }),
+                    );
+                    json!({ "error": problems.join("; ") })
+                }
             }
+        }
+
+        // Full preflight, without installing anything. The editor calls this before save and
+        // records exactly the result it showed the person; callers can make their own policy for
+        // advisory findings while malformed or unsupported rules remain plainly invalid.
+        ("POST", "/automation/verify") => {
+            let Ok(doc) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let rule: crate::house::automation::Automation = match serde_json::from_value(doc) {
+                Ok(rule) => rule,
+                Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
+            };
+            let rt = rt.lock();
+            let held = store.map(|store| store.lock());
+            let verification = crate::house::insight::verify(
+                &rt, held.as_deref(), &rule, crate::house::automation::unix_now(),
+            );
+            record_automation_audit(
+                held.as_deref(), "verified", "ui", (rule.id != 0).then_some(rule.id),
+                None, &rule.name, verification.status,
+                json!({ "verification": verification }),
+            );
+            json!({ "ok": verification.ok, "verification": verification })
+        }
+
+        // The same preview powers the rule editor and the assistant. It is advisory rather than
+        // a second validator: geometry can tell us what a rule reaches, not what somebody
+        // intends to automate.
+        ("POST", "/automation/preview") => {
+            let Ok(doc) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let rt = rt.lock();
+            let preview = rt.project.world.preview_automation(&rt.project, &doc);
+            let held = store.map(|store| store.lock());
+            record_automation_audit(
+                held.as_deref(), "previewed", "ui",
+                doc.get("id").and_then(Value::as_u64).map(|id| id as u32).filter(|id| *id != 0),
+                None, doc.get("name").and_then(Value::as_str).unwrap_or_default(), "ok",
+                json!({ "spatial": preview }),
+            );
+            preview
         }
 
         ("POST", "/automation/enable") => {
@@ -907,6 +1051,12 @@ fn route(
             let enabled = req.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let mut rt = rt.lock();
             if rt.set_automation_enabled(id as u32, enabled) {
+                let name = rt.automation(id as u32).map(|a| a.name.clone()).unwrap_or_default();
+                let held = store.map(|store| store.lock());
+                record_automation_audit(
+                    held.as_deref(), if enabled { "enabled" } else { "disabled" }, "ui",
+                    Some(id as u32), None, &name, "ok", json!({ "enabled": enabled }),
+                );
                 json!({ "ok": true, "enabled": enabled })
             } else {
                 json!({ "error": format!("no automation {id}") })
@@ -944,6 +1094,53 @@ fn route(
         // lives in the `ai` layer, reads these two endpoints, and posts a verdict back. Core
         // still does not know an LLM exists — it knows only that something looked at a routine
         // and said yes, no, or yes-with-changes.
+        // What one device has actually said, newest first.
+        //
+        // Bringing a driver up is mostly asking "did anything come back", and until now the
+        // answer lived only in the log the controller prints. The two store reads behind this
+        // were written and never called from anywhere — a history nobody could see.
+        //
+        // State and events together and interleaved, because the question is chronological. A
+        // device that reported a level and then a button press did those in an order, and two
+        // separate lists make somebody reconstruct it.
+        ("GET", "/device/activity") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Some(binding) = param("binding")
+                .and_then(|b| b.parse::<crate::house::project::BindingId>().ok())
+            else {
+                return json!({ "error": "binding is required" });
+            };
+            let limit = param("limit")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(40)
+                .min(200);
+
+            let store = store.lock();
+            let mut rows: Vec<Value> = Vec::new();
+            if let Ok(states) = store.recent(binding, limit) {
+                rows.extend(states.into_iter().map(|(at, key, value)| {
+                    json!({ "at": at, "kind": "state", "name": key, "value": value })
+                }));
+            }
+            if let Ok(events) = store.recent_events(binding, limit) {
+                rows.extend(events.into_iter().map(|(at, name, args)| {
+                    json!({ "at": at, "kind": "event", "name": name, "value": args })
+                }));
+            }
+            // Newest first, and the two reads arrive already sorted within themselves — this is
+            // the merge, not a sort of unordered data.
+            rows.sort_by(|a, b| {
+                b["at"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["at"].as_i64().unwrap_or(0))
+            });
+            rows.truncate(limit);
+            json!({ "activity": rows })
+        }
+
         ("GET", "/suggestions/unreviewed") => {
             let Some(store) = store else {
                 return json!({ "error": "no store" });
@@ -1005,7 +1202,15 @@ fn route(
                 }),
                 // Refusals carry their reason because a proposer that keeps being turned away for
                 // the same thing is a prompt that needs fixing, and that is invisible otherwise.
-                Err(refused) => json!({ "error": refused.because, "detail": refused.detail }),
+                Err(refused) => {
+                    record_automation_audit(
+                        Some(&store), "proposed", "assistant", None, None,
+                        &proposal.routine.name, "refused",
+                        json!({ "because": proposal.because, "error": refused.because,
+                            "detail": refused.detail }),
+                    );
+                    json!({ "error": refused.because, "detail": refused.detail })
+                }
             }
         }
 
@@ -1168,7 +1373,13 @@ fn route(
             let (rt, store) = (rt.lock(), store.lock());
             match crate::house::insight::record_review(&rt, &store, id, &verdict) {
                 Ok(review) => json!({ "ok": true, "review": review.tag() }),
-                Err(e) => json!({ "error": e }),
+                Err(e) => {
+                    record_automation_audit(
+                        Some(&store), "reviewed", "reviewer", None, Some(id), "", "refused",
+                        json!({ "verdict": verdict.verdict, "error": e }),
+                    );
+                    json!({ "error": e })
+                }
             }
         }
 
@@ -1274,7 +1485,13 @@ fn route(
                 _ => ("dismissed", 0),
             };
             match store.set_suggestion_status(id, status, until) {
-                Ok(true) => json!({ "ok": true, "status": status }),
+                Ok(true) => {
+                    record_automation_audit(
+                        Some(&store), status, "ui", None, Some(id), "", "ok",
+                        json!({ "until": until }),
+                    );
+                    json!({ "ok": true, "status": status })
+                }
                 Ok(false) => json!({ "error": format!("no suggestion {id}") }),
                 Err(e) => json!({ "error": e.to_string() }),
             }
@@ -2169,6 +2386,59 @@ fn route(
                 Err(e) => json!({ "error": format!("{e:#}") }),
             },
         },
+        // The physical model supersedes the legacy floorplan for new work. It is deliberately
+        // another document: an old drawing is preserved as a legacy view rather than rewritten
+        // behind the installer's back.
+        ("GET", "/world-model") => {
+            let rt = rt.lock();
+            serde_json::to_value(&rt.project.world)
+                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+        }
+
+        // The document is already portable JSON; this explicit alias lets a configurator offer
+        // export without teaching it whether the controller chose a file or a database.
+        ("GET", "/world-model/export") => {
+            let rt = rt.lock();
+            serde_json::to_value(&rt.project.world)
+                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+        }
+
+        ("PUT", "/world-model") => {
+            let model = match serde_json::from_slice::<crate::world::WorldModel>(body) {
+                Ok(model) => model,
+                Err(e) => return json!({ "error": format!("that is not a world model: {e}") }),
+            };
+            let problems = model.check();
+            if !problems.is_empty() {
+                return json!({ "error": "the world model is not drawable", "problems": problems });
+            }
+            let mut rt = rt.lock();
+            let known: std::collections::BTreeSet<u32> =
+                rt.project.bindings.iter().map(|binding| binding.id).collect();
+            let mut model = model;
+            let unplaced: Vec<u32> = model.placements.keys().copied()
+                .filter(|binding| !known.contains(binding)).collect();
+            model.placements.retain(|binding, _| known.contains(binding));
+            rt.project.world = model;
+            json!({ "ok": true, "unplaced": unplaced })
+        }
+
+        ("POST", "/world-model/import") => {
+            let Ok(value) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let (model, report) = match crate::world::import_value(value) {
+                Ok(model) => model,
+                Err(error) => return json!({ "error": error }),
+            };
+            let problems = model.check();
+            if !problems.is_empty() {
+                return json!({ "error": "the imported model is not drawable", "problems": problems });
+            }
+            let mut rt = rt.lock();
+            rt.project.world = model;
+            json!({ "ok": true, "report": report })
+        }
 
         ("POST", "/import") => {
             let mut rt = rt.lock();
@@ -3165,6 +3435,82 @@ fn record_intent(
     if let Err(e) = store.record_intent(&intent) {
         eprintln!("history: intent: {e:#}");
     }
+    record_tool_audit(store, call, result, surface_of(req).tag());
+}
+
+/// The assistant tool path is deliberately separate from the configurator routes, so capture
+/// its automation changes here rather than relying on each handler to remember a second writer.
+/// The full input and response are retained as structured audit detail: they are the evidence of
+/// what was requested and what verification actually said, not an LLM's paraphrase of either.
+fn record_tool_audit(
+    store: &crate::house::store::Store,
+    call: &ai::ToolCall,
+    result: &Value,
+    source: &str,
+) {
+    // A successful evidence-backed proposal is recorded inside `insight::propose`, where its
+    // measured support and replay are available. Keep this wrapper for refusals, whose reason is
+    // otherwise the only trace of a failed hypothesis, but do not write a thinner duplicate.
+    if call.name == "propose_automation" && result.get("error").is_none() {
+        return;
+    }
+    let phase = match call.name.as_str() {
+        "propose_automation" => "proposed",
+        "verify_automation" => "verified",
+        "preview_automation" => "previewed",
+        "create_automation" => "activated",
+        "update_automation" => "changed",
+        "toggle_automation" => match call.arguments.get("enabled").and_then(Value::as_bool) {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "changed",
+        },
+        "delete_automation" => "removed",
+        _ => return,
+    };
+    let automation = result
+        .get("automation")
+        .and_then(Value::as_u64)
+        .or_else(|| call.arguments.get("automation").and_then(Value::as_u64))
+        .map(|id| id as u32);
+    let suggestion = result
+        .get("routine")
+        .and_then(Value::as_i64)
+        .or_else(|| call.arguments.get("suggestion").and_then(Value::as_i64));
+    let name = call
+        .arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| call.arguments.get("automation").and_then(Value::as_str))
+        .unwrap_or_default();
+    let outcome = if result.get("error").is_some() { "refused" }
+        else { result.get("verification").and_then(|v| v.get("status")).and_then(Value::as_str)
+            .unwrap_or("ok") };
+    record_automation_audit(
+        Some(store), phase, source, automation, suggestion, name, outcome,
+        json!({ "tool": call.name, "arguments": call.arguments, "result": result }),
+    );
+}
+
+/// Best-effort persistence for the decision trail. A control action that succeeded must stay a
+/// success if a worn SD card cannot append its explanation; the error is still visible in core's
+/// log so it is never silently mistaken for a clean trail.
+fn record_automation_audit(
+    store: Option<&crate::house::store::Store>,
+    phase: &str,
+    source: &str,
+    automation: Option<u32>,
+    suggestion: Option<i64>,
+    name: &str,
+    outcome: &str,
+    detail: Value,
+) {
+    let Some(store) = store else { return };
+    if let Err(e) = store.record_automation_audit(
+        phase, source, automation, suggestion, name, outcome, &detail,
+    ) {
+        eprintln!("automation audit: {e:#}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3516,10 +3862,18 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
         Err(e) => return json!({ "error": e.to_string() }),
     };
     let Some(suggestion) = found else {
+        record_automation_audit(
+            Some(store), "accepted", "ui", None, Some(id), "", "refused",
+            json!({ "error": "no suggestion waiting" }),
+        );
         return json!({ "error": format!("no suggestion {id} is waiting") });
     };
 
-    if let Some(clash) = contradicts(rt, &suggestion.draft) {
+    if let Some(clash) = crate::house::insight::conflicts(rt, &suggestion.draft).into_iter().next() {
+        record_automation_audit(
+            Some(store), "accepted", "ui", None, Some(id), &suggestion.draft.name, "refused",
+            json!({ "conflict": clash }),
+        );
         return json!({
             "error": format!(
                 "that would fight an existing rule, `{clash}` — disable or edit that one first"
@@ -3534,55 +3888,25 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
             if let Err(e) = store.set_suggestion_status(id, "accepted", 0) {
                 eprintln!("insight: accepted a suggestion but could not record it: {e:#}");
             }
+            let name = rt.automation(automation).map(|a| a.name.clone()).unwrap_or_default();
+            record_automation_audit(
+                Some(store), "accepted", "ui", Some(automation), Some(id), &name, "ok",
+                json!({ "summary": ai::describe(rt, rt.automation(automation).expect("just added")) }),
+            );
             json!({
                 "ok": true,
                 "automation": automation,
                 "summary": ai::describe(rt, rt.automation(automation).expect("just added")),
             })
         }
-        Err(problems) => json!({ "error": problems.join("; ") }),
+        Err(problems) => {
+            record_automation_audit(
+                Some(store), "accepted", "ui", None, Some(id), &suggestion.draft.name,
+                "refused", json!({ "problems": problems }),
+            );
+            json!({ "error": problems.join("; ") })
+        }
     }
-}
-
-/// The name of an existing rule that would fight this draft, if there is one.
-///
-/// Deliberately narrow: same trigger binding and key, and an action on the same binding pulling
-/// the other way. That is the collision that actually happens — two rules about one light and one
-/// sensor — and a broader check would refuse sensible pairs like on-at-dusk and off-at-midnight.
-fn contradicts(rt: &Runtime, draft: &crate::house::automation::Automation) -> Option<String> {
-    use crate::house::automation::{Action, Trigger};
-
-    let trigger_of = |a: &crate::house::automation::Automation| -> Option<(u32, String)> {
-        a.triggers.iter().find_map(|t| match t {
-            Trigger::State { binding, key, .. } | Trigger::StateFor { binding, key, .. } => {
-                Some((*binding, key.clone()))
-            }
-            _ => None,
-        })
-    };
-    let opposite = |a: &str, b: &str| matches!((a, b), ("on", "off") | ("off", "on"));
-
-    let mine = trigger_of(draft)?;
-    rt.automations()
-        .iter()
-        .filter(|existing| existing.enabled)
-        .find(|existing| {
-            trigger_of(existing).as_ref() == Some(&mine)
-                && draft.actions.iter().any(|new| match new {
-                    Action::Device {
-                        binding, command, ..
-                    } => existing.actions.iter().any(|old| match old {
-                        Action::Device {
-                            binding: b,
-                            command: c,
-                            ..
-                        } => b == binding && opposite(command, c),
-                        _ => false,
-                    }),
-                    Action::Room { .. } => false,
-                })
-        })
-        .map(|a| a.name.clone())
 }
 
 fn automations_json(rt: &Runtime) -> Vec<Value> {
@@ -3685,7 +4009,15 @@ fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<St
     let mut missing: Vec<String> = manifest
         .property
         .iter()
-        .filter(|p| !answered.contains_key(&p.name))
+        .filter(|p| match answered.get(&p.name) {
+            None => true,
+            // A required property that is present but blank is not answered. A Sonos API key
+            // ships with its default stamped in by CI, so the field exists from the moment the
+            // driver is installed — and when no key was stamped it is an empty string, which
+            // would otherwise read as "set up" and leave somebody looking at a player that
+            // never connects and never says why.
+            Some(v) => p.required && v.as_str().is_some_and(str::is_empty),
+        })
         .map(|p| p.name.clone())
         .collect();
     // The same kind of unfinished and the worse one: without a bridge there is nothing on the
@@ -3708,7 +4040,12 @@ fn project_json(rt: &Runtime) -> Value {
                 .bindings_of(d.id)
                 .map(|b| {
                     let contract = rt.contract_of(b.id);
-                    let proxy = contract.and_then(|c| rt.proxies.get(&c.proxy_type));
+                    // The binding's declared proxy type owns its state vocabulary. An adapter
+                    // node may be briefly awaiting its refreshed resolved contract after core
+                    // starts; falling back to its coordinator contract in that interval made a
+                    // persisted `sensor` appear to have bridge fields (`count`, `online`) and
+                    // hid its Detected source from the Connections canvas.
+                    let proxy = rt.proxies.get(&b.proxy_type);
                     json!({
                         "id": b.id,
                         "name": b.name,
@@ -3718,6 +4055,16 @@ fn project_json(rt: &Runtime) -> Value {
                         // numbers behind it, so a slider opens where the load actually sits
                         // rather than snapping there on first drag.
                         "values": rt.state_of(b.id).cloned().unwrap_or_default(),
+                        // The last page this binding was asked to list, if it has been asked.
+                        // Results arrive as a notification rather than as an answer to the
+                        // command, so without this there is nowhere for a screen to see what
+                        // came back — and bringing up a media driver means finding out whether
+                        // anything did.
+                        "results": rt.browse_results(b.id).map(|p| json!({
+                            "items": p.items,
+                            "total": p.total,
+                            "searched": p.from_search,
+                        })),
                         // What this device can be triggered on: the state keys its contract
                         // declares, and the notifications it actually emits. Each carries the
                         // name a person uses for it — nobody should have to read
@@ -3770,9 +4117,10 @@ fn project_json(rt: &Runtime) -> Value {
                 // project before its setup does — skipped, or dropped in while the hardware is
                 // still in a box — and this is what the tree hangs its warning off.
                 //
-                // Declared with no default and no value is the whole test: a property worth
-                // declaring without one is a property the driver cannot work without. Resolved,
-                // so a bulb counts its bridge's address as answered rather than asking twice.
+                // Declared with no default and no value is most of the test — a property worth
+                // declaring without one is a property the driver cannot work without — and a
+                // property marked `required` also counts when its value is blank. Resolved, so
+                // a bulb counts its bridge's address as answered rather than asking twice.
                 "missing": missing_setup(rt, d),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),

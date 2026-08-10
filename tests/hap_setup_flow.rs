@@ -4,6 +4,8 @@
 //! about is the driver not offering someone else's hardware. HomeKit pairing is exclusive and
 //! a wrong one is undone with a factory reset, so "found something" is not good enough.
 
+mod common;
+
 use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::host::SetupStep;
 use junod::runtime::Runtime;
@@ -11,7 +13,7 @@ use serde_json::{Value, json};
 
 fn rt_with_hap_driver() -> Option<Runtime> {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
-    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    let dist = common::beside("dist");
     let (loaded, _failed) = rt.install_dir(&dist, "package");
     loaded
         .iter()

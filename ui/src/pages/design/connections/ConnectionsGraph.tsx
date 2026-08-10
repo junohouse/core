@@ -10,6 +10,7 @@ import { api, type Automation, type Command, type Device, type Project, type Roo
 import type { Gate } from "../../../lib/doc";
 import { draggedDevices } from "../../../lib/dragsel";
 import { clear } from "../../../lib/layout";
+import { useHouseEvents } from "../../../lib/ui";
 import {
   canSource, cutLink, linksOf, saveLink, type Link,
 } from "../../../lib/links";
@@ -94,17 +95,11 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
     } catch (e) { toast.error(String(e)); }
   }, []);
   useEffect(() => {
-    load();
-    // Devices, links and cables all change from elsewhere — another tab, the assistant, a
-    // driver that just found something — and a canvas that only re-read after its own edits
-    // showed a house that had moved on without it.
-    //
-    // What must *not* move underneath somebody is where they are looking: positions are
-    // merged rather than replaced (below), the canvas is only handed a new graph when its
-    // shape changes, and `fitView` runs once on mount — so a poll leaves pan and zoom alone.
-    const t = setInterval(load, 4000);
-    return () => clearInterval(t);
+    void load();
   }, [load]);
+  // Controller changes, including a device the Zigbee adapter just discovered, refresh this
+  // drawing through SSE. This keeps the installer on the same pan/zoom without polling.
+  useHouseEvents(load);
 
   /** Devices put on the canvas by hand.
    *
