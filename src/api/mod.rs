@@ -3570,7 +3570,15 @@ fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<St
     let mut missing: Vec<String> = manifest
         .property
         .iter()
-        .filter(|p| !answered.contains_key(&p.name))
+        .filter(|p| match answered.get(&p.name) {
+            None => true,
+            // A required property that is present but blank is not answered. A Sonos API key
+            // ships with its default stamped in by CI, so the field exists from the moment the
+            // driver is installed — and when no key was stamped it is an empty string, which
+            // would otherwise read as "set up" and leave somebody looking at a player that
+            // never connects and never says why.
+            Some(v) => p.required && v.as_str().is_some_and(str::is_empty),
+        })
         .map(|p| p.name.clone())
         .collect();
     // The same kind of unfinished and the worse one: without a bridge there is nothing on the
@@ -3655,9 +3663,10 @@ fn project_json(rt: &Runtime) -> Value {
                 // project before its setup does — skipped, or dropped in while the hardware is
                 // still in a box — and this is what the tree hangs its warning off.
                 //
-                // Declared with no default and no value is the whole test: a property worth
-                // declaring without one is a property the driver cannot work without. Resolved,
-                // so a bulb counts its bridge's address as answered rather than asking twice.
+                // Declared with no default and no value is most of the test — a property worth
+                // declaring without one is a property the driver cannot work without — and a
+                // property marked `required` also counts when its value is blank. Resolved, so
+                // a bulb counts its bridge's address as answered rather than asking twice.
                 "missing": missing_setup(rt, d),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),
