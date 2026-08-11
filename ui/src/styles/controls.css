@@ -118,8 +118,9 @@
    times over: what it is now, a wheel to choose it on, and the ones already worth reaching
    for. Every size below is shared between them on purpose — two pickers laid out differently
    is two things to learn about one decision. See `ColourField`. */
-.colourfield { --puck:28px; --puck-ring:3px solid #fff;
-               --puck-shadow:0 0 0 1px #0006, 0 2px 6px #0007;
+/* `--puck` arrives from `ColourField`, which needs the same number to work out where a drag
+   landed. One source, so the picture and the arithmetic cannot disagree. */
+.colourfield { --puck-ring:3px solid #fff; --puck-shadow:0 0 0 1px #0006, 0 2px 6px #0007;
                display:flex; flex-direction:column; gap:12px; }
 .picker { display:flex; flex-direction:column; align-items:center; gap:12px; }
 
@@ -131,36 +132,25 @@
 .picker-read .sub { font-variant-numeric:tabular-nums; }
 
 /* One puck on both wheels: the colour wheel's handle is this too, passed in as its `pointer`.
-   It carries the colour it is standing on rather than hiding it, and rides a white ring so it
-   stays findable at the warm end and at the cool one.
+   Transparent, so it sits on the colour it is choosing rather than covering it, inside a white
+   ring that stays findable over an amber and over a light blue alike.
 
-   Written out three times rather than as one selector list, because a rule whose list contains
-   `::-webkit-slider-thumb` is dropped whole by the engines that need it. The shared values are
-   variables so the three cannot drift; only the selectors are repeated. */
-.picker-puck { display:block; width:var(--puck); height:var(--puck); border-radius:50%;
-           background:transparent; border:var(--puck-ring); box-shadow:var(--puck-shadow);
-           margin:calc(var(--puck) / -2) 0 0 calc(var(--puck) / -2); cursor:grab; }
+   Positioned by its centre. The colour wheel places it with a transform from the top-left, so
+   the offset is a negative margin rather than a translate — a translate would be overwritten. */
+.picker-puck { display:block; position:absolute; width:var(--puck); height:var(--puck);
+           border-radius:50%; background:transparent; border:var(--puck-ring);
+           box-shadow:var(--puck-shadow); pointer-events:none;
+           margin:calc(var(--puck) / -2) 0 0 calc(var(--puck) / -2); }
 .w-color-wheel { border-radius:50%; box-shadow:0 0 0 1px #ffffff20; }
 
-/* The white wheel. A disc for a track and the puck for a thumb; the padding is what keeps the
-   puck off the rim, and `CCT_INSET` paints the gradient to match. */
-.cctwheel { display:flex; align-items:center; padding:0 13%;
-            border-radius:50%; background:var(--cct); box-shadow:0 0 0 1px #ffffff20; }
-.cctwheel input[type="range"] { width:100%; height:var(--puck); background:transparent;
-            border:0; padding:0; cursor:pointer; -webkit-appearance:none; appearance:none; }
-.cctwheel input[type="range"]::-webkit-slider-runnable-track { height:var(--puck);
-            background:transparent; border:0; }
-.cctwheel input[type="range"]::-moz-range-track { height:var(--puck); background:transparent;
-            border:0; }
-.cctwheel input[type="range"]::-webkit-slider-thumb { -webkit-appearance:none;
-            width:var(--puck); height:var(--puck); border-radius:50%; background:var(--k);
-            border:var(--puck-ring); box-shadow:var(--puck-shadow); cursor:grab; }
-.cctwheel input[type="range"]::-moz-range-thumb { width:var(--puck); height:var(--puck);
-            border-radius:50%; background:var(--k); border:var(--puck-ring);
-            box-shadow:var(--puck-shadow); cursor:grab; }
-.cctwheel input[type="range"]:active::-webkit-slider-thumb { cursor:grabbing; }
-.cctwheel input[type="range"]:focus-visible { outline:2px solid var(--accent);
-            outline-offset:6px; border-radius:50%; }
+/* The white wheel: drag anywhere on it, like the colour one. `pointer-events:none` on the puck
+   so a drag that starts on the handle is still the disc's to follow. See `CctWheel` for why
+   this is not a range input any more, and `CCT_INSET` for why the paint stops short of the
+   rim. */
+.cctwheel { position:relative; border-radius:50%; background:var(--cct);
+            box-shadow:0 0 0 1px #ffffff20; cursor:grab; touch-action:none; }
+.cctwheel:active { cursor:grabbing; }
+.cctwheel:focus-visible { outline:2px solid var(--accent); outline-offset:6px; }
 
 .picker-rgb { display:flex; align-items:center; justify-content:center;
               min-height:var(--puck); }

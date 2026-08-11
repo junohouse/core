@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Wheel from "@uiw/react-color-wheel";
 import EditableInputRGBA from "@uiw/react-color-editable-input-rgba";
 import { hsvaToHex, type HsvaColor } from "@uiw/color-convert";
@@ -95,7 +95,7 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
   }, [project, automations]);
 
   return (
-    <div className="colourfield">
+    <div className="colourfield" style={{ ["--puck" as string]: `${PUCK}px` }}>
       {/* One tab and there is nothing to choose between, so the row is not drawn at all. */}
       {hue && (
         <Segmented value={mode} onChange={(m) => {
@@ -171,49 +171,97 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
   );
 }
 
-/** Both wheels are this across. One number, so they cannot drift apart. */
+/** Both wheels are this across, and their handles this big. Two numbers, so the pair cannot
+ *  drift apart — the CSS reads them off `--wheel` and `--puck` rather than keeping its own. */
 const WHEEL = 168;
+const PUCK = 28;
+/** How far the puck's centre may leave the middle: the radius, less its own and a hair of rim
+ *  so the ring never sits on the edge. */
+const TRAVEL = WHEEL / 2 - PUCK / 2 - 2;
+/** The same distance as a percentage of the disc, for painting. The gradient has to stop where
+ *  the puck stops, or the rim shows temperatures that cannot be chosen. */
+const CCT_INSET = (100 * (WHEEL / 2 - TRAVEL)) / WHEEL;
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 /** The white wheel: a disc of the whites this fitting can make, warm on one side and cool blue
  *  on the other, with the same puck the colour wheel has.
  *
  *  A wheel because the other one is a wheel, and because these two are the same decision made
- *  twice — a disc beside a strip is two controls that happen to share a dialog.
+ *  twice — a disc beside a strip was two controls that happened to share a dialog.
  *
- *  It is a range input under the paint: the disc is its track, the puck is its thumb, and the
- *  handle travels the horizontal diameter. That is where dragging, clicking anywhere along it,
- *  the arrow keys, Home and End, touch, focus and "slider, 2700, minimum 2700, maximum 6500"
- *  come from. A div with pointer handlers would have drawn the same picture and none of that.
- *  The inset on the gradient is why the puck never hangs over the rim — see `cctGradient`.
+ *  The puck goes wherever it is dragged inside the disc, like the colour wheel's does. Only how
+ *  far across it is means anything — a temperature is one number — but a handle that snaps back
+ *  to a line makes the disc feel like a slider wearing a circle, and the pointer has to be on
+ *  that line to be picked up at all.
+ *
+ *  Which is why this is no longer a range input, and why the keyboard and the screen reader are
+ *  written out here instead: `role="slider"` with the arrows, Page and Home/End, because a
+ *  picker that only answers to a mouse is not finished. `y` is remembered rather than derived —
+ *  it means nothing, so the one thing it must not do is jump about while somebody drags across.
+ *
+ *  Dragging works in mireds and the keys work in kelvin, which is not an inconsistency: a drag
+ *  is a distance across a disc and the keys are a nudge of the number on the label. Stepping the
+ *  keys by a mired instead looked right and was not — a mired is under 10K at the warm end, so
+ *  the rounding below swallowed it and roughly every other press did nothing at all.
  */
 function CctWheel({ value, range, onChange }: {
   value: number; range: { min: number; max: number }; onChange: (kelvin: number) => void;
 }) {
-  // The handle runs in mireds from the warm side, which is what makes the disc worth dragging
-  // across — see `mired`. One mired a step is finer than anybody can see. Kelvin comes back
-  // rounded to ten, because 3704K is a conversion artefact and 3700K is a temperature.
-  const span = Math.max(1, Math.round(mired(range.min) - mired(range.max)));
-  const at = (kelvin: number) => Math.round(mired(range.min) - mired(kelvin));
-  const kelvinAt = (step: number) => Math.min(range.max, Math.max(range.min,
-    Math.round(mired(mired(range.min) - step) / 10) * 10));
+  // Where the puck sits runs in mireds from the warm side, which is what makes the disc worth
+  // dragging across — see `mired`. Kelvin comes back rounded to ten, because 3704K is a
+  // conversion artefact and 3700K is a temperature.
+  const span = Math.max(1, mired(range.min) - mired(range.max));
+  const across = (kelvin: number) => (mired(range.min) - mired(kelvin)) / span;
+  const round = (kelvin: number) => clamp(Math.round(kelvin / 10) * 10, range.min, range.max);
+  const kelvinAt = (fraction: number) =>
+    round(mired(mired(range.min) - clamp(fraction, 0, 1) * span));
+
+  const disc = useRef<HTMLDivElement>(null);
+  const [drop, setDrop] = useState(0);
+
+  // Across the disc first, then as far up or down as the disc still allows at that x. Clamping
+  // in that order is what keeps both ends reachable: the circle is narrow out there, and
+  // clamping to it first would put the warmest white out of reach of a high pointer.
+  const x = across(value) * 2 * TRAVEL - TRAVEL;
+  const lift = Math.sqrt(Math.max(0, TRAVEL * TRAVEL - x * x));
+  const y = clamp(drop, -lift, lift);
+
+  function track(e: React.PointerEvent<HTMLDivElement>) {
+    const box = disc.current?.getBoundingClientRect();
+    if (!box) return;
+    const dx = clamp(e.clientX - box.left - WHEEL / 2, -TRAVEL, TRAVEL);
+    const room = Math.sqrt(Math.max(0, TRAVEL * TRAVEL - dx * dx));
+    setDrop(clamp(e.clientY - box.top - WHEEL / 2, -room, room));
+    onChange(kelvinAt((dx + TRAVEL) / (2 * TRAVEL)));
+  }
 
   return (
-    <div className="cctwheel" style={{
-      width: WHEEL, height: WHEEL,
-      ["--cct" as string]: cctGradient(range.min, range.max, 9, CCT_INSET),
-    }}>
-      <input type="range" step={1} min={0} max={span} value={at(value)}
-             aria-label="Colour temperature" aria-valuetext={`${cctName(value)}, ${value} kelvin`}
-             style={{ ["--k" as string]: cctToHex(value) }}
-             onChange={(e) => onChange(kelvinAt(Number(e.target.value)))} />
+    <div ref={disc} className="cctwheel" tabIndex={0} role="slider"
+         aria-label="Colour temperature" aria-orientation="horizontal"
+         aria-valuemin={range.min} aria-valuemax={range.max} aria-valuenow={value}
+         aria-valuetext={`${cctName(value)}, ${value} kelvin`}
+         style={{
+           width: WHEEL, height: WHEEL,
+           ["--cct" as string]: cctGradient(range.min, range.max, 9, CCT_INSET),
+         }}
+         onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); track(e); }}
+         onPointerMove={(e) => { if (e.buttons === 1) track(e); }}
+         onKeyDown={(e) => {
+           const step = { ArrowRight: 10, ArrowUp: 10, ArrowLeft: -10, ArrowDown: -10,
+                          PageUp: 100, PageDown: -100 }[e.key];
+           const to = step !== undefined ? value + step
+             : e.key === "Home" ? range.min
+               : e.key === "End" ? range.max
+                 : null;
+           if (to === null) return;
+           e.preventDefault();
+           onChange(round(to));
+         }}>
+      <span className="picker-puck" style={{ left: WHEEL / 2 + x, top: WHEEL / 2 + y }} />
     </div>
   );
 }
-
-/** How far in from the rim the puck's travel stops, as a percentage of the disc. Matched by the
- *  `padding` on `.cctwheel`: the paint has to stop where the handle does, or the rim shows
- *  temperatures that cannot be chosen. */
-const CCT_INSET = 13;
 
 /** A row of choices, one of them on. What a dropdown was doing, without hiding the options —
  *  three or four fit in the width a select took, and nobody has to open anything. */
