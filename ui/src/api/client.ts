@@ -230,16 +230,6 @@ export const api = {
   setDummyState: (binding: number, key: string, value: unknown) =>
     post<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", { binding, key, value }),
 
-  /** Say a device reported something, as though it had.
-   *
-   *  Unlike `setDummyState` this works on hardware somebody owns — it does not go through the
-   *  driver — so a rule that starts with a keypad press can be tried without walking to the
-   *  keypad. `fired` is how many rules ran, which is the answer worth showing. */
-  reportEvent: (binding: number, name: string, params: Record<string, unknown> = {}) =>
-    post<{ ok?: boolean; fired?: number; error?: string }>("/device/event", {
-      binding, name, params, surface: "ui",
-    }),
-
   /** What this one device has actually said, newest first — state and events interleaved,
    *  because the question a driver bring-up asks is chronological. */
   activity: (binding: number, limit = 40) =>

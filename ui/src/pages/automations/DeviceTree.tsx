@@ -3,7 +3,7 @@ import { PanelsTopLeft } from "lucide-react";
 import type { Binding, Device, Project } from "../../api";
 import { parseSignature } from "../../lib/doc";
 import { roomOf } from "../../lib/project";
-import { classIcon } from "../../components/icons";
+import { classIcon, Twisty } from "../../components/icons";
 import { Tip } from "../../components/Dialogs";
 
 /** A palette entry. `drag` is the whole payload — what it becomes depends on the zone it
@@ -120,7 +120,7 @@ export function Row({ depth, icon, label, meta, drag, open, onToggle, title, onP
          onDragStart={(e) => drag && e.dataTransfer.setData("text/plain", drag)}
          onDragEnter={hold} onDragLeave={release} onDrop={release} onDragEnd={release}
          onClick={onToggle ?? (drag && onPick ? () => onPick(drag) : undefined)}>
-      <span className="tw-tw">{open === undefined ? "" : open ? "▾" : "▸"}</span>
+      <Twisty open={open} />
       <span className="tw-ic">{icon}</span>
       <span className="tw-label">{label}</span>
       {/* A signature can be longer than the panel; the name matters more than the detail. */}

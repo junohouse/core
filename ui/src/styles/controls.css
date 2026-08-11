@@ -2,7 +2,24 @@
    light what to become. Built from the proxy contract, so the styling has to hold for a light,
    a thermostat and whatever proxy is written next — no per-class layout. */
 
-.ctl { padding:4px 14px 16px; display:flex; flex-direction:column; gap:14px; }
+/* Cards that tile, rather than one column of full-width strips.
+   A device pane is as wide as the window, and a control stretched across it is worse than a
+   small one: a slider 1100px long cannot be aimed, and a colour wheel with a thousand pixels
+   of nothing beside it reads as a page that failed to load the rest. So each control is a card
+   of its own, they tile across whatever room there is, and the leftover space stays empty —
+   filling the window is not the job. The track has a maximum for the same reason.
+
+   `min()` on the lower bound because this same grid is the scene composer's inspector, which is
+   narrower than one track: without it the cards overflow their panel instead of stacking. */
+.ctl { padding:12px 14px 16px; display:grid; align-items:start; gap:10px; max-width:1040px;
+       grid-template-columns:repeat(auto-fill, minmax(min(260px, 100%), 320px)); }
+.ctl > * { margin:0; padding:10px 12px; border:1px solid var(--line); border-radius:10px;
+           background:#ffffff05; }
+/* A row of its own: an error nobody should have to hunt for, the on/off buttons — which are
+   what somebody came here to press, so they read as a strip across the top rather than as one
+   card among several — and the two long tables. */
+.ctl > .err, .ctl > .wide { grid-column:1 / -1; }
+.ctl > .col { display:flex; flex-direction:column; gap:8px; }
 .ctl-block + .ctl-block { border-top:1px solid var(--line); margin-top:6px; }
 .ctl-block .section { display:flex; align-items:center; gap:6px; }
 .ctl-row { display:flex; align-items:center; gap:8px; }
@@ -96,16 +113,65 @@
 .segmented button:hover { color:var(--text); background:#ffffff0a; }
 .segmented button.on { color:#04060c; background:var(--accent); font-weight:600; }
 
-.colourfield { display:flex; flex-direction:column; gap:10px; }
-.colourfield-body { display:flex; align-items:center; gap:14px; }
-.colourfield-side { display:flex; flex-direction:column; gap:4px; }
-.cctrow { display:flex; align-items:center; gap:8px; flex:1; }
-.cctrow input[type="range"] { flex:1; }
+/* ---- the pickers ------------------------------------------------------------------------
+   Colour and white are the same decision made twice, so they are drawn as one thing three
+   times over: what it is now, a wheel to choose it on, and the ones already worth reaching
+   for. Every size below is shared between them on purpose — two pickers laid out differently
+   is two things to learn about one decision. See `ColourField`. */
+/* `--puck` arrives from `ColourField`, which needs the same number to work out where a drag
+   landed. One source, so the picture and the arithmetic cannot disagree. */
+.colourfield { --puck-ring:3px solid #fff; --puck-shadow:0 0 0 1px #0006, 0 2px 6px #0007;
+               display:flex; flex-direction:column; gap:12px; }
+.picker { display:flex; flex-direction:column; align-items:center; gap:12px; }
+
+/* What it is now, in words: "Warm 2700K", "#FFB25E hue 30° · sat 60%". The name leads and the
+   number follows, because nobody asks for 2700K — they ask for the warm one, and then want to
+   read off what it was so they can ask for it again. */
+.picker-read { display:flex; align-items:center; gap:8px; align-self:stretch; }
+.picker-read b { font-variant-numeric:tabular-nums; }
+.picker-read .sub { font-variant-numeric:tabular-nums; }
+
+/* One puck on both wheels: the colour wheel's handle is this too, passed in as its `pointer`.
+   Transparent, so it sits on the colour it is choosing rather than covering it, inside a white
+   ring that stays findable over an amber and over a light blue alike.
+
+   Positioned by its centre. The colour wheel places it with a transform from the top-left, so
+   the offset is a negative margin rather than a translate — a translate would be overwritten. */
+.picker-puck { display:block; position:absolute; width:var(--puck); height:var(--puck);
+           border-radius:50%; background:transparent; border:var(--puck-ring);
+           box-shadow:var(--puck-shadow); pointer-events:none;
+           margin:calc(var(--puck) / -2) 0 0 calc(var(--puck) / -2); }
+.w-color-wheel { border-radius:50%; box-shadow:0 0 0 1px #ffffff20; }
+
+/* The white wheel: drag anywhere on it, like the colour one. `pointer-events:none` on the puck
+   so a drag that starts on the handle is still the disc's to follow. See `CctWheel` for why
+   this is not a range input any more, and `CCT_INSET` for why the paint stops short of the
+   rim. */
+.cctwheel { position:relative; border-radius:50%; background:var(--cct);
+            box-shadow:0 0 0 1px #ffffff20; cursor:grab; touch-action:none; }
+.cctwheel:active { cursor:grabbing; }
+.cctwheel:focus-visible { outline:2px solid var(--accent); outline-offset:6px; }
+
+.picker-rgb { display:flex; align-items:center; justify-content:center;
+              min-height:var(--puck); }
+
+/* The ones already worth reaching for. A dot for a colour, a dot and a word for a white,
+   because "Warm" is what somebody is looking for and 2700 is what they read off after. */
+.picker-chips { display:flex; flex-wrap:wrap; justify-content:center; gap:6px;
+                align-self:stretch; }
+.chip { display:flex; align-items:center; gap:6px; padding:4px 10px 4px 5px;
+        border:1px solid var(--line); border-radius:20px; background:transparent;
+        color:var(--dim); font:inherit; font-size:12px; cursor:pointer; }
+.chip:hover { color:var(--text); background:#ffffff0a; }
+.chip.on { color:var(--text); border-color:var(--accent); background:#6ea8ff1a; }
+
 .swatch { width:22px; height:22px; border-radius:6px; border:1px solid #ffffff20;
           padding:0; cursor:pointer; }
-.swatch.big { width:30px; height:30px; cursor:default; }
+.swatch.dot { width:18px; height:18px; border-radius:50%; }
+.swatch.dot.lg { width:26px; height:26px; cursor:default; }
+.chip .swatch.dot { width:14px; height:14px; cursor:inherit; }
 .swatch:hover { border-color:var(--text); }
-.swatch.on { outline:2px solid var(--accent); outline-offset:1px; }
+.swatch.on { outline:2px solid var(--accent); outline-offset:2px; }
 
 .levelfield { display:flex; align-items:center; gap:8px; flex:1; }
 .levelfield input[type="range"] { flex:1; min-width:90px; }

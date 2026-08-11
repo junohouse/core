@@ -93,13 +93,17 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   const commandBindings = device.bindings.filter((binding) =>
     binding.commands.some((command) => !hiddenCommands.includes(command.name)),
   );
-  const reportBindings = device.bindings.filter((binding) => binding.events.length > 0);
   const hasRegularActions = actionNames.some((name) => name !== "remove_node");
   const hasMeshRemoval = actionNames.includes("remove_node");
+  // A keypad has no commands and no readings — it only reports. Its Controls tab held the test
+  // events and nothing else, so with those gone it would open onto an empty pane, which reads
+  // as a device that failed to load rather than one with nothing to drive.
+  const hasControls = sensorBindings.length > 0 || commandBindings.length > 0
+    || isCoordinator || hasRegularActions || hasMeshRemoval;
 
   const tabs = [
     "properties",
-    "controls",
+    ...(hasControls ? ["controls"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
     "info",
     // The driver's own documentation — how to pair it, what its properties mean, what it does
@@ -263,8 +267,8 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
         {tab === "controls" && (
           <>
             {/* A sensor answers its first question before it offers a setting: is it online and
-                what did it most recently see? Settings, test events, and finally mesh removal
-                follow below so a destructive action cannot sit between normal work. */}
+                what did it most recently see? Settings and finally mesh removal follow below so
+                a destructive action cannot sit between normal work. */}
             {sensorBindings.map((b) => (
               <div key={`status-${b.id}`} className="ctl-block">
                 <div className="section" style={{ marginTop: 0 }}>
@@ -272,7 +276,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                   <span className="tag">Status</span>
                   <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
                 </div>
-                <Controls binding={b} refresh={refresh} showCommands={false} showReports={false} />
+                <Controls binding={b} project={project} refresh={refresh} showCommands={false} />
               </div>
             ))}
             {isCoordinator && (
@@ -289,20 +293,21 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                          onRemoved={() => { onGone(); refresh(); }} />
               </div>
             )}
+            {/* The heading names which binding these controls drive, which is worth saying on a
+                television — a `tv` and a `media_player` in one device, with a card each and no
+                other way to tell whose Play button is whose. On a device with one binding it
+                repeats the breadcrumb directly above it, so it is not drawn. */}
             {commandBindings.map((b) => (
               <div key={`controls-${b.id}`} className="ctl-block">
-                <div className="section" style={{ marginTop: 0 }}>
-                  {classIcon(b.kind, 13)} {b.name}
-                  <span className="tag">{b.kind}</span>
-                  <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
-                </div>
-                <Controls binding={b} refresh={refresh} hiddenCommands={hiddenCommands}
-                          showReadings={false} showReports={false} />
-              </div>
-            ))}
-            {reportBindings.map((b) => (
-              <div key={`reports-${b.id}`} className="ctl-block">
-                <Controls binding={b} refresh={refresh} showReadings={false} showCommands={false} />
+                {commandBindings.length > 1 && (
+                  <div className="section" style={{ marginTop: 0 }}>
+                    {classIcon(b.kind, 13)} {b.name}
+                    <span className="tag">{b.kind}</span>
+                    <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
+                  </div>
+                )}
+                <Controls binding={b} project={project} refresh={refresh}
+                          hiddenCommands={hiddenCommands} showReadings={false} />
               </div>
             ))}
             {hasMeshRemoval && (

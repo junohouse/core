@@ -3,7 +3,9 @@ import type { Automation, Binding, Command, Project } from "../../../api";
 import {
   actionsFor, commandsFor, type Link, type Source,
 } from "../../../lib/links";
-import { ColourField, LevelField, Segmented, type Colour } from "../../../components/fields";
+import {
+  ColourField, kelvinRange, LevelField, Segmented, type Colour,
+} from "../../../components/fields";
 
 /** What a line carries. Both ends are already drawn, so this asks only what the press does —
  *  which action of the key, and what to send. */
@@ -14,11 +16,18 @@ import { ColourField, LevelField, Segmented, type Colour } from "../../../compon
  *  shapes are recognised as a *pair* rather than as numbers — hue with saturation is a colour,
  *  and kelvin is a white — because two sliders labelled "hue" and "sat" is not how anybody
  *  chooses a colour.
+ *
+ *  Colour and white are one field over *two* commands, and switching between them switches the
+ *  command with it. Before, the picker wrote `{kelvin}` into whichever command was selected, so
+ *  choosing Set colour and then White saved a `set_color` carrying a temperature — a rule that
+ *  looked right here and failed at nine in the evening.
  */
-function Params({ command, args, onChange, project, automations, scenes }: {
+function Params({ command, commands, args, onChange, project, automations, scenes }: {
   command?: Command;
+  /** Everything the far end will take, so the colour field can move between two of them. */
+  commands: Command[];
   args: Record<string, unknown>;
-  onChange: (args: Record<string, unknown>) => void;
+  onChange: (args: Record<string, unknown>, command?: string) => void;
   project: Project;
   automations: Automation[];
   scenes: { id: number; title: string }[];
@@ -29,17 +38,20 @@ function Params({ command, args, onChange, project, automations, scenes }: {
   const num = (name: string, fallback: number) =>
     typeof args[name] === "number" ? args[name] as number : fallback;
 
-  const colour = command.params.some((p) => p.name === "hue");
-  const white = command.params.some((p) => p.name === "kelvin");
-  if (colour || white) {
-    const value: Colour = white
+  const has = (c: Command, param: string) => c.params.some((p) => p.name === param);
+  if (has(command, "hue") || has(command, "kelvin")) {
+    const colour = commands.find((c) => has(c, "hue"));
+    const white = commands.find((c) => has(c, "kelvin"));
+    const value: Colour = has(command, "kelvin")
       ? { mode: "cct", kelvin: num("kelvin", 2700) }
       : { mode: "hs", hue: num("hue", 30), sat: num("sat", 60) };
     return (
       <ColourField value={value} project={project} automations={automations}
-                   onChange={(c) => onChange(c.mode === "cct"
-                     ? { kelvin: c.kelvin }
-                     : { hue: c.hue, sat: c.sat })} />
+                   hue={!!colour} kelvin={kelvinRange(white)}
+                   onChange={(c) => onChange(
+                     c.mode === "cct" ? { kelvin: c.kelvin } : { hue: c.hue, sat: c.sat },
+                     c.mode === "cct" ? white?.name : colour?.name,
+                   )} />
     );
   }
 
@@ -149,9 +161,11 @@ export function LinkSettings({ link, source, from, to, project, automations, roo
                                                            hint: c.signature }))} />}
           </div>
 
-          {/* Whatever that command takes, drawn from its own declaration. */}
-          <Params command={commands.find((c) => c.name === draft.command)}
-                  args={draft.args} onChange={(args) => set({ args })}
+          {/* Whatever that command takes, drawn from its own declaration. The colour field can
+              also move the line from `set_color` to `set_cct` and back — see `Params`. */}
+          <Params command={commands.find((c) => c.name === draft.command)} commands={commands}
+                  args={draft.args}
+                  onChange={(args, command) => set(command ? { args, command } : { args })}
                   project={project} automations={automations} scenes={scenes} />
 
           {draft.targets.length > 1 && (
