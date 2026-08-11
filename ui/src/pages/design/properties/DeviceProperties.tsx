@@ -293,13 +293,19 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                          onRemoved={() => { onGone(); refresh(); }} />
               </div>
             )}
+            {/* The heading names which binding these controls drive, which is worth saying on a
+                television — a `tv` and a `media_player` in one device, with a card each and no
+                other way to tell whose Play button is whose. On a device with one binding it
+                repeats the breadcrumb directly above it, so it is not drawn. */}
             {commandBindings.map((b) => (
               <div key={`controls-${b.id}`} className="ctl-block">
-                <div className="section" style={{ marginTop: 0 }}>
-                  {classIcon(b.kind, 13)} {b.name}
-                  <span className="tag">{b.kind}</span>
-                  <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
-                </div>
+                {commandBindings.length > 1 && (
+                  <div className="section" style={{ marginTop: 0 }}>
+                    {classIcon(b.kind, 13)} {b.name}
+                    <span className="tag">{b.kind}</span>
+                    <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
+                  </div>
+                )}
                 <Controls binding={b} project={project} refresh={refresh}
                           hiddenCommands={hiddenCommands} showReadings={false} />
               </div>

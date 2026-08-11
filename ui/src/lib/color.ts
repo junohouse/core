@@ -69,7 +69,37 @@ export function cctToHex(kelvin: number): string {
   return `#${ch(r)}${ch(g)}${ch(b)}`;
 }
 
-/** One runnable check, over the two things this file still owns.
+/** The white range as a strip to drag along, warm on the left.
+ *
+ *  This is the whole of what a "kelvin picker" library would sell. iro.js is the only one that
+ *  ships a real one, and it is a vanilla-JS canvas widget with its own lifecycle to keep in
+ *  step with React state — forty kilobytes and an effect, for a gradient and a handle. A range
+ *  input painted with `cctToHex` is the same control, and it arrives with the keyboard, the
+ *  screen reader and the touch handling already right.
+ *
+ *  Sampled rather than interpolated between the two ends, because the curve is not linear: a
+ *  straight blend from 2700 to 6500 goes through a grey that no bulb makes.
+ */
+export function cctGradient(min: number, max: number, stops = 9): string {
+  const at = (i: number) => cctToHex(min + ((max - min) * i) / (stops - 1));
+  return `linear-gradient(90deg, ${
+    Array.from({ length: stops }, (_, i) => at(i)).join(", ")})`;
+}
+
+/** The temperatures worth a swatch, kept to the ones this fitting can actually reach.
+ *
+ *  A tunable-white downlight that stops at 4000K should not be offered 6500: the swatch would
+ *  send a temperature the driver clamps, and the light would settle somewhere the picker never
+ *  showed. The ends are always offered — "as warm as it goes" is a thing people ask for. */
+export function cctPresets(min: number, max: number): number[] {
+  const inside = [2200, 2700, 3000, 3500, 4000, 5000, 6500]
+    .filter((k) => k > min && k < max);
+  // A Set because a fitting whose range ends on a stock temperature would otherwise draw that
+  // swatch twice, and because a fixed-temperature one draws it once rather than as a pair.
+  return [...new Set([min, ...inside, max])];
+}
+
+/** One runnable check, over the things this file still owns.
  *
  *     node --experimental-strip-types src/color.check.ts
  */
@@ -91,6 +121,27 @@ export function check() {
     const c = rgb(cctToHex(k));
     if ([c.r, c.g, c.b].some((v) => v < 0 || v > 255 || Number.isNaN(v))) {
       throw new Error(`cct ${k}: ${JSON.stringify(c)}`);
+    }
+  }
+
+  // The strip runs warm to cool across the fitting's own range, and its ends are that range —
+  // a gradient that starts at some other temperature is a picker showing a colour it cannot
+  // send.
+  const strip = cctGradient(2700, 6500);
+  if (!strip.startsWith(`linear-gradient(90deg, ${cctToHex(2700)}`)
+    || !strip.endsWith(`${cctToHex(6500)})`)) {
+    throw new Error(`gradient ends: ${strip}`);
+  }
+
+  // Presets stay inside what the fitting can reach, ends included, and strictly ascending —
+  // which also catches the duplicate a range ending on a stock temperature used to produce.
+  for (const [min, max] of [[2700, 6500], [2700, 4000], [3000, 3000], [2000, 2200]]) {
+    const ks = cctPresets(min, max);
+    if (ks[0] !== min || ks[ks.length - 1] !== max) {
+      throw new Error(`presets ${min}-${max}: ${ks.join()}`);
+    }
+    if (ks.some((k, i) => i > 0 && k <= ks[i - 1])) {
+      throw new Error(`presets out of order ${min}-${max}: ${ks.join()}`);
     }
   }
 

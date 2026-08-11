@@ -3,7 +3,7 @@ import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
 import { CommandControl, label, primary } from "../../../components/widgets";
-import { ColourField, type Colour } from "../../../components/fields";
+import { ColourField, kelvinRange, type Colour } from "../../../components/fields";
 
 /** Controls are generated from the proxy contract, never written per device class.
  *
@@ -74,14 +74,23 @@ export function Controls({
 
   const rest = commands.filter((c) => !claimed.includes(c.name));
   // Hue with saturation is a colour, not two numbers, and the picker for it already exists —
-  // the one the connections editor uses, palette and all. It claims the white command too where
-  // there is one, so the Colour/White choice stays one decision rather than two panels. A
-  // fitting that is tunable-white only has no hue to pick, so it keeps the kelvin slider.
+  // the one the connections editor uses, palette and all. It claims the white command too, so
+  // the Colour/White choice stays one decision rather than two panels, and a tunable-white-only
+  // fitting gets the same painted strip with no colour tabs above it.
   const colour = rest.find((c) => c.params.some((p) => p.name === "hue"));
   const white = rest.find((c) => c.params.some((p) => p.name === "kelvin"));
-  const generic = rest.filter((c) => c !== colour && (c !== white || !colour));
-  const bare = generic.filter((c) => c.params.length === 0);
-  const withArgs = generic.filter((c) => c.params.length > 0);
+  const generic = rest.filter((c) => c !== colour && c !== white);
+  // Hold-to-dim is one control, not two. Split by whether a command takes arguments, `ramp_stop`
+  // landed in the button strip at the top while `ramp_start` sat halfway down the pane as its
+  // own card — so the button that stops the dimming was nowhere near the ones that start it.
+  // Only the ones that are a button or a short row of them. A ramp command that grew a second
+  // parameter would need somewhere to put it, and the generic path already has one.
+  const ramp = generic.filter((c) => c.name.startsWith("ramp_")
+    && (c.params.length === 0
+      || (c.params.length === 1 && c.params[0].values.length > 0)));
+  const plain = generic.filter((c) => !ramp.includes(c));
+  const bare = plain.filter((c) => c.params.length === 0);
+  const withArgs = plain.filter((c) => c.params.length > 0);
 
   return (
     <div className="ctl">
@@ -100,10 +109,12 @@ export function Controls({
 
       {special}
 
-      {colour && (
+      {(colour || white) && (
         <ColourPicker binding={binding} project={project} colour={colour} white={white}
                       busy={busy !== null} onSend={send} />
       )}
+
+      {ramp.length > 0 && <Ramp commands={ramp} busy={busy} onSend={send} />}
 
       {withArgs.map((c) => (
         <CommandControl key={c.name} command={c} binding={binding}
@@ -349,6 +360,44 @@ const CLAIMED: Record<string, string[]> = {
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],
 };
 
+/** Start dimming, and stop dimming, in one card.
+ *
+ *  Which is the object: a held keypad button ramps until it is let go, and the pair is useless
+ *  apart. The buttons come off the commands themselves — `ramp_start`'s direction is a `values`
+ *  list, so a proxy that offers a third direction draws a third button without this changing.
+ */
+function Ramp({ commands, busy, onSend }: {
+  commands: Command[]; busy: string | null;
+  onSend: (command: string, args?: Record<string, unknown>) => void;
+}) {
+  return (
+    <div className="ctl-cmd">
+      <label>Ramp</label>
+      <div className="ctl-row wrap">
+        {commands.map((c) => {
+          const choice = c.params.length === 1 ? c.params[0] : undefined;
+          // One parameter that is a short list of names — `up`, `down` — is a button each,
+          // because "start dimming, in this direction" is one press and not two.
+          if (choice && choice.values.length > 0) {
+            return choice.values.map((v) => (
+              <button key={`${c.name}:${v}`} className="act" disabled={busy === c.name}
+                      onClick={() => onSend(c.name, { [choice.name]: v })}>
+                {label(v)}
+              </button>
+            ));
+          }
+          return (
+            <button key={c.name} className="act" disabled={busy === c.name}
+                    onClick={() => onSend(c.name)}>
+              {c.name === "ramp_stop" ? "Stop" : c.title || label(c.name)}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /** What colour this light is being told to become.
  *
  *  The same picker the connections editor uses — wheel, RGB boxes, kelvin, and the swatches this
@@ -361,34 +410,31 @@ const CLAIMED: Record<string, string[]> = {
  */
 function ColourPicker({ binding, project, colour, white, busy, onSend }: {
   binding: Binding; project: Project;
-  colour: Command; white?: Command; busy: boolean;
+  /** At least one of the two. A fitting may be full colour, tunable white, or both. */
+  colour?: Command; white?: Command; busy: boolean;
   onSend: (command: string, args: Record<string, unknown>) => void;
 }) {
   const [draft, setDraft] = useState<Colour | null>(null);
   const { hue, sat, kelvin } = binding.values;
-  const live: Colour = typeof hue === "number" && typeof sat === "number"
+  const live: Colour = colour && typeof hue === "number" && typeof sat === "number"
     ? { mode: "hs", hue, sat }
     : typeof kelvin === "number" && white
       ? { mode: "cct", kelvin }
       : { mode: "hs", hue: 30, sat: 60 };
   const value = draft ?? live;
-  // A fitting with no `set_cct` cannot be told a temperature; saying so beats a Send that
-  // returns an error from the driver.
-  const unsendable = value.mode === "cct" && !white;
 
   return (
     <div className="ctl-cmd">
-      <label>{colour.title || label(colour.name)}</label>
+      <label>{(colour ?? white)!.title || label((colour ?? white)!.name)}</label>
       <ColourField value={value} project={project} automations={project.automations}
-                   onChange={setDraft} />
+                   hue={!!colour} kelvin={kelvinRange(white)} onChange={setDraft} />
       <div className="ctl-row">
-        <button className="act primary" disabled={busy || unsendable}
+        <button className="act primary" disabled={busy}
                 onClick={() => value.mode === "cct"
                   ? onSend(white!.name, { kelvin: value.kelvin })
-                  : onSend(colour.name, { hue: value.hue, sat: value.sat })}>
+                  : onSend(colour!.name, { hue: value.hue, sat: value.sat })}>
           Send
         </button>
-        {unsendable && <span className="hint">This one has no tunable white.</span>}
       </div>
     </div>
   );

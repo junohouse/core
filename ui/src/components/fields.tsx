@@ -4,8 +4,8 @@ import ShadeSlider from "@uiw/react-color-shade-slider";
 import EditableInputRGBA from "@uiw/react-color-editable-input-rgba";
 import Swatch from "@uiw/react-color-swatch";
 import { hsvaToHex, hexToHsva, type HsvaColor } from "@uiw/color-convert";
-import type { Automation, Project } from "../api";
-import { cctToHex, projectColors, STOCK, type Hs } from "../lib/color";
+import type { Automation, Command, Project } from "../api";
+import { cctGradient, cctPresets, cctToHex, projectColors, STOCK, type Hs } from "../lib/color";
 
 /** What a light is being told to become.
  *
@@ -21,6 +21,17 @@ import { cctToHex, projectColors, STOCK, type Hs } from "../lib/color";
  *  a picker is a solved problem with edge cases (pointer capture, wrap-around at 360°, the
  *  8-bit round trip) that are not worth rediscovering. The conversions are its own, so there
  *  is one implementation rather than two that disagree at the corners.
+ *
+ *  White is the exception: nothing in that library knows what a kelvin looks like, and the one
+ *  library that does — iro.js — is a canvas widget with its own lifecycle to hold in step with
+ *  React, which is a great deal of machinery for a gradient and a handle. It is a range input
+ *  painted by `cctGradient`, so it drags, arrows, tabs and reads aloud like every other slider
+ *  here. See `cctGradient` for the rest of that argument.
+ *
+ *  Which modes are offered follows the target, not the widget: `kelvin` is the range this
+ *  fitting can actually reach, and its absence means there is no tunable white to offer. Both
+ *  callers work this out from the command the device declares, so a fitting is never shown a
+ *  tab that sends something its driver will refuse.
  */
 export type Colour =
   | { mode: "hs"; hue: number; sat: number }
@@ -36,16 +47,43 @@ const toHsva = (hs: Hs): HsvaColor => ({ h: hs.hue, s: hs.sat, v: 100, a: 1 });
 export const colourHex = (c: Colour): string =>
   c.mode === "cct" ? cctToHex(c.kelvin) : hsvaToHex(toHsva(asHs(c)));
 
-export function ColourField({ value, onChange, project, automations }: {
+/** What a `set_cct` command says this fitting can reach.
+ *
+ *  Read off the command rather than assumed, because core resolves the contract's `cct_min` and
+ *  `cct_max` per device: a downlight that stops at 4000K reports 4000 here, and offering it
+ *  6500 would send a temperature its driver silently clamps — leaving the light somewhere the
+ *  picker never showed. Undefined where there is no `set_cct` at all, which is what hides the
+ *  White tab rather than drawing one that cannot be sent.
+ */
+export function kelvinRange(command?: Command) {
+  const p = command?.params.find((x) => x.name === "kelvin");
+  return p ? { min: p.min ?? 2000, max: p.max ?? 6500 } : undefined;
+}
+
+export function ColourField({ value, onChange, project, automations, kelvin, hue = true }: {
   value: Colour;
   onChange: (c: Colour) => void;
   project: Project;
   automations: Automation[];
+  /** What this fitting's tunable white can reach. Absent means it has none. */
+  kelvin?: { min: number; max: number };
+  /** False for a tunable-white-only fitting: there is no hue on it to pick. */
+  hue?: boolean;
 }) {
-  const [mode, setMode] = useState<"hs" | "rgb" | "cct">(value.mode === "cct" ? "cct" : "hs");
+  // Opens on white when that is what it holds, or when white is all this fitting has. A rule
+  // carrying a kelvin that was retargeted onto a colour-only light opens on Colour instead:
+  // there would be no tab to leave White by.
+  const [mode, setMode] = useState<"hs" | "rgb" | "cct">(
+    !hue || (value.mode === "cct" && !!kelvin) ? "cct" : "hs",
+  );
   const hs = asHs(value);
   const hsva = toHsva(hs);
   const hex = colourHex(value);
+  const range = kelvin ?? { min: 2000, max: 6500 };
+  const clamp = (k: number) => Math.min(range.max, Math.max(range.min, k));
+  // Where White opens when it has not been chosen yet: 2700K if this fitting reaches it, and
+  // otherwise the nearest thing it does — a 4000-6500K downlight has no warm white to default to.
+  const kelvinOf = (c: Colour) => clamp(c.mode === "cct" ? c.kelvin : 2700);
 
   const setHs = (c: HsvaColor) => onChange({ mode: "hs", hue: Math.round(c.h), sat: Math.round(c.s) });
 
@@ -60,16 +98,25 @@ export function ColourField({ value, onChange, project, automations }: {
 
   return (
     <div className="colourfield">
-      <Segmented value={mode} onChange={(m) => {
-        setMode(m as typeof mode);
-        // Switching to white is choosing a different command, so it takes a value with it.
-        if (m === "cct" && value.mode !== "cct") onChange({ mode: "cct", kelvin: 2700 });
-        if (m !== "cct" && value.mode === "cct") onChange({ mode: "hs", hue: 30, sat: 60 });
-      }} options={[
-        { id: "hs", label: "Colour" },
-        { id: "rgb", label: "RGB" },
-        { id: "cct", label: "White" },
-      ]} />
+      {/* One tab and there is nothing to choose between, so the row is not drawn at all. */}
+      {hue && kelvin && (
+        <Segmented value={mode} onChange={(m) => {
+          setMode(m as typeof mode);
+          // Switching to white is choosing a different command, so it takes a value with it.
+          if (m === "cct" && value.mode !== "cct") onChange({ mode: "cct", kelvin: kelvinOf(value) });
+          if (m !== "cct" && value.mode === "cct") onChange({ mode: "hs", hue: 30, sat: 60 });
+        }} options={[
+          { id: "hs", label: "Colour" },
+          { id: "rgb", label: "RGB" },
+          { id: "cct", label: "White" },
+        ]} />
+      )}
+      {hue && !kelvin && (
+        <Segmented value={mode} onChange={(m) => setMode(m as typeof mode)} options={[
+          { id: "hs", label: "Colour" },
+          { id: "rgb", label: "RGB" },
+        ]} />
+      )}
 
       {mode === "hs" && (
         <div className="colourfield-body">
@@ -89,27 +136,8 @@ export function ColourField({ value, onChange, project, automations }: {
         </div>
       )}
 
-      {mode === "cct" && (
-        <div className="colourfield-body cct">
-          <span className="swatch big" style={{ background: hex }} aria-hidden />
-          <div className="cctrow">
-            <input type="range" min={2000} max={6500} step={100}
-                   value={value.mode === "cct" ? value.kelvin : 2700}
-                   aria-label="Colour temperature"
-                   onChange={(e) => onChange({ mode: "cct", kelvin: Number(e.target.value) })} />
-            <span className="sub">{value.mode === "cct" ? value.kelvin : 2700}K</span>
-          </div>
-          <Swatch colors={[2200, 2700, 3000, 4000, 5000, 6500].map(cctToHex)} color={hex}
-                  rectProps={{ style: { width: 22, height: 22, borderRadius: 6 } }}
-                  onChange={(c: HsvaColor) => {
-                    // Back to the kelvin that painted it, so the rule stores a temperature
-                    // rather than the colour it happens to look like.
-                    const k = [2200, 2700, 3000, 4000, 5000, 6500]
-                      .find((k) => cctToHex(k) === hsvaToHex(c));
-                    if (k) onChange({ mode: "cct", kelvin: k });
-                  }} />
-        </div>
-      )}
+      {mode === "cct" && <Cct value={kelvinOf(value)} range={range}
+                              onChange={(k) => onChange({ mode: "cct", kelvin: k })} />}
 
       {mode !== "cct" && (
         <>
@@ -121,6 +149,42 @@ export function ColourField({ value, onChange, project, automations }: {
                   onChange={(c: HsvaColor) => setHs(hexToHsva(hsvaToHex(c)))} />
         </>
       )}
+    </div>
+  );
+}
+
+/** The white picker: a strip from this fitting's warmest to its coolest, and the temperatures
+ *  worth a name under it.
+ *
+ *  The strip is painted rather than labelled because nobody chooses 3000K by its number — they
+ *  choose the one that looks like the rest of the room, and then read off what it was. The
+ *  number is still there, and still typed against `step`, for the installer who was handed a
+ *  specification.
+ */
+function Cct({ value, range, onChange }: {
+  value: number; range: { min: number; max: number }; onChange: (kelvin: number) => void;
+}) {
+  const presets = cctPresets(range.min, range.max);
+  return (
+    <div className="cctfield">
+      <div className="cctrow">
+        <span className="swatch big" style={{ background: cctToHex(value) }} aria-hidden />
+        <input className="cct-slider" type="range" step={50}
+               min={range.min} max={range.max} value={value}
+               aria-label="Colour temperature"
+               style={{ ["--cct" as string]: cctGradient(range.min, range.max) }}
+               onChange={(e) => onChange(Number(e.target.value))} />
+        <span className="cct-k">{value}K</span>
+      </div>
+      <div className="cctpresets">
+        {presets.map((k) => (
+          <button key={k} type="button" title={`${k}K`} aria-label={`${k} kelvin`}
+                  aria-pressed={k === value}
+                  className={"swatch" + (k === value ? " on" : "")}
+                  style={{ background: cctToHex(k) }}
+                  onClick={() => onChange(k)} />
+        ))}
+      </div>
     </div>
   );
 }
