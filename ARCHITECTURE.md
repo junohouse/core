@@ -683,10 +683,22 @@ Driver side: `on_command(binding, cmd, params)` · `on_receive(control_or_socket
 ### Distribution — the registry
 
 First-party drivers live one-per-repo under
-[Juno-Certified-Drivers](https://github.com/Juno-Certified-Drivers). A shared GitHub Action
-builds each on tag, validates the manifest against the proxy contracts, and attaches a
-`.junodrv` to the release. The **registry** repo aggregates those releases into a published
-index and the public catalog site.
+[junohouse](https://github.com/junohouse), and those repos are private. Publishing is two
+halves on purpose:
+
+- **`driver-ci` is public and needs no credentials.** It builds a driver for every platform a
+  controller runs, validates the manifest against the proxy contracts, and packs the
+  `.junodrv`. Anyone may call it on their own driver — which is what makes "anyone can write a
+  Juno driver" true rather than aspirational.
+- **`certified.yml`, in the private registry repo, indexes it.** A reusable workflow in a
+  private repo can only be called from inside the organisation, so a third party cannot index
+  themselves as certified even by copying the file. Provenance is enforced by GitHub rather
+  than by everybody agreeing not to.
+
+The payload does not live on the driver's own releases. A release asset on a private repo needs
+a token to download and a controller in a house has none, so certified packages go to an R2
+bucket on a public host and the index carries whatever URL the build stamped in. Core has no
+notion of where a driver came from and needs none.
 
 Core's configurator fetches only the registry index:
 
@@ -697,9 +709,10 @@ Core's configurator fetches only the registry index:
     "id": "sony.bravia.ip",
     "name": "Sony Bravia (IP)",
     "manufacturer": "Sony",
-    "repo": "Juno-Certified-Drivers/sony-bravia-ip",
+    "repo": "junohouse/sony-bravia-ip",
+    "source": "closed",
     "proxies": ["tv", "media_player"],
-    "runtime": "wasm",
+    "runtime": "native",
     "discovery": { "mdns": ["_bravia._tcp"], "mac_oui": ["FC:F1:52"] },
     "versions": [
       { "version": "1.2.0", "core": ">=0.4", "url": "…/sony-bravia-ip-1.2.0.junodrv",
@@ -718,7 +731,7 @@ being a dead end and becomes one click.
 
 | | Certified | Sideloaded |
 | --- | --- | --- |
-| Source | Built by our Action from a known repo | A `.junodrv` the installer uploads |
+| Source | Built by our public Action and indexed by our private one | A `.junodrv` the installer uploads |
 | Shown as | Normal | Marked third-party, in the device pane and the driver list |
 | Updates | Offered automatically from the index | Manual only |
 
@@ -1409,7 +1422,7 @@ which is public and which core depends on — see §12.
 | **webui** | Resident dashboard: rooms, favourites, chat, voice. Links out to Open WebUI for general chat. |
 | **mobile-ios** | The dashboard on iOS, plus the deterministic room signal that makes voice context reliable. |
 | **docs** | The open driver SDK. Docusaurus over plain markdown; the proxy reference is generated from `driver-sdk/proxies/` and committed here by that repo's CI. |
-| **registry** | Driver catalog site and the index core's configurator fetches. Builds come from per-driver repos in [Juno-Certified-Drivers](https://github.com/Juno-Certified-Drivers). |
+| **registry** | Driver catalog site and the index core's configurator fetches. Builds come from per-driver repos in [junohouse](https://github.com/junohouse). |
 | **seeed-respeaker** | **Reference and demo only — frozen.** Its pipeline is the proof the design works; features get rebuilt and scaled in `ai` and `voice-switch`, not moved. |
 
 ---
