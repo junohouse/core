@@ -20,8 +20,8 @@
  * opening is the floor colour painted back over that stroke at `wall * 1.08`.
  */
 
-import type { PlanItem, PlanOpening, PlanRoom } from "../../api";
-import { area, flight, label, path, polygon, round } from "../../lib/plan";
+import type { PlanItem, PlanOpening, PlanRoom, Pose } from "../../api";
+import { area, flight, label, path, polygon, reach, round } from "../../lib/plan";
 import type { Lit } from "../../lib/scene";
 import { area as showArea, length as showLength, type Unit } from "../../lib/units";
 import { cx } from "../../lib/ui";
@@ -31,7 +31,8 @@ import { cx } from "../../lib/ui";
  * this page already imports. Anywhere else and two of them would import each other.
  */
 export type Tool =
-  | "select" | "room" | "door" | "window" | "archway" | "halfwall" | "stairs" | "void";
+  | "select" | "room" | "door" | "window" | "archway" | "halfwall" | "stairs" | "void"
+  | "furniture";
 
 /**
  * Which layer of the same drawing is showing.
@@ -170,6 +171,37 @@ export function ItemMark({ item, wall }: { item: PlanItem; wall: number }) {
   const line = Math.max(wall * 0.22, 0.025);
   const box = { x: round(item.x), y: round(item.y), width: round(item.w), height: round(item.h) };
 
+  // A sofa, a table, a fridge: the space it takes up, with its name in it and a nick on the side
+  // it faces. No symbol per catalogue kind — the document carries a box, a quarter turn and a
+  // name, and a drawn three-seater would be claiming to know a shape nothing recorded. The name
+  // is the whole point of furniture being here: "which lights are near the sofa" is answerable
+  // because a box on the plan says Sofa.
+  //
+  // The box is not rotated, exactly as a stairwell's is not: `w`/`h` are the rectangle **after**
+  // the turn, the convention every shape in this document uses, so turning the rect as well would
+  // apply the quarter twice. What the turn moves is the facing nick.
+  if (item.kind === "furniture") {
+    const c = { x: item.x + item.w / 2, y: item.y + item.h / 2 };
+    const [dx, dy] = [[0, -1], [1, 0], [0, 1], [-1, 0]][item.turn % 4];
+    const half = (Math.abs(dx) * item.w + Math.abs(dy) * item.h) / 2;
+    const deep = Math.min(0.18, half * 0.5);
+    const wide = Math.min(0.14, (Math.abs(dy) * item.w + Math.abs(dx) * item.h) / 4);
+    const to = (out: number, side: number) =>
+      `${round(c.x + dx * out - dy * side)} ${round(c.y + dy * out + dx * side)}`;
+    return (
+      <>
+        <rect {...box} rx={Math.min(0.12, item.w / 8, item.h / 8)} className="pl-furniture" />
+        <path className="pl-furniture-face" pointerEvents="none"
+              d={`M ${to(half - 0.04, 0)} L ${to(half - 0.04 - deep, wide)} `
+                + `L ${to(half - 0.04 - deep, -wide)} Z`} />
+        <text x={round(c.x)} y={round(c.y)} dy={0.07} className="pl-furniture-name"
+              textAnchor="middle" fontSize={0.2} pointerEvents="none">
+          {item.name}
+        </text>
+      </>
+    );
+  }
+
   if (item.kind === "void") {
     return (
       <>
@@ -243,6 +275,27 @@ export function DeviceMark({ at, name, ghost }: {
       </text>
     </>
   );
+}
+
+/**
+ * What one device sees, or lights, from where it stands.
+ *
+ * Under the dots and never a press target: it is up to sixty square metres of ink over the middle
+ * of the drawing, and a room you cannot click because a sensor can see it is worse than no
+ * coverage drawn at all.
+ *
+ * The one thing on this page that draws a fact nobody can see in the house. That is the whole
+ * argument for it: a sensor in the corner of a through-room does not reach the far end, a lamp in
+ * the hall does not light the landing, and until this was drawn the only way to find out was to
+ * read the automation preview and take its word. `Floorplan::covered_rooms` decides from the same
+ * two numbers, so what is shaded here is what core will say is covered — minus the walls, which
+ * core subtracts off the openings and this deliberately does not: a wedge clipped at every shut
+ * door is a picture of the algorithm, and what somebody setting a range needs is the range.
+ */
+export function CoverageMark({ at, sel }: { at: Pose; sel: boolean }) {
+  const d = reach(at);
+  if (!d) return null;
+  return <path className={cx("pl-reach", sel && "sel")} d={d} pointerEvents="none" />;
 }
 
 /* ------------------------------------------------------------------ the lighting layer */

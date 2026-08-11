@@ -9,7 +9,7 @@ import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
   DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
-  SignalEnds, SpatialPreview, Suggestion, Unreviewed, WorldModel, AutomationAudit,
+  SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Floorplan,
 } from "./types";
 
@@ -89,16 +89,6 @@ export const api = {
   project: () => json<Project>("/project"),
 
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
-
-  world: () => json<WorldModel>("/world-model"),
-
-  saveWorld: (world: WorldModel) =>
-    json<{ ok?: boolean; unplaced?: number[]; problems?: string[]; error?: string }>("/world-model", {
-      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(world),
-    }),
-
-  importWorld: (world: unknown) =>
-    post<{ ok?: boolean; report?: string[]; problems?: string[]; error?: string }>("/world-model/import", world),
 
   previewAutomation: (doc: unknown) =>
     post<SpatialPreview>("/automation/preview", doc),

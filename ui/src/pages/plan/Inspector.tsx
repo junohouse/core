@@ -18,12 +18,14 @@
 import { useState } from "react";
 import { Trash2 } from "lucide-react";
 import type {
-  Floorplan, OpeningKind, PlanItem, PlanOpening, PlanRoom, PlanShape, Project, Storey,
+  Floorplan, OpeningKind, PlanItem, PlanItemKind, PlanOpening, PlanRoom, PlanShape, Pose, Project,
+  Storey,
 } from "../../api";
 import type { Dot } from "../../lib/place";
 import {
-  CUT_MAX, CUT_MIN, HALF_WALL_MAX, LANDING_MAX, LANDING_MIN, MAX_PLAN, MIN_ITEM,
-  MIN_ROOM, OPENING_MIN, STEPS_MAX, STEPS_MIN, area, clampItem, clampOpening, clampRoom, polygon,
+  BEAM_MAX, BEAM_MIN, CEILING_MAX, COVERAGE_BEAM, COVERAGE_RANGE, CUT_MAX, CUT_MIN, HALF_WALL_MAX,
+  LANDING_MAX, LANDING_MIN, MAX_PLAN, MIN_ITEM, MIN_ROOM, OPENING_MIN, STEPS_MAX, STEPS_MIN, area,
+  clampItem, clampOpening, clampRoom, polygon,
 } from "../../lib/plan";
 import { area as showArea, fromMetres, inputUnit, toMetres, type Unit } from "../../lib/units";
 import { cx } from "../../lib/ui";
@@ -41,7 +43,7 @@ import type { Sel } from "./draw";
  * problem — its floor is 300 cm. Two files in one page folder rather than a third file for a
  * component neither page outside this one has any use for.
  */
-export function Field({ label, value, lo, hi, step = 1, suffix, disabled, onChange }: {
+export function Field({ label, value, lo, hi, step = 1, suffix, disabled, wrap, onChange }: {
   label: string;
   value: number;
   lo: number;
@@ -51,10 +53,15 @@ export function Field({ label, value, lo, hi, step = 1, suffix, disabled, onChan
   /** Greyed rather than gone. A control that vanishes when a dropdown changes reads as a bug, and
    *  the sill is only meaningful on a half wall. */
   disabled?: boolean;
+  /** An angle, where `lo`–`hi` is a circle rather than a pair of ends to stop at. 400° is 40°,
+   *  and clamping it is how a sensor typed past the top of the circle came out pointing due
+   *  east: 400 stopped at 360, and 360° is 0°. The only field that is one is a heading. */
+  wrap?: boolean;
   onChange: (v: number) => void;
 }) {
   const [text, setText] = useState<string | null>(null);
-  const clampTo = (v: number) => Math.min(hi, Math.max(lo, v));
+  const fitTo = (v: number) =>
+    wrap ? (((v - lo) % (hi - lo)) + (hi - lo)) % (hi - lo) + lo : Math.min(hi, Math.max(lo, v));
   return (
     <label className={cx("pl-num", disabled && "off")}>
       <span>{label}</span>
@@ -64,14 +71,43 @@ export function Field({ label, value, lo, hi, step = 1, suffix, disabled, onChan
              onChange={(e) => {
                setText(e.target.value);
                const n = Number(e.target.value);
-               if (Number.isFinite(n) && n >= lo && n <= hi) onChange(n);
+               if (!Number.isFinite(n)) return;
+               // Out of range while typing is a half-typed number, not an answer — except on a
+               // circle, where there is no out of range to wait for.
+               if (wrap) onChange(fitTo(n));
+               else if (n >= lo && n <= hi) onChange(n);
              }}
              onBlur={(e) => {
                const n = Number(e.target.value);
-               if (Number.isFinite(n)) onChange(clampTo(n));
+               if (Number.isFinite(n)) onChange(fitTo(n));
                setText(null);
              }} />
       {suffix && <span className="sub">{suffix}</span>}
+    </label>
+  );
+}
+
+/**
+ * What a piece of furniture is called, held as text while it is being typed.
+ *
+ * `Field`'s problem in words rather than numbers: `clampItem` fills a blank name in with
+ * "Furniture", because core refuses an unnamed box and takes the whole document with it — so
+ * clearing the field to type a new name would put "Furniture" back under the cursor between the
+ * clear and the first letter. Only a name that is not blank is committed; blurring on a blank one
+ * puts the last real name back, which is what "furniture has to be called something" means here.
+ */
+function Named({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [text, setText] = useState<string | null>(null);
+  return (
+    <label className="pl-num wide">
+      <span>Name</span>
+      <input value={text ?? value} aria-label="What this is"
+             placeholder="Sofa, dining table, fridge"
+             onChange={(e) => {
+               setText(e.target.value);
+               if (e.target.value.trim()) onChange(e.target.value);
+             }}
+             onBlur={() => setText(null)} />
     </label>
   );
 }
@@ -83,6 +119,12 @@ const SHAPES: { id: PlanShape; label: string }[] = [
   { id: "t", label: "T" },
 ];
 
+/** What each kind of item is called on screen. One table, so the panel title and the removal
+ *  toast cannot come to disagree about what a box is. */
+export const ITEMS: Record<PlanItemKind, string> = {
+  stairs: "Stairs", void: "Void", furniture: "Furniture",
+};
+
 const KINDS: { id: OpeningKind; label: string }[] = [
   { id: "door", label: "Door" },
   { id: "window", label: "Window" },
@@ -90,7 +132,7 @@ const KINDS: { id: OpeningKind; label: string }[] = [
   { id: "halfwall", label: "Half wall" },
 ];
 
-export function Inspector({ plan, storey, sel, project, unit, dot, moveDot, patch, remove }: {
+export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patch, remove }: {
   plan: Floorplan;
   storey: Storey;
   sel: Sel | null;
@@ -99,8 +141,10 @@ export function Inspector({ plan, storey, sel, project, unit, dot, moveDot, patc
   /** The selected device, when the selection is one. It is not in the storey — a dot is a
    *  `placement.devices` entry, or a guess that is not in the document at all. */
   dot?: Dot;
-  /** Typing an X or a Y is a decision like a drag is, and writes the same entry. */
-  moveDot: (binding: number, to: { x: number; y: number }, frame: boolean) => void;
+  /** Typing an X, a height or a beam angle is a decision like a drag is, and writes the same
+   *  entry. Whole, not patched: a guess is not in the document at all, so the first field
+   *  anybody touches has to write the position it was guessed at along with the number typed. */
+  poseDot: (binding: number, at: Pose, frame: boolean) => void;
   /** One floor, rewritten. Undo, clamping and the save debounce all hang off the page's `edit`;
    *  this panel only has to say what the floor becomes. */
   patch: (mut: (s: Storey) => Storey) => void;
@@ -110,6 +154,18 @@ export function Inspector({ plan, storey, sel, project, unit, dot, moveDot, patc
   const cm = inputUnit(u);
   /** A length bound, in whatever unit the fields are showing. */
   const at = (metres: number) => fromMetres(metres, u);
+
+  /** The floor's own ceiling, or the tallest one may be where nobody has measured. Core bounds a
+   *  mounting height the same two ways. */
+  const ceiling = storey.ceiling_height || CEILING_MAX;
+  /** One field of the pose, over the whole of the rest of it. `dot` is the merged answer —
+   *  arranged or guessed — so this writes a guessed position down the first time anybody types a
+   *  height, which is the same promotion a drag performs. */
+  const pose = (over: Partial<Pose>) => {
+    if (!dot) return;
+    const { x, y, height, heading_deg, coverage } = dot;
+    poseDot(dot.binding, { x, y, height, heading_deg, coverage, ...over }, false);
+  };
 
   const room = sel?.kind === "room" ? storey.rooms.find((r) => r.id === sel.id) : undefined;
   const opening = sel?.kind === "opening" ? storey.openings.find((o) => o.id === sel.id) : undefined;
@@ -137,7 +193,7 @@ export function Inspector({ plan, storey, sel, project, unit, dot, moveDot, patc
       <div className="panel-head">
         <span className="panel-title">
           {room ? "Room" : opening ? KINDS.find((k) => k.id === opening.kind)?.label
-                : item ? (item.kind === "stairs" ? "Stairs" : "Void")
+                : item ? ITEMS[item.kind]
                   : dot ? "Device" : "Nothing selected"}
         </span>
         <span className="spread" />
@@ -167,10 +223,67 @@ export function Inspector({ plan, storey, sel, project, unit, dot, moveDot, patc
             <p className="sub">{dot.name} — {dot.kind}</p>
             <Field label="X" value={at(dot.x)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => moveDot(dot.binding, { x: toMetres(v, u), y: dot.y }, false)} />
+                   onChange={(v) => pose({ x: toMetres(v, u) })} />
             <Field label="Y" value={at(dot.y)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => moveDot(dot.binding, { x: dot.x, y: toMetres(v, u) }, false)} />
+                   onChange={(v) => pose({ y: toMetres(v, u) })} />
+
+            {/* How high it is mounted, against this floor's own ceiling where somebody has
+                measured one — and against the tallest a ceiling may be where nobody has. Core
+                bounds it the same two ways and refuses the document otherwise, which is why the
+                Ceiling field sits in the floor panel next door: the number that makes this one
+                mean anything has to be visible, or "why will it not let me type 2.6" has no
+                answer on screen. */}
+            <div className="group">Where it points</div>
+            <Field label="Height" value={at(dot.height ?? 0)} lo={0} hi={at(ceiling)} suffix={cm}
+                   step={u === "metric" ? 5 : 0.5}
+                   onChange={(v) => pose({ height: toMetres(v, u) })} />
+            <Field label="Heading" value={Math.round(dot.heading_deg ?? 0)} lo={0} hi={360} step={5}
+                   suffix="°" disabled={dot.coverage?.kind !== "cone"} wrap
+                   onChange={(v) => pose({ heading_deg: v })} />
+            <p className="pl-hint">
+              Zero points right across the page and it turns clockwise, the way the drawing is
+              read. Only a cone is aimed.
+            </p>
+
+            {/* Coverage is absent until somebody says otherwise, and that is a different answer
+                from a reach of nothing: an unmodelled sensor is one to ask about, and a sensor
+                that reaches nothing is one to move. So this is a three-way and not a checkbox
+                beside a range. */}
+            <div className="group">What it reaches</div>
+            <label className="pl-num">
+              <span>Coverage</span>
+              <select value={dot.coverage?.kind ?? ""} aria-label="What this device covers"
+                      onChange={(e) => pose({
+                        coverage: e.target.value === ""
+                          ? undefined
+                          : { kind: e.target.value === "cone" ? "cone" : "omni",
+                              range: dot.coverage?.range || COVERAGE_RANGE,
+                              beam_deg: dot.coverage?.beam_deg || COVERAGE_BEAM },
+                      })}>
+                <option value="">not modelled</option>
+                <option value="omni">All round</option>
+                <option value="cone">Pointed</option>
+              </select>
+            </label>
+            {dot.coverage && (
+              <>
+                <Field label="Reach" value={at(dot.coverage.range)} lo={0} hi={at(MAX_PLAN)}
+                       suffix={cm} step={u === "metric" ? 10 : 1}
+                       onChange={(v) => pose({
+                         coverage: { ...dot.coverage!, range: toMetres(v, u) },
+                       })} />
+                <Field label="Beam" value={Math.round(dot.coverage.beam_deg)} lo={BEAM_MIN}
+                       hi={BEAM_MAX} step={5} suffix="°"
+                       disabled={dot.coverage.kind !== "cone"}
+                       onChange={(v) => pose({ coverage: { ...dot.coverage!, beam_deg: v } })} />
+                <p className="pl-hint">
+                  What the automation preview reads to say which rooms a sensor observes and which
+                  a light covers. It is a reach, not a lux calculation — core stops it at a shut
+                  door and lets it through an archway, off the openings you have drawn.
+                </p>
+              </>
+            )}
             <p className="pl-hint">
               {dot.arranged
                 ? "Put here by hand. Delete puts it back to where the plan guesses it is."
@@ -301,13 +414,20 @@ export function Inspector({ plan, storey, sel, project, unit, dot, moveDot, patc
             <label className="pl-num">
               <span>Kind</span>
               <select value={item.kind} aria-label="Item kind"
-                      onChange={(e) => putItem({
-                        ...item, kind: e.target.value === "void" ? "void" : "stairs",
-                      })}>
+                      onChange={(e) => putItem({ ...item, kind: e.target.value as PlanItemKind })}>
                 <option value="stairs">Stairs</option>
                 <option value="void">Void</option>
+                <option value="furniture">Furniture</option>
               </select>
             </label>
+            {/* Only furniture, because only furniture needs it: a stairwell is a stairwell and a
+                hole in the floor is a hole in the floor. Core refuses an unnamed one outright, so
+                `clampItem` fills in "Furniture" rather than letting a save be rejected over a
+                field somebody has not reached yet — this is where they reach it. */}
+            {item.kind === "furniture" && (
+              <Named key={item.id} value={item.name ?? ""}
+                     onChange={(name) => putItem({ ...item, name })} />
+            )}
             <Field label="X" value={at(item.x)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
                    onChange={(v) => putItem({ ...item, x: toMetres(v, u) })} />

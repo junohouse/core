@@ -35,8 +35,8 @@ import type { Lit } from "../../lib/scene";
 import type { Unit } from "../../lib/units";
 import { activate, cx } from "../../lib/ui";
 import {
-  Chain, DeviceMark, Extents, FixtureMark, ItemMark, OpeningMark, PlanDefs, RoomLabel, RoomShape,
-  RoomWash, type Fixture, type Layer, type Sel, type Tool,
+  Chain, CoverageMark, DeviceMark, Extents, FixtureMark, ItemMark, OpeningMark, PlanDefs,
+  RoomLabel, RoomShape, RoomWash, type Fixture, type Layer, type Sel, type Tool,
 } from "./draw";
 
 export type Spot = { x: number; y: number };
@@ -153,7 +153,7 @@ function Pick({ kind, id, on, label, onSelect, children }: {
 }
 
 export function Canvas({
-  plan, storey, dots, sel, tool, unit, view, setView, draft, setNear, grid, layer, light,
+  plan, storey, dots, sel, tool, unit, view, setView, draft, setNear, grid, layer, light, coverage,
   underlay, calib, proposed,
   onDown, onMove, onUp, onDragTo, onDragOut, onDropAt, onDropFile, onSelect, describe,
 }: {
@@ -173,6 +173,10 @@ export function Canvas({
   proposed: { rooms: PlanRoom[]; openings: PlanOpening[]; items: PlanItem[] } | null;
   /** Null on the draw layer. Non-null is what makes this the lighting drawing. */
   light: LightLayer | null;
+  /** Show every posed device's reach, not only the selected one's. A toggle rather than a third
+   *  layer: which rooms a sensor sees is a question you ask *while* moving it or *while* setting
+   *  a scene, so it has to be able to be on at the same time as either. */
+  coverage: boolean;
   /** The devices standing on **this** floor, already filtered by the page. A dot on another
    *  storey is not drawn faintly or greyed — it is not drawn, because a plan is one floor and a
    *  bulb from upstairs hanging over the kitchen is a drawing that says something false. */
@@ -359,6 +363,11 @@ export function Canvas({
     onDragTo(metres(e), { shift: e.shiftKey, alt: e.altKey });
   };
 
+  // Only the devices this layer is actually drawing. The lighting layer replaces the dots with
+  // the fixtures, so a sensor's wedge there would be a cone coming out of nothing with no dot
+  // under it to select and no panel that says anything about it.
+  const reaching = light ? dots.filter((d) => light.fixtures.some((f) => f.binding === d.binding))
+    : dots;
   const handle = view.w * 0.012;
   // Nothing is resized, dimensioned or dragged out corner to corner on the lighting layer: the
   // tool strip is not up, and handles on a room somebody is lighting are handles they can only
@@ -464,6 +473,18 @@ export function Canvas({
         <RoomLabel key={room.id} room={room} unit={unit}
                    accent={sel?.kind === "room" && sel.id === room.id} />
       ))}
+
+      {/* What the posed devices reach, under the dots and over the floor. Two things put a wedge
+          on screen and they answer different questions: the toggle shows the whole floor's
+          coverage, which is how you find the corner nothing watches, and the selection is always
+          shown whether the toggle is up or not — otherwise typing a range into the Inspector with
+          the layer off changes a number and nothing else, which reads as a field that does not
+          work. */}
+      {reaching.filter((d) => coverage || (sel?.kind === "device" && sel.id === String(d.binding)))
+           .map((d) => (
+             <CoverageMark key={d.binding} at={d}
+                           sel={sel?.kind === "device" && sel.id === String(d.binding)} />
+           ))}
 
       {/* Over the rooms and their labels: a device stands *in* a room, and a dot under the floor
           is a dot nobody can grab.

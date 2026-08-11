@@ -30,14 +30,19 @@
  */
 
 import type {
-  Floorplan, On, OpeningKind, PlanOpening, PlanPoint, PlanRoom, Project, Room, Storey,
+  Floorplan, On, OpeningKind, PlanOpening, PlanPoint, PlanRoom, Pose, Project, Room, Storey,
 } from "../api";
 import { contains, deepest, defaultDevice, polygon, touches } from "./plan.ts";
 
 /* ------------------------------------------------------------------ what comes out */
 
-/** One device with somewhere to draw it. `arranged` is what decides dashed from solid. */
-export type Dot = On<PlanPoint> & {
+/** One device with somewhere to draw it. `arranged` is what decides dashed from solid.
+ *
+ *  A `Pose` and not a point, so an arranged dot carries its mounting height, its heading and what
+ *  it reaches straight through to whatever draws it. A guess has none of those: nobody has posed
+ *  a device the drawing is still guessing the position of, and inventing a coverage for one would
+ *  put a cone on the plan that no document says is there. */
+export type Dot = On<Pose> & {
   binding: number;
   name: string;
   /** The proxy kind — `light`, `switch`, `sensor`. What the hint below is chosen by. */

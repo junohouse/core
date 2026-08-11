@@ -7,8 +7,8 @@
 //! having somebody declare it — which is the whole reason to put the geometry in the controller.
 
 use driver_sdk::proxy::ProxyRegistry;
-use junod::floorplan::{Along, Floorplan, Handed, Item, ItemKind, Opening, OpeningKind, PlanRoom,
-                       Shape, StairShape, Going, Cut, Storey};
+use junod::floorplan::{Along, Coverage, CoverageKind, Floorplan, Handed, Item, ItemKind, On,
+                       Opening, OpeningKind, PlanRoom, Pose, Shape, StairShape, Going, Cut, Storey};
 use junod::runtime::Runtime;
 
 fn room(id: &str, x: f64, w: f64) -> PlanRoom {
@@ -139,6 +139,8 @@ fn an_archway_does_not_join_two_floors() {
         id: "1".into(),
         name: "First".into(),
         level: 1,
+        ceiling_height: 0.0,
+        elevation: None,
         rooms: vec![room("bedroom", 0.0, 4.0)],
         openings: vec![joining("a2", OpeningKind::Archway, 4.0)],
         items: Vec::new(),
@@ -157,6 +159,8 @@ fn each_floor_reports_its_own_spaces() {
         id: "1".into(),
         name: "First".into(),
         level: 1,
+        ceiling_height: 0.0,
+        elevation: None,
         rooms: vec![room("bed1", 0.0, 4.0), room("bed2", 4.0, 4.0)],
         openings: vec![joining("a2", OpeningKind::HalfWall, 4.0)],
         items: Vec::new(),
@@ -244,6 +248,8 @@ fn two_rooms_stacked_on_different_floors_are_not_next_to_each_other() {
         id: "1".into(),
         name: "First".into(),
         level: 1,
+        ceiling_height: 0.0,
+        elevation: None,
         rooms: vec![first],
         openings: vec![joining("a2", OpeningKind::Archway, 4.0)],
         items: Vec::new(),
@@ -264,6 +270,7 @@ fn flight(stair: StairShape, landing: f64) -> Floorplan {
     plan.storeys[0].items = vec![Item {
         id: "s1".into(),
         kind: ItemKind::Stairs,
+        name: String::new(),
         x: 1.0,
         y: 1.0,
         w: 1.0,
@@ -396,4 +403,147 @@ fn three_rooms_at_one_corner_are_three_pairs_however_they_are_listed() {
     assert_eq!(pairs(vec![a.clone(), b.clone(), c.clone()]), want);
     assert_eq!(pairs(vec![a.clone(), c.clone(), b.clone()]), want);
     assert_eq!(pairs(vec![b, a, c]), want);
+}
+
+// ------------------------------------------------------------------ what a rule actually reaches
+
+/// The terrace, wired, with one device standing in the middle of the dining room.
+///
+/// A `range` of zero is a device somebody placed and never said what it can see. That is a
+/// different thing from one nobody placed at all, and the preview has a different warning for
+/// each, because the two are fixed in different places.
+fn holding(kind: &str, name: &str, joins: Vec<Opening>, range: f64) -> (Runtime, u32) {
+    let mut rt = wired(joins);
+    let (_, binding) = rt.project.install_node("test.node", name, kind, 0);
+    rt.project.assign(id_of(&rt, "dining"), binding);
+    rt.project.floorplan.placement.devices.insert(
+        binding,
+        On {
+            storey: "0".into(),
+            at: Pose {
+                x: 6.0,
+                y: 2.0,
+                height: 2.4,
+                heading_deg: 0.0,
+                coverage: (range > 0.0)
+                    .then_some(Coverage { kind: CoverageKind::Omni, range, beam_deg: 100.0 }),
+            },
+        },
+    );
+    assert!(rt.project.floorplan.check().is_empty(), "{:?}", rt.project.floorplan.check());
+    (rt, binding)
+}
+
+fn when(binding: u32) -> serde_json::Value {
+    serde_json::json!({ "trigger": [{ "binding": binding }], "action": [] })
+}
+
+fn messages(preview: &serde_json::Value) -> Vec<String> {
+    preview["findings"]
+        .as_array()
+        .expect("findings is a list")
+        .iter()
+        .map(|f| f["message"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The whole point of drawing coverage: a sensor in the dining room of an open-plan kitchen sees
+/// the kitchen too, so a rule written on it changes a room it is not filed under.
+///
+/// Both halves are load-bearing. The archway is what widens it — take it away and the same sensor
+/// at the same range reports only the room it stands in, because a floorplan has no wall objects
+/// and the open-plan reading is what stands in for them.
+#[test]
+fn a_sensor_reports_every_room_its_coverage_reaches() {
+    let open = vec![joining("a1", OpeningKind::Archway, 4.0)];
+    let (rt, sensor) = holding("sensor", "Dining Motion", open, 6.0);
+    let preview = junod::house::insight::preview(&rt, &when(sensor));
+
+    assert_eq!(preview["ok"], serde_json::json!(true));
+    assert_eq!(preview["observed_spaces"], serde_json::json!(["dining", "kitchen"]));
+    assert_eq!(preview["illuminated_spaces"], serde_json::json!([]));
+    assert!(messages(&preview).is_empty(), "{:?}", messages(&preview));
+
+    // The living room's centre is the same 4 m away and behind a wall, so a range on its own was
+    // never the answer.
+    let (walled, sensor) = holding("sensor", "Dining Motion", vec![], 6.0);
+    let preview = junod::house::insight::preview(&walled, &when(sensor));
+    assert_eq!(preview["observed_spaces"], serde_json::json!(["dining"]));
+}
+
+/// The two states in which a rule looks finished and reaches nothing. Neither is visible anywhere
+/// else in the system, and they are the useful half of the whole preview.
+#[test]
+fn a_trigger_nobody_placed_and_a_sensor_nobody_gave_a_range_are_different_complaints() {
+    let (mut rt, sensor) = holding("sensor", "Dining Motion", vec![], 6.0);
+    rt.project.floorplan.placement.devices.remove(&sensor);
+    let preview = junod::house::insight::preview(&rt, &when(sensor));
+    assert_eq!(
+        messages(&preview),
+        vec!["Dining Motion is a trigger but has no place on the floorplan."],
+    );
+    assert_eq!(preview["observed_spaces"], serde_json::json!([]));
+
+    let (rt, sensor) = holding("sensor", "Dining Motion", vec![], 0.0);
+    let preview = junod::house::insight::preview(&rt, &when(sensor));
+    assert_eq!(messages(&preview), vec!["Dining Motion has no configured detection coverage."]);
+}
+
+/// The finding that needs both halves of a rule: the sensor watches two rooms and the light lights
+/// one, so somebody walks into the kitchen and stands in the dark.
+#[test]
+fn a_light_that_misses_a_room_the_sensor_watches_is_reported() {
+    let open = vec![joining("a1", OpeningKind::Archway, 4.0)];
+    let (mut rt, sensor) = holding("sensor", "Dining Motion", open, 6.0);
+    let (_, lamp) = rt.project.install_node("test.node", "Dining Lamp", "light", 0);
+    rt.project.assign(id_of(&rt, "dining"), lamp);
+    rt.project.floorplan.placement.devices.insert(
+        lamp,
+        On {
+            storey: "0".into(),
+            at: Pose {
+                x: 6.0,
+                y: 2.0,
+                height: 2.4,
+                heading_deg: 0.0,
+                // Short enough to stay in the room it hangs in.
+                coverage: Some(Coverage { kind: CoverageKind::Omni, range: 2.0, beam_deg: 100.0 }),
+            },
+        },
+    );
+
+    let doc = serde_json::json!({
+        "trigger": [{ "binding": sensor }],
+        "action": [{ "kind": "device", "binding": lamp }],
+    });
+    let preview = junod::house::insight::preview(&rt, &doc);
+    assert_eq!(preview["illuminated_spaces"], serde_json::json!(["dining"]));
+    assert_eq!(
+        messages(&preview),
+        vec!["The controlled lights do not cover every space the triggering sensor observes."],
+    );
+    assert_eq!(preview["findings"][0]["spaces"], serde_json::json!(["kitchen"]));
+
+    // A room action is every light in the room, and a preview that did not expand it would report
+    // nothing for a rule written the way people write them.
+    let doc = serde_json::json!({
+        "trigger": [{ "binding": sensor }],
+        "action": [{ "kind": "room", "room": id_of(&rt, "dining") }],
+    });
+    assert_eq!(
+        junod::house::insight::preview(&rt, &doc)["illuminated_spaces"],
+        serde_json::json!(["dining"]),
+    );
+}
+
+/// A house nobody has drawn says so once, as information, and reaches nothing. A warning per
+/// device would be forty complaints about one absence, and the absence is not a fault.
+#[test]
+fn an_undrawn_house_says_so_rather_than_warning_about_every_device() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    let (_, sensor) = rt.project.install_node("test.node", "Dining Motion", "sensor", 0);
+    let preview = junod::house::insight::preview(&rt, &when(sensor));
+    assert_eq!(preview["ok"], serde_json::json!(true));
+    assert_eq!(preview["observed_spaces"], serde_json::json!([]));
+    assert_eq!(preview["findings"][0]["level"], serde_json::json!("info"));
 }
