@@ -58,7 +58,15 @@ export const STOCK: Hs[] = [
 
 
 /** Kelvin as something to paint. A rough blackbody curve — right enough that 2200K reads as
- *  candlelight and 6500K as daylight, which is all a swatch has to do. */
+ *  candlelight and 6500K as daylight, which is all a swatch has to do.
+ *
+ *  Then leant towards blue at the cool end, which is not the physics. 6500K is *the* white
+ *  point: a blackbody curve renders it as white, and the top half of a picker painted honestly
+ *  comes out as one flat cream nobody can aim at. Every lighting app draws cool white as light
+ *  blue instead, because that is how a 6500K lamp reads in a room that has anything warmer in
+ *  it, and because a picker has to show a difference where the light makes one. Below 4000K,
+ *  untouched.
+ */
 export function cctToHex(kelvin: number): string {
   const t = Math.min(Math.max(kelvin, 1000), 10000) / 100;
   const ch = (v: number) => Math.round(Math.min(Math.max(v, 0), 255))
@@ -66,7 +74,9 @@ export function cctToHex(kelvin: number): string {
   const r = t <= 66 ? 255 : 329.7 * Math.pow(t - 60, -0.1332);
   const g = t <= 66 ? 99.47 * Math.log(t) - 161.12 : 288.12 * Math.pow(t - 60, -0.0755);
   const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.52 * Math.log(t - 10) - 305.04;
-  return `#${ch(r)}${ch(g)}${ch(b)}`;
+  const cool = Math.min(1, Math.max(0, (kelvin - 4000) / 4000)) * 0.8;
+  const lean = (v: number, to: number) => v + (to - v) * cool;
+  return `#${ch(lean(r, 168))}${ch(lean(g, 206))}${ch(lean(b, 255))}`;
 }
 
 /** Kelvin, reciprocated. Its own inverse, so it converts both ways.
@@ -93,11 +103,15 @@ export const mired = (n: number) => 1_000_000 / n;
  *  mireds so that it matches the slider underneath it, which is laid out that way — the colour
  *  under the handle has to be the colour the handle is choosing.
  */
-export function cctGradient(min: number, max: number, stops = 9): string {
+export function cctGradient(min: number, max: number, stops = 9, inset = 0): string {
   const [warm, cool] = [mired(min), mired(max)];
   const at = (i: number) => cctToHex(mired(warm + ((cool - warm) * i) / (stops - 1)));
+  // `inset` holds the two ends flat over the first and last slice, for a picker whose handle
+  // cannot reach the edge of what it is painted on — a round one, where the handle would hang
+  // over the rim. Without it the rim shows temperatures the fitting cannot be sent.
+  const pos = (i: number) => inset + ((100 - 2 * inset) * i) / (stops - 1);
   return `linear-gradient(90deg, ${
-    Array.from({ length: stops }, (_, i) => at(i)).join(", ")})`;
+    Array.from({ length: stops }, (_, i) => `${at(i)} ${pos(i).toFixed(1)}%`).join(", ")})`;
 }
 
 /** The temperatures worth a swatch, kept to the ones this fitting can actually reach.
@@ -163,9 +177,24 @@ export function check() {
   // a gradient that starts at some other temperature is a picker showing a colour it cannot
   // send.
   const strip = cctGradient(2700, 6500);
-  if (!strip.startsWith(`linear-gradient(90deg, ${cctToHex(2700)}`)
-    || !strip.endsWith(`${cctToHex(6500)})`)) {
+  const ends = strip.match(/#[0-9a-f]{6}/g) ?? [];
+  if (ends[0] !== cctToHex(2700) || ends[ends.length - 1] !== cctToHex(6500)) {
     throw new Error(`gradient ends: ${strip}`);
+  }
+  // Inset holds those same ends flat over the rim of a round picker rather than painting past
+  // what the fitting can be sent.
+  const round = cctGradient(2700, 6500, 5, 12);
+  if (!round.includes(`${cctToHex(2700)} 12.0%`) || !round.includes(`${cctToHex(6500)} 88.0%`)) {
+    throw new Error(`gradient inset: ${round}`);
+  }
+
+  // Cool white is drawn blue rather than as the white the physics says, or the top half of a
+  // picker is one flat cream. Warm is left alone.
+  if (!(rgb(cctToHex(6500)).b > rgb(cctToHex(6500)).r)) {
+    throw new Error(`cool end is not blue: ${cctToHex(6500)}`);
+  }
+  if (rgb(cctToHex(3000)).r !== 255 || rgb(cctToHex(3000)).b >= rgb(cctToHex(3000)).g) {
+    throw new Error(`warm end was leant on: ${cctToHex(3000)}`);
   }
 
   // And it is laid out in mireds, so its middle stop is the temperature halfway *to look at*

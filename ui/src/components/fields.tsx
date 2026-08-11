@@ -1,9 +1,7 @@
 import { useMemo, useState } from "react";
 import Wheel from "@uiw/react-color-wheel";
-import ShadeSlider from "@uiw/react-color-shade-slider";
 import EditableInputRGBA from "@uiw/react-color-editable-input-rgba";
-import Swatch from "@uiw/react-color-swatch";
-import { hsvaToHex, hexToHsva, type HsvaColor } from "@uiw/color-convert";
+import { hsvaToHex, type HsvaColor } from "@uiw/color-convert";
 import type { Automation, Command, Project } from "../api";
 import {
   cctGradient, cctName, cctPresets, cctToHex, mired, projectColors, STOCK, type Hs,
@@ -93,86 +91,106 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
     const used = projectColors(project, automations);
     const key = (h: Hs) => `${h.hue}:${h.sat}`;
     const have = new Set(used.map(key));
-    return [...used, ...STOCK.filter((s) => !have.has(key(s)))]
-      .slice(0, 14)
-      .map((s) => hsvaToHex(toHsva(s)));
+    return [...used, ...STOCK.filter((s) => !have.has(key(s)))].slice(0, 12);
   }, [project, automations]);
 
   return (
     <div className="colourfield">
       {/* One tab and there is nothing to choose between, so the row is not drawn at all. */}
-      {hue && kelvin && (
+      {hue && (
         <Segmented value={mode} onChange={(m) => {
-          setMode(m as typeof mode);
+          setMode(m);
           // Switching to white is choosing a different command, so it takes a value with it.
           if (m === "cct" && value.mode !== "cct") onChange({ mode: "cct", kelvin: kelvinOf(value) });
           if (m !== "cct" && value.mode === "cct") onChange({ mode: "hs", hue: 30, sat: 60 });
         }} options={[
-          { id: "hs", label: "Colour" },
-          { id: "rgb", label: "RGB" },
-          { id: "cct", label: "White" },
-        ]} />
-      )}
-      {hue && !kelvin && (
-        <Segmented value={mode} onChange={(m) => setMode(m as typeof mode)} options={[
-          { id: "hs", label: "Colour" },
-          { id: "rgb", label: "RGB" },
+          { id: "hs" as const, label: "Colour" },
+          { id: "rgb" as const, label: "RGB" },
+          ...(kelvin ? [{ id: "cct" as const, label: "White" }] : []),
         ]} />
       )}
 
-      {mode === "hs" && (
-        <div className="colourfield-body">
-          <Wheel color={hsva} width={150} height={150} onChange={(c) => setHs(c.hsva)} />
-          <div className="colourfield-side">
-            <span className="swatch big" style={{ background: hex }} aria-hidden />
-            <span className="sub">hue {Math.round(hs.hue)}°</span>
-            <span className="sub">sat {Math.round(hs.sat)}%</span>
+      {/* Colour and white are the same object three times over: what it is now, a wheel to
+          choose it on, and the ones already worth reaching for. Only the middle changes. Two
+          pickers laid out differently is two things to learn about one decision. */}
+      <div className="picker">
+        <div className="picker-read">
+          <span className="swatch dot lg" style={{ background: hex }} aria-hidden />
+          {mode === "cct"
+            ? <><b>{cctName(kelvinOf(value))}</b><span className="sub">{kelvinOf(value)}K</span></>
+            : <>
+                <b>{hex.toUpperCase()}</b>
+                <span className="sub">hue {Math.round(hs.hue)}° · sat {Math.round(hs.sat)}%</span>
+              </>}
+        </div>
+
+        {mode === "hs" && (
+          <Wheel color={hsva} width={WHEEL} height={WHEEL} onChange={(c) => setHs(c.hsva)}
+                 pointer={({ style }) => <span className="picker-puck" style={style} />} />
+        )}
+
+        {mode === "rgb" && (
+          <div className="picker-rgb">
+            {/* No alpha. A bulb has no transparency, and a fourth box that does nothing is a
+                thing to wonder about every time. */}
+            <EditableInputRGBA hsva={hsva} aProps={false} onChange={(c) => setHs(c.hsva)} />
           </div>
+        )}
+
+        {mode === "cct" && <CctWheel value={kelvinOf(value)} range={range}
+                                     onChange={(k) => onChange({ mode: "cct", kelvin: k })} />}
+
+        {/* The ones already worth reaching for: this house's own colours, or the whites that
+            have names. Same dot, same size, same ring on the one that is set. */}
+        <div className="picker-chips">
+          {mode === "cct"
+            ? cctPresets(range.min, range.max).map((k) => (
+              <button key={k} type="button" title={`${k}K`}
+                      className={"chip" + (k === kelvinOf(value) ? " on" : "")}
+                      aria-pressed={k === kelvinOf(value)}
+                      aria-label={`${cctName(k)}, ${k} kelvin`}
+                      onClick={() => onChange({ mode: "cct", kelvin: k })}>
+                <span className="swatch dot" style={{ background: cctToHex(k) }} aria-hidden />
+                {cctName(k)}
+              </button>
+            ))
+            : swatches.map((s) => {
+              const c = hsvaToHex(toHsva(s));
+              return (
+                <button key={`${s.hue}:${s.sat}`} type="button" title={c}
+                        className={"swatch dot" + (c === hex ? " on" : "")}
+                        aria-pressed={c === hex}
+                        aria-label={`hue ${s.hue}, saturation ${s.sat}`}
+                        style={{ background: c }}
+                        onClick={() => onChange({ mode: "hs", hue: s.hue, sat: s.sat })} />
+              );
+            })}
         </div>
-      )}
-
-      {mode === "rgb" && (
-        <div className="colourfield-body">
-          <span className="swatch big" style={{ background: hex }} aria-hidden />
-          <EditableInputRGBA hsva={hsva} onChange={(c) => setHs(c.hsva)} />
-        </div>
-      )}
-
-      {mode === "cct" && <Cct value={kelvinOf(value)} range={range}
-                              onChange={(k) => onChange({ mode: "cct", kelvin: k })} />}
-
-      {mode !== "cct" && (
-        <>
-          {/* Shade only tells the wheel how bright to *look*; the light's own brightness is
-              the level command. Kept because a dark swatch is unreadable otherwise. */}
-          <ShadeSlider hsva={hsva} onChange={(s) => setHs({ ...hsva, ...s })} />
-          <Swatch colors={swatches} color={hex}
-                  rectProps={{ style: { width: 22, height: 22, borderRadius: 6 } }}
-                  onChange={(c: HsvaColor) => setHs(hexToHsva(hsvaToHex(c)))} />
-        </>
-      )}
+      </div>
     </div>
   );
 }
 
-/** The white picker: a panel of the whites this fitting can make, with a puck to drag across
- *  it, and the ones worth a name underneath.
+/** Both wheels are this across. One number, so they cannot drift apart. */
+const WHEEL = 168;
+
+/** The white wheel: a disc of the whites this fitting can make, warm on one side and cool blue
+ *  on the other, with the same puck the colour wheel has.
  *
- *  Big and painted, in the shape the bridge apps have taught everybody, because nobody chooses
- *  3000K by its number — they choose the one that looks like the rest of the room, and then
- *  want to know what it was so they can ask for it again. So the name leads, the number follows
- *  it, and the puck carries the colour it is standing on.
+ *  A wheel because the other one is a wheel, and because these two are the same decision made
+ *  twice — a disc beside a strip is two controls that happen to share a dialog.
  *
- *  It is still a range input under the paint. That is the whole trick: the panel is its track
- *  and the puck is its thumb, so dragging, clicking anywhere along it, the arrow keys, Home and
- *  End, touch, focus and "slider, 2700, minimum 2700, maximum 6500" all come free and correct.
- *  A div with pointer handlers would have been the same picture and none of that.
+ *  It is a range input under the paint: the disc is its track, the puck is its thumb, and the
+ *  handle travels the horizontal diameter. That is where dragging, clicking anywhere along it,
+ *  the arrow keys, Home and End, touch, focus and "slider, 2700, minimum 2700, maximum 6500"
+ *  come from. A div with pointer handlers would have drawn the same picture and none of that.
+ *  The inset on the gradient is why the puck never hangs over the rim — see `cctGradient`.
  */
-function Cct({ value, range, onChange }: {
+function CctWheel({ value, range, onChange }: {
   value: number; range: { min: number; max: number }; onChange: (kelvin: number) => void;
 }) {
-  // The slider runs in mireds from the warm end, which is what makes the panel worth dragging
-  // along — see `mired`. One mired a step is finer than anybody can see. Kelvin comes back
+  // The handle runs in mireds from the warm side, which is what makes the disc worth dragging
+  // across — see `mired`. One mired a step is finer than anybody can see. Kelvin comes back
   // rounded to ten, because 3704K is a conversion artefact and 3700K is a temperature.
   const span = Math.max(1, Math.round(mired(range.min) - mired(range.max)));
   const at = (kelvin: number) => Math.round(mired(range.min) - mired(kelvin));
@@ -180,33 +198,22 @@ function Cct({ value, range, onChange }: {
     Math.round(mired(mired(range.min) - step) / 10) * 10));
 
   return (
-    <div className="cctfield">
-      <div className="cct-read">
-        <b>{cctName(value)}</b>
-        <span className="sub">{value}K</span>
-      </div>
-
-      <input className="cct-panel" type="range" step={1} min={0} max={span} value={at(value)}
+    <div className="cctwheel" style={{
+      width: WHEEL, height: WHEEL,
+      ["--cct" as string]: cctGradient(range.min, range.max, 9, CCT_INSET),
+    }}>
+      <input type="range" step={1} min={0} max={span} value={at(value)}
              aria-label="Colour temperature" aria-valuetext={`${cctName(value)}, ${value} kelvin`}
-             style={{
-               ["--cct" as string]: cctGradient(range.min, range.max),
-               ["--k" as string]: cctToHex(value),
-             }}
+             style={{ ["--k" as string]: cctToHex(value) }}
              onChange={(e) => onChange(kelvinAt(Number(e.target.value)))} />
-
-      <div className="cctpresets">
-        {cctPresets(range.min, range.max).map((k) => (
-          <button key={k} type="button" className={"cctname" + (k === value ? " on" : "")}
-                  aria-pressed={k === value} aria-label={`${cctName(k)}, ${k} kelvin`}
-                  title={`${k}K`} onClick={() => onChange(k)}>
-            <span className="swatch" style={{ background: cctToHex(k) }} aria-hidden />
-            {cctName(k)}
-          </button>
-        ))}
-      </div>
     </div>
   );
 }
+
+/** How far in from the rim the puck's travel stops, as a percentage of the disc. Matched by the
+ *  `padding` on `.cctwheel`: the paint has to stop where the handle does, or the rim shows
+ *  temperatures that cannot be chosen. */
+const CCT_INSET = 13;
 
 /** A row of choices, one of them on. What a dropdown was doing, without hiding the options —
  *  three or four fit in the width a select took, and nobody has to open anything. */
