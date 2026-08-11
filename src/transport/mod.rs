@@ -99,6 +99,11 @@ struct LineSpec {
     host: String,
     port: u16,
     secure: Secure,
+    /// The manifest said to hold this connection open. Until now nothing read that field, so a
+    /// device that pushes unsolicited — an alarm panel, a telnet-speaking amplifier — went deaf
+    /// the moment its socket dropped and stayed deaf until a driver happened to write again. A
+    /// panel that reboots at 3am is exactly the case, and nothing in the house would report it.
+    keepalive: bool,
 }
 
 /// How to wrap a held connection.
@@ -213,7 +218,8 @@ impl Io {
                 Secure::Mutual(cert.to_string(), key.to_string())
             }
         };
-        Ok(Some(LineSpec { host, port, secure }))
+        let keepalive = transport.is_some_and(|t| t.keepalive);
+        Ok(Some(LineSpec { host, port, secure, keepalive }))
     }
 
     /// Send on a held connection and hear whatever comes straight back.
@@ -237,6 +243,8 @@ impl Io {
             return Ok(Vec::new());
         }
 
+        let keepalive = spec.as_ref().is_some_and(|s| s.keepalive)
+            || self.reopen.contains_key(&device);
         if let Some(spec) = spec {
             let line = match &spec.secure {
                 Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
@@ -273,6 +281,13 @@ impl Io {
         // request kept so the stream can be asked for again if the socket goes.
         if sse::is_stream_request(&String::from_utf8_lossy(data)) {
             self.streams.insert(device, Sse::new());
+            self.reopen.insert(device, data.to_vec());
+        }
+        // Same bargain for a connection the manifest said to hold open, minus the reassembly:
+        // remember the last thing written so a redial asks for whatever this driver asked for.
+        // For a panel that is its "tell me everything" request, which is exactly what a
+        // reconnect needs to send.
+        if keepalive {
             self.reopen.insert(device, data.to_vec());
         }
         Ok(self
