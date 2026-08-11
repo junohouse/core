@@ -2843,6 +2843,34 @@ impl Runtime {
                         .ok_or(DispatchError::NoDriver(device))?;
                     self.emit(binding, &name, &args, depth, events)?;
                 }
+                // An in-process driver offering what it found, and addressing one of them.
+                //
+                // The adapter path does this already — `Up::Present` reconciles into the same
+                // offers list that `adopt_node` reads — but nothing routes a *native* driver
+                // into it yet. Refused out loud rather than dropped: a driver that presents
+                // twelve rooms and sees none of them appear has no way to tell a controller
+                // that cannot do this from one that silently lost them.
+                HostCall::Present { nodes } => {
+                    events.push(Event::Log {
+                        device,
+                        level: "warn".into(),
+                        msg: format!(
+                            "this driver presented {} node(s); core does not adopt nodes from \
+                             an in-process driver yet, so they were dropped",
+                            nodes.len()
+                        ),
+                    });
+                }
+                HostCall::ForNode { node, .. } => {
+                    events.push(Event::Log {
+                        device,
+                        level: "warn".into(),
+                        msg: format!(
+                            "this driver addressed node `{node}`; core does not route to nodes \
+                             from an in-process driver yet"
+                        ),
+                    });
+                }
                 HostCall::Tx { control, data } => {
                     let e = Event::Tx {
                         device,

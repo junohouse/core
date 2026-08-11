@@ -549,6 +549,25 @@ capabilities = { has_battery = true }
 "#,
     },
     Kind {
+        id: "juno.virtual.partition",
+        proxies: &[(1, "security_partition")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.partition"
+name = "Security Partition (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "security_partition"
+primary = true
+capabilities = { has_stay = true, has_away = true, has_panic = true }
+"#,
+    },
+    Kind {
         id: "juno.virtual.receiver",
         proxies: &[(1, "receiver"), (2, "media_player")],
         sensor: None,

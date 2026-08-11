@@ -154,6 +154,9 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
         discovery: Default::default(),
         action: Vec::new(),
         adapter: None,
+        // A dummy has exactly the proxies it was built with. Presenting anything would be
+        // inventing hardware, which is the one thing a stand-in must not do.
+        children: Default::default(),
     }
 }
 
