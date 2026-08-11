@@ -2,7 +2,24 @@
    light what to become. Built from the proxy contract, so the styling has to hold for a light,
    a thermostat and whatever proxy is written next — no per-class layout. */
 
-.ctl { padding:4px 14px 16px; display:flex; flex-direction:column; gap:14px; }
+/* Cards that tile, rather than one column of full-width strips.
+   A device pane is as wide as the window, and a control stretched across it is worse than a
+   small one: a slider 1100px long cannot be aimed, and a colour wheel with a thousand pixels
+   of nothing beside it reads as a page that failed to load the rest. So each control is a card
+   of its own, they tile across whatever room there is, and the leftover space stays empty —
+   filling the window is not the job. The track has a maximum for the same reason.
+
+   `min()` on the lower bound because this same grid is the scene composer's inspector, which is
+   narrower than one track: without it the cards overflow their panel instead of stacking. */
+.ctl { padding:12px 14px 16px; display:grid; align-items:start; gap:10px; max-width:1040px;
+       grid-template-columns:repeat(auto-fill, minmax(min(260px, 100%), 320px)); }
+.ctl > * { margin:0; padding:10px 12px; border:1px solid var(--line); border-radius:10px;
+           background:#ffffff05; }
+/* A row of its own: an error nobody should have to hunt for, the on/off buttons — which are
+   what somebody came here to press, so they read as a strip across the top rather than as one
+   card among several — and the two long tables. */
+.ctl > .err, .ctl > .wide { grid-column:1 / -1; }
+.ctl > .col { display:flex; flex-direction:column; gap:8px; }
 .ctl-block + .ctl-block { border-top:1px solid var(--line); margin-top:6px; }
 .ctl-block .section { display:flex; align-items:center; gap:6px; }
 .ctl-row { display:flex; align-items:center; gap:8px; }

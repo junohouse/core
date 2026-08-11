@@ -1,8 +1,10 @@
 import {
-  Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, CircleDot, Cpu, Dumbbell, Gamepad2,
+  Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, ChevronDown, ChevronRight, CircleDot,
+  Cpu, Dumbbell, Gamepad2,
   Gauge, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, RadioTower, Router, Sofa,
   Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine, Warehouse,
 } from "lucide-react";
+import type { MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
 
 /** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
@@ -72,4 +74,29 @@ export function RoomIcon({ title, icon, size = 14 }: {
 }) {
   const Icon = roomIcon(title, icon);
   return <Icon size={size} strokeWidth={1.8} />;
+}
+
+/** The open/shut marker on a tree row.
+ *
+ *  A drawn chevron rather than the ▸/▾ glyphs it replaces. Those are a font's idea of a
+ *  triangle: they land at a different weight and baseline in whichever font the browser falls
+ *  back to, and beside lucide's device icons on the same row they read as a rendering fault
+ *  rather than as a control. It is the same family as everything else in the row now.
+ *
+ *  `open === undefined` means nothing is underneath. The space is still taken, so a leaf's
+ *  label lines up with its siblings' rather than shifting left by a character.
+ */
+export function Twisty({ open, onToggle }: {
+  open?: boolean;
+  /** Given where the marker itself toggles the row, rather than the whole row doing it. */
+  onToggle?: (e: MouseEvent) => void;
+}) {
+  return (
+    <span className={"tw-tw" + (onToggle ? " hit" : "")} onClick={onToggle}
+          aria-hidden={open === undefined ? true : undefined}>
+      {open === undefined ? null
+        : open ? <ChevronDown size={13} strokeWidth={2} />
+          : <ChevronRight size={13} strokeWidth={2} />}
+    </span>
+  );
 }

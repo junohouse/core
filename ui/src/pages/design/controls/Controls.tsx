@@ -88,7 +88,7 @@ export function Controls({
       {err && <p className="err">{err}</p>}
 
       {bare.length > 0 && (
-        <div className="ctl-row wrap">
+        <div className="ctl-row wrap wide">
           {bare.map((c) => (
             <button key={c.name} className={"act" + (primary(c.name) ? " primary" : "")}
                     disabled={busy === c.name} onClick={() => send(c.name)}>
@@ -236,7 +236,7 @@ function Activity({ binding }: { binding: Binding }) {
   }
 
   return (
-    <div className="ctl" style={{ marginTop: 14 }}>
+    <div className="wide col">
       <details onToggle={(e) => {
         const isOpen = (e.target as HTMLDetailsElement).open;
         setOpen(isOpen);
@@ -299,7 +299,7 @@ function Results({ binding, busy, onPlay }: {
 
   const items = page.items ?? [];
   return (
-    <div className="ctl" style={{ marginTop: 14 }}>
+    <div className="wide col">
       <div className="section" style={{ marginTop: 0 }}>
         {page.searched ? "Search results" : "Browse results"}
         {page.total !== null && page.total > items.length && (
