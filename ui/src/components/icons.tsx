@@ -2,7 +2,8 @@ import {
   Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, ChevronDown, ChevronRight, CircleDot,
   Cpu, Dumbbell, Gamepad2,
   Gauge, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, RadioTower, Router, Sofa,
-  Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine, Warehouse,
+  ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine,
+  Warehouse,
 } from "lucide-react";
 import type { MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
@@ -18,6 +19,7 @@ export function classIcon(kind: string, size = 14) {
     case "thermostat": return <Thermometer {...p} />;
     case "sensor": return <Gauge {...p} />;
     case "keypad": return <CircleDot {...p} />;
+    case "security_partition": return <ShieldCheck {...p} />;
     case "media_player": return <MonitorSpeaker {...p} />;
     case "tv": return <Tv {...p} />;
     case "receiver": return <Volume2 {...p} />;
