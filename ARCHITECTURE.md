@@ -690,10 +690,10 @@ releases. Publishing is two halves on purpose:
   controller runs, validates the manifest against the proxy contracts, packs the `.junodrv`,
   and attaches it to the driver's own release. Anyone may call it on their own driver — which
   is what makes "anyone can write a Juno driver" true rather than aspirational.
-- **`certified.yml`, in the private registry repo, indexes it.** A reusable workflow in a
-  private repo can only be called from inside the organisation, so a third party cannot index
-  themselves as certified even by copying the file. Provenance is enforced by GitHub rather
-  than by everybody agreeing not to.
+- **`certified.yml`, beside it, indexes it.** The dispatch into the registry needs
+  `REGISTRY_TOKEN`, an organisation secret only a repository inside `junohouse` inherits — so a
+  third party can read and even call that workflow and still get a 401 on the step that
+  matters. The token is the provenance claim, not the workflow being hidden.
 
 Core has no notion of where a driver's payload is hosted, and needs none: the index carries
 whatever URL the build stamped in. That is what keeps the day a driver repo goes private a
