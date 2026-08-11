@@ -207,6 +207,32 @@ pub fn check(manifest: &Manifest, proxies: &ProxyRegistry) -> Vec<Finding> {
         }
     }
 
+    // A hub that may present nothing is a hub that will find your house and then drop it.
+    //
+    // Worth a finding rather than a refusal for the same reason as everything else here: a
+    // coordinator with no children yet is a legitimate state, and an adapter could exist that
+    // only ever reports its own bridge. But `[children]` is opt-in and defaults to refusing
+    // everything, so the driver that forgot it fails at the one moment nobody is watching the
+    // log — the first inventory, minutes after install, with the offers list staying empty.
+    if manifest.children.is_none()
+        && (manifest.adapter.is_some()
+            || manifest
+                .proxy
+                .iter()
+                .any(|p| p.ty == "bridge" && p.capabilities.contains_key("child_driver")))
+    {
+        out.push(Finding {
+            proxy: "bridge".into(),
+            says: "is a hub but declares no [children], so every node it offers will be \
+                   refused and nothing will appear to adopt"
+                .into(),
+            fix: "add `[children]` with a `proxies` list of the device classes it can present — \
+                  `proxies = [\"light\", \"sensor\"]`"
+                .into(),
+            confidence: "likely",
+        });
+    }
+
     out
 }
 

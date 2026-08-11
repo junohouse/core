@@ -2560,11 +2560,68 @@ impl Runtime {
                 // back on the next `Open`.
                 self.set_property(coord, "adapter config", config);
             }
-            Up::Present { coord, nodes } => {
-                let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone())
-                else {
+            Up::Present { coord, nodes } => self.present_nodes(coord, nodes, events),
+            Up::Push { coord, node, calls } => {
+                let Some(device) = self.device_of_node(coord, &node) else {
+                    // A node nobody has adopted talking is normal on a mesh — it is in the
+                    // offers list, and its reports are not state until somebody says it is
+                    // theirs.
                     return;
                 };
+                // Everything a device says about itself is the device's own doing, whatever
+                // set it off. Attribution is what the habit miner runs on.
+                let before = self.cause;
+                self.cause = Cause::Device;
+                let _ = self.process(device, calls, 0, events);
+                self.cause = before;
+            }
+        }
+    }
+
+    /// One device's whole inventory, as it currently is.
+    ///
+    /// Shared by [`crate::driver::Up::Present`] and [`HostCall::Present`], because an adapter in
+    /// its own process and an in-process driver holding one socket are answering the same
+    /// question and must reconcile identically. When they were two code paths only the adapter's
+    /// had the settings refresh, and a native bridge's nodes went permanently stale.
+    fn present_nodes(
+        &mut self,
+        coord: DeviceId,
+        nodes: Vec<crate::driver::Node>,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone()) else {
+            return;
+        };
+
+        // What the manifest said this driver may grow. A kind that is not on the list is dropped
+        // here, at the one door every node comes through, rather than trusted because it arrived
+        // over a pipe we opened — the whole point of `[children]` is that a security panel cannot
+        // present a `lock`, and a check the adapter path skipped would be no check at all.
+        let allowed: Vec<crate::driver::Node> = match self.drivers.get(&driver_id) {
+            None => return,
+            Some(loaded) => {
+                let manifest = loaded.manifest.clone();
+                let (ok, refused): (Vec<_>, Vec<_>) = nodes
+                    .into_iter()
+                    .partition(|n| manifest.may_present(&n.kind));
+                for node in refused {
+                    self.record_log(
+                        Some(coord),
+                        "warn",
+                        format!(
+                            "`{driver_id}` offered `{}` as a `{}`, which its manifest does not \
+                             allow it to present — add it to [children] proxies if that is right",
+                            node.name, node.kind
+                        ),
+                    );
+                }
+                ok
+            }
+        };
+        let nodes = allowed;
+
+        {
                 // The routing table first, so a command for an already-adopted node works
                 // before anybody looks at the offers.
                 let known: Vec<(u32, String, Option<DeviceId>)> = nodes
@@ -2620,26 +2677,11 @@ impl Runtime {
                 let entry = self.pending.entry(driver_id).or_default();
                 entry.retain(|(c, _)| *c != coord);
                 entry.extend(offers);
-                // Inventories carry the adapter's live answer about nodes that are not adopted
+                // Inventories carry the driver's live answer about nodes that are not adopted
                 // yet as well as reachability and capabilities of those that are. There may be
                 // no state key to journal for a newly discovered sensor, but the configurator
                 // must still redraw the instant the Zigbee access point streams it in.
                 self.touched();
-            }
-            Up::Push { coord, node, calls } => {
-                let Some(device) = self.device_of_node(coord, &node) else {
-                    // A node nobody has adopted talking is normal on a mesh — it is in the
-                    // offers list, and its reports are not state until somebody says it is
-                    // theirs.
-                    return;
-                };
-                // Everything a device says about itself is the device's own doing, whatever
-                // set it off. Attribution is what the habit miner runs on.
-                let before = self.cause;
-                self.cause = Cause::Device;
-                let _ = self.process(device, calls, 0, events);
-                self.cause = before;
-            }
         }
     }
 
@@ -2765,6 +2807,32 @@ impl Runtime {
             };
         }
 
+        // A node presented by an in-process driver is driven through its parent, and it has to
+        // be: the address, the credential and the open socket belong to the panel, and calls
+        // returned here go out on the panel's transport. Sending this to the node's own device
+        // would reach the same module with an instance that owns no connection.
+        //
+        // Adapter nodes do not come this way — `adapters.node_of` routes them down the pipe
+        // instead, and the parent process holds the radio for exactly the same reason.
+        if let Some((parent, node)) = self.node_parent(device)
+            && !self.is_adapter(parent)
+        {
+            let kind = self
+                .project
+                .binding(binding)
+                .map(|b| b.proxy_type.clone())
+                .unwrap_or_default();
+            let (module, _) = self
+                .driver_for(parent)
+                .ok_or(DispatchError::NoDriver(parent))?;
+            let inst = self
+                .instances
+                .get_mut(&parent)
+                .ok_or(DispatchError::NoDriver(parent))?;
+            let calls = module.on_node_command(inst, &node, &kind, cmd, args);
+            return self.process(parent, calls, depth, events);
+        }
+
         let (module, _) = self
             .driver_for(device)
             .ok_or(DispatchError::NoDriver(device))?;
@@ -2775,6 +2843,31 @@ impl Runtime {
         let calls = module.on_command(inst, local, cmd, args);
 
         self.process(device, calls, depth, events)
+    }
+
+    /// The coordinator a node belongs to, and the id its driver knows it by.
+    ///
+    /// `None` for an ordinary device. The test is the same one `device_of_node` makes — a parent
+    /// plus a `node` property — so "is a node" cannot mean two things in two places.
+    ///
+    /// The parent has to still be there. A node whose coordinator was removed is an orphan, and
+    /// the useful thing to do with one is treat it as an ordinary device on its own driver rather
+    /// than refuse every command with "device 999 has no driver" — which is a true statement
+    /// about the wrong device.
+    fn node_parent(&self, device: DeviceId) -> Option<(DeviceId, String)> {
+        let d = self.project.device(device)?;
+        let node = d.properties.get(Self::NODE_PROPERTY)?.as_str()?.to_string();
+        let parent = d.parent?;
+        self.driver_for(parent)?;
+        Some((parent, node))
+    }
+
+    fn is_adapter(&self, device: DeviceId) -> bool {
+        self.project.device(device).is_some_and(|d| {
+            self.drivers.get(&d.driver_id).is_some_and(|l| {
+                l.manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter
+            })
+        })
     }
 
     /// Run a driver-declared action on a device.
@@ -2860,6 +2953,17 @@ impl Runtime {
                     let e = Event::Http { device, request };
                     self.outbox.push(e.clone());
                     events.push(e);
+                }
+                // What this device has behind it, from a driver running in this process. The
+                // adapter path arrives at the same function — see `present_nodes`.
+                HostCall::Present { nodes } => self.present_nodes(device, nodes, events),
+                // Re-aim at one of this device's nodes. A node nobody has adopted is not an
+                // error: it is in the offers list, and what it says is not state until somebody
+                // claims it.
+                HostCall::ForNode { node, calls } => {
+                    if let Some(target) = self.device_of_node(device, &node) {
+                        self.process(target, calls, depth + 1, events)?;
+                    }
                 }
                 HostCall::SetState { proxy, key, value } => {
                     let binding = self

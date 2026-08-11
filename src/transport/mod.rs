@@ -618,7 +618,18 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
 fn also_behind(rt: &Runtime, device: DeviceId, note: &str) -> Vec<DeviceId> {
     let mut out = vec![device];
     if note == "rx" || (note == "http_response" && rt.is_infrastructure(device)) {
-        out.extend(rt.project.children_of(device).map(|c| c.id));
+        // Not the presented nodes. A child with its own manifest reads the shared stream and
+        // keeps what names it — that is the Hue and Caséta arrangement above. A node is the
+        // other kind of child: its parent already parsed the frame and re-aimed the result with
+        // `HostCall::ForNode`, so handing it the same bytes runs the same module once per zone
+        // to reach the same conclusion, and a panel with forty of them does that forty times a
+        // line.
+        out.extend(
+            rt.project
+                .children_of(device)
+                .filter(|c| !c.properties.contains_key(Runtime::NODE_PROPERTY))
+                .map(|c| c.id),
+        );
     }
     out
 }

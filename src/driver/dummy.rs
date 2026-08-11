@@ -154,6 +154,8 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
         discovery: Default::default(),
         action: Vec::new(),
         adapter: None,
+        // A dummy stands in for one device, not for a hub. Nothing here presents nodes.
+        children: None,
     }
 }
 
