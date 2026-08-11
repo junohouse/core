@@ -234,6 +234,17 @@ pub enum Event {
         device: DeviceId,
         request: HttpRequest,
     },
+    /// Something a driver wants said or heard on its MQTT connection. Core is the client — see
+    /// [`crate::transport::mqtt`] — so this is one connection per device and no broker anywhere.
+    Mqtt {
+        device: DeviceId,
+        /// Empty topic on a subscribe is not a thing; both carry one.
+        topic: String,
+        /// `None` subscribes, `Some` publishes. One variant rather than two because everything
+        /// downstream — the outbox, the pump, the reconnect — treats them identically until the
+        /// last line.
+        payload: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -2951,6 +2962,16 @@ impl Runtime {
                 }
                 HostCall::Http(request) => {
                     let e = Event::Http { device, request };
+                    self.outbox.push(e.clone());
+                    events.push(e);
+                }
+                HostCall::Publish { topic, payload } => {
+                    let e = Event::Mqtt { device, topic, payload: Some(payload) };
+                    self.outbox.push(e.clone());
+                    events.push(e);
+                }
+                HostCall::Subscribe { topic } => {
+                    let e = Event::Mqtt { device, topic, payload: None };
                     self.outbox.push(e.clone());
                     events.push(e);
                 }

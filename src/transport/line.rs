@@ -43,6 +43,17 @@ impl Line {
         )?))
     }
 
+    /// Wrap a socket somebody else accepted. For a pairing flow where the device dialled us.
+    pub fn from_stream(stream: TcpStream) -> Line {
+        stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
+        Line::Plain(stream)
+    }
+
+    /// The same, with TLS, presenting `cert`/`key`. See [`Tls::accept`].
+    pub fn accept_tls(stream: TcpStream, cert_pem: &str, key_pem: &str) -> Result<Line, String> {
+        Ok(Line::Tls(Tls::accept(stream, cert_pem, key_pem)?))
+    }
+
     pub fn send(&mut self, data: &[u8]) -> Result<(), String> {
         match self {
             Line::Plain(stream) => stream.write_all(data).map_err(|e| format!("writing: {e}")),
