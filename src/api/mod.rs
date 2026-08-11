@@ -2217,77 +2217,6 @@ fn route(
             }
         }
 
-        // Press a button that nobody is standing next to.
-        //
-        // Unlike `/dev/set` this works on hardware somebody owns, because it does not go through
-        // the driver at all — see `Runtime::report_as_device`. Commissioning is the case: a rule
-        // that starts with "the hall dimmer's Off key is held" cannot be tried without going to
-        // the hall and holding it.
-        //
-        // Not gated. Firing an event a device already declares is strictly less than `/calls`
-        // can do — that one commands the hardware — and gating it to dev mode would put it on
-        // every controller except the one being commissioned, which is the only one that needs
-        // it. What keeps it honest is attribution, not a lock: it is recorded as a person at a
-        // screen, so the history never claims the wall was touched.
-        //
-        // What this cannot do, and no controller can: reach the far side. A Hue bridge runs its
-        // own behaviours from the radio, and its `button` resource refuses `last_event`, ignores
-        // a written `button_report`, and answers "the instance doesn't support triggers" to a
-        // behaviour. A rule living on a hub has to be tried by hand, or imported and tried here.
-        ("POST", "/device/event") => {
-            let Ok(req) = serde_json::from_slice::<Value>(body) else {
-                return json!({ "error": "body must be JSON" });
-            };
-            let (Some(binding), Some(name)) = (
-                req.get("binding").and_then(Value::as_u64),
-                req.get("name").and_then(Value::as_str),
-            ) else {
-                return json!({ "error": "binding and name are both required" });
-            };
-            // `ui` unless told otherwise: this arrived from a screen, and a caller that did not
-            // say which screen is still a person at one.
-            let surface = req
-                .get("surface")
-                .and_then(Value::as_str)
-                .map_or(crate::runtime::Surface::Ui, crate::runtime::Surface::parse);
-
-            let mut rt = rt.lock();
-            let binding = binding as u32;
-            if rt.project.binding(binding).is_none() {
-                return json!({ "error": format!("no binding {binding}") });
-            }
-            // Refuse at the boundary. `emit` would catch this too, but "a keypad does not send
-            // `opened`" is a better answer than a dispatch error, and it is the same list the
-            // caller was offered.
-            match rt.contract_of(binding) {
-                Some(c) if c.emits(name) => {}
-                Some(c) => {
-                    return json!({
-                        "error": format!(
-                            "{} does not send `{name}` — it sends {}",
-                            rt.project.binding(binding).map_or("it", |b| b.name.as_str()),
-                            match c.notifications.is_empty() {
-                                true => "nothing".to_string(),
-                                false => c.notifications.join(", "),
-                            }
-                        )
-                    });
-                }
-                None => return json!({ "error": format!("binding {binding} has no contract") }),
-            }
-
-            let args: crate::driver::Args = req
-                .get("params")
-                .and_then(Value::as_object)
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                .unwrap_or_default();
-
-            match rt.report_and_fire(binding, name, &args, surface) {
-                Ok((_, fired)) => json!({ "ok": true, "fired": fired.len() }),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
-        }
-
         // The whole house as one file — see [`crate::house::bundle`]. This carries live credentials,
         // so it is exactly as sensitive as the controller, and the same LAN-only assumption
         // that lets everything else here go unauthenticated applies to it.
@@ -4094,8 +4023,8 @@ fn project_json(rt: &Runtime) -> Value {
                             "title": proxy.and_then(|p| p.notifications.get(n))
                                 .map(|sig| sig.label(n))
                                 .unwrap_or_else(|| driver_sdk::proxy::schema::humanize(n)),
-                            // Same shape as a command's, and for the same reason: something has
-                            // to draw a control for it. `POST /device/event` fires one by hand.
+                            // Same shape as a command's, and for the same reason: the rule editor
+                            // has to draw a field for whatever the trigger carries.
                             "params": ai::event_params(rt, b.id, n),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         // Name, a rendered signature, and the same parameters structured.

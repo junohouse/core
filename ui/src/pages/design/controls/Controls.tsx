@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { api, type Binding } from "../../../api";
+import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
-import { CommandControl, Widget, label, primary } from "../../../components/widgets";
+import { CommandControl, label, primary } from "../../../components/widgets";
+import { ColourField, kelvinRange, type Colour } from "../../../components/fields";
 
 /** Controls are generated from the proxy contract, never written per device class.
  *
@@ -18,12 +19,14 @@ import { CommandControl, Widget, label, primary } from "../../../components/widg
  *  enough.
  */
 export function Controls({
-  binding, refresh, hiddenCommands = [], showReadings = true, showCommands = true,
-  showReports = true,
+  binding, project, refresh, hiddenCommands = [], showReadings = true, showCommands = true,
 }: {
-  binding: Binding; refresh: () => void; hiddenCommands?: string[];
-  /** Device panes can place status, controls, and test events in separate ordered sections. */
-  showReadings?: boolean; showCommands?: boolean; showReports?: boolean;
+  binding: Binding;
+  /** For the colour picker: the palette is the project's own — see `projectColors`. */
+  project: Project;
+  refresh: () => void; hiddenCommands?: string[];
+  /** Device panes can place status and controls in separate ordered sections. */
+  showReadings?: boolean; showCommands?: boolean;
 }) {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -52,15 +55,10 @@ export function Controls({
 
   // A binding that only reports still has something to show, and showing nothing is how a
   // freshly paired sensor looks identical to a broken one. Its readings are the whole surface.
-  // DeviceProperties can also render the three parts in a deliberate order: status, settings,
-  // event test, then a destructive mesh action.
+  // DeviceProperties can also render the parts in a deliberate order: status, settings, then a
+  // destructive mesh action.
   if (!showCommands || commands.length === 0) {
-    return (
-      <>
-        {showReadings && <Readings binding={binding} />}
-        {showReports && <Report binding={binding} />}
-      </>
-    );
+    return showReadings ? <Readings binding={binding} /> : null;
   }
 
   // A few classes earn a purpose-built surface: a d-pad is a cross, not a dropdown, and a
@@ -75,15 +73,31 @@ export function Controls({
   const claimed = special ? CLAIMED[binding.kind] ?? [] : [];
 
   const rest = commands.filter((c) => !claimed.includes(c.name));
-  const bare = rest.filter((c) => c.params.length === 0);
-  const withArgs = rest.filter((c) => c.params.length > 0);
+  // Hue with saturation is a colour, not two numbers, and the picker for it already exists —
+  // the one the connections editor uses, palette and all. It claims the white command too, so
+  // the Colour/White choice stays one decision rather than two panels, and a tunable-white-only
+  // fitting gets the same painted strip with no colour tabs above it.
+  const colour = rest.find((c) => c.params.some((p) => p.name === "hue"));
+  const white = rest.find((c) => c.params.some((p) => p.name === "kelvin"));
+  const generic = rest.filter((c) => c !== colour && c !== white);
+  // Hold-to-dim is one control, not two. Split by whether a command takes arguments, `ramp_stop`
+  // landed in the button strip at the top while `ramp_start` sat halfway down the pane as its
+  // own card — so the button that stops the dimming was nowhere near the ones that start it.
+  // Only the ones that are a button or a short row of them. A ramp command that grew a second
+  // parameter would need somewhere to put it, and the generic path already has one.
+  const ramp = generic.filter((c) => c.name.startsWith("ramp_")
+    && (c.params.length === 0
+      || (c.params.length === 1 && c.params[0].values.length > 0)));
+  const plain = generic.filter((c) => !ramp.includes(c));
+  const bare = plain.filter((c) => c.params.length === 0);
+  const withArgs = plain.filter((c) => c.params.length > 0);
 
   return (
     <div className="ctl">
       {err && <p className="err">{err}</p>}
 
       {bare.length > 0 && (
-        <div className="ctl-row wrap">
+        <div className="ctl-row wrap wide">
           {bare.map((c) => (
             <button key={c.name} className={"act" + (primary(c.name) ? " primary" : "")}
                     disabled={busy === c.name} onClick={() => send(c.name)}>
@@ -95,14 +109,19 @@ export function Controls({
 
       {special}
 
+      {(colour || white) && (
+        <ColourPicker binding={binding} project={project} colour={colour} white={white}
+                      busy={busy !== null} onSend={send} />
+      )}
+
+      {ramp.length > 0 && <Ramp commands={ramp} busy={busy} onSend={send} />}
+
       {withArgs.map((c) => (
         <CommandControl key={c.name} command={c} binding={binding}
                         busy={busy === c.name} onSend={(a) => send(c.name, a)} />
       ))}
 
       <Results binding={binding} busy={busy !== null} onPlay={(id) => send("play_item", { id })} />
-
-      {showReports && <Report binding={binding} />}
 
       <Activity binding={binding} />
     </div>
@@ -228,7 +247,7 @@ function Activity({ binding }: { binding: Binding }) {
   }
 
   return (
-    <div className="ctl" style={{ marginTop: 14 }}>
+    <div className="wide col">
       <details onToggle={(e) => {
         const isOpen = (e.target as HTMLDetailsElement).open;
         setOpen(isOpen);
@@ -291,7 +310,7 @@ function Results({ binding, busy, onPlay }: {
 
   const items = page.items ?? [];
   return (
-    <div className="ctl" style={{ marginTop: 14 }}>
+    <div className="wide col">
       <div className="section" style={{ marginTop: 0 }}>
         {page.searched ? "Search results" : "Browse results"}
         {page.total !== null && page.total > items.length && (
@@ -341,115 +360,82 @@ const CLAIMED: Record<string, string[]> = {
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],
 };
 
-/** Fire one of the things this device reports, as though it had reported it.
+/** Start dimming, and stop dimming, in one card.
  *
- *  Commissioning. A rule that starts with a press cannot be tried without pressing, which means
- *  walking to the keypad — and for the four-button dimmer at the top of the stairs, walking to
- *  it four times. The engine runs for real: the rule fires, the lights move, the journal
- *  records it.
- *
- *  Recorded as a person at a screen rather than as the device, so a fortnight of testing never
- *  teaches the habit miner a routine nobody has.
- *
- *  It cannot reach the far side of a hub. A Hue bridge runs its own behaviours off the radio and
- *  offers no way in — its `button` resource refuses a written `last_event`, silently ignores a
- *  written `button_report`, and answers "the instance doesn't support triggers" to a behaviour.
- *  A rule living on the bridge has to be tried by hand, or imported and tried here.
+ *  Which is the object: a held keypad button ramps until it is let go, and the pair is useless
+ *  apart. The buttons come off the commands themselves — `ramp_start`'s direction is a `values`
+ *  list, so a proxy that offers a third direction draws a third button without this changing.
  */
-function Report({ binding }: { binding: Binding }) {
-  const [err, setErr] = useState<string | null>(null);
-  const [said, setSaid] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  if (binding.events.length === 0) return null;
-
-  async function fire(name: string, params: Record<string, unknown>, what: string) {
-    setErr(null);
-    setBusy(true);
-    try {
-      const r = await api.reportEvent(binding.id, name, params);
-      if (r.error) setErr(String(r.error));
-      else {
-        // What it set off, not just that it went. "Nothing" is the answer somebody testing a
-        // rule most needs, and the one a success tick hides.
-        const n = r.fired ?? 0;
-        setSaid(`${what} — ${n === 0 ? "no rule ran" : `${n} rule${n === 1 ? "" : "s"} ran`}`);
-        setTimeout(() => setSaid(null), 4000);
-      }
-    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
-  }
-
-  // How many keys, and what is printed on them. Both come off the resolved contract, so a
-  // one-button smart button draws one and a Tap Dial draws four with their real names.
-  const caps = binding.capabilities ?? {};
-  const count = Math.max(1, Number(caps.key_count ?? 1));
-  const labels = String(caps.key_labels ?? "")
-    .split(",").map((s) => s.trim()).filter(Boolean);
-  const keyed = binding.events.filter((e) => e.params.some((p) => p.name === "key"));
-  const rest = binding.events.filter((e) => !e.params.some((p) => p.name === "key"));
-
+function Ramp({ commands, busy, onSend }: {
+  commands: Command[]; busy: string | null;
+  onSend: (command: string, args?: Record<string, unknown>) => void;
+}) {
   return (
-    <div className="ctl" style={{ marginTop: 14 }}>
-      <div className="section" style={{ marginTop: 0 }}>Report an event</div>
-      <p className="hint" style={{ marginTop: 0 }}>
-        Fires it as though the device had, so rules here run for real. A rule that lives on a
-        hub is not reached — only this controller's own.
-      </p>
-      {err && <p className="err">{err}</p>}
-      {said && <p className="hint" style={{ color: "var(--on)" }}>{said}</p>}
-
-      {/* One row per key, because that is the object: four rows of the same three verbs beats
-          twelve buttons in a heap, and the labels are what is printed on the wall. */}
-      {keyed.length > 0 && Array.from({ length: count }, (_, i) => i + 1).map((key) => (
-        <div className="ctl-row wrap" key={key} style={{ marginBottom: 6 }}>
-          <span style={{ minWidth: 90, color: "var(--dim)", fontSize: 12 }}>
-            {labels[key - 1] ?? `Key ${key}`}
-          </span>
-          {keyed.map((e) => (
-            <button key={e.name} className="act" disabled={busy}
-                    onClick={() => fire(e.name, { key },
-                      `${labels[key - 1] ?? `Key ${key}`} ${label(e.name).toLowerCase()}`)}>
-              {e.title || label(e.name)}
+    <div className="ctl-cmd">
+      <label>Ramp</label>
+      <div className="ctl-row wrap">
+        {commands.map((c) => {
+          const choice = c.params.length === 1 ? c.params[0] : undefined;
+          // One parameter that is a short list of names — `up`, `down` — is a button each,
+          // because "start dimming, in this direction" is one press and not two.
+          if (choice && choice.values.length > 0) {
+            return choice.values.map((v) => (
+              <button key={`${c.name}:${v}`} className="act" disabled={busy === c.name}
+                      onClick={() => onSend(c.name, { [choice.name]: v })}>
+                {label(v)}
+              </button>
+            ));
+          }
+          return (
+            <button key={c.name} className="act" disabled={busy === c.name}
+                    onClick={() => onSend(c.name)}>
+              {c.name === "ramp_stop" ? "Stop" : c.title || label(c.name)}
             </button>
-          ))}
-        </div>
-      ))}
-
-      {/* Everything else it can say — a battery reading, going offline, a dial turning. */}
-      {rest.map((e) => (
-        <ReportOther key={e.name} event={e} binding={binding} busy={busy}
-                     onFire={(params) => fire(e.name, params, e.title || label(e.name))} />
-      ))}
+          );
+        })}
+      </div>
     </div>
   );
 }
 
-/** An event that is not about a key: collect whatever it does take, then send. */
-function ReportOther(
-  { event, binding, busy, onFire }: {
-    event: Binding["events"][number];
-    binding: Binding;
-    busy: boolean;
-    onFire: (params: Record<string, unknown>) => void;
-  },
-) {
-  const [args, setArgs] = useState<Record<string, unknown>>({});
-  const needed = event.params.filter((p) => !p.optional);
+/** What colour this light is being told to become.
+ *
+ *  The same picker the connections editor uses — wheel, RGB boxes, kelvin, and the swatches this
+ *  house already uses. Two sliders labelled `hue` and `sat` is not how anybody chooses a colour,
+ *  and a second picker written for this pane would be the one that stopped matching.
+ *
+ *  Sent on a press rather than as the wheel moves: a drag is a hundred positions, and the bridges
+ *  rate-limit long before somebody has settled on an amber. Starts where the light already is, so
+ *  a nudge is a nudge and not a jump.
+ */
+function ColourPicker({ binding, project, colour, white, busy, onSend }: {
+  binding: Binding; project: Project;
+  /** At least one of the two. A fitting may be full colour, tunable white, or both. */
+  colour?: Command; white?: Command; busy: boolean;
+  onSend: (command: string, args: Record<string, unknown>) => void;
+}) {
+  const [draft, setDraft] = useState<Colour | null>(null);
+  const { hue, sat, kelvin } = binding.values;
+  const live: Colour = colour && typeof hue === "number" && typeof sat === "number"
+    ? { mode: "hs", hue, sat }
+    : typeof kelvin === "number" && white
+      ? { mode: "cct", kelvin }
+      : { mode: "hs", hue: 30, sat: 60 };
+  const value = draft ?? live;
 
   return (
-    <div className="ctl-row wrap" style={{ marginBottom: 6 }}>
-      <span style={{ minWidth: 90, color: "var(--dim)", fontSize: 12 }}>
-        {event.title || label(event.name)}
-      </span>
-      {needed.map((p) => (
-        <Widget key={p.name} param={p} binding={binding} busy={busy}
-                value={args[p.name]}
-                onCommit={(v) => setArgs({ ...args, [p.name]: v })} />
-      ))}
-      <button className="act" disabled={busy || needed.some((p) => args[p.name] === undefined)}
-              onClick={() => onFire(args)}>
-        Report
-      </button>
+    <div className="ctl-cmd">
+      <label>{(colour ?? white)!.title || label((colour ?? white)!.name)}</label>
+      <ColourField value={value} project={project} automations={project.automations}
+                   hue={!!colour} kelvin={kelvinRange(white)} onChange={setDraft} />
+      <div className="ctl-row">
+        <button className="act primary" disabled={busy}
+                onClick={() => value.mode === "cct"
+                  ? onSend(white!.name, { kelvin: value.kelvin })
+                  : onSend(colour!.name, { hue: value.hue, sat: value.sat })}>
+          Send
+        </button>
+      </div>
     </div>
   );
 }

@@ -38,7 +38,13 @@
    `dragstart` and never shows the element itself. */
 .tw-ghost { position:fixed; top:-1000px; left:-1000px; padding:4px 9px; border-radius:5px;
             background:#2a4d80; color:#fff; font-size:12px; white-space:nowrap; }
-.tw-tw { width:12px; text-align:center; color:var(--dim); font-size:9px; flex:none; }
+/* The chevron. A drawn one, so it sits on the row's centre line rather than on a font's
+   baseline — see `Twisty`. Wider than the glyph it replaced because it is now a thing you aim
+   at: the marker toggles the row it is on, and 12px was smaller than the pointer. */
+.tw-tw { width:16px; flex:none; color:var(--dim);
+         display:flex; align-items:center; justify-content:center; }
+.tw-tw.hit { cursor:pointer; border-radius:4px; }
+.tw-tw.hit:hover { color:var(--text); background:#ffffff14; }
 .tw-ic { width:15px; text-align:center; flex:none; opacity:.85; font-size:12px; }
 .tw-label { overflow:hidden; text-overflow:ellipsis; }
 .tw-meta { margin-left:auto; padding-left:10px; color:var(--dim); font-size:11px; }
@@ -119,8 +125,9 @@
         font-size:12.5px; }
 .item:hover { background:#ffffff0a; }
 .item.sel { background:#2a4d80; color:#fff; }
-.item-tw { width:12px; flex:none; background:transparent; border:0; color:var(--dim);
-           font-size:9px; padding:0; cursor:pointer; line-height:1; }
+.item-tw { width:14px; flex:none; background:transparent; border:0; color:var(--dim);
+           padding:0; cursor:pointer; line-height:1; align-self:center;
+           display:flex; align-items:center; justify-content:center; }
 .item-tw:hover { color:var(--text); }
 .item.child { padding-left:22px; opacity:.72; cursor:default; }
 .item-name { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;

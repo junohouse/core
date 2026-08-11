@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { api, type CatalogDriver, type Driver, type Project } from "../../api";
 import { activate, toggleIn } from "../../lib/ui";
 import { Tip } from "../../components/Dialogs";
@@ -44,7 +45,8 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids 
           ? <button className="item-tw" aria-label={twisty.open ? "Collapse" : "Expand"}
                     aria-expanded={twisty.open}
                     onClick={(e) => { e.stopPropagation(); twisty.toggle(); }}>
-              {twisty.open ? "▾" : "▸"}
+              {twisty.open ? <ChevronDown size={13} strokeWidth={2} />
+                           : <ChevronRight size={13} strokeWidth={2} />}
             </button>
           : <span className="item-tw" />}
         <div className="item-name">
