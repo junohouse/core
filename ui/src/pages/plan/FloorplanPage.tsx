@@ -36,8 +36,9 @@ import {
 } from "react";
 import { toast } from "sonner";
 import {
-  api, type Binding, type Floorplan, type OpeningKind, type PlanItem, type PlanOpening,
-  type PlanPoint, type PlanRoom, type Project, type Room, type Storey,
+  api, type Binding, type Floorplan, type OpeningKind, type PlanItem, type PlanItemKind,
+  type PlanOpening, type PlanPoint, type PlanRoom, type Pose, type Project, type Room,
+  type Storey,
 } from "../../api";
 import { Segmented } from "../../components/fields";
 // The DXF reader and the panel that drives it, split out. Every CAD file this will ever be handed
@@ -47,7 +48,7 @@ import type { Candidate } from "../../lib/import";
 import { dots as guess, type Adrift, type Dot } from "../../lib/place";
 import {
   DEFAULT_CUT, MAX_PLAN, MIN_ITEM, MIN_ROOM, calibrate, clamp, clampItem, clampOpening, clampPlan,
-  clampRoom, contains, fitUnderlay, lowest, openSpace, polygon,
+  clampPose, clampRoom, contains, fitUnderlay, lowest, openSpace, polygon,
 } from "../../lib/plan";
 import { planDrop, type PlanDrop } from "../../lib/plandrop";
 import {
@@ -62,7 +63,7 @@ import {
   Canvas, boxOf, fit, type Box, type Draft, type LightLayer, type Mods, type Spot, type Target,
 } from "./Canvas";
 import type { Fixture, Layer, Sel, Tool } from "./draw";
-import { Inspector } from "./Inspector";
+import { ITEMS, Inspector } from "./Inspector";
 import { Lighting, type Space } from "./Lighting";
 import { TOOLS, Tools, mb, type UnderlayPanel } from "./Tools";
 
@@ -111,7 +112,9 @@ const OPENING_TOOLS: Partial<Record<Tool, OpeningKind>> = {
  *  is not placeable by a point at all — `select`, and the openings, which are placed by the wall
  *  they land on and have no box. */
 const DEFAULT_SIZE: Partial<Record<Tool, { w: number; h: number }>> = {
-  room: { w: 3, h: 3 }, stairs: { w: 1, h: 3 }, void: { w: 1, h: 1 },
+  // A two-seater sofa, which is the commonest thing anybody draws and a size everything else is
+  // one drag away from.
+  room: { w: 3, h: 3 }, stairs: { w: 1, h: 3 }, void: { w: 1, h: 1 }, furniture: { w: 1.6, h: 0.9 },
 };
 
 /** The tool a dropped payload names, if it names one at all. `lib/plandrop.ts` carries the tool as
@@ -233,6 +236,16 @@ export function FloorplanPage({ project }: { project: Project }) {
    * draw layer would hide the only **Put it back** there is.
    */
   const [layer, setLayer] = useState<Layer>(() => (heldPreview() ? "light" : "draw"));
+  /**
+   * Whether every posed device's reach is shaded, or only the selected one's.
+   *
+   * A toggle beside the layers rather than a third one of them, and that is the difference
+   * between it being useful and being a mode: which rooms a sensor sees is a thing you ask
+   * *while* moving it and *while* setting a scene, so it has to be able to be on at the same time
+   * as either. Off to begin with — most houses have no coverage drawn at all, and sixty square
+   * metres of wash over a plan nobody has posed is a page that looks broken.
+   */
+  const [coverage, setCoverage] = useState(false);
   const [composed, setComposed] = useState<Composed>({});
   const [sceneName, setSceneName] = useState("");
   const [preview, showPreview] = useState<Step[] | null>(heldPreview);
@@ -739,10 +752,14 @@ export function FloorplanPage({ project }: { project: Project }) {
     setSel({ kind: "room", id });
   }, [freshId, patch]);
 
-  const addItem = useCallback((kind: "stairs" | "void", box: Box) => {
+  const addItem = useCallback((kind: PlanItemKind, box: Box) => {
     const id = freshId("i");
     const item: PlanItem = {
       id, kind, x: box.x, y: box.y, w: box.w, h: box.h,
+      // Furniture arrives called Furniture rather than nameless: core refuses an unnamed box and
+      // takes the whole document with it, and a placeholder in the Inspector's Name field is a
+      // thing to type over rather than a save that fails five minutes later.
+      ...(kind === "furniture" ? { name: "Furniture" } : {}),
       turn: 0, steps: 13, going: "up", stair: "straight", handed: "right", landing: 0,
     };
     patch((s) => ({ ...s, items: [...s.items, clampItem(item)] }));
@@ -924,14 +941,18 @@ export function FloorplanPage({ project }: { project: Project }) {
   /* ---------------------------------------------------------------- devices */
 
   /**
-   * A device dot, dragged. The first and only writer of `placement.devices` in the system.
+   * A device dot, posed. The first and only writer of `placement.devices` in the system.
    *
-   * The entry lands on **the floor being shown**, which is the whole of what a drag on this canvas
-   * can mean: the dot was put down here, on this drawing, and the drawing is one floor. Inheriting
-   * the storey from wherever the guess came from would mean dragging a ghost that had been guessed
-   * onto the ground floor and having it save itself upstairs.
+   * The entry lands on **the floor being shown**, which is the whole of what a gesture on this
+   * canvas can mean: the dot was put down here, on this drawing, and the drawing is one floor.
+   * Inheriting the storey from wherever the guess came from would mean dragging a ghost that had
+   * been guessed onto the ground floor and having it save itself upstairs.
+   *
+   * Clamped against **this floor's** ceiling and not the building's, because that is what core
+   * bounds a mounting height against — so a device dragged downstairs into a room with a lower
+   * ceiling comes down with it rather than becoming a document core refuses.
    */
-  const moveDot = useCallback((binding: number, to: Spot, frame: boolean) => {
+  const poseDot = useCallback((binding: number, at: Pose, frame: boolean) => {
     const doc = planRef.current;
     const on = now();
     if (!doc || !on) return;
@@ -939,10 +960,21 @@ export function FloorplanPage({ project }: { project: Project }) {
       ...doc,
       placement: {
         ...doc.placement,
-        devices: { ...doc.placement.devices, [binding]: { storey: on.id, x: to.x, y: to.y } },
+        devices: {
+          ...doc.placement.devices,
+          [binding]: { ...clampPose(at, on.ceiling_height), storey: on.id },
+        },
       },
     }, frame);
   }, [now, write]);
+
+  /** Dragged or nudged: the position moves and the rest of the pose goes with it. Read off the
+   *  document rather than off the dot, because a drag's last frame may not have rendered — and
+   *  because a guess has no pose to carry, which is the same thing said the other way round. */
+  const moveDot = useCallback((binding: number, to: Spot, frame: boolean) => {
+    const held = planRef.current?.placement.devices[binding];
+    poseDot(binding, { ...held, x: to.x, y: to.y }, frame);
+  }, [poseDot]);
 
   /**
    * Put a device with nowhere to go on this floor, selected.
@@ -1004,6 +1036,10 @@ export function FloorplanPage({ project }: { project: Project }) {
         { action: { label: "Undo", onClick: () => undo() } });
       return;
     }
+    // Asked before it is taken away, and off the live document rather than the render's copy: a
+    // Delete that arrives during a run of keystrokes reads a floor one render behind.
+    const what = gone.kind === "room" ? "Room" : gone.kind === "opening" ? "Opening"
+      : ITEMS[now()?.items.find((i) => i.id === gone.id)?.kind ?? "void"];
     patch((s) => ({
       ...s,
       rooms: gone.kind === "room" ? s.rooms.filter((r) => r.id !== gone.id) : s.rooms,
@@ -1013,9 +1049,8 @@ export function FloorplanPage({ project }: { project: Project }) {
     setSel(null);
     // The affordance a delete needs. The shortcut is not discoverable and the undo stack is
     // invisible, so the one destructive gesture on this page says out loud how to take it back.
-    toast(`${gone.kind === "room" ? "Room" : gone.kind === "opening" ? "Opening" : "Item"} removed.`,
-      { action: { label: "Undo", onClick: () => undo() } });
-  }, [sel, patch, undo, forgetDot]);
+    toast(`${what} removed.`, { action: { label: "Undo", onClick: () => undo() } });
+  }, [sel, patch, undo, forgetDot, now]);
 
   /**
    * Move or resize whatever is selected, in **parameters**.
@@ -1058,8 +1093,7 @@ export function FloorplanPage({ project }: { project: Project }) {
 
   const finish = useCallback((tool_: Tool, box: Box) => {
     if (tool_ === "room") addRoom(box);
-    else if (tool_ === "stairs") addItem("stairs", box);
-    else if (tool_ === "void") addItem("void", box);
+    else if (tool_ === "stairs" || tool_ === "void" || tool_ === "furniture") addItem(tool_, box);
   }, [addRoom, addItem]);
 
   const onDown = useCallback((at: Spot, target: Target, mods: Mods) => {
@@ -1294,7 +1328,8 @@ export function FloorplanPage({ project }: { project: Project }) {
     if (s.kind === "item") {
       const i = on.items.find((x) => x.id === s.id);
       if (!i) return "";
-      const what = i.kind === "stairs" ? `Stairs going ${i.going}` : "Void";
+      const what = i.kind === "stairs" ? `Stairs going ${i.going}`
+        : i.kind === "furniture" ? (i.name || ITEMS.furniture) : ITEMS.void;
       return `${what}, ${say(i.w)} by ${say(i.h)}, ${on.name}`;
     }
     const o = on.openings.find((x) => x.id === s.id);
@@ -1345,9 +1380,8 @@ export function FloorplanPage({ project }: { project: Project }) {
     const size = DEFAULT_SIZE[want];
     if (!size) return;
     const box = { x: at.x - size.w / 2, y: at.y - size.h / 2, w: size.w, h: size.h };
-    if (want === "room") addRoom(box);
-    else addItem(want === "stairs" ? "stairs" : "void", box);
-  }, [addOpening, addRoom, addItem]);
+    finish(want, box);
+  }, [addOpening, finish]);
 
   /** A letter puts one of that kind in the middle of the view, selected and ready to be typed at.
    *  The same letters the tool strip shows, off the same table, so the two cannot drift. */
@@ -1570,6 +1604,15 @@ export function FloorplanPage({ project }: { project: Project }) {
               and the storey, the selection, the undo stack and the save carry straight across. */}
           <Segmented value={layer} onChange={setLayer} label="Layer"
                      options={[{ id: "draw", label: "Draw" }, { id: "light", label: "Lighting" }]} />
+          {/* A real checkbox rather than a third segment: coverage is not a mode you are in
+              instead of drawing or lighting, it is a thing shown over whichever of the two you
+              are doing. A `<label>` around the input is the whole of the keyboard story — Tab
+              reaches it and Space flips it, with no handler to write. */}
+          <label className="pl-toggle">
+            <input type="checkbox" checked={coverage}
+                   onChange={(e) => setCoverage(e.target.checked)} />
+            Coverage
+          </label>
           <span className="spread" />
           <span className="sub">
             {layer === "light"
@@ -1626,7 +1669,7 @@ export function FloorplanPage({ project }: { project: Project }) {
         )}
 
         <Canvas plan={plan} storey={storey} sel={sel} tool={tool} unit={unit}
-                layer={layer} light={light}
+                layer={layer} light={light} coverage={coverage}
                 dots={placed.filter((d) => d.storey === storey.id)}
                 view={view} setView={setView} draft={draft} grid={grid}
                 // The counter is what makes a second scan appear: one URL serves every picture
@@ -1674,7 +1717,7 @@ export function FloorplanPage({ project }: { project: Project }) {
         : (
           <Inspector plan={plan} storey={storey} sel={sel} project={project} unit={unit}
                      dot={sel?.kind === "device" ? dotRef.current.get(sel.id) : undefined}
-                     moveDot={moveDot} patch={patch} remove={removeSel} />
+                     poseDot={poseDot} patch={patch} remove={removeSel} />
         )}
     </div>
   );

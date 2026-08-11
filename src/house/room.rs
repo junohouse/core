@@ -562,6 +562,47 @@ impl Runtime {
         (inside, outside)
     }
 
+    /// The drawn rooms a placed device can see, or light, named the way somebody would say them.
+    ///
+    /// [`Self::next_to`] answers what is around a room. This answers what a *device* reaches,
+    /// which is the one spatial question no amount of reading a room's name can settle: a sensor
+    /// in the corner of a through-room does not see the far end of it, and a lamp in the hall
+    /// does not light the landing. The geometry is [`crate::floorplan::Floorplan::covered_rooms`];
+    /// what is here is the join back onto the words people use, because a drawn shape's id is not
+    /// one of them.
+    ///
+    /// Empty for a device nobody has placed, and empty for one nobody has given a coverage to —
+    /// which is most of them, and is why every caller says nothing rather than saying "nowhere".
+    pub fn covers(&self, binding: BindingId) -> Vec<String> {
+        let plan = &self.project.floorplan;
+        let Some(on) = plan.placement.devices.get(&binding) else {
+            return Vec::new();
+        };
+        plan.covered_rooms(on).into_iter().map(|id| self.drawn_name(id)).collect()
+    }
+
+    /// What to call a drawn shape out loud: the core room it is linked to, the name somebody
+    /// wrote on it, or its id — in that order.
+    ///
+    /// The link wins because the rest of the house calls that room by its core title, and a card
+    /// that reaches "Kitchen" while everything else says "Kitchen (also: galley)" is two names for
+    /// one place. The id is the last resort and never a good answer; it is here so that an
+    /// unnamed shape is still identifiable rather than reported as an empty string.
+    fn drawn_name(&self, shape: &str) -> String {
+        let Some(shape) = self.project.floorplan.rooms().find(|r| r.id == shape) else {
+            return shape.into();
+        };
+        shape
+            .room_id
+            .and_then(|id| self.project.room(id))
+            .map(|room| room.title.clone())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| match shape.name.is_empty() {
+                true => shape.id.clone(),
+                false => shape.name.clone(),
+            })
+    }
+
     /// Write down what a room is doing now, under a name.
     ///
     /// Only the bindings in the room, and only what each is currently reporting — a device that

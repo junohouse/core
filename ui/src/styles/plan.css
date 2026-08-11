@@ -39,6 +39,11 @@
   font-size: 11.5px; color: var(--dim);
 }
 .pl-floorname { color: var(--text); font-weight: 600; }
+/* A checkbox and its word, one target. Beside the layer switch rather than in it: coverage is
+   drawn over whichever layer is up, not instead of one. */
+.pl-toggle { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+.pl-toggle input { margin: 0; accent-color: var(--accent); }
+.pl-toggle:has(input:checked) { color: var(--text); }
 .pl-status { text-transform: uppercase; letter-spacing: .07em; font-size: 10.5px; }
 .pl-status.saved { color: var(--on); }
 .pl-status.saving { color: var(--accent); }
@@ -117,6 +122,25 @@
    dot would be indistinguishable from an unselected one without this. */
 .pl-pick.sel .pl-dot { stroke: #fff; stroke-width: .05; }
 .pl-pick.sel .pl-dot-name { fill: var(--accent); }
+
+/* What a posed device reaches. Faint on purpose: it is up to sixty square metres of ink laid
+   over the middle of the drawing, and it has to be readable *through* — the walls it stops at
+   are the point of looking at it. Two overlapping wedges brightening each other is right, so it
+   is screen-blended like the lighting wash. The selected device's is stronger, which is what
+   makes typing a range into the Inspector visibly move something. */
+.pl-reach { fill: var(--accent); fill-opacity: .1; stroke: var(--accent); stroke-opacity: .35;
+            stroke-width: .03; mix-blend-mode: screen; }
+.pl-reach.sel { fill-opacity: .17; stroke-opacity: .75; }
+
+/* ---------------------------------------------------------------- furniture
+
+   An outline, a name and a nick on the side it faces. Warmer than the walls and lighter than
+   them, because a sofa is not structure and a plan that draws it as though it were is a plan
+   somebody reads a wall off. */
+.pl-furniture { fill: #d7a05726; stroke: #d7a057; stroke-width: .035; }
+.pl-pick.sel .pl-furniture { stroke: #fff1d0; stroke-width: .06; }
+.pl-furniture-face { fill: #d7a057; opacity: .8; }
+.pl-furniture-name { fill: #e8c38f; }
 
 /* ---------------------------------------------------------------- the lighting layer
 

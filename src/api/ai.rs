@@ -35,6 +35,7 @@
 
 use crate::driver::Args;
 use crate::driver::DeviceId;
+use crate::floorplan::{Going, ItemKind};
 use crate::house::command::{Command, Issued};
 use crate::house::project::{BindingId, Project, RoomId};
 use crate::runtime::{Cause, Runtime, Surface};
@@ -864,6 +865,61 @@ fn plan_line(rt: &Runtime, r: &crate::house::project::Room) -> Option<String> {
     }
 
     line.push('.');
+
+    // What is standing in the room, from the same drawing. A second sentence rather than another
+    // clause on the first: the one above is about the room's place in the building and this is
+    // about its contents, and one comma-spliced line of both reads as a list nobody parses.
+    //
+    // Boxes, so a piece drawn in the bite of an L is reported as being in the L — the ceiling
+    // `Storey::room_at` already carries and the same one `touches` has.
+    let mut standing: Vec<String> = Vec::new();
+    for item in &storey.items {
+        let here = storey.room_at(item.x + item.w / 2.0, item.y + item.h / 2.0);
+        if here.map(|r| r.id.as_str()) != Some(shape.id.as_str()) {
+            continue;
+        }
+        match item.kind {
+            // The whole reason furniture is in the document: "which lights are near the sofa" is
+            // a question the house is asked, and the honest alternative was silence.
+            //
+            // `check` refuses a nameless piece, so the guard is for a plan that reached the
+            // document before it did — an empty entry renders as a stray comma in a prompt.
+            ItemKind::Furniture if !item.name.trim().is_empty() => standing.push(item.name.clone()),
+            ItemKind::Furniture => {}
+            // The only place the model is told two floors are joined, and it is told it in the
+            // room that actually has the flight in it rather than on every card of the storey —
+            // "stairs to First" repeated on six ground-floor rooms is one fact six times.
+            //
+            // The floor at the other end comes from `flights_between`, which is derived from the
+            // drawing, so a flight nobody drew the other end of is named without a destination
+            // rather than with a guessed one.
+            ItemKind::Stairs => {
+                let far = plan
+                    .flights_between()
+                    .into_iter()
+                    .find_map(|(lower, upper)| match item.going {
+                        Going::Up => (lower == storey.id).then_some(upper),
+                        Going::Down => (upper == storey.id).then_some(lower),
+                    })
+                    .and_then(|id| plan.storeys.iter().find(|s| s.id == id))
+                    .filter(|s| !s.name.is_empty())
+                    .map(|s| format!(" to {}", s.name))
+                    .unwrap_or_default();
+                let going = match item.going {
+                    Going::Up => "up",
+                    Going::Down => "down",
+                };
+                standing.push(format!("stairs {going}{far}"));
+            }
+            // A void is a hole in the floor. Nothing is in it, nothing can be asked about it, and
+            // naming it in a room card spends tokens on a fact with no use.
+            ItemKind::Void => {}
+        }
+    }
+    if !standing.is_empty() {
+        let _ = write!(line, " In it: {}.", standing.join(", "));
+    }
+
     Some(line)
 }
 
@@ -933,9 +989,22 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
                     .join(" ")
             })
             .unwrap_or_default();
+        // Where this one reaches beyond the room it is filed in, which is the fact no room card
+        // could ever carry before: a sensor in a kitchen open to the dining room sees both, and a
+        // rule written on it affects a room it is not listed under. Its own room is dropped —
+        // "Kitchen: [7] Motion — reaches Kitchen" is the card telling itself something.
+        //
+        // Empty for every device nobody has posed, which is all of them until somebody draws
+        // coverage, so this costs nothing in the houses that have not.
+        let mut reaches = rt.covers(b);
+        reaches.retain(|name| *name != r.title);
+        let reach = match reaches.is_empty() {
+            true => String::new(),
+            false => format!(" — reaches {}", reaches.join(", ")),
+        };
         let _ = write!(
             out,
-            "  [{b}] {} — {} — {}",
+            "  [{b}] {} — {} — {}{reach}",
             binding.name,
             binding.proxy_type,
             state_summary(rt, b),
@@ -1062,17 +1131,22 @@ pub const TOOLS: &[Tool] = &[
         },
         run: get_room,
     },
-    Tool {
-        name: "get_world_model",
-        description: "Physical layout context: floors, open-plan spaces, barriers, stairs, and placed light/sensor coverage. Use for questions about where something can see, reach, or affect.",
-        schema: || json!({ "type": "object", "properties": {
-            "floor": { "type": "string", "description": "Optional floor name to narrow the answer" }
-        } }),
-        run: get_world_model,
-    },
+    // There is no spatial *reading* tool, and the room card is why. `get_world_model` was one and
+    // its listing cost 373 bytes — about 93 tokens — of the 12,885 that `GET /tools` puts in front
+    // of both tiers on every single turn, called or not; the whole listing is already larger than
+    // either system prompt. What it answered is now in the card the model is handed before it asks
+    // anything: the floor, the size, what the room is next to and through what, what is standing in
+    // it, and how far each device in it reaches. That is paid only by the rooms that have a
+    // drawing, is nothing at all in the houses nobody has drawn, and reaches MCP for free through
+    // `get_room`.
+    //
+    // What it does not answer is a question about a room the model was not given, which is what
+    // `get_room` is for, and a question about the building rather than a room — "how do the floors
+    // connect". The stairs clause in the card answers that from the room the flight is in. Bring a
+    // tool back the day somebody can name a question the cards cannot reach, and bring exactly one.
     Tool {
         name: "preview_automation",
-        description: "Preview a saved-format automation against the physical model. It reports sensor-observed and light-covered spaces and advisory geometry gaps; it never changes the house.",
+        description: "Preview a saved-format automation against the floorplan. It reports sensor-observed and light-covered rooms and advisory geometry gaps; it never changes the house.",
         schema: || json!({ "type": "object", "properties": {
             "automation": { "type": "object", "description": "Automation document with trigger and action arrays" }
         }, "required": ["automation"] }),
@@ -1550,27 +1624,11 @@ fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     }
 }
 
-fn get_world_model(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
-    if rt.project.world.is_empty() {
-        return json!({ "ok": true, "reading": true, "world": null,
-            "note": "No physical world model has been drawn yet." });
-    }
-    let mut world = rt.project.world.context(&rt.project);
-    if let Some(query) = str_arg(a, "floor") {
-        let needle = query.to_lowercase();
-        if let Some(floors) = world.get_mut("floors").and_then(Value::as_array_mut) {
-            floors.retain(|floor| floor.get("name").and_then(Value::as_str)
-                .is_some_and(|name| name.to_lowercase().contains(&needle)));
-        }
-    }
-    json!({ "ok": true, "reading": true, "world": world })
-}
-
 fn preview_automation(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let Some(doc) = a.get("automation") else {
         return json!({ "error": "automation is required" });
     };
-    let mut preview = rt.project.world.preview_automation(&rt.project, doc);
+    let mut preview = crate::house::insight::preview(rt, doc);
     preview["reading"] = json!(true);
     preview
 }
@@ -2558,9 +2616,11 @@ const TRUTH: &str = "TRUTH\n\
          you can do here, because nobody finds out until they walk in.\n";
 
 const SPATIAL_GUIDANCE: &str = "SPATIAL CONTEXT\n\
-         When a question depends on layout, sight, coverage, a barrier, an open plan, stairs, \
-         or which light or sensor affects a place, call get_world_model before answering. It is \
-         a reading, not a command. If there is no model, say that rather than guessing.\n\
+         What is known about the layout is in the room cards: the floor a room is on, its size, \
+         what it is next to and through what, what is standing in it, and how far each device in \
+         it reaches. Read it there. For a room you were not given a card for, call get_room. A \
+         card that says nothing about the plan means nobody has drawn that room — say so rather \
+         than guessing, and never infer what is next to what from a name.\n\
          Before creating or changing an automation whose effect depends on where a sensor sees \
          or a light reaches, use verify_automation when you have a rule document. It combines \
          contract checks, conflicts, historical replay and the advisory spatial preview; explain \

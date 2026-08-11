@@ -1,13 +1,20 @@
-//! The physical world model: floors, barriers, placed devices, and the small amount of
-//! deterministic geometry an automation needs to explain its real-world effect.
+//! The physical world model: floors, barriers, placed devices — on its way out.
 //!
-//! This deliberately is not a CAD system or a lighting renderer.  It records the facts that
-//! change automation behaviour — where a sensor can see, where a light reaches, and what a
-//! wall, half-wall, opening, or stairwell lets through — in metres and from one source of truth.
+//! This was the second drawing of the house. [`crate::floorplan`] is the one that stays, and
+//! everything that *asked this a question* has moved there: coverage and pose live on a
+//! placement, the automation preview is [`crate::house::insight::preview`], and what an
+//! assistant is told about the layout is the room card in [`crate::api::ai`]. The geometry that
+//! used to be at the bottom of this file went with them, so there is one answer to "what can
+//! that sensor see" rather than two that can drift.
+//!
+//! What is left is the shape of the old document and the two things that still read one: the
+//! validator, and the scanner-capture importer. They exist so a controller holding a world model
+//! can still be *read* — see [`crate::world_migration`], which folds one into the plan — and they
+//! go when the last one has been folded.
 
-use crate::house::project::{BindingId, Project};
+use crate::house::project::BindingId;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WORLD_VERSION: u32 = 1;
@@ -308,119 +315,6 @@ impl WorldModel {
         }
         out
     }
-
-    /// A compact, structured briefing for an LLM or a read-only floorplan. Values are already
-    /// resolved to human names, so a caller does not need to join the project again.
-    pub fn context(&self, project: &Project) -> Value {
-        json!({
-            "version": self.version,
-            "floors": self.floors.iter().map(|f| json!({
-                "id": f.id, "name": f.name, "elevation_m": f.elevation,
-                "spaces": f.spaces.iter().map(|s| json!({
-                    "id": s.id, "name": s.name, "room": s.room_id.and_then(|id|
-                        project.rooms.iter().find(|r| r.id == id).map(|r| r.title.clone())),
-                })).collect::<Vec<_>>(),
-                "open_boundaries": f.boundaries.iter().filter(|b| b.kind == BoundaryKind::Open)
-                    .map(|b| b.id.clone()).collect::<Vec<_>>(),
-                "connects_to": f.connectors.iter().filter_map(|c| c.to_floor.clone())
-                    .collect::<Vec<_>>(),
-                "furniture": f.furniture.iter().map(|item| json!({
-                    "id": item.id, "kind": item.kind, "x": item.x, "y": item.y,
-                    "width_m": item.width, "depth_m": item.depth,
-                    "height_m": item.height, "heading_deg": item.heading_deg,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
-            "placed_devices": self.placements.iter().filter_map(|(id, pose)| project.binding(*id)
-                .map(|b| json!({ "binding": id, "name": b.name, "kind": b.proxy_type,
-                    "floor": pose.floor_id, "x": pose.x, "y": pose.y,
-                    "heading_deg": pose.heading_deg, "coverage": pose.coverage })))
-                .collect::<Vec<_>>(),
-        })
-    }
-
-    /// A deterministic, advisory preview. It never predicts a person or light level: it says
-    /// which named spaces the actual placed sensor/light geometry can reach.
-    pub fn preview_automation(&self, project: &Project, doc: &Value) -> Value {
-        if self.is_empty() {
-            return json!({ "ok": true, "observed_spaces": [], "illuminated_spaces": [],
-                "findings": [{ "level": "info",
-                    "message": "No physical world model has been drawn yet, so spatial impact cannot be assessed." }] });
-        }
-        let triggers: Vec<u32> = doc.get("trigger").and_then(Value::as_array).into_iter()
-            .flatten().filter_map(|v| v.get("binding").and_then(Value::as_u64))
-            .map(|id| id as u32).collect();
-        let mut targets: BTreeSet<u32> = BTreeSet::new();
-        for action in doc.get("action").and_then(Value::as_array).into_iter().flatten() {
-            match action.get("kind").and_then(Value::as_str) {
-                Some("device") => action.get("binding").and_then(Value::as_u64)
-                    .map(|id| { targets.insert(id as u32); }),
-                Some("room") => {
-                    if let Some(room) = action.get("room").and_then(Value::as_u64) {
-                        if let Some(r) = project.rooms.iter().find(|r| r.id == room as u32) {
-                            targets.extend(r.bindings.iter().copied());
-                        }
-                    }
-                    None
-                }
-                _ => None,
-            };
-        }
-        let mut findings = Vec::new();
-        let mut observed = BTreeSet::new();
-        let mut lit = BTreeSet::new();
-        for id in triggers {
-            let Some(binding) = project.binding(id) else { continue; };
-            if !is_sensor(&binding.proxy_type) { continue; }
-            let Some(pose) = self.placements.get(&id) else {
-                findings.push(json!({"level":"warning", "binding":id,
-                    "message": format!("{} is a trigger but has no world-model placement.", binding.name)}));
-                continue;
-            };
-            let spaces = self.covered_spaces(pose);
-            if spaces.is_empty() {
-                findings.push(json!({"level":"warning", "binding":id,
-                    "message": format!("{} has no configured detection coverage.", binding.name)}));
-            }
-            observed.extend(spaces);
-        }
-        for id in targets {
-            let Some(binding) = project.binding(id) else { continue; };
-            if !is_light(&binding.proxy_type) { continue; }
-            let Some(pose) = self.placements.get(&id) else {
-                findings.push(json!({"level":"warning", "binding":id,
-                    "message": format!("{} is controlled but has no world-model placement.", binding.name)}));
-                continue;
-            };
-            let spaces = self.covered_spaces(pose);
-            if spaces.is_empty() {
-                findings.push(json!({"level":"warning", "binding":id,
-                    "message": format!("{} has no configured light coverage.", binding.name)}));
-            }
-            lit.extend(spaces);
-        }
-        let missed: Vec<_> = observed.difference(&lit).cloned().collect();
-        if !observed.is_empty() && !lit.is_empty() && !missed.is_empty() {
-            findings.push(json!({"level":"warning", "spaces": missed,
-                "message":"The controlled lights do not cover every space the triggering sensor observes."}));
-        }
-        json!({
-            "ok": true,
-            "observed_spaces": observed.into_iter().collect::<Vec<_>>(),
-            "illuminated_spaces": lit.into_iter().collect::<Vec<_>>(),
-            "findings": findings,
-        })
-    }
-
-    fn covered_spaces(&self, pose: &DevicePose) -> BTreeSet<String> {
-        let Some(floor) = self.floor(&pose.floor_id) else { return BTreeSet::new(); };
-        floor.spaces.iter().filter_map(|space| {
-            let target = centroid(&space.points)?;
-            if covers(pose, target) && !blocked(floor, Point { x: pose.x, y: pose.y }, target,
-                                                   pose.height) {
-                Some(space.id.clone())
-            } else { None }
-        }).collect()
-    }
 }
 
 /// Decode either a native v1 world model or the wall-segment capture format used by scanner
@@ -580,8 +474,6 @@ fn capture_furniture_size(value: &Value) -> (f64, f64) {
      number(value, "depth").unwrap_or(fallback.1).abs() * sy)
 }
 
-fn is_light(kind: &str) -> bool { kind == "light" || kind.contains("light") }
-fn is_sensor(kind: &str) -> bool { kind == "sensor" || kind.contains("sensor") || kind.contains("occupancy") }
 fn label<'a>(id: &'a str, name: &'a str) -> &'a str { if name.is_empty() { id } else { name } }
 fn finite(at: &str, name: &str, value: f64, out: &mut Vec<String>) {
     if !value.is_finite() { out.push(format!("{at}: {name} is not a number")); }
@@ -611,33 +503,6 @@ fn orthogonal(points: &[Point]) -> bool {
     points.iter().zip(points.iter().cycle().skip(1)).take(points.len()).all(|(a, b)| axis(a, b))
 }
 fn segment_length(a: &Point, b: &Point) -> f64 { ((a.x-b.x).powi(2) + (a.y-b.y).powi(2)).sqrt() }
-fn centroid(points: &[Point]) -> Option<Point> {
-    if points.is_empty() { return None; }
-    let (x, y) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.x, y + p.y));
-    Some(Point { x: x / points.len() as f64, y: y / points.len() as f64 })
-}
-fn covers(pose: &DevicePose, target: Point) -> bool {
-    if pose.coverage.range <= 0.0 { return false; }
-    let dx = target.x - pose.x; let dy = target.y - pose.y;
-    if (dx*dx + dy*dy).sqrt() > pose.coverage.range { return false; }
-    if pose.coverage.kind == CoverageKind::Omni { return true; }
-    let angle = dy.atan2(dx).to_degrees();
-    let delta = ((angle - pose.heading_deg + 540.0) % 360.0 - 180.0).abs();
-    delta <= pose.coverage.beam_deg / 2.0
-}
-fn blocked(floor: &Floor, from: Point, to: Point, ray_height: f64) -> bool {
-    floor.boundaries.iter().filter(|b| b.kind != BoundaryKind::Open).any(|b| {
-        let wall_height = if b.kind == BoundaryKind::HalfWall { b.height } else { floor.ceiling_height };
-        if ray_height > wall_height || !segments_cross(from, to, b.start, b.end) { return false; }
-        // An archway is a real opening; doors and windows remain opaque in this static model.
-        !b.openings.iter().any(|o| o.kind == OpeningKind::Archway)
-    })
-}
-fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
-    fn orient(a: Point, b: Point, c: Point) -> f64 { (b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x) }
-    let ab_c = orient(a,b,c); let ab_d = orient(a,b,d); let cd_a = orient(c,d,a); let cd_b = orient(c,d,b);
-    ab_c * ab_d < -0.00001 && cd_a * cd_b < -0.00001
-}
 
 #[cfg(test)]
 mod tests {
@@ -652,12 +517,9 @@ mod tests {
         assert!(world.check().iter().any(|p| p.contains("horizontal or vertical")));
     }
 
-    #[test]
-    fn cone_does_not_reach_behind_it() {
-        let pose = DevicePose { floor_id:"g".into(), x:0., y:0., height:2., heading_deg:0., coverage:Coverage { kind:CoverageKind::Cone, range:5., beam_deg:90. } };
-        assert!(covers(&pose, Point{x:3.,y:0.}));
-        assert!(!covers(&pose, Point{x:-3.,y:0.}));
-    }
+    // `cone_does_not_reach_behind_it` moved with the geometry it tested: the cone is now
+    // `floorplan::covers`, and `a_cone_does_not_see_behind_itself` there is the same assertion
+    // against the drawing that is left.
 
     #[test]
     fn centred_capture_openings_and_small_scan_skew_import_cleanly() {

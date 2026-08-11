@@ -16,8 +16,8 @@ import { useDialog } from "../../components/Dialogs";
 import { Segmented } from "../../components/fields";
 import type { Adrift } from "../../lib/place";
 import {
-  MAX_PLAN, MAX_STOREYS, MIN_PLAN, UNDERLAY_FADE_MIN, WALL_MAX, WALL_MIN, clampPlan, ground, lowest,
-  turnUnderlay,
+  CEILING_MAX, MAX_PLAN, MAX_STOREYS, MIN_PLAN, UNDERLAY_FADE_MIN, WALL_MAX, WALL_MIN, clampPlan,
+  ground, lowest, turnUnderlay,
 } from "../../lib/plan";
 import { PLAN_MIME, planDrag, type PlanDrop } from "../../lib/plandrop";
 import { fromMetres, inputUnit, toMetres, type Unit } from "../../lib/units";
@@ -36,6 +36,7 @@ export const TOOLS: { id: Tool; label: string; key: string }[] = [
   { id: "halfwall", label: "Half wall", key: "h" },
   { id: "stairs", label: "Stairs", key: "s" },
   { id: "void", label: "Void", key: "o" },
+  { id: "furniture", label: "Furniture", key: "f" },
 ];
 
 /** The grid steps worth offering. `0` is a grid with no step, which `lib/snap.ts` reads as "every
@@ -128,6 +129,9 @@ export function Tools({
   // Top floor first, the way a building is drawn in section. Sorted rather than stored in order,
   // because `level` is the stack and array position is only what core happened to serialise.
   const stack = [...plan.storeys].sort((a, b) => b.level - a.level);
+  /** The floor on show. The same fallback the page uses, so the ceiling field below is never
+   *  editing a floor nobody is looking at. */
+  const here = plan.storeys.find((s) => s.id === storey) ?? lowest(plan.storeys);
 
   const putStoreys = (storeys: Storey[]) => edit(clampPlan({ ...plan, storeys }));
 
@@ -482,6 +486,12 @@ export function Tools({
                   <span className="sub">
                     {s.rooms.length ? `${s.rooms.length} room${s.rooms.length === 1 ? "" : "s"}` : "empty"}
                     {" · level "}{s.level}
+                    {/* Read out, never typed. Nothing on this page reads an elevation and core
+                        refuses a house whose elevations do not climb with its levels, so a field
+                        for it would be a way to make a drawing unsaveable in exchange for a
+                        number nobody uses. It is here because a world model that was folded in
+                        brought real measurements with it and they should not be invisible. */}
+                    {s.elevation != null && ` · ${s.elevation.toFixed(1)} m up`}
                   </span>
                 </button>
                 <button className="icon-btn" onClick={() => shift(s, 1)} title="Move up a level"
@@ -495,6 +505,23 @@ export function Tools({
               </li>
             ))}
           </ul>
+
+          {/* Floor to ceiling, for the floor on show. The only per-floor measurement the drawing
+              actually reads: a device's mounting height is bounded against it, and a plan that
+              has not said gets the tallest a ceiling may be — so this is the difference between
+              "2.4 m up" meaning under the ceiling and meaning nothing at all. Zero is a real
+              answer and is what almost every house says. */}
+          <Field label="Ceiling" value={fromMetres(here.ceiling_height ?? 0, unit)}
+                 lo={0} hi={fromMetres(CEILING_MAX, unit)} suffix={inputUnit(unit)}
+                 step={unit === "metric" ? 5 : 0.5}
+                 onChange={(v) => putStoreys(plan.storeys.map((s) =>
+                   (s.id === here.id ? { ...s, ceiling_height: toMetres(v, unit) } : s)))} />
+          <p className="pl-hint">
+            {here.ceiling_height
+              ? `Devices on ${here.name} may be mounted up to this high.`
+              : "Not measured. Until it is, a device may be put anywhere up to "
+                + `${CEILING_MAX} m up.`}
+          </p>
         </div>
 
         {/* Devices with nowhere to go, and the reason each one has nowhere.

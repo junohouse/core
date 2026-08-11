@@ -7,7 +7,6 @@ import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
 import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
-import { WorldModelPage } from "./pages/world/WorldModelPage";
 import { LogsPage } from "./pages/logs/LogsPage";
 import { FloorplanPage } from "./pages/plan/FloorplanPage";
 import logo from "./juno-logo.svg";
@@ -15,11 +14,10 @@ import logo from "./juno-logo.svg";
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "world" | "plan" | "automations" | "logs";
+type View = "design" | "plan" | "automations" | "logs";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
-  { id: "world", label: "World Model" },
   { id: "plan", label: "Floorplan" },
   { id: "automations", label: "Automations" },
   { id: "logs", label: "Logs" },
@@ -79,8 +77,6 @@ export default function App() {
       <div className="work">
         {view === "design"
           ? <SystemDesign project={project} refresh={refresh} />
-          : view === "world"
-          ? <WorldModelPage project={project} />
           : view === "plan"
           ? <FloorplanPage project={project} />
           : view === "automations"

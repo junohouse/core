@@ -56,6 +56,7 @@ use crate::runtime::Runtime;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// How far back to look. A month is enough for a weekday pattern to repeat four times, and short
 /// enough that a habit somebody has since dropped falls out of the window on its own.
@@ -1590,6 +1591,125 @@ pub struct Refused {
     pub detail: String,
 }
 
+/// What a rule would actually reach, read off the drawing.
+///
+/// Advisory and deterministic. It never predicts a person or a light level — it says which drawn
+/// rooms the placed sensor and light geometry covers, which is a different question from
+/// [`verify`]'s: a rule can be perfectly valid and still watch a corner of the hall nobody walks
+/// through, and that is the failure nobody notices until the light stops coming on.
+///
+/// It used to read a second model of the house that sat beside the plan and could disagree with
+/// it. There is one drawing now, so the reach comes off
+/// [`crate::floorplan::Floorplan::covered_rooms`], which subtracts the walls by asking which rooms
+/// are one open space rather than by tracing a ray against barrier objects a floorplan does not
+/// have — a wall here is the edge two rooms share, and what sight passes through is the openings
+/// in it.
+///
+/// **The keys are a contract.** The rule editor renders `observed_spaces`, `illuminated_spaces`
+/// and `findings` straight onto the screen and the assistant is handed the same object, so this
+/// shape is not free to change with the model behind it.
+pub fn preview(rt: &Runtime, doc: &Value) -> Value {
+    let plan = &rt.project.floorplan;
+    if plan.is_empty() {
+        return json!({ "ok": true, "observed_spaces": [], "illuminated_spaces": [],
+            "findings": [{ "level": "info",
+                "message": "No floorplan has been drawn yet, so spatial impact cannot be assessed." }] });
+    }
+
+    let triggers: Vec<BindingId> = doc
+        .get("trigger")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.get("binding").and_then(Value::as_u64))
+        .map(|id| id as BindingId)
+        .collect();
+    let mut targets: BTreeSet<BindingId> = BTreeSet::new();
+    for action in doc.get("action").and_then(Value::as_array).into_iter().flatten() {
+        match action.get("kind").and_then(Value::as_str) {
+            Some("device") => {
+                if let Some(id) = action.get("binding").and_then(Value::as_u64) {
+                    targets.insert(id as BindingId);
+                }
+            }
+            // A room action is every light in the room, so the preview has to expand it or a rule
+            // written the way people write them looks like it reaches nothing.
+            Some("room") => {
+                if let Some(id) = action.get("room").and_then(Value::as_u64)
+                    && let Some(room) = rt.project.rooms.iter().find(|r| r.id == id as RoomId)
+                {
+                    targets.extend(room.bindings.iter().copied());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut findings = Vec::new();
+    let observed = reached(rt, triggers, is_sensor, "a trigger", "detection", &mut findings);
+    let lit = reached(rt, targets, is_light, "controlled", "light", &mut findings);
+
+    let missed: Vec<_> = observed.difference(&lit).cloned().collect();
+    if !observed.is_empty() && !lit.is_empty() && !missed.is_empty() {
+        findings.push(json!({"level": "warning", "spaces": missed,
+            "message": "The controlled lights do not cover every space the triggering sensor observes."}));
+    }
+    json!({
+        "ok": true,
+        "observed_spaces": observed.into_iter().collect::<Vec<_>>(),
+        "illuminated_spaces": lit.into_iter().collect::<Vec<_>>(),
+        "findings": findings,
+    })
+}
+
+/// The named rooms this set of bindings reaches, complaining about the ones that reach nothing.
+///
+/// Sensors and lights are the same walk twice over, differing in which bindings are worth looking
+/// at and in two words of English, so they are one function rather than two loops that would come
+/// to disagree about what counts as a warning.
+///
+/// The two warnings are the useful half of the whole preview. "It is a trigger and nobody has said
+/// where it is" and "it is placed and nobody has said what it can see" are the two states in which
+/// a rule looks finished and reaches nothing, and neither is visible anywhere else.
+fn reached(
+    rt: &Runtime,
+    bindings: impl IntoIterator<Item = BindingId>,
+    wanted: fn(&str) -> bool,
+    role: &str,
+    sense: &str,
+    findings: &mut Vec<Value>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for id in bindings {
+        let Some(binding) = rt.project.binding(id) else { continue };
+        if !wanted(&binding.proxy_type) {
+            continue;
+        }
+        if !rt.project.floorplan.placement.devices.contains_key(&id) {
+            findings.push(json!({"level": "warning", "binding": id,
+                "message": format!("{} is {role} but has no place on the floorplan.", binding.name)}));
+            continue;
+        }
+        let rooms = rt.covers(id);
+        if rooms.is_empty() {
+            findings.push(json!({"level": "warning", "binding": id,
+                "message": format!("{} has no configured {sense} coverage.", binding.name)}));
+        }
+        out.extend(rooms);
+    }
+    out
+}
+
+/// A substring rather than an exact match, because a proxy type is a driver author's word:
+/// `occupancy_sensor`, `motion_sensor` and `sensor` are all the same thing to a preview, and a
+/// preview that only recognised one of them would silently stop warning about the other two.
+fn is_light(kind: &str) -> bool {
+    kind.contains("light")
+}
+fn is_sensor(kind: &str) -> bool {
+    kind.contains("sensor") || kind.contains("occupancy")
+}
+
 /// A consistent preflight for a rule, whether it was authored in the configurator, requested of
 /// the assistant, or offered as a data-backed suggestion.
 ///
@@ -1610,8 +1730,8 @@ pub struct Verification {
     pub conflicts: Vec<String>,
     /// A replay of the recorded history when it exists.
     pub backtest: Option<crate::house::backtest::Backtest>,
-    /// Advisory coverage from the physical world model. It remains useful as `ok: true` even
-    /// when the model has not been drawn yet.
+    /// Advisory coverage read off the floorplan. It remains useful as `ok: true` even when
+    /// nobody has drawn one — see [`preview`].
     pub spatial: Value,
 }
 
@@ -1633,7 +1753,7 @@ pub fn verify(
         .map(|name| format!("would fight the enabled rule `{name}`"))
         .collect::<Vec<_>>();
     let spatial = serde_json::to_value(draft)
-        .map(|doc| rt.project.world.preview_automation(&rt.project, &doc))
+        .map(|doc| preview(rt, &doc))
         .unwrap_or_else(|_| json!({ "findings": [] }));
     if let Some(findings) = spatial.get("findings").and_then(Value::as_array) {
         warnings.extend(findings.iter().filter_map(|f| {

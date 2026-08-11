@@ -1637,6 +1637,14 @@ impl Runtime {
         }
         self.project = project;
 
+        // A world model in what just arrived is folded into the floorplan here rather than in
+        // `Deserialize`, because this is the one funnel a restore and an import both come
+        // through — a `#[serde(from)]` on `Project` would have to list every field of it, and a
+        // field added later and forgotten there would be dropped from every document silently.
+        // Whatever the fold cannot represent is named in the report, which is what the caller
+        // already shows an installer.
+        problems.extend(crate::world_migration::fold(&mut self.project));
+
         // Instances are created from the restored project, not from `add_device`.
         for device in self
             .project

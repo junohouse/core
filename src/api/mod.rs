@@ -1030,7 +1030,7 @@ fn route(
                 return json!({ "error": "body must be JSON" });
             };
             let rt = rt.lock();
-            let preview = rt.project.world.preview_automation(&rt.project, &doc);
+            let preview = crate::house::insight::preview(&rt, &doc);
             let held = store.map(|store| store.lock());
             record_automation_audit(
                 held.as_deref(), "previewed", "ui",
@@ -2386,9 +2386,11 @@ fn route(
                 Err(e) => json!({ "error": format!("{e:#}") }),
             },
         },
-        // The physical model supersedes the legacy floorplan for new work. It is deliberately
-        // another document: an old drawing is preserved as a legacy view rather than rewritten
-        // behind the installer's back.
+        // The floorplan is the model now, and these four routes are the way out of the old one,
+        // not a second one to keep drawing in. Anything arriving here is folded onto the plan on
+        // the way in. The read stays because the fold refuses in exactly one case — a project
+        // that already has a plan drawn — and the refusal report sends the installer here to copy
+        // across by hand what the fold would otherwise have drawn over the top of.
         ("GET", "/world-model") => {
             let rt = rt.lock();
             serde_json::to_value(&rt.project.world)
@@ -2420,14 +2422,21 @@ fn route(
                 .filter(|binding| !known.contains(binding)).collect();
             model.placements.retain(|binding, _| known.contains(binding));
             rt.project.world = model;
-            json!({ "ok": true, "unplaced": unplaced })
+            // Folded on the way in, not left sitting in the field. Nothing reads a world model to
+            // answer anything any more — coverage, the automation preview and the room card all
+            // come off the floorplan — so a model accepted and stored would be a document that
+            // saved cleanly and changed nothing about the house, which is the worst way for this
+            // route to stop working. The fold refuses and says so when there is already a plan
+            // drawn, and that report is what the installer needs.
+            let report = crate::world_migration::fold(&mut rt.project);
+            json!({ "ok": true, "unplaced": unplaced, "report": report })
         }
 
         ("POST", "/world-model/import") => {
             let Ok(value) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let (model, report) = match crate::world::import_value(value) {
+            let (model, mut report) = match crate::world::import_value(value) {
                 Ok(model) => model,
                 Err(error) => return json!({ "error": error }),
             };
@@ -2437,6 +2446,9 @@ fn route(
             }
             let mut rt = rt.lock();
             rt.project.world = model;
+            // Same reason as the `PUT` above: a scan that landed nowhere any behaviour reads is a
+            // capture somebody waited twenty minutes for and cannot use.
+            report.extend(crate::world_migration::fold(&mut rt.project));
             json!({ "ok": true, "report": report })
         }
 
