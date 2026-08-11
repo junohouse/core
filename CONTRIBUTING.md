@@ -130,6 +130,12 @@ They are different and the distinction matters:
   [registry](https://github.com/junohouse/registry) repo. Which drivers *exist* and where to
   get them.
 
-`junod validate-driver` and `junod validate-index` are called by the registry's CI, so
-changing either type can break driver releases. Check
-[registry/.github/workflows](https://github.com/junohouse/registry) before altering them.
+Neither is called by a driver release any more, and that is deliberate. Both live in
+[driver-sdk](https://github.com/junohouse/driver-sdk), which is public: `junodrv` validates and
+packs, so a driver's CI needs no access to this repository, and the registry checks the index
+it was handed against the published JSON schema rather than by compiling core.
+
+`junod validate-driver` and `junod validate-index` are still the way to check a driver or an
+index against the contracts *this build* has — which is what makes them useful when a contract
+is what you are changing. Changing either shape still reaches drivers, just through
+driver-sdk's copy rather than through this one.

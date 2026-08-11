@@ -683,22 +683,22 @@ Driver side: `on_command(binding, cmd, params)` · `on_receive(control_or_socket
 ### Distribution — the registry
 
 First-party drivers live one-per-repo under
-[junohouse](https://github.com/junohouse), and those repos are private. Publishing is two
-halves on purpose:
+[junohouse](https://github.com/junohouse), public, each publishing its own build to its own
+releases. Publishing is two halves on purpose:
 
 - **`driver-ci` is public and needs no credentials.** It builds a driver for every platform a
-  controller runs, validates the manifest against the proxy contracts, and packs the
-  `.junodrv`. Anyone may call it on their own driver — which is what makes "anyone can write a
-  Juno driver" true rather than aspirational.
+  controller runs, validates the manifest against the proxy contracts, packs the `.junodrv`,
+  and attaches it to the driver's own release. Anyone may call it on their own driver — which
+  is what makes "anyone can write a Juno driver" true rather than aspirational.
 - **`certified.yml`, in the private registry repo, indexes it.** A reusable workflow in a
   private repo can only be called from inside the organisation, so a third party cannot index
   themselves as certified even by copying the file. Provenance is enforced by GitHub rather
   than by everybody agreeing not to.
 
-The payload does not live on the driver's own releases. A release asset on a private repo needs
-a token to download and a controller in a house has none, so certified packages go to an R2
-bucket on a public host and the index carries whatever URL the build stamped in. Core has no
-notion of where a driver came from and needs none.
+Core has no notion of where a driver's payload is hosted, and needs none: the index carries
+whatever URL the build stamped in. That is what keeps the day a driver repo goes private a
+change to one CI step — a release asset on a private repo needs a token and a house has
+none — rather than a change here. See the registry's README.
 
 Core's configurator fetches only the registry index:
 
@@ -710,7 +710,7 @@ Core's configurator fetches only the registry index:
     "name": "Sony Bravia (IP)",
     "manufacturer": "Sony",
     "repo": "junohouse/sony-bravia-ip",
-    "source": "closed",
+    "source": "open",
     "proxies": ["tv", "media_player"],
     "runtime": "native",
     "discovery": { "mdns": ["_bravia._tcp"], "mac_oui": ["FC:F1:52"] },

@@ -11,8 +11,8 @@ assistant and the dashboards talk to.
 cargo test                  # every shipped proxy validates, every doc TOML example parses
 cargo run -- list           # what device classes exist
 cargo run -- validate       # check the proxy contracts
-cargo run -- validate-driver path/to/manifest.toml   # used by the driver release CI
-cargo run -- validate-index  ../registry/index.json  # used by the registry CI
+cargo run -- validate-driver path/to/manifest.toml   # against the contracts in this build
+cargo run -- validate-index  ../registry/index.json  # against the contracts in this build
 ```
 
 ## What the house notices
