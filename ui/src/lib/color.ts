@@ -69,6 +69,17 @@ export function cctToHex(kelvin: number): string {
   return `#${ch(r)}${ch(g)}${ch(b)}`;
 }
 
+/** Kelvin, reciprocated. Its own inverse, so it converts both ways.
+ *
+ *  Kelvin is not a scale anybody can pick along. Between 2700 and 3700 a bulb changes from
+ *  candle to office; between 5500 and 6500 it hardly changes at all — so a picker laid out in
+ *  kelvin gives a third of its width to the part where everything happens and the rest to a
+ *  flat cream. Reciprocal megakelvin — mireds — is roughly perceptual, which is why the bridges
+ *  speak it: Hue's own `ct` is in mireds, 153 to 500. Everything here is still kelvin at the
+ *  edges, because that is what the contract, the driver and the person all say.
+ */
+export const mired = (n: number) => 1_000_000 / n;
+
 /** The white range as a strip to drag along, warm on the left.
  *
  *  This is the whole of what a "kelvin picker" library would sell. iro.js is the only one that
@@ -78,10 +89,13 @@ export function cctToHex(kelvin: number): string {
  *  screen reader and the touch handling already right.
  *
  *  Sampled rather than interpolated between the two ends, because the curve is not linear: a
- *  straight blend from 2700 to 6500 goes through a grey that no bulb makes.
+ *  straight blend from 2700 to 6500 goes through a grey that no bulb makes. Sampled evenly in
+ *  mireds so that it matches the slider underneath it, which is laid out that way — the colour
+ *  under the handle has to be the colour the handle is choosing.
  */
 export function cctGradient(min: number, max: number, stops = 9): string {
-  const at = (i: number) => cctToHex(min + ((max - min) * i) / (stops - 1));
+  const [warm, cool] = [mired(min), mired(max)];
+  const at = (i: number) => cctToHex(mired(warm + ((cool - warm) * i) / (stops - 1)));
   return `linear-gradient(90deg, ${
     Array.from({ length: stops }, (_, i) => at(i)).join(", ")})`;
 }
@@ -92,11 +106,32 @@ export function cctGradient(min: number, max: number, stops = 9): string {
  *  send a temperature the driver clamps, and the light would settle somewhere the picker never
  *  showed. The ends are always offered — "as warm as it goes" is a thing people ask for. */
 export function cctPresets(min: number, max: number): number[] {
-  const inside = [2200, 2700, 3000, 3500, 4000, 5000, 6500]
-    .filter((k) => k > min && k < max);
+  const inside = STOCK_CCT.filter((k) => k > min && k < max);
   // A Set because a fitting whose range ends on a stock temperature would otherwise draw that
   // swatch twice, and because a fixed-temperature one draws it once rather than as a pair.
   return [...new Set([min, ...inside, max])];
+}
+
+/** One per name below, so no two swatches in a row read the same. */
+const STOCK_CCT = [2200, 2700, 3000, 4000, 5000, 6500];
+
+/** What a temperature is called.
+ *
+ *  Nobody asks for 2700K. They ask for the warm one, and then want to know what it was so they
+ *  can ask for it again — so the name leads and the number follows it, rather than a number
+ *  with nothing to hang it on.
+ *
+ *  Plainly descriptive rather than the mood words a bridge's own app uses: those are that app's
+ *  scene names, they mean different temperatures in different apps, and a house here is full of
+ *  fittings from several. "Warm" is the same warm on all of them.
+ */
+export function cctName(kelvin: number): string {
+  if (kelvin <= 2400) return "Candle";
+  if (kelvin <= 2900) return "Warm";
+  if (kelvin <= 3600) return "Soft";
+  if (kelvin <= 4600) return "Neutral";
+  if (kelvin <= 5600) return "Cool";
+  return "Daylight";
 }
 
 /** One runnable check, over the things this file still owns.
@@ -133,6 +168,16 @@ export function check() {
     throw new Error(`gradient ends: ${strip}`);
   }
 
+  // And it is laid out in mireds, so its middle stop is the temperature halfway *to look at*
+  // rather than halfway in kelvin. Halfway between 2700 and 6500 is 3800-ish, not 4600: the
+  // kelvin midpoint gave the flat cream half the panel and squeezed the whole warm end into
+  // the first third.
+  const middle = cctGradient(2700, 6500, 3).match(/#[0-9a-f]{6}/g)?.[1];
+  if (middle !== cctToHex(mired((mired(2700) + mired(6500)) / 2))) {
+    throw new Error(`gradient midpoint: ${middle}`);
+  }
+  if (mired(mired(2700)) !== 2700) throw new Error("mired does not invert itself");
+
   // Presets stay inside what the fitting can reach, ends included, and strictly ascending —
   // which also catches the duplicate a range ending on a stock temperature used to produce.
   for (const [min, max] of [[2700, 6500], [2700, 4000], [3000, 3000], [2000, 2200]]) {
@@ -143,6 +188,17 @@ export function check() {
     if (ks.some((k, i) => i > 0 && k <= ks[i - 1])) {
       throw new Error(`presets out of order ${min}-${max}: ${ks.join()}`);
     }
+  }
+
+  // The stock temperatures are one per name. Two swatches side by side both saying "Warm" is
+  // two things to choose between with nothing to choose on.
+  const names = STOCK_CCT.map(cctName);
+  if (new Set(names).size !== names.length) {
+    throw new Error(`names repeat: ${names.join()}`);
+  }
+  // And the names run warm to cool with the numbers, so the row reads in one direction.
+  if (cctName(2000) !== "Candle" || cctName(2700) !== "Warm" || cctName(6500) !== "Daylight") {
+    throw new Error(`names: ${[2000, 2700, 6500].map(cctName).join()}`);
   }
 
   return "colour ok";

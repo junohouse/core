@@ -5,7 +5,9 @@ import EditableInputRGBA from "@uiw/react-color-editable-input-rgba";
 import Swatch from "@uiw/react-color-swatch";
 import { hsvaToHex, hexToHsva, type HsvaColor } from "@uiw/color-convert";
 import type { Automation, Command, Project } from "../api";
-import { cctGradient, cctPresets, cctToHex, projectColors, STOCK, type Hs } from "../lib/color";
+import {
+  cctGradient, cctName, cctPresets, cctToHex, mired, projectColors, STOCK, type Hs,
+} from "../lib/color";
 
 /** What a light is being told to become.
  *
@@ -153,36 +155,53 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
   );
 }
 
-/** The white picker: a strip from this fitting's warmest to its coolest, and the temperatures
- *  worth a name under it.
+/** The white picker: a panel of the whites this fitting can make, with a puck to drag across
+ *  it, and the ones worth a name underneath.
  *
- *  The strip is painted rather than labelled because nobody chooses 3000K by its number — they
- *  choose the one that looks like the rest of the room, and then read off what it was. The
- *  number is still there, and still typed against `step`, for the installer who was handed a
- *  specification.
+ *  Big and painted, in the shape the bridge apps have taught everybody, because nobody chooses
+ *  3000K by its number — they choose the one that looks like the rest of the room, and then
+ *  want to know what it was so they can ask for it again. So the name leads, the number follows
+ *  it, and the puck carries the colour it is standing on.
+ *
+ *  It is still a range input under the paint. That is the whole trick: the panel is its track
+ *  and the puck is its thumb, so dragging, clicking anywhere along it, the arrow keys, Home and
+ *  End, touch, focus and "slider, 2700, minimum 2700, maximum 6500" all come free and correct.
+ *  A div with pointer handlers would have been the same picture and none of that.
  */
 function Cct({ value, range, onChange }: {
   value: number; range: { min: number; max: number }; onChange: (kelvin: number) => void;
 }) {
-  const presets = cctPresets(range.min, range.max);
+  // The slider runs in mireds from the warm end, which is what makes the panel worth dragging
+  // along — see `mired`. One mired a step is finer than anybody can see. Kelvin comes back
+  // rounded to ten, because 3704K is a conversion artefact and 3700K is a temperature.
+  const span = Math.max(1, Math.round(mired(range.min) - mired(range.max)));
+  const at = (kelvin: number) => Math.round(mired(range.min) - mired(kelvin));
+  const kelvinAt = (step: number) => Math.min(range.max, Math.max(range.min,
+    Math.round(mired(mired(range.min) - step) / 10) * 10));
+
   return (
     <div className="cctfield">
-      <div className="cctrow">
-        <span className="swatch big" style={{ background: cctToHex(value) }} aria-hidden />
-        <input className="cct-slider" type="range" step={50}
-               min={range.min} max={range.max} value={value}
-               aria-label="Colour temperature"
-               style={{ ["--cct" as string]: cctGradient(range.min, range.max) }}
-               onChange={(e) => onChange(Number(e.target.value))} />
-        <span className="cct-k">{value}K</span>
+      <div className="cct-read">
+        <b>{cctName(value)}</b>
+        <span className="sub">{value}K</span>
       </div>
+
+      <input className="cct-panel" type="range" step={1} min={0} max={span} value={at(value)}
+             aria-label="Colour temperature" aria-valuetext={`${cctName(value)}, ${value} kelvin`}
+             style={{
+               ["--cct" as string]: cctGradient(range.min, range.max),
+               ["--k" as string]: cctToHex(value),
+             }}
+             onChange={(e) => onChange(kelvinAt(Number(e.target.value)))} />
+
       <div className="cctpresets">
-        {presets.map((k) => (
-          <button key={k} type="button" title={`${k}K`} aria-label={`${k} kelvin`}
-                  aria-pressed={k === value}
-                  className={"swatch" + (k === value ? " on" : "")}
-                  style={{ background: cctToHex(k) }}
-                  onClick={() => onChange(k)} />
+        {cctPresets(range.min, range.max).map((k) => (
+          <button key={k} type="button" className={"cctname" + (k === value ? " on" : "")}
+                  aria-pressed={k === value} aria-label={`${cctName(k)}, ${k} kelvin`}
+                  title={`${k}K`} onClick={() => onChange(k)}>
+            <span className="swatch" style={{ background: cctToHex(k) }} aria-hidden />
+            {cctName(k)}
+          </button>
         ))}
       </div>
     </div>

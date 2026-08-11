@@ -116,27 +116,48 @@
 .colourfield { display:flex; flex-direction:column; gap:10px; }
 .colourfield-body { display:flex; align-items:center; gap:14px; }
 .colourfield-side { display:flex; flex-direction:column; gap:4px; }
-/* White: a strip from this fitting's warmest to its coolest, painted with the temperatures it
-   can actually reach — see `cctGradient` for why this is a range input and not a library. */
-.cctfield { display:flex; flex-direction:column; gap:8px; }
-.cctrow { display:flex; align-items:center; gap:8px; }
-.cct-k { font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums;
-         min-width:48px; text-align:right; }
+/* White. A panel of the whites this fitting can make with a puck to drag across it — still a
+   range input underneath, which is where the keyboard and the screen reader come from. See
+   `Cct` in components/fields.tsx, and `cctGradient` for why there is no library here.
+
+   The sizes are shared between the track and the thumb: a thumb centres itself on a track by
+   `margin-top`, and the two drifting apart is what makes one of these sit crooked. */
+.cctfield { --cct-h:64px; --cct-puck:30px;
+            display:flex; flex-direction:column; gap:10px; }
+.cct-read { display:flex; align-items:baseline; gap:8px; }
+.cct-read .sub { font-variant-numeric:tabular-nums; }
+
+/* Written against the element as well as the class, to beat the 170px every other range in a
+   control surface is given a few rules up. */
+.cctfield input[type="range"] { width:100%; height:var(--cct-h); background:transparent;
+             cursor:pointer; -webkit-appearance:none; appearance:none; }
+.cct-panel::-webkit-slider-runnable-track { height:var(--cct-h); border-radius:12px;
+             background:var(--cct); border:1px solid #ffffff20; }
+.cct-panel::-moz-range-track { height:var(--cct-h); border-radius:12px;
+             background:var(--cct); border:1px solid #ffffff20; }
+/* The puck carries the colour it is standing on rather than hiding it, and rides a white ring
+   so it stays findable at the warm end and at the cool one. */
+.cct-panel::-webkit-slider-thumb { -webkit-appearance:none;
+             width:var(--cct-puck); height:var(--cct-puck); border-radius:50%;
+             margin-top:calc((var(--cct-h) - var(--cct-puck)) / 2);
+             background:var(--k); border:3px solid #fff; cursor:grab;
+             box-shadow:0 0 0 1px #0006, 0 2px 6px #0007; }
+.cct-panel::-moz-range-thumb { width:var(--cct-puck); height:var(--cct-puck); border-radius:50%;
+             background:var(--k); border:3px solid #fff; cursor:grab;
+             box-shadow:0 0 0 1px #0006, 0 2px 6px #0007; }
+.cct-panel:active::-webkit-slider-thumb { cursor:grabbing; }
+.cct-panel:focus-visible { outline:2px solid var(--accent); outline-offset:3px;
+             border-radius:12px; }
+
+/* The named whites. A dot and a word, because "Warm" is what somebody is looking for and
+   2700 is what they want to read off once they have found it. */
 .cctpresets { display:flex; flex-wrap:wrap; gap:6px; }
-.cct-slider { flex:1; min-width:110px; height:20px; background:transparent;
-              -webkit-appearance:none; appearance:none; }
-/* The thumb is a ring, not a disc: a solid one covers the colour under it, which is the part
-   of this control somebody is actually looking at. */
-.cct-slider::-webkit-slider-runnable-track { height:20px; border-radius:10px;
-              background:var(--cct); border:1px solid #ffffff20; }
-.cct-slider::-webkit-slider-thumb { -webkit-appearance:none; width:14px; height:14px;
-              margin-top:3px; border-radius:50%; background:transparent; cursor:pointer;
-              border:2px solid #fff; box-shadow:0 0 0 1px #0009, 0 1px 3px #0008; }
-.cct-slider::-moz-range-track { height:20px; border-radius:10px; background:var(--cct);
-              border:1px solid #ffffff20; }
-.cct-slider::-moz-range-thumb { width:14px; height:14px; border-radius:50%; cursor:pointer;
-              background:transparent; border:2px solid #fff; box-shadow:0 0 0 1px #0009; }
-.cct-slider:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.cctname { display:flex; align-items:center; gap:6px; padding:4px 9px 4px 5px;
+           border:1px solid var(--line); border-radius:20px; background:transparent;
+           color:var(--dim); font:inherit; font-size:12px; cursor:pointer; }
+.cctname:hover { color:var(--text); background:#ffffff0a; }
+.cctname.on { color:var(--text); border-color:var(--accent); background:#6ea8ff1a; }
+.cctname .swatch { width:14px; height:14px; border-radius:50%; cursor:inherit; }
 .swatch { width:22px; height:22px; border-radius:6px; border:1px solid #ffffff20;
           padding:0; cursor:pointer; }
 .swatch.big { width:30px; height:30px; cursor:default; }
