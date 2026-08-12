@@ -1056,79 +1056,70 @@ impl Runtime {
         // A native plugin has to exist on disk to be loaded, so keep the extracted copy
         // somewhere stable rather than a temp file that vanishes under us.
         let dir = self.plugin_dir.join(&id);
-        let payload = pkg.payload.clone();
-        let payload_name = pkg.payload_name.clone();
 
-        enum Kind {
-            Declarative,
-            Native,
-            Adapter,
-        }
-        let (module, module_kind): (Arc<dyn DriverModule>, Kind) = match pkg.manifest.driver.runtime
-        {
-            crate::driver::manifest::Runtime::Declarative => {
-                let spec = String::from_utf8_lossy(&payload).to_string();
-                let primary = pkg.manifest.primary_proxy().unwrap_or(1);
-                (
-                    Arc::new(
-                        crate::driver::Declarative::parse(&spec, primary)
-                            .map_err(|e| anyhow::anyhow!("commands.toml: {e}"))?,
-                    ),
-                    Kind::Declarative,
-                )
-            }
-            crate::driver::manifest::Runtime::Native => (
-                Arc::new(
-                    crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
-                        .for_driver(&id),
-                ),
-                Kind::Native,
-            ),
-            // An adapter's code is not here — it runs in a child process that
-            // `crate::driver::adapter::Adapters` spawns and supervises. So the package is
-            // written out whole rather than read into memory: the `exec` in its `[adapter]`
-            // table is resolved against this tree, and the process is started later, by
-            // `Runtime::tick_adapters`, once somebody adopts a coordinator for it.
-            crate::driver::manifest::Runtime::Adapter => {
-                crate::driver::Package::unpack(path, &dir)?;
-                (
-                    Arc::new(crate::driver::RemoteModule::new(
-                        id.clone(),
-                        self.adapters.handles(),
-                        Arc::clone(&self.adapters.node_of),
-                    )) as Arc<dyn DriverModule>,
-                    Kind::Adapter,
-                )
-            }
-            // Named in the manifest format, but nothing here runs them yet. Saying so is
-            // the point: the catch-all this replaces handed a `.py` to the native plugin
-            // loader, which failed as "not a valid library" — a message about the wrong
-            // thing entirely.
-            other => anyhow::bail!(
-                "{id} declares runtime `{other:?}`, which this controller cannot run yet"
-            ),
-        };
+        use crate::driver::manifest::Runtime;
 
-        // Every driver in the package gets its own handle onto the same code, so the payload
-        // is told which one it is answering as.
+        // Every driver in the package, lead first.
         let mut all = vec![pkg.manifest];
         all.extend(pkg.extra);
 
+        // An adapter's code is not here — it runs in a child process that
+        // `crate::driver::adapter::Adapters` spawns and supervises. So the package is written
+        // out whole rather than read into memory: the `exec` in its `[adapter]` table is
+        // resolved against this tree, and the process is started later, by
+        // `Runtime::tick_adapters`, once somebody adopts a coordinator for it.
+        //
+        // Once for the package, not once per driver: they share the tree, and unpacking
+        // replaces the destination, so doing it per driver would delete the previous one's
+        // files out from under it.
+        if all.iter().any(|m| m.driver.runtime == Runtime::Adapter) {
+            crate::driver::Package::unpack(path, &dir)?;
+        }
+
+        // Each driver is built from the runtime *its own* manifest declares, against the
+        // payload `Package::read` resolved for it.
+        //
+        // This used to read the lead's runtime once and apply it to everything in the package,
+        // which was fine while a package was always one runtime and wrong the moment it was not.
+        // One product is often reachable two ways — an Apple TV over its Companion link is a
+        // plugin, the same television over an IR emitter is a `commands.toml` and no code at all
+        // — and those want to be one catalog entry. The other half of the point is what does
+        // *not* happen: a house that only ever adopts the IR driver never maps a shared library
+        // full of pairing crypto it will never call.
         for manifest in all {
             let this = manifest.driver.id.clone();
-            let handle: Arc<dyn DriverModule> = match module_kind {
-                Kind::Declarative => Arc::clone(&module),
-                Kind::Native => Arc::new(
+            let (payload_name, payload) = pkg.payloads.get(&this).cloned().unwrap_or_default();
+
+            let handle: Arc<dyn DriverModule> = match manifest.driver.runtime {
+                Runtime::Declarative => {
+                    let spec = String::from_utf8_lossy(&payload).to_string();
+                    let primary = manifest.primary_proxy().unwrap_or(1);
+                    Arc::new(
+                        crate::driver::Declarative::parse(&spec, primary)
+                            .map_err(|e| anyhow::anyhow!("{this}: commands.toml: {e}"))?,
+                    )
+                }
+                // A handle each onto the same library, so the payload is told which driver it
+                // is answering as. The library itself is mapped once — `Plugin::from_bytes`
+                // is content-addressed and the file is already there for the second caller.
+                Runtime::Native => Arc::new(
                     crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
                         .for_driver(&this),
                 ),
                 // Every driver in an adapter package addresses the same process; which one a
                 // frame is for is carried by `coord`, not by having a module each.
-                Kind::Adapter => Arc::new(crate::driver::RemoteModule::new(
+                Runtime::Adapter => Arc::new(crate::driver::RemoteModule::new(
                     this.clone(),
                     self.adapters.handles(),
                     Arc::clone(&self.adapters.node_of),
                 )),
+                // Named in the manifest format, but nothing here runs them yet. Saying so is
+                // the point: the catch-all this replaces handed a `.py` to the native plugin
+                // loader, which failed as "not a valid library" — a message about the wrong
+                // thing entirely.
+                other => anyhow::bail!(
+                    "{this} declares runtime `{other:?}`, which this controller cannot run yet"
+                ),
             };
             self.load_driver_sourced(
                 manifest,
