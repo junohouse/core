@@ -1,14 +1,21 @@
-//! The physical world model: floors, barriers, placed devices, and the small amount of
-//! deterministic geometry an automation needs to explain its real-world effect.
+//! The physical world model: floors, barriers, placed devices — on its way out.
 //!
-//! This deliberately is not a CAD system or a lighting renderer.  It records the facts that
-//! change automation behaviour — where a sensor can see, where a light reaches, and what a
-//! wall, half-wall, opening, or stairwell lets through — in metres and from one source of truth.
+//! This was the second drawing of the house. [`crate::floorplan`] is the one that stays, and
+//! everything that *asked this a question* has moved there: coverage and pose live on a
+//! placement, the automation preview is [`crate::house::insight::preview`], and what an
+//! assistant is told about the layout is the room card in [`crate::api::ai`]. The geometry that
+//! used to be at the bottom of this file went with them, so there is one answer to "what can
+//! that sensor see" rather than two that can drift.
+//!
+//! What is left is the shape of the old document and the two things that still read one: the
+//! validator, and the scanner-capture importer. They exist so a controller holding a world model
+//! can still be *read* — see [`crate::world_migration`], which folds one into the plan — and they
+//! go when the last one has been folded.
 
 use crate::driver::Args;
 use crate::house::project::{BindingId, Project};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WORLD_VERSION: u32 = 1;

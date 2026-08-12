@@ -3,7 +3,7 @@ import { House, Plus, Router, TriangleAlert, Wand2 } from "lucide-react";
 import type { Device, Project, Room } from "../../api";
 import { dragPayload, draggedDevices } from "../../lib/dragsel";
 import { activate, cx } from "../../lib/ui";
-import { classIcon, RoomIcon } from "../../components/icons";
+import { classIcon, RoomIcon, Twisty } from "../../components/icons";
 import { Tip } from "../../components/Dialogs";
 import { bridgesOf, devicesIn, unplacedOf } from "./tree";
 import type { MenuTarget, Sel } from "./SystemDesign";
@@ -76,7 +76,7 @@ export function SystemTree({
              role="treeitem" tabIndex={0} aria-selected={sel.kind === "project"}
              onKeyDown={(e) => activate(e, () => onSelect({ kind: "project" }))}
              onClick={() => onSelect({ kind: "project" })}>
-          <span className="tw-tw">▾</span>
+          <Twisty open />
           <span className="tw-ic"><House size={14} strokeWidth={1.8} /></span>
           <span className="tw-label">Project</span>
           <span className="tw-meta">{project.devices.length}</span>
@@ -88,7 +88,7 @@ export function SystemTree({
                  role="treeitem" tabIndex={0} aria-expanded={openBridges}
                  onKeyDown={(e) => activate(e, () => onToggleBridges())}
                  onClick={() => onToggleBridges()}>
-              <span className="tw-tw">{openBridges ? "▾" : "▸"}</span>
+              <Twisty open={openBridges} />
               <span className="tw-ic"><Router size={14} strokeWidth={1.8} /></span>
               <span className="tw-label">Bridges</span>
               <span className="tw-meta">{bridges.length}</span>
@@ -129,9 +129,8 @@ export function SystemTree({
                      if (dragged) onDropDevices(dragged, room.title);
                      else onDropDriver(p, room);
                    }}>
-                <span className="tw-tw" onClick={(e) => { e.stopPropagation(); onToggleRoom(room.id); }}>
-                  {devices.length ? (isOpen ? "▾" : "▸") : ""}
-                </span>
+                <Twisty open={devices.length ? isOpen : undefined}
+                        onToggle={(e) => { e.stopPropagation(); onToggleRoom(room.id); }} />
                 <span className="tw-ic">
                   <RoomIcon title={room.title} icon={room.icon} />
                 </span>
@@ -152,7 +151,7 @@ export function SystemTree({
         {unplaced.length > 0 && (
           <>
             <div className="tw-row" style={{ paddingLeft: 14, color: "var(--dim)" }}>
-              <span className="tw-tw">▾</span>
+              <Twisty open />
               <span className="tw-ic"><Wand2 size={14} strokeWidth={1.8} /></span>
               <span className="tw-label">Not in a room</span>
               <span className="tw-meta">{unplaced.length}</span>
@@ -213,9 +212,9 @@ export function DeviceNode({ device, project, depth, sel, marked, expanded, onEx
              onMenu(e, { kind: "device", device });
            }}
            onClick={(e) => onPick(device.id, e)}>
-        <span className="tw-tw" onClick={(e) => { e.stopPropagation(); onExpand(device.id); }}>
-          {device.bindings.length > 1 || isBridge || children.length > 0 ? (open ? "▾" : "▸") : ""}
-        </span>
+        <Twisty open={device.bindings.length > 1 || isBridge || children.length > 0
+                  ? open : undefined}
+                onToggle={(e) => { e.stopPropagation(); onExpand(device.id); }} />
         <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
           {classIcon(device.bindings[0]?.kind ?? "")}
         </span>

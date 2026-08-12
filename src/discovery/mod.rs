@@ -23,7 +23,7 @@ pub mod sddp;
 pub mod ssdp;
 pub mod survey;
 
-use crate::driver::host::{Candidate, Connect, Request, SetupStep};
+use crate::driver::host::{Accept, Candidate, Connect, Request, SetupStep};
 use crate::driver::{Args, DeviceId};
 use crate::house::project::RoomId;
 use crate::runtime::Runtime;
@@ -376,7 +376,9 @@ fn drive(
             SetupStep::Session {
                 session: id,
                 open,
+                accept,
                 send,
+                send_bytes,
                 read_ms,
                 close,
                 note,
@@ -385,10 +387,24 @@ fn drive(
                     say(&note);
                 }
                 let mut next = Args::new();
-                match exchange(&mut lines, id, open, &send, read_ms, close) {
-                    Ok((id, received)) => {
+                match exchange(&mut lines, id, open, accept, &send, &send_bytes, read_ms, close) {
+                    Ok((id, heard, peer)) => {
                         next.insert("session".into(), json!(id));
-                        next.insert("received".into(), json!(received));
+                        // One key or the other, never both: which one is there tells the driver
+                        // which shape it is being answered in, and an empty `received_bytes` is
+                        // "nothing arrived yet" rather than "not a binary session".
+                        match heard {
+                            Heard::Text(text) => next.insert("received".into(), json!(text)),
+                            Heard::Bytes(bytes) => {
+                                next.insert("received_bytes".into(), json!(bytes))
+                            }
+                        };
+                        // Who dialled in. Only an accepted session has one, and without it a
+                        // driver that was found by being connected to would have to ask an
+                        // installer to type an address core already knows.
+                        if let Some(peer) = peer {
+                            next.insert("peer".into(), json!(peer));
+                        }
                     }
                     // A refused connection is data, not a crash — the same reasoning as
                     // Fetch. A driver waiting on a button press expects to be rebuffed.
@@ -476,14 +492,28 @@ fn make_identity(common_name: &str) -> Result<(String, String), String> {
 /// Everything protocol-shaped is missing from this on purpose. Core does not know where a
 /// message ends, which replies are acknowledgements, or what counts as an answer — that is
 /// the knowledge that makes a driver a driver, and it stays there.
+/// What a session step heard back, in whichever shape it asked for.
+///
+/// An enum rather than two fields because exactly one of them is ever meaningful, and a pair
+/// where one half is always empty is the kind of thing a caller eventually reads the wrong half
+/// of. A pairing handshake that silently used the lossy half would fail as a crypto error a long
+/// way from here.
+enum Heard {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
 fn exchange(
     lines: &mut BTreeMap<u32, Line>,
     id: Option<u32>,
     open: Option<Connect>,
+    accept: Option<Accept>,
     send: &str,
+    send_bytes: &[u8],
     read_ms: u32,
     close: bool,
-) -> Result<(u32, String), String> {
+) -> Result<(u32, Heard, Option<String>), String> {
+    let mut peer = None;
     let id = match id {
         Some(id) => {
             if !lines.contains_key(&id) {
@@ -492,11 +522,24 @@ fn exchange(
             id
         }
         None => {
-            let c = open.ok_or("a new session needs somewhere to connect")?;
-            let line = match (c.tls, c.client_cert.as_deref(), c.client_key.as_deref()) {
-                (true, Some(cert), Some(key)) => Line::connect_tls(&c.host, c.port, cert, key)?,
-                (true, _, _) => Line::connect_secure(&c.host, c.port)?,
-                (false, _, _) => Line::connect(&c.host, c.port)?,
+            let line = match (open, accept) {
+                (Some(c), _) => match (c.tls, c.client_cert.as_deref(), c.client_key.as_deref()) {
+                    (true, Some(cert), Some(key)) => {
+                        Line::connect_tls(&c.host, c.port, cert, key)?
+                    }
+                    (true, _, _) => Line::connect_secure(&c.host, c.port)?,
+                    (false, _, _) => Line::connect(&c.host, c.port)?,
+                },
+                (None, Some(a)) => {
+                    let (line, from) = wait_for(&a, read_ms)?;
+                    peer = Some(from);
+                    line
+                }
+                (None, None) => {
+                    return Err("a new session needs somewhere to connect, or something to \
+                                wait for"
+                        .into());
+                }
             };
             let id = lines.keys().last().copied().unwrap_or(0) + 1;
             lines.insert(id, line);
@@ -505,15 +548,137 @@ fn exchange(
     };
 
     let line = lines.get_mut(&id).expect("just inserted or checked");
-    if !send.is_empty() {
-        line.send(send.as_bytes())?;
-    }
-    let received = line.read_available(Duration::from_millis(read_ms as u64));
+    let wait = Duration::from_millis(read_ms as u64);
+
+    // Asking with bytes answers with bytes, for the whole step. A handshake is bytes in both
+    // directions or it is neither — reading a ChaCha20 reply through the text path would replace
+    // most of it, and a driver cannot tell that happened.
+    let heard = if !send_bytes.is_empty() {
+        line.send(send_bytes)?;
+        Heard::Bytes(line.read_bytes_available(wait))
+    } else {
+        if !send.is_empty() {
+            line.send(send.as_bytes())?;
+        }
+        Heard::Text(line.read_available(wait))
+    };
 
     if close {
         lines.remove(&id);
     }
-    Ok((id, received))
+    Ok((id, heard, peer))
+}
+
+/// Listen for the device to dial us, saying so over mDNS while we wait.
+///
+/// The inverse of dialling out, and it exists because some pairing flows only happen inbound —
+/// see `Accept`. Core owns all three moving parts and drops all three when this returns: the
+/// listener, the advertisement, and the TLS identity.
+///
+/// One connection. A pairing flow expects exactly one device to answer, and accepting a second
+/// would mean deciding which of two panels is the one somebody is standing in front of.
+fn wait_for(accept: &Accept, read_ms: u32) -> Result<(Line, String), String> {
+    let listener = std::net::TcpListener::bind(("0.0.0.0", accept.port))
+        .map_err(|e| format!("cannot listen on port {}: {e}", accept.port))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("cannot read the port back: {e}"))?
+        .port();
+
+    // Advertised only while we are waiting. A service record that outlives the flow is one a
+    // panel can dial into a listener that is not there any more, which fails in a way nobody
+    // can see from either end.
+    let _advert = accept
+        .mdns_type
+        .is_empty()
+        .then_some(Ok(None))
+        .unwrap_or_else(|| advertise(&accept.mdns_type, &accept.mdns_name, port).map(Some))?;
+
+    // Blocking, with the driver's own deadline — a pairing step is somebody walking to a panel
+    // and pressing Pair, so the driver decides how long that is worth waiting for.
+    listener
+        .set_nonblocking(false)
+        .map_err(|e| format!("cannot configure the listener: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(read_ms.max(1) as u64);
+    let (socket, from) = loop {
+        // `accept` has no timeout of its own, so the deadline is enforced by polling. A
+        // pairing flow is a person walking across a room; 200 ms of latency does not matter and
+        // a thread parked for ever does.
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("cannot configure the listener: {e}"))?;
+        match listener.accept() {
+            Ok((socket, from)) => {
+                socket.set_nonblocking(false).ok();
+                break (socket, from.ip().to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err("nothing connected — start pairing on the device".into());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(format!("listening failed: {e}")),
+        }
+    };
+
+    if !accept.tls {
+        return Ok((Line::from_stream(socket), from));
+    }
+    // The far side does not verify what we present — in these flows it is about to issue us a
+    // certificate of our own — so an ephemeral self-signed one is the honest default and saves
+    // every driver from carrying a crypto stack to make one.
+    let (cert, key) = match (accept.cert.as_deref(), accept.key.as_deref()) {
+        (Some(cert), Some(key)) => (cert.to_string(), key.to_string()),
+        _ => self_signed(&accept.mdns_name)?,
+    };
+    Ok((Line::accept_tls(socket, &cert, &key)?, from))
+}
+
+/// Say a service is here, for as long as the returned handle lives.
+fn advertise(ty: &str, name: &str, port: u16) -> Result<Advert, String> {
+    let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| format!("mDNS: {e}"))?;
+    // Trailing dot or not is the sort of thing that silently advertises nothing.
+    let ty = if ty.ends_with(".local.") {
+        ty.to_string()
+    } else {
+        format!("{}.local.", ty.trim_end_matches('.'))
+    };
+    let service = mdns_sd::ServiceInfo::new(&ty, name, &format!("{name}.local."), (), port, None)
+        .map_err(|e| format!("mDNS: {e}"))?
+        // Fills in this host's addresses, which is the whole point — a driver cannot know
+        // which interface a controller will be reached on.
+        .enable_addr_auto();
+    let full = service.get_fullname().to_string();
+    daemon.register(service).map_err(|e| format!("mDNS: {e}"))?;
+    Ok(Advert { daemon, full })
+}
+
+/// An advertisement that is withdrawn when it goes out of scope.
+struct Advert {
+    daemon: mdns_sd::ServiceDaemon,
+    full: String,
+}
+
+impl Drop for Advert {
+    fn drop(&mut self) {
+        let _ = self.daemon.unregister(&self.full);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// A throwaway certificate to present on an inbound pairing connection.
+fn self_signed(name: &str) -> Result<(String, String), String> {
+    let name = if name.trim().is_empty() { "juno" } else { name.trim() };
+    let key = rcgen::KeyPair::generate().map_err(|e| format!("generating a key: {e}"))?;
+    let mut params = rcgen::CertificateParams::new(vec![name.to_string()])
+        .map_err(|e| format!("building a certificate: {e}"))?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, name);
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| format!("signing it: {e}"))?;
+    Ok((cert.pem(), key.serialize_pem()))
 }
 
 impl Runtime {

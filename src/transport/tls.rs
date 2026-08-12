@@ -31,7 +31,14 @@ const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
 ///   and rely on the pairing secret — the application key, the client certificate — to say
 ///   who we are talking to. That is the same trade every Hue and Lutron integration makes.
 pub struct Tls {
-    connection: rustls::ClientConnection,
+    /// Either direction. `rustls::Connection` is the enum over both, and both work with
+    /// `rustls::Stream`, so holding it here is what lets `Line` — and everything above it —
+    /// stay unaware of which end of the handshake this was.
+    ///
+    /// Core is the client for every device it dials. It is the *server* for exactly one thing:
+    /// a pairing flow where the device connects to us, which is how a Qolsys panel pairs a
+    /// touchscreen. See `SetupStep`'s `Accept`.
+    connection: rustls::Connection,
     socket: TcpStream,
 }
 
@@ -169,7 +176,7 @@ impl Tls {
         let connection =
             rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
                 .map_err(|e| format!("TLS setup failed: {e}"))?;
-        Ok(Tls { connection, socket })
+        Ok(Tls { connection: connection.into(), socket })
     }
 
     /// TLS with a client certificate presented during the handshake — what a Caséta LEAP
@@ -188,12 +195,37 @@ impl Tls {
         let connection =
             rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
                 .map_err(|e| format!("TLS setup failed: {e}"))?;
-        Ok(Tls { connection, socket })
+        Ok(Tls { connection: connection.into(), socket })
+    }
+
+    /// The other side of the handshake: a device dialled *us*.
+    ///
+    /// Only a pairing flow does this, and it is not symmetry for its own sake — some devices
+    /// pair by connecting to the thing being paired. No client certificate is asked for, because
+    /// the device has not been given one: in these flows it is about to issue one to us.
+    ///
+    /// The certificate presented is ours to choose and the far side does not verify it, so an
+    /// ephemeral self-signed one is the honest default — see `self_signed`.
+    pub fn accept(socket: TcpStream, cert_pem: &str, key_pem: &str) -> Result<Tls, String> {
+        let (certs, key) = parse_client_identity(cert_pem, key_pem)?;
+        let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS setup failed: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("that certificate cannot be presented: {e}"))?;
+        let connection = rustls::ServerConnection::new(std::sync::Arc::new(config))
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        Ok(Tls { connection: connection.into(), socket })
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
-        stream.write_all(data)
+        // Through the connection's own writer and `complete_io` rather than `rustls::Stream`,
+        // because `Stream` is generic over one direction and this holds either. `complete_io`
+        // is what drives the handshake as well as the flush, so a first write is also the
+        // handshake — which is exactly what it was before.
+        self.connection.writer().write_all(data)?;
+        self.connection.complete_io(&mut self.socket).map(|_| ())
     }
 
     /// Read whatever is waiting, up to a short deadline — a persistent LEAP connection stays
@@ -212,10 +244,22 @@ impl Tls {
         let mut out = Vec::new();
         let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
         loop {
-            let mut stream = rustls::Stream::new(&mut self.connection, &mut self.socket);
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&buf[..n]),
+            // Pull whatever rustls already has decrypted before touching the socket: after a
+            // handshake there is usually a record sitting in its buffer, and going to the socket
+            // first would block for the whole deadline to find that out.
+            match self.connection.reader().read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    continue;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {}
+            }
+            match self.connection.complete_io(&mut self.socket) {
+                // Nothing moved in either direction: the deadline passed with the socket quiet.
+                Ok((0, 0)) => break,
+                Ok(_) => continue,
                 Err(_) => break, // timeout or closed: nothing more waiting right now
             }
         }
@@ -236,16 +280,30 @@ impl Tls {
 /// public CA has heard of.
 impl Read for Tls {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        rustls::Stream::new(&mut self.connection, &mut self.socket).read(buf)
+        // `rustls::Stream` is generic over one direction and this holds either, so the pumping
+        // it would have done is done here: fill from what rustls has already decrypted, and go
+        // to the socket only when that is empty.
+        loop {
+            match self.connection.reader().read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+            if self.connection.complete_io(&mut self.socket)? == (0, 0) {
+                return Ok(0);
+            }
+        }
     }
 }
 
 impl Write for Tls {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        rustls::Stream::new(&mut self.connection, &mut self.socket).write(buf)
+        let n = self.connection.writer().write(buf)?;
+        self.connection.complete_io(&mut self.socket)?;
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        rustls::Stream::new(&mut self.connection, &mut self.socket).flush()
+        self.connection.writer().flush()?;
+        self.connection.complete_io(&mut self.socket).map(|_| ())
     }
 }

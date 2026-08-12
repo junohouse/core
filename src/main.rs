@@ -103,6 +103,15 @@ enum Cmd {
         /// Repo description, for the catalog.
         #[arg(long, default_value = "")]
         description: String,
+        /// Whether the repo this was built from can be read: `open` or `closed`.
+        ///
+        /// Unset leaves it unstated, which the catalog reads as open — right for every row
+        /// written before the field existed. CI asks GitHub rather than letting a driver
+        /// declare it, so it cannot drift from the truth. Kept in step with `junodrv entry`,
+        /// which is the one CI actually calls; the two must not emit different JSON for the
+        /// same package.
+        #[arg(long)]
+        source: Option<String>,
     },
     /// Run the controller: install the driver packages, restore the saved house, serve the
     /// API. Pages are `juno-ui`'s job, in this repo but not this process.
@@ -396,7 +405,16 @@ fn main() -> Result<()> {
             sha256,
             version,
             description,
+            source,
         } => {
+            // Unstated rather than guessed. A wrong answer here either 404s a Source link or
+            // hides one that works, and both are worse than saying nothing.
+            let source = match source.as_deref() {
+                None => None,
+                Some("open") => Some(junod::driver::catalog::Source::Open),
+                Some("closed") => Some(junod::driver::catalog::Source::Closed),
+                Some(other) => anyhow::bail!("--source is open or closed, not `{other}`"),
+            };
             let reg = registry(proxies.as_deref())?;
             // Opening rather than reading the source tree validates as a side effect: an
             // entry can only be emitted for a package that would actually install.
@@ -411,6 +429,7 @@ fn main() -> Result<()> {
                     manufacturer: m.driver.manufacturer.clone(),
                     parent: m.driver.parent.clone(),
                     repo: repo.clone(),
+                    source,
                     proxies: m.proxy.iter().map(|p| p.ty.clone()).collect(),
                     runtime: format!("{:?}", m.driver.runtime).to_lowercase(),
                     description: description.clone(),

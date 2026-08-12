@@ -43,6 +43,9 @@
 //!   GET  /scenes                Core scenes plus read-only per-controller deployment plans
 //!   POST /scene                 create/update {id?, title, rooms, steps}; /scene/capture keeps
 //!                               current state, /preview and /plan never send, /activate, /remove
+//!   GET  /floorplan/underlay    the scan being traced over, as bytes
+//!   POST /floorplan/underlay    a PNG or a JPEG, raw; sniffed, capped at 8 MB
+//!   DELETE /floorplan/underlay  throw the scan away once the walls are drawn
 //!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
@@ -227,6 +230,18 @@ async fn serve_async(
         .route("/events", axum::routing::get(events_route))
         .route("/artwork", axum::routing::get(artwork_route))
         .route("/export", axum::routing::get(export_route))
+        // Bytes, not JSON, so it cannot live in `route` — and a GET, so bypassing `settle` is
+        // right rather than merely convenient: nothing about handing a picture back changes the
+        // house, and `settle` would rewrite the whole project document for every read.
+        //
+        // `.fallback` and not just `.get`: registering a path here takes it out of the router's
+        // own fallback entirely, so without this the POST and the DELETE below answer 405 from
+        // axum before `route` is ever asked. The one path in the app whose verbs are split across
+        // both halves, and the failure is a method-not-allowed with no line of ours in it.
+        .route(
+            "/floorplan/underlay",
+            axum::routing::get(underlay_route).fallback(json_route),
+        )
         .route("/project", axum::routing::get(project_route))
         .route("/snapshot", axum::routing::get(snapshot_route))
         .nest_service(
@@ -351,7 +366,16 @@ async fn export_route(
     axum::extract::State(app): axum::extract::State<App>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let archive = in_the_house(move || app.rt.lock().export_archive()).await;
+    let archive = in_the_house(move || {
+        let rt = app.rt.lock();
+        // Runtime first and the store second, the order every other pair of locks in this file
+        // takes them in. The picture is not on the `Runtime` — it is a row in `config.db`, for the
+        // reason `Underlay`'s doc gives — so the export has to be handed it.
+        let held = app.store.as_ref().map(|s| s.lock());
+        let picture = held.as_ref().and_then(|s| s.load_underlay().ok()).flatten();
+        rt.export_archive(picture)
+    })
+    .await;
     match archive {
         Ok(bytes) => {
             let name = format!(
@@ -379,6 +403,46 @@ async fn export_route(
             )
         }
         Err(e) => json_body(500, json!({ "error": e.to_string() }).to_string()),
+    }
+}
+
+/// The scan somebody is tracing the plan over, handed back as the bytes that were uploaded.
+///
+/// `nosniff` is the load-bearing header and not a formality. This is client-supplied content served
+/// from core's own origin — the origin holding every pairing key in the house — on a service with
+/// no auth and `Access-Control-Allow-Origin: *`. `Store::save_underlay` is what makes the stored
+/// type honest; this stops a browser from disagreeing with it and content-sniffing its way to
+/// treating the same bytes as HTML. Both halves, because either alone is a bypass.
+async fn underlay_route(
+    axum::extract::State(app): axum::extract::State<App>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let found = in_the_house(move || {
+        app.store
+            .as_ref()
+            .and_then(|s| s.lock().load_underlay().ok())
+            .flatten()
+    })
+    .await;
+    match found {
+        Some((mime, bytes)) => cors(
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
+                    ),
+                    // The picture is replaced in place by the next upload and the plan that points
+                    // at it is not versioned, so a cached copy is a traced-over wall in the wrong
+                    // place with nothing on screen saying why.
+                    (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                ],
+                bytes,
+            )
+                .into_response(),
+        ),
+        None => json_body(404, json!({ "error": "nothing is being traced over" }).to_string()),
     }
 }
 
@@ -2538,77 +2602,6 @@ fn route(
             }
         }
 
-        // Press a button that nobody is standing next to.
-        //
-        // Unlike `/dev/set` this works on hardware somebody owns, because it does not go through
-        // the driver at all — see `Runtime::report_as_device`. Commissioning is the case: a rule
-        // that starts with "the hall dimmer's Off key is held" cannot be tried without going to
-        // the hall and holding it.
-        //
-        // Not gated. Firing an event a device already declares is strictly less than `/calls`
-        // can do — that one commands the hardware — and gating it to dev mode would put it on
-        // every controller except the one being commissioned, which is the only one that needs
-        // it. What keeps it honest is attribution, not a lock: it is recorded as a person at a
-        // screen, so the history never claims the wall was touched.
-        //
-        // What this cannot do, and no controller can: reach the far side. A Hue bridge runs its
-        // own behaviours from the radio, and its `button` resource refuses `last_event`, ignores
-        // a written `button_report`, and answers "the instance doesn't support triggers" to a
-        // behaviour. A rule living on a hub has to be tried by hand, or imported and tried here.
-        ("POST", "/device/event") => {
-            let Ok(req) = serde_json::from_slice::<Value>(body) else {
-                return json!({ "error": "body must be JSON" });
-            };
-            let (Some(binding), Some(name)) = (
-                req.get("binding").and_then(Value::as_u64),
-                req.get("name").and_then(Value::as_str),
-            ) else {
-                return json!({ "error": "binding and name are both required" });
-            };
-            // `ui` unless told otherwise: this arrived from a screen, and a caller that did not
-            // say which screen is still a person at one.
-            let surface = req
-                .get("surface")
-                .and_then(Value::as_str)
-                .map_or(crate::runtime::Surface::Ui, crate::runtime::Surface::parse);
-
-            let mut rt = rt.lock();
-            let binding = binding as u32;
-            if rt.project.binding(binding).is_none() {
-                return json!({ "error": format!("no binding {binding}") });
-            }
-            // Refuse at the boundary. `emit` would catch this too, but "a keypad does not send
-            // `opened`" is a better answer than a dispatch error, and it is the same list the
-            // caller was offered.
-            match rt.contract_of(binding) {
-                Some(c) if c.emits(name) => {}
-                Some(c) => {
-                    return json!({
-                        "error": format!(
-                            "{} does not send `{name}` — it sends {}",
-                            rt.project.binding(binding).map_or("it", |b| b.name.as_str()),
-                            match c.notifications.is_empty() {
-                                true => "nothing".to_string(),
-                                false => c.notifications.join(", "),
-                            }
-                        )
-                    });
-                }
-                None => return json!({ "error": format!("binding {binding} has no contract") }),
-            }
-
-            let args: crate::driver::Args = req
-                .get("params")
-                .and_then(Value::as_object)
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                .unwrap_or_default();
-
-            match rt.report_and_fire(binding, name, &args, surface) {
-                Ok((_, fired)) => json!({ "ok": true, "fired": fired.len() }),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
-        }
-
         // The whole house as one file — see [`crate::house::bundle`]. This carries live credentials,
         // so it is exactly as sensitive as the controller, and the same LAN-only assumption
         // that lets everything else here go unauthenticated applies to it.
@@ -2658,9 +2651,60 @@ fn route(
             json!({ "ok": true, "unlinked": orphans })
         }
 
-        // The physical model supersedes the legacy floorplan for new work. It is deliberately
-        // another document: an old drawing is preserved as a legacy view rather than rewritten
-        // behind the installer's back.
+        // Keep a scan or a photograph of a paper plan for the drawing board to trace over.
+        //
+        // Raw bytes, the shape `/drivers/upload` already uses. It deliberately does **not** write
+        // `plan.underlay`: where the picture sits on the canvas is a plan edit and rides the
+        // ordinary `PUT /floorplan`, so dropping an image and then abandoning the tab leaves the
+        // drawing exactly as it was rather than as a plan pointing at a calibration nobody made.
+        ("POST", "/floorplan/underlay") => {
+            let Some(store) = store else {
+                return json!({
+                    "error": "this controller is running without a store, so there is nowhere to \
+                              keep a scan"
+                });
+            };
+            // Capped here rather than by lowering `MAX_BODY`, which is 128 MB, global, and shared
+            // with driver packages and bundled exports. The number lives beside `save_underlay`
+            // because the archive reader has to refuse the same size and two copies would drift.
+            use crate::house::store::Store;
+            if body.len() > Store::MAX_UNDERLAY {
+                return json!({
+                    "error": format!(
+                        "that scan is {:.1} MB and the limit is 8 MB. Export the page at a lower \
+                         resolution — a plan is traced from its lines, not its detail.",
+                        body.len() as f64 / (1024.0 * 1024.0),
+                    )
+                });
+            }
+            match store.lock().save_underlay(body) {
+                // The sniffed type, never the claimed one, and the caller is told which so that a
+                // JPEG uploaded as a PNG is visibly the same picture rather than a silent success.
+                Ok(mime) => json!({ "ok": true, "bytes": body.len(), "mime": mime }),
+                // `save_underlay` already names what is accepted; this adds only the half it
+                // cannot know, which is what to do about it.
+                Err(e) => json!({
+                    "error": format!("{e:#} — export the page as one, which every CAD and BIM \
+                                      tool can do."),
+                }),
+            }
+        }
+
+        // Throw the scan away once the walls are traced. The plan's own `underlay` goes with the
+        // next `PUT`, from whatever is drawing; this is the half that stops an eight-megabyte
+        // drafting aid riding in every export from here to the end of the house.
+        ("DELETE", "/floorplan/underlay") => match store {
+            None => json!({ "ok": true }),
+            Some(store) => match store.lock().clear_underlay() {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            },
+        },
+        // The floorplan is the model now, and these four routes are the way out of the old one,
+        // not a second one to keep drawing in. Anything arriving here is folded onto the plan on
+        // the way in. The read stays because the fold refuses in exactly one case — a project
+        // that already has a plan drawn — and the refusal report sends the installer here to copy
+        // across by hand what the fold would otherwise have drawn over the top of.
         ("GET", "/world-model") => {
             let rt = rt.lock();
             serde_json::to_value(&rt.project.world)
@@ -2763,13 +2807,17 @@ fn route(
                 report.push(format!("Ignored {unattached} contact attachment(s) that are not contact inputs in this project."));
             }
             rt.project.world = model;
+            // Same reason as the `PUT` above: a scan that landed nowhere any behaviour reads is a
+            // capture somebody waited twenty minutes for and cannot use.
+            report.extend(crate::world_migration::fold(&mut rt.project));
             json!({ "ok": true, "report": report })
         }
 
         ("POST", "/import") => {
             let mut rt = rt.lock();
             let into = rt.driver_dir();
-            match rt.import_archive(body, &into) {
+            let held = store.map(|s| s.lock());
+            match rt.import_archive(body, &into, held.as_deref()) {
                 Ok((problems, installed)) => json!({
                     "ok": true,
                     "rooms": rt.project.rooms.len(),
@@ -4596,8 +4644,8 @@ fn project_json(rt: &Runtime) -> Value {
                             "title": proxy.and_then(|p| p.notifications.get(n))
                                 .map(|sig| sig.label(n))
                                 .unwrap_or_else(|| driver_sdk::proxy::schema::humanize(n)),
-                            // Same shape as a command's, and for the same reason: something has
-                            // to draw a control for it. `POST /device/event` fires one by hand.
+                            // Same shape as a command's, and for the same reason: the rule editor
+                            // has to draw a field for whatever the trigger carries.
                             "params": ai::event_params(rt, b.id, n),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         // Name, a rendered signature, and the same parameters structured.

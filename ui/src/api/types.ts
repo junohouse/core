@@ -206,13 +206,13 @@ export type WorldFloor = {
   text_annotations: WorldTextAnnotation[]; entourage: WorldEntourage[];
   background?: WorldBackground; groups: WorldElementGroup[];
 };
-export type Coverage = {
+export type WorldCoverage = {
   kind: "omni" | "cone"; range: number; beam_deg: number;
 };
 export type DevicePose = {
   floor_id: string; additional_floor_ids?: string[]; x: number; y: number;
   mount: "unspecified" | "ceiling" | "wall" | "floor_lamp" | "tabletop" | "freestanding";
-  height: number; heading_deg: number; coverage: Coverage;
+  height: number; heading_deg: number; coverage: WorldCoverage;
 };
 export type WorldModel = {
   version: number; floors: WorldFloor[]; placements: Record<string, DevicePose>;
@@ -639,6 +639,42 @@ export type AdapterNode = {
  */
 export type PlanShape = "rect" | "l" | "u" | "t";
 
+/** How wide the eye is. `omni` ignores the heading — a ceiling lamp and a thermometer do not
+ *  care which way they are turned. */
+export type CoverageKind = "omni" | "cone";
+
+/**
+ * What a device can see, or light, from where it stands.
+ *
+ * Advisory and deliberately crude: a radius, and for anything pointed the angle it is pointed
+ * through. Not a lux calculation and it knows nothing about the wall in the way — core reads
+ * that off the openings, which is what makes a 6 m sensor a different thing in a bedroom than
+ * in an open plan.
+ */
+export type Coverage = {
+  kind: CoverageKind;
+  /** Metres from where the device stands. */
+  range: number;
+  /** How wide the cone is, in degrees. Ignored by `omni`. */
+  beam_deg: number;
+};
+
+/**
+ * Where a device stands, how high, which way it faces and what it reaches.
+ *
+ * One entry and not a point here with a pose in a map beside it — two records of where a device
+ * is are two answers that drift the first time one is edited. Everything past `x`/`y` is left
+ * out by core when it is unset, so a dot nobody has posed is the `{x, y}` it always was.
+ */
+export type Pose = PlanPoint & {
+  /** Metres above this floor. Absent or zero means nobody has said, which is not "on the floor". */
+  height?: number;
+  /** Degrees clockwise from the page's x axis, 0–360. Only read for a cone. */
+  heading_deg?: number;
+  /** Absent means nobody has modelled it — a different answer from a range of zero. */
+  coverage?: Coverage;
+};
+
 /**
  * What is in a wall. Four, not two.
  *
@@ -649,7 +685,10 @@ export type PlanShape = "rect" | "l" | "u" | "t";
  * and what "here" means to a voice command.
  */
 export type OpeningKind = "door" | "window" | "archway" | "halfwall";
-export type PlanItemKind = "stairs" | "void";
+/** A flight, a hole in the floor, or a thing standing on it. All three are a box drawn over a
+ *  floor rather than a floor of its own, which is why furniture is a third kind here and not a
+ *  list of its own on `Storey`. */
+export type PlanItemKind = "stairs" | "void" | "furniture";
 /** Which way a wall runs. A door in a north wall is horizontal. */
 export type Along = "h" | "v";
 export type Going = "up" | "down";
@@ -703,6 +742,10 @@ export type PlanRoom = {
 export type PlanItem = {
   id: string;
   kind: PlanItemKind;
+  /** What this one is, when the kind does not already say it: "Sofa", "Dining table". Core
+   *  refuses furniture without one — a box in the corner called nothing answers no question —
+   *  and leaves the key out when it is empty. */
+  name?: string;
   x: number;
   y: number;
   w: number;
@@ -733,6 +776,14 @@ export type Storey = {
   /** Where it sits in the stack — ground is 0, a basement negative. An integer: core's field is
    *  an `i32` and a fractional level fails to deserialise, taking the whole save with it. */
   level: number;
+  /** Floor to ceiling, in metres. Absent or zero means nobody has measured it, which is most
+   *  houses — and it is what a device's mounting height is bounded against, so a floor that has
+   *  not said gets the tallest a ceiling may be rather than a refusal. */
+  ceiling_height?: number;
+  /** How far above the ground-floor datum this floor stands. `level` is still the stack order;
+   *  this is the measurement, and it is absent rather than zero because zero is the one
+   *  elevation that is certainly true of a ground floor. */
+  elevation?: number;
   rooms: PlanRoom[];
   openings: PlanOpening[];
   items: PlanItem[];
@@ -758,7 +809,28 @@ export type On<T> = T & { storey: string };
 export type Placement = {
   rooms: Record<number, On<PlanRect>>;
   /** Keyed by binding id — the thing every command names — not by device. */
-  devices: Record<number, On<PlanPoint>>;
+  devices: Record<number, On<Pose>>;
+};
+
+/**
+ * A scan or a photograph to trace over, and where it sits on the canvas.
+ *
+ * The picture itself is not here and never travels in this document: core re-serialises the whole
+ * project into `config.db` after every request that changes anything, so a two-megabyte photograph
+ * riding along would put a two-megabyte write on the path of pressing a light switch. The bytes are
+ * `GET /floorplan/underlay`; this is the rectangle they are drawn into.
+ */
+export type Underlay = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Quarter turns clockwise, 0–3. A photograph of a paper plan is often sideways; it is almost
+   *  never three degrees off, and a picture at three degrees is one to straighten before importing
+   *  rather than a rotation to model. */
+  turn?: number;
+  /** How faint, 0.05–1. Zero means whatever the drawing uses by default. */
+  fade?: number;
 };
 
 /** The whole building's drawing: one document, one GET, one PUT, refused or accepted whole. */
@@ -769,4 +841,7 @@ export type Floorplan = {
   wall: number;
   storeys: Storey[];
   placement: Placement;
+  /** Absent for the overwhelming majority of plans, and core leaves the key out entirely rather
+   *  than sending `null` — every byte-equality test on both sides depends on that. */
+  underlay?: Underlay;
 };

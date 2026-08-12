@@ -234,6 +234,17 @@ pub enum Event {
         device: DeviceId,
         request: HttpRequest,
     },
+    /// Something a driver wants said or heard on its MQTT connection. Core is the client — see
+    /// [`crate::transport::mqtt`] — so this is one connection per device and no broker anywhere.
+    Mqtt {
+        device: DeviceId,
+        /// Empty topic on a subscribe is not a thing; both carry one.
+        topic: String,
+        /// `None` subscribes, `Some` publishes. One variant rather than two because everything
+        /// downstream — the outbox, the pump, the reconnect — treats them identically until the
+        /// last line.
+        payload: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -1179,79 +1190,78 @@ impl Runtime {
         // A native plugin has to exist on disk to be loaded, so keep the extracted copy
         // somewhere stable rather than a temp file that vanishes under us.
         let dir = self.plugin_dir.join(&id);
-        let payload = pkg.payload.clone();
-        let payload_name = pkg.payload_name.clone();
 
-        enum Kind {
-            Declarative,
-            Native,
-            Adapter,
-        }
-        let (module, module_kind): (Arc<dyn DriverModule>, Kind) = match pkg.manifest.driver.runtime
-        {
-            crate::driver::manifest::Runtime::Declarative => {
-                let spec = String::from_utf8_lossy(&payload).to_string();
-                let primary = pkg.manifest.primary_proxy().unwrap_or(1);
-                (
-                    Arc::new(
-                        crate::driver::Declarative::parse(&spec, primary)
-                            .map_err(|e| anyhow::anyhow!("commands.toml: {e}"))?,
-                    ),
-                    Kind::Declarative,
-                )
-            }
-            crate::driver::manifest::Runtime::Native => (
-                Arc::new(
-                    crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
-                        .for_driver(&id),
-                ),
-                Kind::Native,
-            ),
-            // An adapter's code is not here — it runs in a child process that
-            // `crate::driver::adapter::Adapters` spawns and supervises. So the package is
-            // written out whole rather than read into memory: the `exec` in its `[adapter]`
-            // table is resolved against this tree, and the process is started later, by
-            // `Runtime::tick_adapters`, once somebody adopts a coordinator for it.
-            crate::driver::manifest::Runtime::Adapter => {
-                crate::driver::Package::unpack(path, &dir)?;
-                (
-                    Arc::new(crate::driver::RemoteModule::new(
-                        id.clone(),
-                        self.adapters.handles(),
-                        Arc::clone(&self.adapters.node_of),
-                    )) as Arc<dyn DriverModule>,
-                    Kind::Adapter,
-                )
-            }
-            // Named in the manifest format, but nothing here runs them yet. Saying so is
-            // the point: the catch-all this replaces handed a `.py` to the native plugin
-            // loader, which failed as "not a valid library" — a message about the wrong
-            // thing entirely.
-            other => anyhow::bail!(
-                "{id} declares runtime `{other:?}`, which this controller cannot run yet"
-            ),
-        };
+        use crate::driver::manifest::Runtime;
 
-        // Every driver in the package gets its own handle onto the same code, so the payload
-        // is told which one it is answering as.
+        // Every driver in the package, lead first.
         let mut all = vec![pkg.manifest];
         all.extend(pkg.extra);
 
+        // An adapter's code is not here — it runs in a child process that
+        // `crate::driver::adapter::Adapters` spawns and supervises. So the package is written
+        // out whole rather than read into memory: the `exec` in its `[adapter]` table is
+        // resolved against this tree, and the process is started later, by
+        // `Runtime::tick_adapters`, once somebody adopts a coordinator for it.
+        //
+        // Once for the package, not once per driver: they share the tree, and unpacking
+        // replaces the destination, so doing it per driver would delete the previous one's
+        // files out from under it.
+        if all.iter().any(|m| m.driver.runtime == Runtime::Adapter) {
+            crate::driver::Package::unpack(path, &dir)?;
+        }
+
+        // Each driver is built from the runtime *its own* manifest declares, against the
+        // payload `Package::read` resolved for it.
+        //
+        // This used to read the lead's runtime once and apply it to everything in the package,
+        // which was fine while a package was always one runtime and wrong the moment it was not.
+        // One product is often reachable two ways — an Apple TV over its Companion link is a
+        // plugin, the same television over an IR emitter is a `commands.toml` and no code at all
+        // — and those want to be one catalog entry. The other half of the point is what does
+        // *not* happen: a house that only ever adopts the IR driver never maps a shared library
+        // full of pairing crypto it will never call.
         for manifest in all {
             let this = manifest.driver.id.clone();
-            let handle: Arc<dyn DriverModule> = match module_kind {
-                Kind::Declarative => Arc::clone(&module),
-                Kind::Native => Arc::new(
+            let (payload_name, payload) = pkg.payloads.get(&this).cloned().unwrap_or_default();
+
+            let handle: Arc<dyn DriverModule> = match manifest.driver.runtime {
+                Runtime::Declarative => {
+                    let spec = String::from_utf8_lossy(&payload).to_string();
+                    let primary = manifest.primary_proxy().unwrap_or(1);
+                    Arc::new(
+                        crate::driver::Declarative::parse(&spec, primary)
+                            .map_err(|e| anyhow::anyhow!("{this}: commands.toml: {e}"))?,
+                    )
+                }
+                // A handle each onto the same library, so the payload is told which driver it
+                // is answering as. The library itself is mapped once — `Plugin::from_bytes`
+                // is content-addressed and the file is already there for the second caller.
+                Runtime::Native => Arc::new(
                     crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
+                        .for_driver(&this),
+                ),
+                // The same arrangement as a native plugin — a handle each onto one loaded
+                // module — with the module in a sandbox. Compiled once and cached as machine
+                // code beside the package, so the second start is a mapping rather than a
+                // compile; `driver::wasm` says why that matters on a small controller.
+                Runtime::Wasm => Arc::new(
+                    crate::driver::WasmDriver::from_bytes(&payload, &payload_name, &dir)?
                         .for_driver(&this),
                 ),
                 // Every driver in an adapter package addresses the same process; which one a
                 // frame is for is carried by `coord`, not by having a module each.
-                Kind::Adapter => Arc::new(crate::driver::RemoteModule::new(
+                Runtime::Adapter => Arc::new(crate::driver::RemoteModule::new(
                     this.clone(),
                     self.adapters.handles(),
                     Arc::clone(&self.adapters.node_of),
                 )),
+                // Named in the manifest format, but nothing here runs them yet. Saying so is
+                // the point: the catch-all this replaces handed a `.py` to the native plugin
+                // loader, which failed as "not a valid library" — a message about the wrong
+                // thing entirely.
+                other => anyhow::bail!(
+                    "{this} declares runtime `{other:?}`, which this controller cannot run yet"
+                ),
             };
             self.load_driver_sourced(
                 manifest,
@@ -2865,11 +2875,68 @@ impl Runtime {
                 // back on the next `Open`.
                 self.set_property(coord, "adapter config", config);
             }
-            Up::Present { coord, nodes } => {
-                let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone())
-                else {
+            Up::Present { coord, nodes } => self.present_nodes(coord, nodes, events),
+            Up::Push { coord, node, calls } => {
+                let Some(device) = self.device_of_node(coord, &node) else {
+                    // A node nobody has adopted talking is normal on a mesh — it is in the
+                    // offers list, and its reports are not state until somebody says it is
+                    // theirs.
                     return;
                 };
+                // Everything a device says about itself is the device's own doing, whatever
+                // set it off. Attribution is what the habit miner runs on.
+                let before = self.cause;
+                self.cause = Cause::Device;
+                let _ = self.process(device, calls, 0, events);
+                self.cause = before;
+            }
+        }
+    }
+
+    /// One device's whole inventory, as it currently is.
+    ///
+    /// Shared by [`crate::driver::Up::Present`] and [`HostCall::Present`], because an adapter in
+    /// its own process and an in-process driver holding one socket are answering the same
+    /// question and must reconcile identically. When they were two code paths only the adapter's
+    /// had the settings refresh, and a native bridge's nodes went permanently stale.
+    fn present_nodes(
+        &mut self,
+        coord: DeviceId,
+        nodes: Vec<crate::driver::Node>,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone()) else {
+            return;
+        };
+
+        // What the manifest said this driver may grow. A kind that is not on the list is dropped
+        // here, at the one door every node comes through, rather than trusted because it arrived
+        // over a pipe we opened — the whole point of `[children]` is that a security panel cannot
+        // present a `lock`, and a check the adapter path skipped would be no check at all.
+        let allowed: Vec<crate::driver::Node> = match self.drivers.get(&driver_id) {
+            None => return,
+            Some(loaded) => {
+                let manifest = loaded.manifest.clone();
+                let (ok, refused): (Vec<_>, Vec<_>) = nodes
+                    .into_iter()
+                    .partition(|n| manifest.may_present(&n.kind));
+                for node in refused {
+                    self.record_log(
+                        Some(coord),
+                        "warn",
+                        format!(
+                            "`{driver_id}` offered `{}` as a `{}`, which its manifest does not \
+                             allow it to present — add it to [children] proxies if that is right",
+                            node.name, node.kind
+                        ),
+                    );
+                }
+                ok
+            }
+        };
+        let nodes = allowed;
+
+        {
                 // The routing table first, so a command for an already-adopted node works
                 // before anybody looks at the offers.
                 let known: Vec<(u32, String, Option<DeviceId>)> = nodes
@@ -2929,26 +2996,11 @@ impl Runtime {
                 let entry = self.pending.entry(driver_id).or_default();
                 entry.retain(|(c, _)| *c != coord);
                 entry.extend(offers);
-                // Inventories carry the adapter's live answer about nodes that are not adopted
+                // Inventories carry the driver's live answer about nodes that are not adopted
                 // yet as well as reachability and capabilities of those that are. There may be
                 // no state key to journal for a newly discovered sensor, but the configurator
                 // must still redraw the instant the Zigbee access point streams it in.
                 self.touched();
-            }
-            Up::Push { coord, node, calls } => {
-                let Some(device) = self.device_of_node(coord, &node) else {
-                    // A node nobody has adopted talking is normal on a mesh — it is in the
-                    // offers list, and its reports are not state until somebody says it is
-                    // theirs.
-                    return;
-                };
-                // Everything a device says about itself is the device's own doing, whatever
-                // set it off. Attribution is what the habit miner runs on.
-                let before = self.cause;
-                self.cause = Cause::Device;
-                let _ = self.process(device, calls, 0, events);
-                self.cause = before;
-            }
         }
     }
 
@@ -3091,6 +3143,32 @@ impl Runtime {
             return self.dispatch_simulated(binding, cmd, args, depth, events);
         }
 
+        // A node presented by an in-process driver is driven through its parent, and it has to
+        // be: the address, the credential and the open socket belong to the panel, and calls
+        // returned here go out on the panel's transport. Sending this to the node's own device
+        // would reach the same module with an instance that owns no connection.
+        //
+        // Adapter nodes do not come this way — `adapters.node_of` routes them down the pipe
+        // instead, and the parent process holds the radio for exactly the same reason.
+        if let Some((parent, node)) = self.node_parent(device)
+            && !self.is_adapter(parent)
+        {
+            let kind = self
+                .project
+                .binding(binding)
+                .map(|b| b.proxy_type.clone())
+                .unwrap_or_default();
+            let (module, _) = self
+                .driver_for(parent)
+                .ok_or(DispatchError::NoDriver(parent))?;
+            let inst = self
+                .instances
+                .get_mut(&parent)
+                .ok_or(DispatchError::NoDriver(parent))?;
+            let calls = module.on_node_command(inst, &node, &kind, cmd, args);
+            return self.process(parent, calls, depth, events);
+        }
+
         let (module, _) = self
             .driver_for(device)
             .ok_or(DispatchError::NoDriver(device))?;
@@ -3184,6 +3262,31 @@ impl Runtime {
         let mut events = Vec::new();
         self.process(device, calls, 0, &mut events)?;
         Ok(events)
+    }
+
+    /// The coordinator a node belongs to, and the id its driver knows it by.
+    ///
+    /// `None` for an ordinary device. The test is the same one `device_of_node` makes — a parent
+    /// plus a `node` property — so "is a node" cannot mean two things in two places.
+    ///
+    /// The parent has to still be there. A node whose coordinator was removed is an orphan, and
+    /// the useful thing to do with one is treat it as an ordinary device on its own driver rather
+    /// than refuse every command with "device 999 has no driver" — which is a true statement
+    /// about the wrong device.
+    fn node_parent(&self, device: DeviceId) -> Option<(DeviceId, String)> {
+        let d = self.project.device(device)?;
+        let node = d.properties.get(Self::NODE_PROPERTY)?.as_str()?.to_string();
+        let parent = d.parent?;
+        self.driver_for(parent)?;
+        Some((parent, node))
+    }
+
+    fn is_adapter(&self, device: DeviceId) -> bool {
+        self.project.device(device).is_some_and(|d| {
+            self.drivers.get(&d.driver_id).is_some_and(|l| {
+                l.manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter
+            })
+        })
     }
 
     /// Run a driver-declared action on a device.
@@ -3280,6 +3383,27 @@ impl Runtime {
                     let e = Event::Http { device, request };
                     self.outbox.push(e.clone());
                     events.push(e);
+                }
+                HostCall::Publish { topic, payload } => {
+                    let e = Event::Mqtt { device, topic, payload: Some(payload) };
+                    self.outbox.push(e.clone());
+                    events.push(e);
+                }
+                HostCall::Subscribe { topic } => {
+                    let e = Event::Mqtt { device, topic, payload: None };
+                    self.outbox.push(e.clone());
+                    events.push(e);
+                }
+                // What this device has behind it, from a driver running in this process. The
+                // adapter path arrives at the same function — see `present_nodes`.
+                HostCall::Present { nodes } => self.present_nodes(device, nodes, events),
+                // Re-aim at one of this device's nodes. A node nobody has adopted is not an
+                // error: it is in the offers list, and what it says is not state until somebody
+                // claims it.
+                HostCall::ForNode { node, calls } => {
+                    if let Some(target) = self.device_of_node(device, &node) {
+                        self.process(target, calls, depth + 1, events)?;
+                    }
                 }
                 HostCall::SetState { proxy, key, value } => {
                     let binding = self

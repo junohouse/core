@@ -63,6 +63,12 @@ pub const STEPS_MAX: u32 = 40;
 /// other bound here: a document claiming four hundred floors is a fuzzer or a runaway loop, not
 /// a building, and every one of them costs a pass in `check` and a canvas in whatever draws.
 pub const MAX_STOREYS: usize = 8;
+/// Low enough to duck under, high enough for a stairwell to rise through. Bounded rather than
+/// taken on trust because a mounting height is measured against it: a sensor recorded three
+/// metres up in a room with a 2.4 m ceiling is a typo, and the first place it shows is a coverage
+/// answer nobody can trace back to the number that caused it.
+pub const CEILING_MIN: f64 = 1.8;
+pub const CEILING_MAX: f64 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,6 +112,16 @@ impl OpeningKind {
 pub enum ItemKind {
     Stairs,
     Void,
+    /// A sofa, a dining table, a fridge. Not a wall and not a floor: a box standing on one,
+    /// which is what the other two already are — so furniture is a third kind of [`Item`]
+    /// rather than a list of its own on [`Storey`]. That would have been a second box type, a
+    /// second id space and a second pass in [`Floorplan::check`], all to say the same thing.
+    ///
+    /// It is here because "which lights are near the sofa" is a question the house is asked and
+    /// cannot answer, and because picking the nearest light by the similarity of its name is
+    /// worse than silence. What it needed that an [`ItemKind`] alone could not give is a name:
+    /// nothing can ask about a box that has none, so [`Item::name`] is refused empty on this.
+    Furniture,
 }
 
 /// Which way a wall runs. A door in a north wall is horizontal.
@@ -148,10 +164,68 @@ pub enum Handed {
     Left,
 }
 
+/// What a device can see, or light, from where it stands.
+///
+/// Advisory and deliberately crude: a radius and, for anything pointed, the angle it is pointed
+/// through. It is not a lux calculation and it does not know about the wall in the way — it is
+/// the difference between "there is a sensor in the kitchen" and "that sensor cannot see the far
+/// end of the kitchen", which is the difference between an automation preview that is worth
+/// reading and one that is a list of names.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Point {
+pub struct Coverage {
+    #[serde(default)]
+    pub kind: CoverageKind,
+    /// Metres from where the device stands.
+    pub range: f64,
+    /// How wide the cone is, in degrees. Meaningless for [`CoverageKind::Omni`], and defaulted
+    /// rather than required because a `cone` with no angle is a passive infrared sensor and
+    /// this is what one of those sees.
+    #[serde(default = "default_beam")]
+    pub beam_deg: f64,
+}
+
+fn default_beam() -> f64 {
+    100.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoverageKind {
+    /// A ceiling lamp, a temperature sensor: something whose direction does not change the
+    /// answer.
+    #[default]
+    Omni,
+    /// A spotlight or a sensor that is aimed. [`Pose::heading_deg`] points into the middle of
+    /// the cone.
+    Cone,
+}
+
+/// Where a device stands on a floor, how high, which way it faces, and what it reaches.
+///
+/// One entry, not a point here and a pose in a second map beside it. Two places recording where
+/// a device is are two answers that drift the first time one of them is edited, and the one a
+/// reader happens to find is the one it believes.
+///
+/// Everything past `x`/`y` is optional and left out when it is unset, so an entry nobody has
+/// posed serialises as the `{x, y}` it always did, and a plan drawn before any of this existed
+/// round-trips byte for byte.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pose {
     pub x: f64,
     pub y: f64,
+    /// Metres above this floor. Zero means nobody has said — not "on the floor", which is where
+    /// almost nothing is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: f64,
+    /// Which way it faces: degrees clockwise from the page's x axis, 0–360, the same sense
+    /// [`Along::H`] runs in. Only read for a [`CoverageKind::Cone`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub heading_deg: f64,
+    /// What it reaches. Absent means nobody has modelled it, which is not the same as a range
+    /// of zero — an unmodelled sensor is one to ask about, and a sensor that reaches nothing is
+    /// one to move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
 }
 
 /// An axis-aligned rectangle, in metres. The drawing calls this a box; here it is a `Rect`,
@@ -200,6 +274,10 @@ pub(crate) fn is_zero(v: &f64) -> bool {
 
 fn is_straight(v: &StairShape) -> bool {
     *v == StairShape::Straight
+}
+
+fn is_no_turn(v: &u8) -> bool {
+    *v == 0
 }
 
 fn is_right(v: &Handed) -> bool {
@@ -277,6 +355,14 @@ impl PlanRoom {
 pub struct Item {
     pub id: String,
     pub kind: ItemKind,
+    /// What this one is, when the kind does not already say it: "Sofa", "Dining table", "Back
+    /// stairs". Required of [`ItemKind::Furniture`] and optional on everything else, because a
+    /// stairwell is a stairwell and a hole in the floor is a hole in the floor.
+    ///
+    /// Left out when it is empty, so every plan drawn before furniture existed round-trips
+    /// unchanged rather than growing a key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub x: f64,
     pub y: f64,
     pub w: f64,
@@ -326,6 +412,23 @@ pub struct Storey {
     /// drawn house does not renumber the floors above it — and so a `Going::Up` flight can
     /// eventually be matched to the floor at level + 1 rather than to whatever came next.
     pub level: i32,
+    /// Floor to ceiling, in metres. Zero means nobody has measured it, which is most houses —
+    /// the zero-is-unstated convention [`Opening::height`] already uses, and safe here for the
+    /// same reason: there is no building whose ceiling is really at zero.
+    ///
+    /// It is here because a mounting height means nothing without it. "The sensor is 2.4 m up"
+    /// is a fact about a room, not about a device, and the room is the only thing that knows
+    /// whether that is the ceiling or head height.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ceiling_height: f64,
+    /// How far this floor stands above the ground-floor datum, in metres.
+    ///
+    /// [`Self::level`] is still the stack order and still the thing [`Floorplan::check`] refuses
+    /// two of; this is the measurement, and it is optional because almost nobody has it. An
+    /// `Option` rather than the zero-means-unstated used just above, because zero is the one
+    /// elevation that is certainly true — of the ground floor, of every house.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<f64>,
     #[serde(default)]
     pub rooms: Vec<PlanRoom>,
     #[serde(default)]
@@ -345,6 +448,8 @@ impl Default for Storey {
             id: "0".into(),
             name: "Ground".into(),
             level: 0,
+            ceiling_height: 0.0,
+            elevation: None,
             rooms: Vec::new(),
             openings: Vec::new(),
             items: Vec::new(),
@@ -353,6 +458,21 @@ impl Default for Storey {
 }
 
 impl Storey {
+    /// Which room something drawn on this floor stands in.
+    ///
+    /// The counterpart of [`PlanRoom::touches`], which answers about a wall: an opening sits on a
+    /// boundary and is therefore in two rooms at once, whereas a sofa, a stairwell or a sensor is
+    /// in one. Boxes rather than outlines, the same simplification and the same ceiling
+    /// [`PlanRoom::touches`] carries — a device standing in the bite of an L is reported as being
+    /// in the L, and the day that is not good enough is the day `Shape` grows an `outline()`.
+    ///
+    /// First match wins. Two boxes only overlap where one has been bitten away, and something
+    /// standing in the overlap belongs to whichever the plan drew first — a guess, but a stable
+    /// one, and the alternative is naming the same sofa in two rooms.
+    pub fn room_at(&self, x: f64, y: f64) -> Option<&PlanRoom> {
+        self.rooms.iter().find(|r| r.inside(x, y))
+    }
+
     /// Which of this floor's rooms each opening sits on, and what kind of opening it is.
     ///
     /// The only place the `touches` test is run. [`Floorplan::neighbours`] and
@@ -446,7 +566,36 @@ pub struct Placement {
     pub rooms: BTreeMap<RoomId, On<Rect>>,
     /// Keyed by binding id — the thing every command names — not by device.
     #[serde(default)]
-    pub devices: BTreeMap<BindingId, On<Point>>,
+    pub devices: BTreeMap<BindingId, On<Pose>>,
+}
+
+/// A scan or a photograph to trace over, and where it sits on the canvas.
+///
+/// The picture itself is **not** here. The project is re-serialised into `config.db` after every
+/// non-GET request the controller answers, so a two-megabyte photograph riding in this document
+/// would put a two-megabyte write on the path of pressing a light switch. This is where it sits
+/// and how faint it is drawn; the bytes live in a row of their own — see `Store::save_underlay`.
+///
+/// One per building rather than one per storey. Somebody tracing a two-storey house re-drops the
+/// first-floor scan when they get to it, which is a drop and a calibration; carrying a picture per
+/// floor would mean a document that can hold eight of them and an export that carries all eight
+/// long after every wall in the house has been traced.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Underlay {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Quarter turns clockwise, 0–3. A photograph of a paper plan is often sideways; it is almost
+    /// never three degrees off, and a picture at three degrees is one to straighten before
+    /// importing rather than a rotation to model — a free angle here would be a second geometry
+    /// in a file whose whole argument is that a shape is parameters.
+    #[serde(default, skip_serializing_if = "is_no_turn")]
+    pub turn: u8,
+    /// How faint, 0.05–1. Zero means whatever the drawing uses by default, so a plan that says
+    /// nothing about it is still a plan rather than an invisible picture.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade: f64,
 }
 
 /// The whole building's drawing: one document, replaced whole.
@@ -463,6 +612,11 @@ pub struct Floorplan {
     pub wall: f64,
     pub storeys: Vec<Storey>,
     pub placement: Placement,
+    /// Appended last, and left out entirely when there is none, so that every plan drawn before
+    /// tracing existed serialises byte for byte the way it always did — the guard `Opening::height`
+    /// and `Item::stair` already carry, for the reason written above them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlay: Option<Underlay>,
 }
 
 /// Both shapes of the document on the way in, so that reading one cannot lose the other.
@@ -503,6 +657,12 @@ struct Wire {
     items: Vec<Item>,
     #[serde(default)]
     placement: Placement,
+    /// Carried through rather than reconstructed. Every field of `Floorplan` has to appear here
+    /// or it is silently dropped on the way in — `#[serde(from = "Wire")]` means this struct, not
+    /// the one above it, is what a `PUT` body is read into — and a drafting aid that vanished on
+    /// the first save after it was calibrated would look like the calibration had failed.
+    #[serde(default)]
+    underlay: Option<Underlay>,
 }
 
 impl From<Wire> for Floorplan {
@@ -536,6 +696,7 @@ impl From<Wire> for Floorplan {
             wall: wire.wall,
             storeys,
             placement,
+            underlay: wire.underlay,
         }
     }
 }
@@ -550,6 +711,7 @@ impl Default for Floorplan {
             // canvas to draw the first wall on.
             storeys: vec![Storey::default()],
             placement: Placement::default(),
+            underlay: None,
         }
     }
 }
@@ -675,6 +837,102 @@ impl Floorplan {
         spaces
     }
 
+    /// Which floors the drawing joins, and therefore where you can walk from one to another.
+    ///
+    /// Derived rather than declared, for the reason [`Self::open_spaces`] is derived: a
+    /// `to_floor` on a stairwell would be a second fact about the same flight, free to name a
+    /// floor the drawing plainly does not reach, and nothing in the document could say which of
+    /// the two was wrong. A flight going up out of one floor and a flight coming down onto the
+    /// floor above, drawn over the same piece of the page, are the two ends of one staircase —
+    /// and that is how a two-storey plan is drawn anyway, because the stairwell takes floor
+    /// space on both floors and something has to be drawn in it.
+    ///
+    /// What it costs is a house whose upstairs nobody drew: nothing overlaps, so nothing is
+    /// reported. That is the answer this file prefers — a link asserted by a field no one
+    /// checked against the walls is how "the light at the top of the stairs" comes to mean a
+    /// light in a different room.
+    ///
+    /// Pairs are `(lower, upper)` storey ids, one per pair of floors however many flights run
+    /// between them: two staircases are not two connections, they are one fact twice.
+    pub fn flights_between(&self) -> Vec<(&str, &str)> {
+        fn flights(storey: &Storey, going: Going) -> impl Iterator<Item = &Item> {
+            storey.items.iter().filter(move |i| i.kind == ItemKind::Stairs && i.going == going)
+        }
+        let mut out = Vec::new();
+        for lower in &self.storeys {
+            // The floor above is the one a level up, not the next in the array. Adding a
+            // basement to a drawn house does not move the first floor.
+            let Some(upper) = self.storeys.iter().find(|s| s.level == lower.level + 1) else {
+                continue;
+            };
+            let joined = flights(lower, Going::Up).any(|up| {
+                // Boxes, not outlines. A flight is a rectangle on the page, and a stairwell
+                // drawn on two floors is the same rectangle twice give or take where somebody
+                // stopped dragging — so overlap, not equality.
+                flights(upper, Going::Down).any(|down| {
+                    up.x < down.x + down.w
+                        && down.x < up.x + up.w
+                        && up.y < down.y + down.h
+                        && down.y < up.y + up.h
+                })
+            });
+            if joined {
+                out.push((lower.id.as_str(), upper.id.as_str()));
+            }
+        }
+        out
+    }
+
+    /// Which drawn rooms a placed device can see, or light, from where it stands.
+    ///
+    /// The question [`Coverage`] exists for, and the one thing on this plan that no amount of
+    /// reading a room's name can answer: a sensor in the corner of a through-room does not see
+    /// the far end of it, and a lamp in the hall does not light the landing.
+    ///
+    /// Two facts decide it, and both are already drawn:
+    ///
+    /// **Reach** — the room's centre is inside the radius, and inside the beam if the device is
+    /// pointed. The centre of the *box*, not of the shape, which is the simplification
+    /// [`PlanRoom::touches`] makes and carries the same ceiling: on an L whose bite is most of the
+    /// box, the point measured to is not standing in the room.
+    ///
+    /// **Walls** — a floorplan has no wall objects, because a wall here is the edge two rooms
+    /// share. So what sight passes through is read off the openings in those edges, which is
+    /// exactly what [`Self::open_spaces`] already computes: an archway or a half wall joins two
+    /// rooms into one space and a shut door does not. That is the same answer a ray traced against
+    /// barriers gave, out of the drawing rather than out of a second geometry — and it is why a
+    /// range alone is never enough, a 6 m sensor being a very different thing in a bedroom than in
+    /// an open plan.
+    ///
+    /// Empty for a device nobody has given a coverage to, which is most of them, and empty for a
+    /// range of zero — both mean "not modelled", and a caller can say so rather than implying the
+    /// device is blind.
+    pub fn covered_rooms(&self, on: &On<Pose>) -> Vec<&str> {
+        let Some(coverage) = on.at.coverage else {
+            return Vec::new();
+        };
+        let Some(storey) = self.storeys.iter().find(|s| s.id == on.storey) else {
+            return Vec::new();
+        };
+        // A device standing in no drawn room — dropped in a hall nobody outlined — is taken at
+        // its reach alone. There are no walls recorded between it and anything, so there is
+        // nothing to subtract; the alternative is calling a sensor somebody placed and posed
+        // blind, which is the less useful of the two imperfect answers.
+        let space = storey.room_at(on.at.x, on.at.y).map(|here| {
+            self.open_spaces()
+                .into_iter()
+                .find(|space| space.iter().any(|id| *id == here.id))
+                .unwrap_or_else(|| vec![here.id.clone()])
+        });
+        storey
+            .rooms
+            .iter()
+            .filter(|r| covers(&on.at, &coverage, r.x + r.w / 2.0, r.y + r.h / 2.0))
+            .filter(|r| space.as_ref().is_none_or(|space| space.contains(&r.id)))
+            .map(|r| r.id.as_str())
+            .collect()
+    }
+
     /// Everything wrong with this plan, in the order it was found. Empty means drawable.
     ///
     /// Reported as a list rather than one error because a plan arrives whole: an installer who
@@ -724,6 +982,18 @@ impl Floorplan {
                     "{floor}: two storeys are at level {}",
                     storey.level
                 ));
+            }
+            if storey.ceiling_height != 0.0 {
+                span(
+                    &format!("{floor} ceiling height"),
+                    storey.ceiling_height,
+                    CEILING_MIN,
+                    CEILING_MAX,
+                    &mut problems,
+                );
+            }
+            if let Some(elevation) = storey.elevation {
+                finite(&floor, "elevation", elevation, &mut problems);
             }
 
             for room in &storey.rooms {
@@ -828,6 +1098,12 @@ impl Floorplan {
                         &mut problems,
                     );
                 }
+                // The one thing furniture is for. A box in the corner of the dining room called
+                // nothing answers no question anybody has; it is the name that makes "where is
+                // the sofa" answerable, and an unnamed one is a drag somebody abandoned.
+                if item.kind == ItemKind::Furniture && item.name.trim().is_empty() {
+                    problems.push(format!("{at}: furniture needs a name to be worth drawing"));
+                }
                 if item.kind != ItemKind::Stairs && item.stair != StairShape::Straight {
                     problems.push(format!("{at}: only stairs have a shape"));
                 }
@@ -838,6 +1114,18 @@ impl Floorplan {
                     ));
                 }
             }
+        }
+
+        // `level` is the stack order and `elevation` is the measurement, and two facts about the
+        // same thing can disagree. A first floor measured below the ground floor makes "the floor
+        // above" and "the floor higher up" different answers to one question, and neither storey
+        // looks wrong on its own. Only the floors that state one are compared: a house that has
+        // measured half its floors is an ordinary half-finished survey, not a contradiction.
+        let mut stack: Vec<(i32, f64)> =
+            self.storeys.iter().filter_map(|s| s.elevation.map(|e| (s.level, e))).collect();
+        stack.sort_by_key(|(level, _)| *level);
+        if stack.windows(2).any(|pair| pair[1].1 <= pair[0].1) {
+            problems.push("the storeys' elevations do not climb with their levels".into());
         }
 
         let drawn = |storey: &str| self.storeys.iter().any(|s| s.id == storey);
@@ -882,11 +1170,45 @@ impl Floorplan {
         }
         for (id, on) in &self.placement.devices {
             let at = format!("placement of binding {id}");
-            if !drawn(&on.storey) {
+            let storey = self.storeys.iter().find(|s| s.id == on.storey);
+            if storey.is_none() {
                 problems.push(format!("{at}: there is no storey `{}`", on.storey));
             }
             finite(&at, "x", on.at.x, &mut problems);
             finite(&at, "y", on.at.y, &mut problems);
+            // Against this floor's own ceiling where it has one, and the tallest a ceiling may
+            // be where it has not. A sensor recorded above the ceiling is not a mounting height,
+            // it is a number in the wrong box — and it is the number every coverage answer about
+            // that sensor is then computed from.
+            let ceiling = storey
+                .map(|s| s.ceiling_height)
+                .filter(|h| *h != 0.0)
+                .unwrap_or(CEILING_MAX);
+            span(&format!("{at} height"), on.at.height, 0.0, ceiling, &mut problems);
+            span(&format!("{at} heading"), on.at.heading_deg, 0.0, 360.0, &mut problems);
+            if let Some(coverage) = &on.at.coverage {
+                // MAX_PLAN rather than a bound of its own: the widest canvas is 60 m, so a range
+                // past it is "everywhere" written twice, and a range of 4,000 is a unit mistake
+                // — someone's millimetres — which is exactly what this file exists to catch.
+                span(&format!("{at} coverage range"), coverage.range, 0.0, MAX_PLAN, &mut problems);
+                span(&format!("{at} coverage beam"), coverage.beam_deg, 1.0, 360.0, &mut problems);
+            }
+        }
+
+        if let Some(u) = &self.underlay {
+            let at = "underlay";
+            finite(at, "x", u.x, &mut problems);
+            finite(at, "y", u.y, &mut problems);
+            // 0.1 rather than MIN_ROOM. A mis-calibration that collapses the picture to nothing is
+            // worth refusing — it is unrecoverable by dragging, because there is nothing left on
+            // screen to take hold of — but an underlay is not a room and has no floor to inherit
+            // one from: a photograph of a single doorway is a legitimate thing to trace over.
+            span("underlay width", u.w, 0.1, MAX_PLAN, &mut problems);
+            span("underlay height", u.h, 0.1, MAX_PLAN, &mut problems);
+            turn(at, u.turn, &mut problems);
+            if u.fade != 0.0 {
+                span("underlay fade", u.fade, 0.05, 1.0, &mut problems);
+            }
         }
 
         problems
@@ -932,6 +1254,28 @@ fn span(what: &str, v: f64, min: f64, max: f64, out: &mut Vec<String>) {
     } else if v < min || v > max {
         out.push(format!("{what} is {v}, outside {min}–{max}"));
     }
+}
+
+/// Does this device's coverage reach that point?
+///
+/// `!(range > 0.0)` rather than `range <= 0.0`, so a `NaN` that got past `check` — a document
+/// written by something that is not the editor — reaches nothing instead of everything.
+fn covers(pose: &Pose, coverage: &Coverage, x: f64, y: f64) -> bool {
+    if !(coverage.range > 0.0) {
+        return false;
+    }
+    let (dx, dy) = (x - pose.x, y - pose.y);
+    if dx.hypot(dy) > coverage.range {
+        return false;
+    }
+    if coverage.kind == CoverageKind::Omni {
+        return true;
+    }
+    // Half the beam either side of where it points, on a circle: the `+ 540` before the modulo is
+    // what folds a difference of 350° into the 10° it really is, so a cone pointed just past north
+    // still covers what is just before it.
+    let off = ((dy.atan2(dx).to_degrees() - pose.heading_deg + 540.0) % 360.0 - 180.0).abs();
+    off <= coverage.beam_deg / 2.0
 }
 
 fn turn(at: &str, turn: u8, out: &mut Vec<String>) {
@@ -1220,6 +1564,7 @@ mod tests {
                 items: vec![Item {
                     id: "1".into(),
                     kind: ItemKind::Stairs,
+                    name: String::new(),
                     x: 0.0,
                     y: 0.0,
                     w: 1.0,
@@ -1333,6 +1678,287 @@ mod tests {
 
         assert!(plan.check().is_empty(), "{:?}", plan.check());
         assert!(!plan.is_empty());
+    }
+
+    /// Two halves of one promise. A plan with nothing to trace over grows no `underlay` key —
+    /// every fixture in this file and in `tests/floorplan_api.rs` is compared byte for byte, and a
+    /// document that quietly gained a `null` would fail all of them — and one with a picture on it
+    /// comes back with the picture where it was left.
+    #[test]
+    fn an_underlay_round_trips_and_a_plan_without_one_grows_no_key() {
+        let bare: Floorplan = serde_json::from_value(as_drawn_before_storeys()).unwrap();
+        let out = serde_json::to_value(&bare).unwrap();
+        assert!(out.get("underlay").is_none(), "{out}");
+
+        let json = serde_json::json!({
+            "w": 10.4, "h": 7.3, "wall": 0.2,
+            "storeys": [{ "id": "0", "name": "Ground", "level": 0,
+                          "rooms": [], "openings": [], "items": [] }],
+            "placement": { "rooms": {}, "devices": {} },
+            "underlay": { "x": 0.0, "y": 0.0, "w": 10.0, "h": 7.0 }
+        });
+        let plan: Floorplan = serde_json::from_value(json.clone()).unwrap();
+        assert!(plan.check().is_empty(), "{:?}", plan.check());
+        assert_eq!(plan.underlay.unwrap().w, 10.0);
+        // A square turn and a default fade are left out again, so a picture nobody rotated does
+        // not make the document grow two keys the moment it is dropped.
+        assert_eq!(serde_json::to_value(&plan).unwrap(), json);
+    }
+
+    /// The two ways a calibration goes wrong: a scale factor that collapses the picture to a
+    /// speck, and a fade that hides it. Both leave nothing on screen to drag, so refusing is what
+    /// keeps the drawing recoverable.
+    #[test]
+    fn an_underlay_scaled_into_nothing_is_refused() {
+        let with = |u: Underlay| Floorplan { underlay: Some(u), ..Default::default() };
+        let ok = Underlay { x: 0.0, y: 0.0, w: 10.0, h: 7.0, turn: 0, fade: 0.35 };
+        assert!(with(ok).check().is_empty());
+        assert!(with(Underlay { w: 0.0, ..ok }).check().iter().any(|p| p.contains("underlay width")));
+        assert!(with(Underlay { fade: 0.01, ..ok }).check().iter().any(|p| p.contains("fade")));
+        assert!(with(Underlay { turn: 4, ..ok }).check().iter().any(|p| p.contains("four quarters")));
+        // Zero fade is "whatever the drawing uses", not a hidden picture.
+        assert!(with(Underlay { fade: 0.0, ..ok }).check().is_empty());
+    }
+
+    /// The pose rides on the entry that already says where the device is, and an entry nobody
+    /// has posed is the `{storey, x, y}` it always was. Both halves matter: the first is why
+    /// there is one answer to where a device stands rather than two, and the second is why every
+    /// plan already drawn round-trips byte for byte.
+    #[test]
+    fn a_pose_rides_on_the_placement_and_a_bare_dot_grows_no_keys() {
+        let json = serde_json::json!({
+            "w": 10.4, "h": 7.3, "wall": 0.2,
+            "storeys": [{ "id": "0", "name": "Ground", "level": 0, "ceiling_height": 2.5,
+                          "rooms": [], "openings": [], "items": [] }],
+            "placement": { "rooms": {}, "devices": {
+                "11": { "storey": "0", "x": 2.0, "y": 2.0 },
+                "12": { "storey": "0", "x": 3.0, "y": 1.0, "height": 2.4, "heading_deg": 45.0,
+                        "coverage": { "kind": "cone", "range": 6.0, "beam_deg": 90.0 } },
+            } }
+        });
+        let plan: Floorplan = serde_json::from_value(json.clone()).unwrap();
+        assert!(plan.check().is_empty(), "{:?}", plan.check());
+        assert_eq!(plan.placement.devices[&11].at.coverage, None, "nobody has modelled that one");
+        assert_eq!(plan.placement.devices[&12].at.coverage.unwrap().range, 6.0);
+        assert_eq!(serde_json::to_value(&plan).unwrap(), json);
+    }
+
+    /// Every one of these is a number somebody types, and each of them is read straight into an
+    /// answer about what a sensor can see. A mounting height above the ceiling is the one worth
+    /// having the storey for: it is only wrong relative to the room it is in.
+    #[test]
+    fn a_pose_out_of_its_room_is_refused() {
+        let posed = |at: Pose| {
+            let mut plan = Floorplan {
+                storeys: vec![Storey { ceiling_height: 2.4, ..Default::default() }],
+                ..Default::default()
+            };
+            plan.placement.devices.insert(9, On { storey: "0".into(), at });
+            plan.check()
+        };
+        let ok = Pose { x: 1.0, y: 1.0, height: 2.3, heading_deg: 0.0, coverage: None };
+        assert!(posed(ok).is_empty());
+        assert!(posed(Pose { height: 2.9, ..ok }).iter().any(|p| p.contains("height")));
+        assert!(posed(Pose { heading_deg: 400.0, ..ok }).iter().any(|p| p.contains("heading")));
+
+        let seeing = |c: Coverage| posed(Pose { coverage: Some(c), ..ok });
+        let sees = Coverage { kind: CoverageKind::Cone, range: 6.0, beam_deg: 90.0 };
+        assert!(seeing(sees).is_empty());
+        // Millimetres, which is the unit mistake this bound exists to catch.
+        assert!(seeing(Coverage { range: 6000.0, ..sees }).iter().any(|p| p.contains("range")));
+        assert!(seeing(Coverage { beam_deg: 0.0, ..sees }).iter().any(|p| p.contains("beam")));
+    }
+
+    /// A ceiling height and an elevation are both optional and both bounded, and the elevations
+    /// have to agree with the stack: a first floor measured below the ground floor makes "the
+    /// floor above" and "the floor higher up" two different answers.
+    #[test]
+    fn a_storey_measured_wrongly_is_refused() {
+        let stack = |lower: Option<f64>, upper: Option<f64>, ceiling: f64| {
+            Floorplan {
+                storeys: vec![
+                    Storey { elevation: lower, ceiling_height: ceiling, ..Default::default() },
+                    Storey {
+                        id: "1".into(),
+                        name: "First".into(),
+                        level: 1,
+                        elevation: upper,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }
+            .check()
+        };
+        assert!(stack(Some(0.0), Some(2.8), 2.4).is_empty());
+        // Half a survey is an ordinary half-finished survey, not a contradiction.
+        assert!(stack(Some(0.0), None, 0.0).is_empty());
+        assert!(stack(Some(0.0), Some(-2.8), 0.0).iter().any(|p| p.contains("climb")));
+        assert!(stack(None, None, 0.9).iter().any(|p| p.contains("ceiling height")));
+    }
+
+    /// The whole reason furniture is on the plan is that somebody can ask where the sofa is, and
+    /// an [`ItemKind`] on its own could not say which box was the sofa.
+    #[test]
+    fn furniture_without_a_name_is_refused() {
+        let sofa = |name: &str| Floorplan {
+            storeys: vec![Storey {
+                items: vec![Item {
+                    id: "f1".into(),
+                    kind: ItemKind::Furniture,
+                    name: name.into(),
+                    x: 1.0,
+                    y: 1.0,
+                    w: 2.2,
+                    h: 0.9,
+                    turn: 1,
+                    steps: 0,
+                    going: Going::Up,
+                    stair: StairShape::Straight,
+                    handed: Handed::Right,
+                    landing: 0.0,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .check();
+        assert!(sofa("Sofa").is_empty(), "{:?}", sofa("Sofa"));
+        assert!(sofa(" ").iter().any(|p| p.contains("needs a name")));
+    }
+
+    /// Read off the drawing, not declared. Two flights over the same piece of the page, one
+    /// going up and one coming down, are the two ends of one staircase.
+    #[test]
+    fn a_flight_meeting_the_one_above_it_joins_two_floors() {
+        let flight = |id: &str, going, x: f64| Item {
+            id: id.into(),
+            kind: ItemKind::Stairs,
+            name: String::new(),
+            x,
+            y: 1.0,
+            w: 1.0,
+            h: 3.0,
+            turn: 0,
+            steps: 13,
+            going,
+            stair: StairShape::Straight,
+            handed: Handed::Right,
+            landing: 0.0,
+        };
+        let house = |up: Vec<Item>, down: Vec<Item>| Floorplan {
+            storeys: vec![
+                Storey { items: up, ..Default::default() },
+                Storey {
+                    id: "1".into(),
+                    name: "First".into(),
+                    level: 1,
+                    items: down,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let joined = house(vec![flight("s1", Going::Up, 1.0)], vec![flight("s2", Going::Down, 1.0)]);
+        assert!(joined.check().is_empty(), "{:?}", joined.check());
+        assert_eq!(joined.flights_between(), vec![("0", "1")]);
+
+        // A stairwell drawn on the ground floor and nowhere else says nothing about upstairs.
+        // Silence, rather than a link nobody drew.
+        assert!(house(vec![flight("s1", Going::Up, 1.0)], vec![]).flights_between().is_empty());
+        // And two flights that miss each other are two flights, not a staircase.
+        let apart = house(vec![flight("s1", Going::Up, 1.0)], vec![flight("s2", Going::Down, 6.0)]);
+        assert!(apart.flights_between().is_empty());
+    }
+
+    /// The two facts `covered_rooms` is made of, each on its own: how far a device reaches, and
+    /// what it reaches *through*.
+    ///
+    /// The wall is the half worth pinning. A floorplan has no wall objects, so a range alone
+    /// would say a 6 m sensor in the kitchen sees the bedroom on the other side of it — the
+    /// answer that made a range useless. What stops it is the open-plan reading: the sensor sees
+    /// the rooms in its own space and no further, so drawing the archway is what widens it.
+    #[test]
+    fn a_sensor_sees_through_an_archway_and_not_through_a_wall() {
+        // Three boxes in a row, four metres each, wall to wall.
+        let box_ = |id: &str, x: f64| PlanRoom {
+            id: id.into(),
+            name: id.into(),
+            shape: Shape::Rect,
+            x,
+            y: 0.0,
+            w: 4.0,
+            h: 4.0,
+            cut: Cut { w: 0.4, h: 0.4 },
+            turn: 0,
+            room_id: None,
+        };
+        let gap = |id: &str, kind, x: f64| Opening {
+            id: id.into(),
+            kind,
+            x,
+            y: 2.0,
+            width: 1.0,
+            along: Along::V,
+            height: 0.0,
+        };
+        let terrace = |openings: Vec<Opening>, at: Pose| {
+            let mut plan = Floorplan {
+                w: 12.0,
+                h: 4.0,
+                storeys: vec![Storey {
+                    rooms: vec![box_("a", 0.0), box_("b", 4.0), box_("c", 8.0)],
+                    openings,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            plan.placement.devices.insert(7, On { storey: "0".into(), at });
+            assert!(plan.check().is_empty(), "{:?}", plan.check());
+            let on = plan.placement.devices[&7].clone();
+            plan.covered_rooms(&on).into_iter().map(str::to_string).collect::<Vec<_>>()
+        };
+
+        // Standing in the middle room, reaching well into both its neighbours.
+        let sees = Coverage { kind: CoverageKind::Omni, range: 6.0, beam_deg: 100.0 };
+        let middle = Pose { x: 6.0, y: 2.0, height: 2.4, heading_deg: 0.0, coverage: Some(sees) };
+        assert_eq!(terrace(vec![], middle), vec!["b"], "a wall is a wall");
+        assert_eq!(
+            terrace(vec![gap("o1", OpeningKind::Door, 4.0)], middle),
+            vec!["b"],
+            "a door is shut"
+        );
+        assert_eq!(
+            terrace(vec![gap("o1", OpeningKind::Archway, 4.0)], middle),
+            vec!["a", "b"],
+            "an archway is what makes two rooms one space"
+        );
+
+        // Nobody has said what it can see, which is not the same as it seeing nothing.
+        assert!(terrace(vec![], Pose { coverage: None, ..middle }).is_empty());
+        // In one space with both neighbours, and short of the far one anyway.
+        let both = vec![gap("o1", OpeningKind::Archway, 4.0), gap("o2", OpeningKind::Archway, 8.0)];
+        let near = Pose { coverage: Some(Coverage { range: 3.0, ..sees }), ..middle };
+        assert_eq!(terrace(both, near), vec!["b"], "range still bounds it");
+    }
+
+    /// A pointed device does not see behind itself. Moved here from `world.rs` with the geometry.
+    #[test]
+    fn a_cone_does_not_see_behind_itself() {
+        let at = Pose {
+            x: 0.0,
+            y: 0.0,
+            height: 2.0,
+            heading_deg: 0.0,
+            coverage: Some(Coverage { kind: CoverageKind::Cone, range: 5.0, beam_deg: 90.0 }),
+        };
+        let sees = at.coverage.expect("posed");
+        assert!(covers(&at, &sees, 3.0, 0.0));
+        assert!(!covers(&at, &sees, -3.0, 0.0));
+        // Just past north, and the fold either side of the circle still reaches back over it.
+        let round = Pose { heading_deg: 350.0, ..at };
+        assert!(covers(&round, &sees, 3.0, 0.5));
     }
 
     #[test]

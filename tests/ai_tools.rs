@@ -623,6 +623,80 @@ fn a_room_nobody_drew_says_nothing_about_the_plan() {
     assert!(!card.contains("next to"), "{card}");
 }
 
+/// The three facts that used to need a nineteenth tool, and now ride in the card the model is
+/// handed before it asks anything.
+///
+/// Each is here because it is a question the house is asked and could not answer: where the sofa
+/// is, how you get upstairs, and how far a device reaches past the room it is filed under. Each
+/// costs nothing at all in a house nobody has drawn, which is the whole reason they are lines in
+/// a card rather than a schema in a listing paid for on every turn.
+#[test]
+fn the_room_card_carries_what_is_in_the_room_and_how_far_its_devices_reach() {
+    use junod::floorplan::{Coverage, CoverageKind, Going, Item, ItemKind, On, Pose, StairShape};
+
+    let (mut rt, kitchen, dining, _) = open_plan();
+    let box_ = |id: &str, kind, name: &str, x: f64, going| Item {
+        id: id.into(),
+        kind,
+        name: name.into(),
+        x,
+        y: 1.0,
+        w: 1.2,
+        h: 1.0,
+        turn: 0,
+        steps: 13,
+        going,
+        stair: StairShape::Straight,
+        handed: Default::default(),
+        landing: 0.0,
+    };
+    // A sofa in the kitchen half of the open plan, and the flight out of it. Upstairs is drawn,
+    // with the other end of the same flight over the same piece of the page.
+    rt.project.floorplan.storeys[0].items = vec![
+        box_("f1", ItemKind::Furniture, "Sofa", 1.0, Going::Up),
+        box_("s1", ItemKind::Stairs, "", 2.5, Going::Up),
+    ];
+    rt.project.floorplan.storeys.push(junod::floorplan::Storey {
+        id: "1".into(),
+        name: "First".into(),
+        level: 1,
+        items: vec![box_("s2", ItemKind::Stairs, "", 2.5, Going::Down)],
+        ..Default::default()
+    });
+
+    // The one device this house has, hung in the kitchen and pointed at the whole open plan.
+    let lamp = rt.project.bindings[0].id;
+    rt.project.assign(kitchen, lamp);
+    rt.project.floorplan.placement.devices.insert(
+        lamp,
+        On {
+            storey: "0".into(),
+            at: Pose {
+                x: 2.0,
+                y: 1.5,
+                height: 2.4,
+                heading_deg: 0.0,
+                coverage: Some(Coverage { kind: CoverageKind::Omni, range: 6.0, beam_deg: 100.0 }),
+            },
+        },
+    );
+    assert!(
+        rt.project.floorplan.check().is_empty(),
+        "{:?}",
+        rt.project.floorplan.check()
+    );
+
+    let card = ai::room_digest(&rt, kitchen);
+    assert!(card.contains(" In it: Sofa, stairs up to First.\n"), "{card}");
+    // Its own room is left out — "Kitchen: reaches Kitchen" is the card telling itself something.
+    assert!(card.contains(" — reaches Dining — "), "{card}");
+    assert!(!card.contains("reaches Kitchen"), "{card}");
+
+    // And the dining room, which has neither, grows nothing.
+    let next_door = ai::room_digest(&rt, dining);
+    assert!(!next_door.contains("In it:"), "{next_door}");
+}
+
 /// Who did it has to survive to history, and it has to survive *per door*.
 ///
 /// Every command used to land as `Person(Unknown)` — not because anyone chose that, but because

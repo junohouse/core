@@ -63,6 +63,10 @@ type = "bridge"
 primary = true
 name = "Coordinator"
 
+# A hub presents what its manifest allows and nothing else — see `ChildrenDecl`.
+[children]
+proxies = ["sensor"]
+
 [[property]]
 name = "Coordinator address"
 type = "string"

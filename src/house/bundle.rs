@@ -205,6 +205,7 @@ fn now() -> i64 {
 //
 //   project.json           the bundle above, unchanged
 //   drivers/*.junodrv      the packages the project's devices need
+//   underlay.png|.jpg      the scan somebody is tracing the plan over, if there is one
 //
 // A project on its own is a list of devices and the credentials to reach them. Restored onto
 // a controller that does not have the drivers, it is a list of things nothing can talk to —
@@ -217,9 +218,27 @@ fn now() -> i64 {
 /// The file name inside the archive, and the one the browser saves as.
 pub const ARCHIVE_PROJECT: &str = "project.json";
 
+/// The most one driver package may unpack to. The same 128 MB the whole request is allowed by
+/// `MAX_BODY`, which is the point: a zip entry is bounded by what it decompresses to, not by what it
+/// weighs on the wire, and the two have no fixed ratio.
+const MAX_PACKAGE: usize = 128 * 1024 * 1024;
+
+/// The traced-over scan, if the controller is holding one. Named by extension rather than by a
+/// manifest entry so that somebody who unzips a backup to see what is in it can open it.
+fn underlay_name(mime: &str) -> &'static str {
+    if mime == "image/jpeg" { "underlay.jpg" } else { "underlay.png" }
+}
+
 impl Runtime {
     /// Everything worth keeping, plus the drivers to make sense of it.
-    pub fn export_archive(&self) -> Result<Vec<u8>, ImportError> {
+    ///
+    /// `underlay` is handed in rather than read from here, because the picture lives in the store
+    /// and a `Runtime` has never held one — see the field list on the struct. `None` for a
+    /// controller with no store, which is a demo house and has nothing to lose.
+    pub fn export_archive(
+        &self,
+        underlay: Option<(String, Vec<u8>)>,
+    ) -> Result<Vec<u8>, ImportError> {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
 
@@ -271,6 +290,15 @@ impl Runtime {
                 .map_err(|e| ImportError::Malformed(e.to_string()))?;
         }
 
+        // The plan carries where the scan sits and how faint it is drawn; without the bytes beside
+        // it a restore comes back to a calibrated rectangle of nothing, which is a backup that
+        // silently lost half of what somebody was in the middle of doing.
+        if let Some((mime, bytes)) = underlay {
+            zip.start_file(underlay_name(&mime), opts)
+                .and_then(|()| zip.write_all(&bytes).map_err(Into::into))
+                .map_err(|e| ImportError::Malformed(e.to_string()))?;
+        }
+
         zip.finish()
             .map_err(|e| ImportError::Malformed(e.to_string()))?;
         Ok(out.into_inner())
@@ -281,15 +309,34 @@ impl Runtime {
     ///
     /// Drivers go in first. `import` refuses a project whose drivers are missing, and it is
     /// right to — so the packages have to be loaded before the house is read back.
+    ///
+    /// `store` is here for one thing: the traced-over scan, which lives in a row of `config.db`
+    /// rather than in the project document. Restoring it here rather than handing it back to the
+    /// caller is what makes the archive with no picture in it *clear* the one this controller was
+    /// holding — an import is a restore and not a merge, and a stale scan left under a freshly
+    /// imported house is a drawing aid for a building that is no longer on screen.
     pub fn import_archive(
         &mut self,
         bytes: &[u8],
         into: &std::path::Path,
+        store: Option<&crate::house::store::Store>,
     ) -> Result<(Vec<String>, Vec<String>), ImportError> {
         // A zip starts `PK\x03\x04`. Anything else is the JSON this used to be.
         if !bytes.starts_with(b"PK\x03\x04") {
             let bundle = Bundle::parse(bytes)?;
-            return self.import(bundle).map(|problems| (problems, Vec::new()));
+            let out = self.import(bundle)?;
+            // A bare `project.json` cannot carry a picture, so restoring one means this controller
+            // is now showing a different house — and the scan it was holding is a drafting aid for
+            // a building that is no longer on screen, sitting under somebody else's walls.
+            //
+            // After the import and not before. `clear_underlay` is not undoable and nothing on the
+            // drawing board offers to reverse it, so throwing the picture away on the way to a
+            // refusal leaves a plan pointing at bytes that are gone — the house untouched, the scan
+            // deleted, and a broken image where somebody was tracing.
+            if let Some(store) = store {
+                let _ = store.clear_underlay();
+            }
+            return Ok((out, Vec::new()));
         }
 
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
@@ -304,11 +351,20 @@ impl Runtime {
             let mut bytes = Vec::new();
             {
                 use std::io::Read;
-                let mut f = zip
+                let f = zip
                     .by_name(name)
                     .map_err(|e| ImportError::Malformed(e.to_string()))?;
-                f.read_to_end(&mut bytes)
+                // The same cap the whole request already has, applied to what comes *out* of the
+                // zip. Deflate turns a megabyte of body into gigabytes of `Vec`, and a package this
+                // size is not one anybody built — `Package::read` would refuse it a moment later
+                // anyway, after the allocation that is the actual cost.
+                f.take(MAX_PACKAGE as u64 + 1)
+                    .read_to_end(&mut bytes)
                     .map_err(|e| ImportError::Malformed(e.to_string()))?;
+            }
+            if bytes.len() > MAX_PACKAGE {
+                installed.push(format!("{name}: failed — larger than {MAX_PACKAGE} bytes unpacked"));
+                continue;
             }
             // Written where the controller loads from, so a restore survives a restart rather
             // than working once and forgetting.
@@ -326,6 +382,39 @@ impl Runtime {
             }
         }
 
+        // Read now, believed later. The picture is held in hand until the project has actually been
+        // restored, because `save_underlay` overwrites in place and `clear_underlay` deletes, and
+        // neither is undoable — an archive refused whole for a malformed `project.json` was still
+        // replacing, or deleting, the scan somebody was in the middle of tracing over. The house was
+        // untouched and the drawing was not, which is the one direction this file must never fail
+        // in: nothing on the plan page offers to put a removed scan back.
+        //
+        // `take` and not a bare `read_to_end`: the entry is deflated, so a run of zeros costs about
+        // a thousandth of its size in the zip. The POST route refuses nine megabytes with a
+        // sentence; without the same cap here the same bytes arrive by archive instead, at an
+        // endpoint with no auth and `Access-Control-Allow-Origin: *`, and stay in `config.db` being
+        // served whole on every GET and re-zipped by every export.
+        let mut picture = Vec::new();
+        if store.is_some() {
+            let found = names.iter().find(|n| {
+                let n = n.rsplit('/').next().unwrap_or(n);
+                n == "underlay.png" || n == "underlay.jpg"
+            });
+            if let Some(name) = found {
+                use std::io::Read;
+                let cap = crate::house::store::Store::MAX_UNDERLAY;
+                if let Ok(f) = zip.by_name(name) {
+                    let _ = f.take(cap as u64 + 1).read_to_end(&mut picture);
+                }
+                // Truncating an oversized picture would store half a decoded image as though it
+                // were whole, so it is not a picture at all — and the archive is answered the way
+                // an archive with no picture in it is.
+                if picture.len() > cap {
+                    picture.clear();
+                }
+            }
+        }
+
         let mut json = Vec::new();
         {
             use std::io::Read;
@@ -336,6 +425,19 @@ impl Runtime {
                 .map_err(|e| ImportError::Malformed(e.to_string()))?;
         }
         let bundle = Bundle::parse(&json)?;
-        self.import(bundle).map(|problems| (problems, installed))
+        let problems = self.import(bundle)?;
+
+        // Only once the house it belongs to has landed. `save_underlay` sniffs these bytes exactly
+        // as it sniffs an upload: an archive is a file somebody was handed, not a trusted channel,
+        // and a zip carrying `underlay.png` full of `<svg onload=…>` is the same stored XSS by post.
+        // Nothing usable in the file means this controller should not keep showing the last house's
+        // scan — an import is a restore and not a merge — and a failed sniff lands there too, which
+        // is the safe direction.
+        if let Some(store) = store {
+            if picture.is_empty() || store.save_underlay(&picture).is_err() {
+                let _ = store.clear_underlay();
+            }
+        }
+        Ok((problems, installed))
     }
 }

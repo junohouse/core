@@ -244,3 +244,83 @@ fn a_command_the_device_does_not_have_resolves_to_nothing() {
     assert!(ai::params(&rt, media, "defenestrate").is_empty());
     assert_eq!(ai::signature(&rt, media, "defenestrate"), "defenestrate");
 }
+
+/// A box is only offered the keys it has.
+///
+/// `hold` names the key to hold in a parameter rather than in eight command names, so without
+/// per-value gating every device advertises every key. An Apple TV over IR has arrows and no
+/// volume at all — the assistant would have been told it could ramp the volume, and the only
+/// thing able to say otherwise was the driver, after the fact.
+///
+/// This is the same rule `set_cct` already follows for a warm-white bulb: never put a value in
+/// front of the model that the hardware silently drops.
+const IR_REMOTE: &str = r#"
+[driver]
+id = "test.ir.remote"
+name = "IR Remote"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_player"
+name = "Remote"
+capabilities = { has_hold = true, has_dpad = true }
+"#;
+
+const NETWORK_BOX: &str = r#"
+[driver]
+id = "test.net.box"
+name = "Network Box"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_player"
+name = "Box"
+capabilities = { has_hold = true, has_dpad = true, has_up_down_volume = true }
+"#;
+
+#[test]
+fn the_keys_offered_for_a_hold_are_the_ones_the_device_has() {
+    let mut rt = runtime(IR_REMOTE);
+    let dev = rt.add_device("test.ir.remote", "Apple TV (IR)").unwrap();
+    let media = rt.project.binding_of(dev, 1).unwrap();
+
+    let what = ai::params(&rt, media, "hold")
+        .into_iter()
+        .find(|p| p.name == "what")
+        .expect("hold takes a key");
+
+    assert!(
+        what.values.contains(&"up".to_string()),
+        "arrows are what an IR remote has: {:?}",
+        what.values
+    );
+    assert!(
+        !what.values.contains(&"volume_up".to_string()),
+        "a box with no volume must not be offered a volume ramp: {:?}",
+        what.values
+    );
+    assert!(
+        !what.values.contains(&"scan_forward".to_string()),
+        "nor a scan key it has no command for: {:?}",
+        what.values
+    );
+
+    // The signature the model actually reads has to agree with the list.
+    let sig = ai::signature(&rt, media, "hold");
+    assert!(!sig.contains("volume_up"), "{sig}");
+
+    // The same contract on a box that does have volume offers it.
+    let mut rt = runtime(NETWORK_BOX);
+    let dev = rt.add_device("test.net.box", "Apple TV").unwrap();
+    let media = rt.project.binding_of(dev, 1).unwrap();
+    let what = ai::params(&rt, media, "hold")
+        .into_iter()
+        .find(|p| p.name == "what")
+        .unwrap();
+    assert!(what.values.contains(&"volume_up".to_string()));
+    assert!(what.values.contains(&"up".to_string()));
+}

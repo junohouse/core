@@ -7,11 +7,11 @@ import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
 import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
-import { WorldModelPage } from "./pages/world/WorldModelPage";
 import { LogsPage } from "./pages/logs/LogsPage";
 import { CommandTesterPage } from "./pages/commands/CommandTesterPage";
 import { FloorplanPage } from "./pages/plan/FloorplanPage";
 import { HouseSettingsPage } from "./pages/settings/HouseSettingsPage";
+import { WorldModelPage } from "./pages/world/WorldModelPage";
 import logo from "./juno-logo.svg";
 import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simulation";
 
@@ -23,6 +23,7 @@ type View = "design" | "world" | "plan" | "automations" | "commands" | "logs" | 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "world", label: "World Model" },
+  { id: "plan", label: "Floorplan" },
   { id: "automations", label: "Automations" },
   { id: "commands", label: "Command Tester" },
   { id: "logs", label: "Logs" },

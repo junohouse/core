@@ -39,7 +39,13 @@ export function PackageDropZone({ refresh }: { refresh: () => void }) {
     // `dragover` has to be prevented or the browser navigates to the file instead, which
     // looks exactly like the app crashing.
     const onOver = (e: DragEvent) => {
-      if (!isPackage(e)) return;
+      // Somewhere in the app already said yes to this drag. Both of these listen on the window so
+      // that a package may be dropped anywhere at all, and that means they also see every drop
+      // meant for something else — a scan let go on the drawing board, a DXF, an image dropped on a
+      // pane that wants one. `defaultPrevented` is how the browser already says "claimed": the
+      // canvas prevents it on both events, its handler runs first because it is nearer the target,
+      // and without this test the overlay offers to install a PNG while the plan is reading it.
+      if (e.defaultPrevented || !isPackage(e)) return;
       e.preventDefault();
       setOver(true);
     };
@@ -47,7 +53,10 @@ export function PackageDropZone({ refresh }: { refresh: () => void }) {
       if (e.relatedTarget === null) setOver(false);
     };
     const onDrop = (e: DragEvent) => {
-      if (!isPackage(e)) return;
+      // Claimed already — see `onOver`. Without it, dropping a scan on the drawing board both
+      // imports it and says "that is not a .junodrv package", which is two answers to one gesture
+      // and the wrong one is the one in red.
+      if (e.defaultPrevented || !isPackage(e)) return;
       e.preventDefault();
       setOver(false);
       const file = e.dataTransfer?.files?.[0];

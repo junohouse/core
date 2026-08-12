@@ -14,6 +14,7 @@ api/              the controller
 
 lib/              things that are not React
   doc.ts            the automation document — mirrors core/src/automation.rs
+  import.ts         a drawing somebody was handed: a DXF, a plan, a room capture
   links.ts          a button link: what one is, how it reads back, what it is written as
   project.ts        the questions every pane asks of a project (which room, which device…)
   layout.ts         where a box goes when nobody has said where it goes
@@ -77,6 +78,7 @@ pages/plan/       Floorplan — the drawing board
   draw.tsx          the ink: rooms, openings, stairs, dimension chains, lit fixtures
   Tools.tsx         the tool strip, the numeric field, the page size, the floor selector
   Inspector.tsx     every parameter of the selection, as a real form field
+  Import.tsx        reading a drawing in — layers, units, and what it would make
   Lighting.tsx      the other layer of the same canvas: set the fixtures, keep it as a scene
 
 styles/           one file per area, loaded base-first by main.tsx

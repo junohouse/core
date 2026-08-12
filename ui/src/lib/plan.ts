@@ -33,7 +33,8 @@
  */
 
 import type {
-  Floorplan, On, PlanItem, PlanOpening, PlanPoint, PlanRect, PlanRoom, PlanShape, Storey,
+  Floorplan, On, PlanItem, PlanOpening, PlanPoint, PlanRect, PlanRoom, PlanShape, Pose, Storey,
+  Underlay,
 } from "../api";
 
 /* ------------------------------------------------------------------ what core will refuse */
@@ -66,9 +67,31 @@ export const LANDING_MIN = 0.2;
 export const LANDING_MAX = 0.8;
 /** Core's floor on an opening's width. Narrower than a cat flap, but it is what `check` says. */
 export const OPENING_MIN = 0.1;
+/** How high a ceiling may be said to be. A mounting height is bounded against the floor's own
+ *  ceiling where it has one, and against `CEILING_MAX` where nobody has measured — which is what
+ *  makes zero a usable "not said" rather than a room no device fits in. */
+export const CEILING_MIN = 1.8;
+export const CEILING_MAX = 8;
+/** How wide a cone may be. One degree is a laser and 360 is a circle drawn the long way round;
+ *  core refuses either end. */
+export const BEAM_MIN = 1;
+export const BEAM_MAX = 360;
+/** What a device that has just been given a coverage reaches, before anybody measures it: about
+ *  a room across. A range of zero would draw nothing, which reads as the toggle being broken. */
+export const COVERAGE_RANGE = 4;
+export const COVERAGE_BEAM = 100;
 /** Taller than a house. Not a drawing limit — a trust boundary, and the reason the floor
  *  selector can never grow without end. */
 export const MAX_STOREYS = 8;
+/** How small a scan may be scaled. Not `MIN_ROOM`: a photograph of one doorway is a fair thing to
+ *  trace over. What this refuses is a mis-typed calibration that collapses the picture to a speck,
+ *  which leaves nothing on screen to drag back. */
+export const UNDERLAY_MIN = 0.1;
+/** How faint a scan may be drawn and still be a picture rather than a bug report. */
+export const UNDERLAY_FADE_MIN = 0.05;
+/** What a scan is drawn at when it lands, before anybody has had an opinion. Faint enough that the
+ *  walls traced over it read as the drawing and the photograph reads as the tracing paper. */
+export const UNDERLAY_FADE = 0.35;
 
 export const DEFAULT_PLAN = { w: 10.4, h: 7.3 };
 export const DEFAULT_WALL = 0.2;
@@ -264,6 +287,47 @@ export function flight(item: PlanItem): { treads: [PlanPoint, PlanPoint][]; arro
 
 export const path = (points: PlanPoint[]) =>
   points.map((p, i) => `${i === 0 ? "M" : "L"} ${round(p.x)} ${round(p.y)}`).join(" ") + " Z";
+
+/**
+ * The area a posed device reaches, as one path, in plan metres.
+ *
+ * `null` for a device nobody has given a coverage to and for a range of zero — both mean "not
+ * modelled", and drawing a nought-metre disc would put a dot of ink over the fixture and say
+ * something the document does not.
+ *
+ * One path for both kinds rather than a circle for one and an arc for the other: the caller then
+ * draws the same element whatever it is holding, and the two cannot come to be styled
+ * differently. Degrees clockwise from the x axis, which is what core stores and what
+ * `Math.atan2` already answers in — no negation anywhere, so the cone on screen points where
+ * `Floorplan::covers` says it does.
+ *
+ * The large-arc flag is the whole of what is easy to get wrong here: an SVG arc is ambiguous
+ * about which way round the rim it goes, and a 270° cone drawn with the short flag comes out as
+ * the 90° wedge behind the device.
+ */
+export function reach(at: Pose): string | null {
+  const c = at.coverage;
+  if (!c || !(c.range > 0)) return null;
+  const rim = (deg: number) => ({
+    x: round(at.x + Math.cos((deg * Math.PI) / 180) * c.range),
+    y: round(at.y + Math.sin((deg * Math.PI) / 180) * c.range),
+  });
+  const r = round(c.range);
+  if (c.kind !== "cone") {
+    // A circle, as two half-arcs. `A` cannot close a full turn in one go — start and end would
+    // be the same point and the renderer draws nothing at all.
+    const [w, e] = [rim(180), rim(0)];
+    return `M ${w.x} ${w.y} A ${r} ${r} 0 1 1 ${e.x} ${e.y} A ${r} ${r} 0 1 1 ${w.x} ${w.y} Z`;
+  }
+  const beam = clamp(c.beam_deg || COVERAGE_BEAM, BEAM_MIN, BEAM_MAX);
+  const heading = at.heading_deg ?? 0;
+  // A full-circle cone has the same start and end point, so it takes the two-arc form for the
+  // same reason the omni case does — otherwise a beam widened to 360° vanishes.
+  if (beam >= BEAM_MAX) return reach({ ...at, coverage: { ...c, kind: "omni" } });
+  const [a, b] = [rim(heading - beam / 2), rim(heading + beam / 2)];
+  return `M ${round(at.x)} ${round(at.y)} L ${a.x} ${a.y} `
+    + `A ${r} ${r} 0 ${beam > 180 ? 1 : 0} 1 ${b.x} ${b.y} Z`;
+}
 
 /** Shoelace. Absolute, because point order differs between shapes and nobody cares. */
 export function area(points: PlanPoint[]): number {
@@ -532,6 +596,11 @@ export function clampOpening(opening: PlanOpening): PlanOpening {
 export function clampItem(item: PlanItem): PlanItem {
   return {
     ...item,
+    // Core refuses furniture with no name — "a box in the corner called nothing answers no
+    // question" — and refuses the whole document with it. A default rather than a validation
+    // message, because the name is the only thing a person has to supply and the field is right
+    // there: an unnamed sofa is one somebody has not got to yet, not a mistake to block a save on.
+    name: item.kind === "furniture" ? (item.name?.trim() || "Furniture") : item.name,
     x: fit(item.x, 0, MAX_PLAN),
     y: fit(item.y, 0, MAX_PLAN),
     w: fit(item.w, MIN_ITEM, MAX_PLAN),
@@ -548,6 +617,42 @@ export function clampItem(item: PlanItem): PlanItem {
 }
 
 /**
+ * Where a device stands, drawable.
+ *
+ * Written out field by field like everything else here, and that is the trap this function
+ * exists to close: `clampPlan` used to rebuild each entry as `{storey, x, y}`, which was the
+ * whole of an entry when a placement was a point. It is not any more, and rebuilding one now
+ * would drop the mounting height, the heading and the coverage of every device the world-model
+ * fold brought across — on load, before anybody had touched the drawing, with nothing on screen
+ * that changed.
+ *
+ * `ceiling` is the floor's own where it has measured one, and undefined where it has not. Core
+ * bounds a mounting height against the same two, so lowering a ceiling under a device that is
+ * already up there brings it down with it rather than leaving a document core refuses.
+ */
+export function clampPose(at: Pose, ceiling?: number): Pose {
+  const out: Pose = { x: fit(at.x, 0, MAX_PLAN), y: fit(at.y, 0, MAX_PLAN) };
+  // Zero is "nobody has said", and it is also the value core leaves out — so an unset height,
+  // heading or coverage is left off the object entirely rather than written as a nought, and a
+  // plan drawn before any of this existed goes back over the wire the shape it arrived in.
+  if (at.height) out.height = fit(at.height, 0, ceiling || CEILING_MAX);
+  // An aim wraps; it does not stop at the top of the circle. Clamping put 400° at 360° and the
+  // `% 360` then put it at 0, so a sensor aimed north-east swung round to due east on load,
+  // before anybody had touched the drawing. Core still refuses anything outside 0..360, so it
+  // has to come into range — round the circle, not up against the end of it.
+  const turn = (((at.heading_deg ?? 0) % 360) + 360) % 360;
+  if (Number.isFinite(turn) && turn) out.heading_deg = turn;
+  if (at.coverage) {
+    out.coverage = {
+      kind: at.coverage.kind === "cone" ? "cone" : "omni",
+      range: fit(at.coverage.range, 0, MAX_PLAN),
+      beam_deg: fit(at.coverage.beam_deg || COVERAGE_BEAM, BEAM_MIN, BEAM_MAX),
+    };
+  }
+  return out;
+}
+
+/**
  * One floor, drawable.
  *
  * `level` is rounded because core's field is an `i32`: a fractional one does not fail `check`,
@@ -560,6 +665,18 @@ export function clampStorey(storey: Storey): Storey {
     ...storey,
     id: storey.id || ground().id,
     level: Number.isFinite(storey.level) ? Math.round(storey.level) : 0,
+    // Zero is a real answer here and means "nobody has measured it", so it is not floored at
+    // `CEILING_MIN` — clamping an unstated ceiling up to 1.8 would invent a measurement, and the
+    // measurement is what every mounting height in the house is then bounded against.
+    ceiling_height: storey.ceiling_height
+      ? fit(storey.ceiling_height, CEILING_MIN, CEILING_MAX)
+      : undefined,
+    // Kept as `undefined` rather than zero when unset: core distinguishes the two, and zero is
+    // the one elevation a ground floor really has. `check` refuses elevations that do not climb
+    // with the levels, which the floor strip's own reordering is what would break — see `shift`.
+    elevation: typeof storey.elevation === "number" && Number.isFinite(storey.elevation)
+      ? clamp(storey.elevation, -MAX_PLAN, MAX_PLAN)
+      : undefined,
     rooms: (storey.rooms ?? []).map(clampRoom),
     openings: (storey.openings ?? []).map(clampOpening),
     items: (storey.items ?? []).map(clampItem),
@@ -613,10 +730,132 @@ export function clampPlan(plan: Floorplan): Floorplan {
   }
   const devices: Floorplan["placement"]["devices"] = {};
   for (const [id, at] of Object.entries(plan.placement?.devices ?? {})) {
-    devices[Number(id)] = { storey: on(at), x: fit(at.x, 0, MAX_PLAN), y: fit(at.y, 0, MAX_PLAN) };
+    const storey = on(at);
+    devices[Number(id)] = {
+      ...clampPose(at, storeys.find((s) => s.id === storey)?.ceiling_height),
+      storey,
+    };
   }
 
-  return { w, h, wall: fit(plan.wall, WALL_MIN, WALL_MAX), storeys, placement: { rooms, devices } };
+  const out: Floorplan = {
+    w, h, wall: fit(plan.wall, WALL_MIN, WALL_MAX), storeys, placement: { rooms, devices },
+  };
+  // Assigned rather than spread in, so that a plan with nothing to trace over goes back over the
+  // wire without an `underlay` key at all. Core leaves the key out entirely — that is what makes
+  // every plan drawn before this existed serialise byte for byte — and a `"underlay": undefined`
+  // survives `JSON.stringify`'s dropping of it, but `"underlay": null` would not, and the
+  // read-before-save guard compares two documents as strings.
+  if (plan.underlay) out.underlay = clampUnderlay(plan.underlay);
+  return out;
+}
+
+/**
+ * The scan, drawable.
+ *
+ * `UNDERLAY_MIN` and not `MIN_ROOM`: a photograph of one doorway is a legitimate thing to trace
+ * over, and core says the same. What both refuse is a calibration that collapses the picture to
+ * nothing, because there is then nothing left on screen to take hold of and drag back — the one
+ * mistake on this page that a pointer cannot undo.
+ *
+ * The fade floor is the same shape of argument: a picture at 2% is one somebody will assume failed
+ * to load. Zero is left alone, because zero means "whatever the drawing uses".
+ */
+export function clampUnderlay(u: Underlay): Underlay {
+  const out: Underlay = {
+    x: fit(u.x, -MAX_PLAN, MAX_PLAN),
+    y: fit(u.y, -MAX_PLAN, MAX_PLAN),
+    w: fit(u.w, UNDERLAY_MIN, MAX_PLAN),
+    h: fit(u.h, UNDERLAY_MIN, MAX_PLAN),
+  };
+  // Both tails are left out when they are at their default, so a picture nobody rotated or faded
+  // round-trips byte for byte the way core writes it.
+  const turn = Number.isFinite(u.turn) ? (((Math.round(u.turn ?? 0) % 4) + 4) % 4) : 0;
+  if (turn) out.turn = turn;
+  if (u.fade) out.fade = fit(u.fade, UNDERLAY_FADE_MIN, 1);
+  return out;
+}
+
+/**
+ * The scan, given a quarter turn — and the box turned with it.
+ *
+ * `w`/`h` are the rectangle the picture occupies **on the page**, after rotation, the same
+ * convention `PlanRoom` uses. So a quarter turn transposes them, and writing `turn` on its own does
+ * not: the drawing board lays the `<image>` out in the box before rotation, which is the transpose
+ * of this one, and with `preserveAspectRatio="none"` a picture whose box did not transpose is
+ * stretched by the square of its own aspect ratio. A 3:2 scan turned once came out 2.25 times too
+ * wide along one axis, and calibration is a single isotropic factor, so nothing afterwards can undo
+ * it — every wall traced along one axis is wrong and nothing on the page says so.
+ *
+ * About the box's own centre, so a turn reads as the picture spinning where it lies rather than
+ * jumping to another part of the page.
+ */
+export function turnUnderlay(u: Underlay, turn: number): Underlay {
+  const to = (((Math.round(turn) % 4) + 4) % 4);
+  const swap = to % 2 !== (((u.turn ?? 0) % 2) + 2) % 2;
+  const [w, h] = swap ? [u.h, u.w] : [u.w, u.h];
+  const cx = u.x + u.w / 2;
+  const cy = u.y + u.h / 2;
+  return clampUnderlay({ ...u, turn: to, x: cx - w / 2, y: cy - h / 2, w, h });
+}
+
+/**
+ * Where a scan lands when it is dropped: the biggest rectangle of its own shape that fits the page.
+ *
+ * The aspect ratio is kept, and that is the whole reason this is not two lines inline. Calibration
+ * scales the picture by one number about one point, so an underlay that arrives stretched can never
+ * be un-stretched — the walls along one axis would come out right and the walls along the other
+ * would stay wrong, by a factor nothing on the page reveals. Landing it at the page's own aspect
+ * would do exactly that to every photograph that is not the shape of the canvas.
+ */
+export function fitUnderlay(plan: Floorplan, aspect: number): Underlay {
+  const wide = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const w = Math.min(plan.w, plan.h * wide);
+  const h = w / wide;
+  return {
+    x: (plan.w - w) / 2, y: (plan.h - h) / 2,
+    w: fit(w, UNDERLAY_MIN, MAX_PLAN), h: fit(h, UNDERLAY_MIN, MAX_PLAN),
+    fade: UNDERLAY_FADE,
+  };
+}
+
+/**
+ * Two points on the picture whose real distance you know → the picture at its real size.
+ *
+ * Scaled about `a`, so the point somebody clicked first does not move. That matters more than it
+ * sounds: the natural thing to click first is a corner already lined up with a wall, and scaling
+ * about the centre would slide it away and make the second half of the job a drag as well as a
+ * calibration.
+ *
+ * Isotropic, one factor for both axes, which is what keeps `fitUnderlay`'s aspect ratio true for
+ * the life of the picture. `turn` is untouched: rotating about the box's own centre and scaling
+ * about a point commute, so a sideways photograph calibrates exactly like an upright one.
+ *
+ * Answers `null` rather than throwing for the two degenerate cases — the same point clicked twice,
+ * and a distance of zero — because both are things a person does with a pointer and neither is an
+ * error worth a dialog.
+ *
+ * The factor is capped, not the sides, and that distinction is the whole of it. `clampUnderlay`
+ * bounds `w` and `h` at `MAX_PLAN` independently, so a scale that takes the picture past the page
+ * squashes it to a square: a 3:1 scan calibrated by somebody who typed 20 m where they meant 2 came
+ * back 60 × 60, aspect 1.000, and said "Trace away". Scaling is one number for both axes precisely
+ * so that the aspect can never move, and no second calibration can put it back — the only way out
+ * is Remove and drop it again. Capping `k` keeps the shape and lets the caller say the scale was
+ * capped, which is a sentence somebody can act on; `clampUnderlay`'s per-axis fit stays as the
+ * last-resort guard for a hand-written document.
+ */
+export function calibrate(
+  u: Underlay, a: PlanPoint, b: PlanPoint, metres: number,
+): Underlay | null {
+  const span = Math.hypot(b.x - a.x, b.y - a.y);
+  if (!(span > 1e-6) || !Number.isFinite(metres) || metres <= 0) return null;
+  const k = Math.min(metres / span, MAX_PLAN / u.w, MAX_PLAN / u.h);
+  return clampUnderlay({
+    ...u,
+    x: a.x + (u.x - a.x) * k,
+    y: a.y + (u.y - a.y) * k,
+    w: u.w * k,
+    h: u.h * k,
+  });
 }
 
 /* ------------------------------------------------------------------ the check */
@@ -772,6 +1011,119 @@ export function check(): string {
   };
   ok(JSON.stringify(openSpace(run, 0.2, "r3")) === JSON.stringify(["r1", "r2", "r3"]),
      `a half wall two rooms away did not join the space: ${JSON.stringify(openSpace(run, 0.2, "r3"))}`);
+
+  /* --------------------------------------------------------------- the scan you trace over */
+
+  const page: Floorplan = {
+    w: 10, h: 8, wall: 0.2, storeys: [ground()], placement: { rooms: {}, devices: {} },
+  };
+
+  // A wide photograph on a page that is not as wide keeps its own shape. Landing it at the page's
+  // aspect would stretch it, and one scale factor can never un-stretch it afterwards.
+  const wide = fitUnderlay(page, 2);
+  ok(close(wide.w / wide.h, 2), `a 2:1 scan landed at ${wide.w / wide.h}:1`);
+  ok(wide.w <= 10 + 1e-9 && wide.h <= 8 + 1e-9, "a scan landed off the page");
+  ok(close(wide.x + wide.w / 2, 5) && close(wide.y + wide.h / 2, 4), "a scan landed off centre");
+  ok(close(fitUnderlay(page, 0.25).h, 8), "a tall scan did not fill the page's height");
+
+  // Two points 2 m apart on the drawing that are really 4 m apart: everything doubles about the
+  // first point, and the first point does not move.
+  const a = { x: 2, y: 2 };
+  const scaled = calibrate({ x: 1, y: 1, w: 4, h: 3, fade: 0.35 }, a, { x: 4, y: 2 }, 4);
+  ok(scaled != null, "a calibration over a 2 m span was refused");
+  ok(close(scaled!.w, 8) && close(scaled!.h, 6), `a 2× calibration gave ${scaled!.w}×${scaled!.h}`);
+  ok(close(scaled!.x, 0) && close(scaled!.y, 0), "the anchor point moved during a calibration");
+  ok(close(scaled!.w / scaled!.h, 4 / 3), "a calibration changed the aspect ratio");
+  ok(scaled!.fade === 0.35, "a calibration lost the fade");
+  // The two things a pointer does that are not calibrations: one click counted twice, and a typo.
+  ok(calibrate(scaled!, a, a, 4) === null, "the same point twice was taken as a span");
+  ok(calibrate(scaled!, a, { x: 4, y: 2 }, 0) === null, "a real distance of zero was accepted");
+  // And the typo that is a real number: 20 m typed where 2 m was meant, on a 3:1 scan. The factor
+  // is capped, not the sides — clamping w and h separately squashes it to a square, which is the
+  // one distortion nothing on this page can undo.
+  const far = calibrate(fitUnderlay(page, 3), { x: 1, y: 1 }, { x: 1.4, y: 1 }, 20)!;
+  ok(close(far.w / far.h, 3), `a calibration past the page changed the aspect to ${far.w / far.h}`);
+  ok(far.w <= MAX_PLAN + 1e-9 && far.h <= MAX_PLAN + 1e-9, "a capped calibration still left the page");
+
+  // A quarter turn transposes the box, because `w`/`h` are the rectangle on the page and the drawing
+  // board lays the picture out in the transpose of it. Writing `turn` alone stretches the scan by
+  // the square of its aspect, and no later calibration can take that out.
+  const upright = fitUnderlay(page, 1.5);
+  const sideways = turnUnderlay(upright, 1);
+  ok(close(sideways.w / sideways.h, upright.h / upright.w),
+     `a quarter turn gave ${sideways.w}×${sideways.h} from ${upright.w}×${upright.h}`);
+  ok(close(sideways.x + sideways.w / 2, upright.x + upright.w / 2)
+     && close(sideways.y + sideways.h / 2, upright.y + upright.h / 2),
+     "a turn moved the scan off its own centre");
+  ok(close(turnUnderlay(sideways, 3).w, sideways.w), "an odd turn to another odd turn transposed");
+  ok(close(turnUnderlay(sideways, 0).w, upright.w), "turning back did not restore the box");
+
+  // `clampPlan` rebuilds the document field by field, so the scan has to be carried deliberately —
+  // and left out entirely when there is none, or every byte-equality test on both sides fails.
+  ok(!("underlay" in clampPlan(page)), "a plan with nothing to trace over grew an underlay key");
+  const traced = clampPlan({ ...page, underlay: { x: 0, y: 0, w: 9, h: 6, turn: 5, fade: 0.01 } });
+  ok(traced.underlay?.turn === 1, `turn 5 clamped to ${traced.underlay?.turn}, not 1`);
+  ok(traced.underlay?.fade === UNDERLAY_FADE_MIN, "a scan was left invisible");
+  ok(clampUnderlay({ x: 0, y: 0, w: 0, h: 0 }).w === UNDERLAY_MIN, "a scan collapsed to nothing");
+  ok(!("turn" in clampUnderlay({ x: 0, y: 0, w: 9, h: 6 })), "an unrotated scan grew a turn key");
+
+  /* --------------------------------------------------------------- what a device reaches */
+
+  const at = { x: 5, y: 5 };
+  ok(reach(at) === null, "a device nobody has posed drew a coverage");
+  ok(reach({ ...at, coverage: { kind: "omni", range: 0, beam_deg: 100 } }) === null,
+     "a range of nothing drew a disc of ink over the fixture");
+  // Two arcs, not one: `A` cannot close a full turn, so a one-arc circle renders as nothing.
+  const disc = reach({ ...at, coverage: { kind: "omni", range: 3, beam_deg: 100 } })!;
+  ok((disc.match(/A /g) ?? []).length === 2, `an omni coverage drew ${disc}`);
+  ok(disc.startsWith("M 2 5 "), `an omni coverage started at ${disc.slice(0, 10)}`);
+
+  // A 90° cone pointed east: from the fixture, out to −45°, round the rim to +45°. Screen y grows
+  // downward, so −45° is up and to the right — which is the same sense `Floorplan::covers`
+  // measures in, and getting it backwards points every sensor in the house at the wall behind it.
+  const east = reach({ ...at, heading_deg: 0, coverage: { kind: "cone", range: 4, beam_deg: 90 } })!;
+  const rim = round(5 + Math.cos(Math.PI / 4) * 4);
+  ok(east.startsWith("M 5 5 L "), `a cone did not start at the fixture: ${east}`);
+  ok(east.includes(`L ${rim} ${round(10 - rim)} `) && east.endsWith(`${rim} ${rim} Z`),
+     `a 90° cone pointed east came out as ${east}`);
+  ok(east.includes("0 0 1"), "a 90° cone took the long way round the rim");
+  ok(reach({ ...at, coverage: { kind: "cone", range: 4, beam_deg: 270 } })!.includes("0 1 1"),
+     "a 270° cone drew the 90° wedge behind the device");
+  ok((reach({ ...at, coverage: { kind: "cone", range: 4, beam_deg: 360 } })!.match(/A /g) ?? [])
+     .length === 2, "a cone widened to a full circle vanished");
+
+  /* --------------------------------------------------------------- and what the clamps keep */
+
+  const posed = { storey: "0", x: 2, y: 2, height: 2.2, heading_deg: 400,
+                  coverage: { kind: "cone" as const, range: 400, beam_deg: 0 } };
+  const kept = clampPlan({ ...page, placement: { rooms: {}, devices: { 7: posed } } })
+    .placement.devices[7];
+  // The regression this is really here for: a placement is not a point any more, and rebuilding
+  // one as `{storey, x, y}` silently deletes the pose the world-model fold brought across.
+  ok(kept.height === 2.2, `a mounting height did not survive a clamp: ${JSON.stringify(kept)}`);
+  ok(kept.heading_deg === 40, `400° should be 40°, got ${kept.heading_deg}`);
+  ok(kept.coverage?.range === MAX_PLAN && kept.coverage.beam_deg === COVERAGE_BEAM,
+     `a nonsense coverage was not brought into range: ${JSON.stringify(kept.coverage)}`);
+  const bare = clampPlan({ ...page, placement: { rooms: {}, devices: { 7: { storey: "0", ...at } } } })
+    .placement.devices[7];
+  ok(!("height" in bare) && !("coverage" in bare), "an unposed dot grew keys core leaves out");
+
+  // A ceiling is what a mounting height means anything against, so it comes down with it.
+  const low = clampPlan({
+    ...page,
+    storeys: [{ ...ground(), ceiling_height: 2 }],
+    placement: { rooms: {}, devices: { 7: posed } },
+  });
+  ok(low.placement.devices[7].height === 2, "a device stayed above the ceiling it is mounted on");
+  ok(clampStorey({ ...ground(), ceiling_height: 99 }).ceiling_height === CEILING_MAX,
+     "a ceiling out of range was not brought back");
+  ok(clampStorey(ground()).ceiling_height === undefined, "an unmeasured floor grew a ceiling");
+
+  // Furniture is the one item core refuses for having no name.
+  const sofa: PlanItem = { id: "i1", kind: "furniture", x: 1, y: 1, w: 2, h: 0.9, turn: 0,
+                           steps: 0, going: "up" };
+  ok(clampItem(sofa).name === "Furniture", "an unnamed sofa would have been refused whole");
+  ok(clampItem({ ...sofa, name: "Sofa" }).name === "Sofa", "a named sofa was renamed");
 
   return "plan ok";
 }

@@ -39,6 +39,11 @@
   font-size: 11.5px; color: var(--dim);
 }
 .pl-floorname { color: var(--text); font-weight: 600; }
+/* A checkbox and its word, one target. Beside the layer switch rather than in it: coverage is
+   drawn over whichever layer is up, not instead of one. */
+.pl-toggle { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+.pl-toggle input { margin: 0; accent-color: var(--accent); }
+.pl-toggle:has(input:checked) { color: var(--text); }
 .pl-status { text-transform: uppercase; letter-spacing: .07em; font-size: 10.5px; }
 .pl-status.saved { color: var(--on); }
 .pl-status.saving { color: var(--accent); }
@@ -83,6 +88,26 @@
 .pl-spot { fill: none; stroke: var(--accent); }
 .pl-spot.bad { stroke: var(--bad); }
 
+/* ---------------------------------------------------------------- the scan you trace over
+
+   The picture itself carries its own opacity from the document, because how faint it is drawn is
+   a decision somebody made with the slider rather than a fact about this stylesheet. What is here
+   is only that it never renders sharper than the drawing over it. */
+.pl-underlay { image-rendering: auto; }
+
+/* Setting a scale is a measurement, so the cursor says so and every mark is warm rather than
+   accent-blue — nothing on this board is picked or selected while it is up, and the two clicked
+   points must not read as two things somebody has got hold of. */
+.pl-canvas.calibrating { cursor: crosshair; }
+/* Nothing on the board is pickable while a scale is being set. The page's guard on the press is
+   not enough on its own: `Pick` also selects on `focus`, and a press focuses the `<g>` under it —
+   so clicking a point that happened to land on a wall selected that room, put the Inspector up
+   over the calibration, and left Delete and Escape pointed at a shape nobody had chosen. */
+.pl-canvas.calibrating .pl-pick { pointer-events: none; }
+.pl-calib circle { fill: none; stroke: var(--warn); }
+.pl-calib line { stroke: var(--warn); }
+.pl-calib-span { stroke: var(--warn); stroke-dasharray: .12 .08; }
+
 /* ---------------------------------------------------------------- devices
 
    Dashed and faded is a guess; solid is somebody's decision. That difference is the whole
@@ -97,6 +122,25 @@
    dot would be indistinguishable from an unselected one without this. */
 .pl-pick.sel .pl-dot { stroke: #fff; stroke-width: .05; }
 .pl-pick.sel .pl-dot-name { fill: var(--accent); }
+
+/* What a posed device reaches. Faint on purpose: it is up to sixty square metres of ink laid
+   over the middle of the drawing, and it has to be readable *through* — the walls it stops at
+   are the point of looking at it. Two overlapping wedges brightening each other is right, so it
+   is screen-blended like the lighting wash. The selected device's is stronger, which is what
+   makes typing a range into the Inspector visibly move something. */
+.pl-reach { fill: var(--accent); fill-opacity: .1; stroke: var(--accent); stroke-opacity: .35;
+            stroke-width: .03; mix-blend-mode: screen; }
+.pl-reach.sel { fill-opacity: .17; stroke-opacity: .75; }
+
+/* ---------------------------------------------------------------- furniture
+
+   An outline, a name and a nick on the side it faces. Warmer than the walls and lighter than
+   them, because a sofa is not structure and a plan that draws it as though it were is a plan
+   somebody reads a wall off. */
+.pl-furniture { fill: #d7a05726; stroke: #d7a057; stroke-width: .035; }
+.pl-pick.sel .pl-furniture { stroke: #fff1d0; stroke-width: .06; }
+.pl-furniture-face { fill: #d7a057; opacity: .8; }
+.pl-furniture-name { fill: #e8c38f; }
 
 /* ---------------------------------------------------------------- the lighting layer
 
@@ -216,6 +260,26 @@
 .pl-turns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-bottom: 6px; }
 .pl-turns .act { padding: 4px 0; font-size: 11.5px; }
 
+/* A real `<input type="file">` wrapped in its own label, styled as the button it already is. The
+   native control is the keyboard path onto this feature and the drop target the OS understands;
+   a `<button>` forwarding a click to a hidden input is six lines that lose the focus ring. */
+.pl-file { display: block; margin-top: 8px; }
+.pl-file span { display: block; text-align: center; padding: 7px 8px; font-size: 12px;
+                border: 1px dashed var(--line); border-radius: 7px; color: var(--dim);
+                cursor: pointer; }
+.pl-file:hover span, .pl-file:focus-within span { border-color: var(--accent); color: var(--text); }
+.pl-file input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.pl-file:focus-within span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* The two ends of a calibration span, as numbers. Narrower captions than `.pl-num`'s default,
+   because "Point 1 X" and "Y" are labelling a pair and the pair has to fit the panel. */
+.pl-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+/* Three columns, not two: `.pl-num` renders caption, input and suffix, and dropping to two
+   wraps the suffix onto a line of its own under every field. */
+.pl-pair .pl-num { grid-template-columns: auto minmax(0, 1fr) auto; gap: 5px; }
+.pl-pair .pl-num > span:first-child { font-size: 10.5px; }
+.pl-pair .pl-num .sub { font-size: 10px; }
+
 /* The floor selector. Present even when the building has one floor: hiding the strip on a
    single-storey house hides the only way to make it a two-storey one. */
 .pl-floors { list-style: none; margin: 6px 0 0; padding: 0; }
@@ -228,3 +292,30 @@
 .pl-floor-name { font-size: 12.5px; }
 .pl-floor-pick .sub { color: var(--dim); font-size: 10.5px; }
 .pl-floor.on .pl-floor-pick .sub { color: #cbd6e8; }
+
+/* ---------------------------------------------------------------- an imported drawing */
+
+/* What an import proposes, over the drawing and in nothing that has been saved. The real ink at
+   three-quarters, so the shapes can be judged as shapes, with a dashed accent edge over it — the
+   only thing on the board that is not either drawn or being dragged, and it has to read as
+   neither. */
+.pl-proposed { opacity: .78; }
+.pl-proposed-edge { fill: none; stroke: var(--accent); stroke-width: .05;
+                    stroke-dasharray: .3 .18; }
+
+/* Every layer in the file, with how much is on it. Scrolls: a drawing out of a practice's template
+   has forty layers in it, and the panel below this one is the units the whole import depends on. */
+.pl-layers { list-style: none; margin: 6px 0 0; padding: 0; max-height: 210px; overflow-y: auto; }
+.pl-layers label { display: grid; grid-template-columns: auto 1fr auto; align-items: center;
+                   gap: 7px; padding: 3px 2px; cursor: pointer; }
+.pl-layers label:hover { background: #ffffff0a; }
+.pl-layer-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-layers .sub { color: var(--dim); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+
+/* What could not be carried across, said where it happened rather than left to be noticed. */
+.pl-notes { margin: 6px 0 0; padding-left: 16px; color: var(--dim); font-size: 11px;
+            line-height: 1.45; }
+.pl-notes li { margin-bottom: 4px; }
+
+/* The panel is a task with an end, so its buttons sit at the bottom of it rather than inline. */
+.pl-inspector .pl-section > .act { width: 100%; margin-top: 8px; }

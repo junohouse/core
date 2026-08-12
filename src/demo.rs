@@ -339,6 +339,44 @@ impl Virtual {
         }
     }
 
+    /// A security partition, which is a state machine and not a switch.
+    ///
+    /// Arming is deliberately not instant: a real panel counts an exit delay, and a demo where
+    /// `arm_away` snaps straight to armed teaches a shape that no rule written against it will
+    /// meet in a house. `instant` is the escape, exactly as it is on the contract.
+    fn partition(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        let go = |status: &str| {
+            vec![HostCall::notify(proxy, "status_changed", pair("status", json!(status)))]
+        };
+        match cmd {
+            "arm_away" | "arm_stay" => {
+                let armed = if cmd == "arm_away" { "armed_away" } else { "armed_stay" };
+                Self::put(inst, proxy, "status", json!(armed));
+                if args.get("instant").and_then(Value::as_bool).unwrap_or(false) {
+                    return go(armed);
+                }
+                // There is no clock here to finish the delay — `POST /simulate` moves it on,
+                // which is the same way every other virtual device is made to report.
+                vec![HostCall::Notify {
+                    proxy,
+                    name: "status_changed".into(),
+                    args: [
+                        ("status".to_string(), json!("exit_delay")),
+                        ("seconds".to_string(), json!(60)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                }]
+            }
+            "disarm" => {
+                Self::put(inst, proxy, "status", json!("disarmed"));
+                go("disarmed")
+            }
+            "panic" => go("alarm"),
+            _ => Vec::new(),
+        }
+    }
+
     /// A matrix, routed per output. One that sends a single source everywhere is not a matrix,
     /// and pathfinding tested against one would pass on hardware that cannot do what the test
     /// assumed.
@@ -467,6 +505,16 @@ impl Virtual {
                     pair("locked", json!(locked)),
                 ));
             }
+            "security_partition" => {
+                let status = Self::get(inst, proxy, "status");
+                let status = if status.is_null() { json!("disarmed") } else { status };
+                calls.push(HostCall::notify(proxy, "status_changed", pair("status", status)));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "code_required_changed",
+                    pair("required", json!(true)),
+                ));
+            }
             "tv" => {
                 let on = Self::flag(inst, proxy, "on");
                 let volume = Self::num(inst, proxy, "volume", 20.0).round() as u64;
@@ -569,6 +617,7 @@ impl DriverModule for Virtual {
             "thermostat" => self.thermostat(inst, proxy, cmd, args),
             "blind" => self.blind(inst, proxy, cmd, args),
             "lock" => self.lock(inst, proxy, cmd, args),
+            "security_partition" => self.partition(inst, proxy, cmd, args),
             "av_switch" => self.matrix(inst, proxy, cmd, args),
             // A relay is a switch with a different name on the contract, and behaves the same.
             "relay" => self.switch(inst, proxy, cmd),
@@ -656,6 +705,25 @@ id = 1
 type = "lock"
 primary = true
 capabilities = { has_battery = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.security_partition",
+        proxies: &[(1, "security_partition")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.security_partition"
+name = "Security Partition (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "security_partition"
+primary = true
+capabilities = { has_stay = true, has_away = true, has_panic = true }
 "#,
     },
     Kind {

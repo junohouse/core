@@ -38,6 +38,29 @@ clap = { version = "4", features = ["derive"] }
 semver = "1.0.28"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 libloading = "0.9.0"
+
+# The wasm driver runtime. `default-features = false` is doing real work here: the default set
+# pulls the component model, async, a GC, a coredump writer, `wat`, DWARF and a debug server —
+# none of which a controller running four hundred lines of JSON-in, JSON-out has any use for,
+# and all of which it would carry onto a box the size of a Pi.
+#
+# `cranelift` is the compiler and cannot go: a `.cwasm` is only loadable by the wasmtime that
+# built it, so the controller has to be able to build one. It only ever runs at install.
+# `parallel-compilation` is what keeps that from being three seconds per driver on four small
+# cores. There is deliberately no `wasmtime-wasi` — see `driver/wasm.rs` for what replaces it
+# and why five functions beat a filesystem.
+#
+# `anyhow` is not an extra: without it wasmtime returns its own error type, which does not
+# implement `StdError` and so will not go through a `?` into anything else here. Core already
+# links anyhow, so turning it on adds nothing to the graph and makes a trap an ordinary error.
+wasmtime = { version = "47.0.3", default-features = false, features = [
+    "anyhow",
+    "cranelift",
+    "runtime",
+    "std",
+    "parallel-compilation",
+] }
+
 zip = "8.6.0"
 rustls = { version = "0.23.42", features = ["ring"] }
 rustls-pki-types = { version = "1.15.1", features = ["std"] }
@@ -68,6 +91,12 @@ hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "http1
 hyper = { version = "1.11.0", features = ["client", "http1"] }
 parking_lot = "0.12.5"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+mqtt-protocol = "0.12.0"
 
 [dev-dependencies]
 tower = "0.5.3"
+
+# Assembles the wasm fixtures in `tests/wasm_driver.rs`. A dev-dependency rather than the
+# `wat` feature on wasmtime: the controller never reads WebAssembly text, and the tests that do
+# want a module that misbehaves in ways no compiler would emit.
+wat = "1"

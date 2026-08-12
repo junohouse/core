@@ -35,6 +35,7 @@
 
 use crate::driver::Args;
 use crate::driver::DeviceId;
+use crate::floorplan::{Going, ItemKind};
 use crate::house::command::{Command, Issued};
 use crate::house::project::{BindingId, Project, RoomId};
 use crate::runtime::{Cause, Runtime, Surface};
@@ -529,7 +530,10 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
                 optional: p.optional,
                 min: if celsius_param { min.map(to_f) } else { min },
                 max: if celsius_param { max.map(to_f) } else { max },
-                values: from_device.unwrap_or_else(|| p.values.clone()),
+                // Discovered beats declared, and declared is already narrowed to this device:
+                // offering a key the hardware does not have is how the assistant confidently
+                // asks for something that can only be refused.
+                values: from_device.unwrap_or_else(|| p.allowed(&caps)),
                 doc: p.doc.clone(),
             }
         })
@@ -919,6 +923,61 @@ fn plan_line(rt: &Runtime, r: &crate::house::project::Room) -> Option<String> {
     }
 
     line.push('.');
+
+    // What is standing in the room, from the same drawing. A second sentence rather than another
+    // clause on the first: the one above is about the room's place in the building and this is
+    // about its contents, and one comma-spliced line of both reads as a list nobody parses.
+    //
+    // Boxes, so a piece drawn in the bite of an L is reported as being in the L — the ceiling
+    // `Storey::room_at` already carries and the same one `touches` has.
+    let mut standing: Vec<String> = Vec::new();
+    for item in &storey.items {
+        let here = storey.room_at(item.x + item.w / 2.0, item.y + item.h / 2.0);
+        if here.map(|r| r.id.as_str()) != Some(shape.id.as_str()) {
+            continue;
+        }
+        match item.kind {
+            // The whole reason furniture is in the document: "which lights are near the sofa" is
+            // a question the house is asked, and the honest alternative was silence.
+            //
+            // `check` refuses a nameless piece, so the guard is for a plan that reached the
+            // document before it did — an empty entry renders as a stray comma in a prompt.
+            ItemKind::Furniture if !item.name.trim().is_empty() => standing.push(item.name.clone()),
+            ItemKind::Furniture => {}
+            // The only place the model is told two floors are joined, and it is told it in the
+            // room that actually has the flight in it rather than on every card of the storey —
+            // "stairs to First" repeated on six ground-floor rooms is one fact six times.
+            //
+            // The floor at the other end comes from `flights_between`, which is derived from the
+            // drawing, so a flight nobody drew the other end of is named without a destination
+            // rather than with a guessed one.
+            ItemKind::Stairs => {
+                let far = plan
+                    .flights_between()
+                    .into_iter()
+                    .find_map(|(lower, upper)| match item.going {
+                        Going::Up => (lower == storey.id).then_some(upper),
+                        Going::Down => (upper == storey.id).then_some(lower),
+                    })
+                    .and_then(|id| plan.storeys.iter().find(|s| s.id == id))
+                    .filter(|s| !s.name.is_empty())
+                    .map(|s| format!(" to {}", s.name))
+                    .unwrap_or_default();
+                let going = match item.going {
+                    Going::Up => "up",
+                    Going::Down => "down",
+                };
+                standing.push(format!("stairs {going}{far}"));
+            }
+            // A void is a hole in the floor. Nothing is in it, nothing can be asked about it, and
+            // naming it in a room card spends tokens on a fact with no use.
+            ItemKind::Void => {}
+        }
+    }
+    if !standing.is_empty() {
+        let _ = write!(line, " In it: {}.", standing.join(", "));
+    }
+
     Some(line)
 }
 
@@ -1002,9 +1061,22 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
         let group_note = (!group_members.is_empty())
             .then(|| format!(" group of [{}]", group_members.join(", ")))
             .unwrap_or_default();
+        // Where this one reaches beyond the room it is filed in, which is the fact no room card
+        // could ever carry before: a sensor in a kitchen open to the dining room sees both, and a
+        // rule written on it affects a room it is not listed under. Its own room is dropped —
+        // "Kitchen: [7] Motion — reaches Kitchen" is the card telling itself something.
+        //
+        // Empty for every device nobody has posed, which is all of them until somebody draws
+        // coverage, so this costs nothing in the houses that have not.
+        let mut reaches = rt.covers(b);
+        reaches.retain(|name| *name != r.title);
+        let reach = match reaches.is_empty() {
+            true => String::new(),
+            false => format!(" — reaches {}", reaches.join(", ")),
+        };
         let _ = write!(
             out,
-            "  [{b}] {}{} — {}{} — {}",
+            "  [{b}] {}{} — {}{} — {}{reach}",
             binding.name,
             aliases,
             binding.proxy_type,
@@ -1762,7 +1834,6 @@ fn get_world_model(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     }
     json!({ "ok": true, "reading": true, "world": world })
 }
-
 fn preview_automation(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let Some(doc) = a.get("automation") else {
         return json!({ "error": "automation is required" });

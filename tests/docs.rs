@@ -175,14 +175,26 @@ fn manifest_examples_validate_against_the_real_proxy_contracts() {
 #[test]
 fn proxy_contract_examples_deserialize_as_proxies() {
     let mut failures = Vec::new();
+    let mut checked = 0;
     for (file, line, body) in all_blocks() {
-        // A proxy contract has bare `version` and `title` keys at the root.
-        if !body.contains("\nversion = ") || !body.contains("\ntitle = ") {
+        // A proxy contract has a bare `title` at the root and declares capabilities or commands,
+        // and unlike a manifest it has no `[driver]`.
+        //
+        // It used to be found by `version`, which the contract no longer has. Nothing failed when
+        // that field went: the filter simply stopped matching, and this test spent a while
+        // examining zero blocks and passing. Hence the count below — a detector that silently
+        // matches nothing is worse than no test, because it reads as coverage in the list.
+        let is_contract = body.contains("\ntitle = ")
+            && !body.contains("[driver]")
+            && (body.contains("[capabilities]") || body.contains("[commands."));
+        if !is_contract {
             continue;
         }
+        checked += 1;
         if let Err(e) = Proxy::parse(&body) {
             failures.push(format!("{file}:{line}\n    {e}"));
         }
     }
     assert!(failures.is_empty(), "\n  {}", failures.join("\n  "));
+    assert!(checked > 0, "no proxy contract examples were found — has the filter gone stale?");
 }

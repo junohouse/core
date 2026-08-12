@@ -237,10 +237,18 @@ pub struct Project {
     /// lived here loads with an empty canvas rather than failing — see [`crate::floorplan`].
     #[serde(default)]
     pub floorplan: Floorplan,
-    /// The editable physical model used for floor-aware automation previews and spatial
-    /// assistant context. Kept separate from `floorplan`: existing designs are legacy
-    /// drawings, not a silently rewritten representation of somebody's house.
-    #[serde(default)]
+    /// The physical model the floorplan absorbed, read for one more release and no longer
+    /// written.
+    ///
+    /// There were two drawings of one house and now there is one. This field is still read so
+    /// that a controller upgrading does not lose what it holds — [`crate::world_migration::fold`]
+    /// is the only thing that looks at it, and it runs where a project arrives. Once folded it
+    /// is cleared, and the guard below is what then keeps it out of the document.
+    ///
+    /// It is still written in the one case the fold refuses: a project that has both a world
+    /// model and a floorplan somebody has drawn, where folding would draw the house twice.
+    /// Dropping it there to keep the rule tidy would lose a house.
+    #[serde(default, skip_serializing_if = "crate::world_migration::nothing_in_it")]
     pub world: WorldModel,
     /// Where the house is, for the rules that are really about daylight.
     ///

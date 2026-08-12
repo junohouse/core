@@ -26,12 +26,14 @@
 pub mod hap;
 pub mod http;
 pub mod line;
+pub mod mqtt;
 pub mod sse;
 pub mod tls;
 pub mod ws;
 
 pub use http::{Http, HttpResponse};
 pub use line::Line;
+pub use mqtt::Mqtt;
 pub use sse::Sse;
 pub use tls::Tls;
 pub use ws::Ws;
@@ -80,6 +82,36 @@ pub struct Io {
     /// bridge that reboots overnight must not leave the house deaf until somebody restarts the
     /// controller.
     reopen: BTreeMap<DeviceId, Vec<u8>>,
+    /// MQTT connections, held apart from `lines` for the same reason websockets are: the
+    /// protocol owns the socket from the CONNECT onwards, and nothing above may write raw bytes
+    /// to it.
+    mqtt: BTreeMap<DeviceId, Mqtt>,
+    /// Topics each device has asked for, kept so a reconnect asks again. A subscription lives on
+    /// the broker, and the broker is the thing that just rebooted.
+    subscribed: BTreeMap<DeviceId, Vec<String>>,
+    /// Devices whose transport said `binary`. Remembered here because [`Self::listen`] has no
+    /// runtime to ask — it runs without the project lock on purpose, and reading a manifest
+    /// there would put one back.
+    binary: std::collections::BTreeSet<DeviceId>,
+}
+
+/// Bytes off a framed connection, as the single `rx` the driver will frame itself.
+///
+/// Under `bytes` rather than `data`, and that separation is the point: a driver written for the
+/// text path finds the key it looks for simply absent, rather than a frame that has been through
+/// a lossy decode and looks almost right. Core does no framing here at all — it cannot know where
+/// one message ends, which is the same bargain `SetupStep::Session` already makes.
+///
+/// A JSON array of numbers rather than base64. It costs about four times the bytes, on a boundary
+/// that is in-process and measured in kilobytes; `serde_json` already does it, and a dependency in
+/// both core and the SDK to save that is the worse trade.
+fn bytes_heard(heard: Vec<u8>) -> Vec<Args> {
+    if heard.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Args::new();
+    args.insert("bytes".into(), json!(heard));
+    vec![args]
 }
 
 /// Where a held connection is and how to authenticate to it.
@@ -90,6 +122,13 @@ struct LineSpec {
     host: String,
     port: u16,
     secure: Secure,
+    /// The manifest said to hold this connection open. Until now nothing read that field, so a
+    /// device that pushes unsolicited — an alarm panel, a telnet-speaking amplifier — went deaf
+    /// the moment its socket dropped and stayed deaf until a driver happened to write again. A
+    /// panel that reboots at 3am is exactly the case, and nothing in the house would report it.
+    keepalive: bool,
+    /// This connection carries framed bytes, not lines of text. See [`Io::send_and_hear`].
+    binary: bool,
 }
 
 /// How to wrap a held connection.
@@ -165,7 +204,10 @@ impl Io {
     /// while the runtime lock is held — so that opening it does not need the runtime, and the
     /// lock can be dropped before anything touches a socket.
     fn spec_for(&self, rt: &Runtime, device: DeviceId) -> Result<Option<LineSpec>, String> {
-        if self.lines.contains_key(&device) || self.sockets.contains_key(&device) {
+        if self.lines.contains_key(&device)
+            || self.sockets.contains_key(&device)
+            || self.mqtt.contains_key(&device)
+        {
             return Ok(None);
         }
         let inst = rt
@@ -178,7 +220,17 @@ impl Io {
             .ok_or("no address set on this device")?
             .to_string();
         let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
-        let port = transport.and_then(|t| t.port).unwrap_or(23);
+        // A device's own `Port` wins over the manifest's, for the same reason `Address` is a
+        // property rather than a manifest field: a port is per *device* whenever it came from
+        // mDNS. A Companion link and a HAP accessory both pick a port at boot and announce it
+        // in their SRV record, so the manifest cannot name one — and a manifest default of 23
+        // silently dialled telnet at whatever was listening there instead.
+        let port = inst
+            .property("Port")
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .or_else(|| transport.and_then(|t| t.port))
+            .unwrap_or(23);
         // Whether this driver does mutual TLS is read off its manifest rather than a second
         // transport flag: a driver that presents a client certificate has to have somewhere to
         // keep one, so declaring the property *is* the declaration. A Caséta bridge does and
@@ -201,7 +253,9 @@ impl Io {
                 Secure::Mutual(cert.to_string(), key.to_string())
             }
         };
-        Ok(Some(LineSpec { host, port, secure }))
+        let keepalive = transport.is_some_and(|t| t.keepalive);
+        let binary = transport.is_some_and(|t| t.binary);
+        Ok(Some(LineSpec { host, port, secure, keepalive, binary }))
     }
 
     /// Send on a held connection and hear whatever comes straight back.
@@ -225,7 +279,12 @@ impl Io {
             return Ok(Vec::new());
         }
 
+        let keepalive = spec.as_ref().is_some_and(|s| s.keepalive)
+            || self.reopen.contains_key(&device);
         if let Some(spec) = spec {
+            if spec.binary {
+                self.binary.insert(device);
+            }
             let line = match &spec.secure {
                 Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
                 Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
@@ -246,6 +305,7 @@ impl Io {
 
             self.lines.insert(device, line);
         }
+        let binary = self.binary.contains(&device);
         let line = self
             .lines
             .get_mut(&device)
@@ -254,12 +314,34 @@ impl Io {
             self.lines.remove(&device); // force a reconnect next time
             return Err(e);
         }
+
+        // A framed protocol reads bytes and frames them itself. Going through the text path
+        // would do two things to it, either of which is fatal: `read_line` cuts a frame at the
+        // first `0x0A` inside a length or a ciphertext, and `String` replaces every byte that
+        // is not valid UTF-8 — which, for the ChaCha20 output an encrypted session is made of,
+        // is most of them. Neither is recoverable afterwards, so the split is here rather than
+        // a decoding problem left to the driver.
+        if binary {
+            let heard = line.read_bytes_available(Duration::from_millis(250));
+            if keepalive {
+                self.reopen.insert(device, data.to_vec());
+            }
+            return Ok(bytes_heard(heard));
+        }
+
         let heard = line.read_available(Duration::from_millis(250));
 
         // A driver asking for an event stream gets its bytes reassembled from here on, and the
         // request kept so the stream can be asked for again if the socket goes.
         if sse::is_stream_request(&String::from_utf8_lossy(data)) {
             self.streams.insert(device, Sse::new());
+            self.reopen.insert(device, data.to_vec());
+        }
+        // Same bargain for a connection the manifest said to hold open, minus the reassembly:
+        // remember the last thing written so a redial asks for whatever this driver asked for.
+        // For a panel that is its "tell me everything" request, which is exactly what a
+        // reconnect needs to send.
+        if keepalive {
             self.reopen.insert(device, data.to_vec());
         }
         Ok(self
@@ -271,6 +353,98 @@ impl Io {
                 args
             })
             .collect())
+    }
+
+    /// Publish or subscribe, opening the connection if this is the first of either.
+    ///
+    /// The connection is lazy for the same reason a `Line` is: a device nobody has spoken to yet
+    /// should not hold a socket, and opening one needs the project, which is not available here.
+    fn mqtt_send(
+        &mut self,
+        device: DeviceId,
+        spec: Option<LineSpec>,
+        client_id: &str,
+        topic: &str,
+        payload: Option<&str>,
+    ) -> Result<(), String> {
+        // The spec is resolved for every queued call at once, before any of them runs, so two
+        // calls in one round both arrive saying "open one". Checking here rather than trusting
+        // the spec is what stops the second connection orphaning the first — which shows up as a
+        // broker that thinks the client reconnected and drops the session out from under us.
+        if let Some(spec) = spec.filter(|_| !self.mqtt.contains_key(&device)) {
+            let line = match &spec.secure {
+                Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
+                Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
+                Secure::No => Line::connect(&spec.host, spec.port)?,
+            };
+            let mut client = Mqtt::connect(line, client_id)?;
+            // Everything this device had asked for, asked for again. Without this a reconnect
+            // leaves a panel connected and silent, which looks exactly like a quiet house.
+            for topic in self.subscribed.get(&device).cloned().unwrap_or_default() {
+                client.subscribe(&topic)?;
+            }
+            self.mqtt.insert(device, client);
+        }
+        let client = self
+            .mqtt
+            .get_mut(&device)
+            .ok_or_else(|| "no MQTT connection".to_string())?;
+
+        let result = match payload {
+            Some(payload) => client.publish(topic, payload.as_bytes()),
+            None => {
+                let wanted = self.subscribed.entry(device).or_default();
+                if !wanted.iter().any(|t| t == topic) {
+                    wanted.push(topic.to_string());
+                }
+                self.mqtt
+                    .get_mut(&device)
+                    .expect("just checked")
+                    .subscribe(topic)
+            }
+        };
+        if result.is_err() {
+            // Dropped rather than left half-open, so the next call dials again and re-subscribes.
+            self.mqtt.remove(&device);
+        }
+        result
+    }
+
+    /// Drop every MQTT connection, keeping what was subscribed. What a broker restart looks like
+    /// from this side, and the only way a test can produce one without killing a real socket.
+    #[doc(hidden)]
+    pub fn drop_mqtt_for_test(&mut self) {
+        self.mqtt.clear();
+    }
+
+    /// Devices that should have an MQTT connection and do not.
+    ///
+    /// Reconnecting matters more here than for a stream a driver polls: everything a panel says
+    /// arrives unprompted, so a dropped connection nobody redials is a house that has gone quiet
+    /// without anything reporting a fault.
+    fn dropped_mqtt(&self) -> Vec<DeviceId> {
+        self.subscribed
+            .keys()
+            .copied()
+            .filter(|d| !self.mqtt.contains_key(d))
+            .collect()
+    }
+
+    /// Everything the MQTT connections have pushed, and a keepalive on each if one is due.
+    fn listen_mqtt(&mut self) -> Vec<(DeviceId, Args)> {
+        let mut heard = Vec::new();
+        for device in self.mqtt.keys().copied().collect::<Vec<_>>() {
+            let Some(client) = self.mqtt.get_mut(&device) else {
+                continue;
+            };
+            for message in client.poll(Duration::from_millis(50)) {
+                let mut args = Args::new();
+                args.insert("topic".into(), json!(message.topic));
+                args.insert("data".into(), json!(message.payload));
+                heard.push((device, args));
+            }
+        }
+        heard
     }
 
     /// Read anything the open sockets have pushed since last time — a wall dimmer press, a
@@ -298,6 +472,17 @@ impl Io {
 
         let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
         for device in devices {
+            // A framed connection is read as bytes and never reassembled here — see
+            // `send_and_hear`. This is the path that carries an unsolicited push, which for
+            // Companion is the whole point of holding the socket at all.
+            if self.binary.contains(&device) {
+                let Some(line) = self.lines.get_mut(&device) else {
+                    continue;
+                };
+                let data = line.read_bytes_available(Duration::from_millis(50));
+                heard.extend(bytes_heard(data).into_iter().map(|args| (device, args)));
+                continue;
+            }
             let Some(line) = self.lines.get_mut(&device) else {
                 continue;
             };
@@ -500,6 +685,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
 
         let mut requests: Vec<(DeviceId, &crate::driver::host::HttpRequest)> = Vec::new();
         let mut writes: Vec<(DeviceId, &[u8])> = Vec::new();
+        let mut says: Vec<(DeviceId, &str, Option<&str>)> = Vec::new();
         for event in &pending {
             match event {
                 Event::Http { device, request } => requests.push((*device, request)),
@@ -508,6 +694,9 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     control,
                     data,
                 } if *control == 0 => writes.push((*device, data)),
+                Event::Mqtt { device, topic, payload } => {
+                    says.push((*device, topic.as_str(), payload.as_deref()))
+                }
                 _ => {}
             }
         }
@@ -520,6 +709,23 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
             writes
                 .iter()
                 .map(|(device, _)| io.spec_for(&rt, *device))
+                .collect()
+        };
+        // The same read for the MQTT connections, plus the client id — which is a property
+        // because a broker disconnects whoever already holds the one you claim, and a device
+        // emulating a particular client has to say which.
+        let mqtt_specs: Vec<(Result<Option<LineSpec>, String>, String)> = {
+            let rt = rt.lock();
+            let io = io.lock();
+            says.iter()
+                .map(|(device, _, _)| {
+                    let id = rt
+                        .instance(*device)
+                        .and_then(|i| i.property("Client id").as_str().map(str::to_string))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("juno-{device}"));
+                    (io.spec_for(&rt, *device), id)
+                })
                 .collect()
         };
 
@@ -555,6 +761,16 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                             replies.push((device, "rx", args));
                         }
                     }
+                    Err(e) => problems.push(format!("device {device}: {e}")),
+                }
+            }
+        }
+
+        if !says.is_empty() {
+            let mut io = io.lock();
+            for ((device, topic, payload), (spec, client_id)) in says.into_iter().zip(mqtt_specs) {
+                match spec.and_then(|spec| io.mqtt_send(device, spec, &client_id, topic, payload)) {
+                    Ok(()) => {}
                     Err(e) => problems.push(format!("device {device}: {e}")),
                 }
             }
@@ -599,6 +815,66 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
     problems
 }
 
+/// Everything the MQTT connections have said, redialling any that dropped.
+///
+/// Separate from the loop below rather than folded into it because that one carries a decade of
+/// event-stream reassembly and a Hue special case, and an MQTT message needs none of it: the
+/// protocol framed it already, and the topic it arrived on is part of the message rather than
+/// something to infer.
+fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
+    let dropped = io.lock().dropped_mqtt();
+    if !dropped.is_empty() {
+        let specs: Vec<(DeviceId, Result<Option<LineSpec>, String>, String)> = {
+            let rt = rt.lock();
+            let io = io.lock();
+            dropped
+                .into_iter()
+                .map(|d| {
+                    let id = rt
+                        .instance(d)
+                        .and_then(|i| i.property("Client id").as_str().map(str::to_string))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("juno-{d}"));
+                    (d, io.spec_for(&rt, d), id)
+                })
+                .collect()
+        };
+        let mut io = io.lock();
+        for (device, spec, client_id) in specs {
+            // Reconnecting *is* re-subscribing — `mqtt_send` replays what this device asked for
+            // before it does anything else — so the first topic is enough to bring it all back.
+            let Some(topic) = io.subscribed.get(&device).and_then(|t| t.first()).cloned() else {
+                continue;
+            };
+            if let Ok(spec) = spec
+                && let Err(e) = io.mqtt_send(device, spec, &client_id, &topic, None)
+            {
+                eprintln!("device {device}: reopening the MQTT connection: {e}");
+            }
+        }
+    }
+
+    let heard = io.lock().listen_mqtt();
+    if heard.is_empty() {
+        return;
+    }
+    let mut rt = rt.lock();
+    let at = rt.now();
+    for (device, args) in heard {
+        // Not `also_behind`: an MQTT message belongs to the connection's owner. A driver that
+        // holds one on behalf of things behind it re-aims what it learns with `HostCall::ForNode`,
+        // which is a decision only it can make — the topic says nothing core can route on.
+        let issued = Issued::new(
+            Command::Report { device, note: "mqtt".into(), args },
+            Cause::Device,
+            at,
+        );
+        if let Err(e) = issued.apply(&mut rt) {
+            eprintln!("device {device}: MQTT message: {e}");
+        }
+    }
+}
+
 /// A report, and who else should hear it.
 ///
 /// One connection, many devices. A Caséta dimmer holds its own line and hears its own zone; a
@@ -617,7 +893,18 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
 fn also_behind(rt: &Runtime, device: DeviceId, note: &str) -> Vec<DeviceId> {
     let mut out = vec![device];
     if note == "rx" || (note == "http_response" && rt.is_infrastructure(device)) {
-        out.extend(rt.project.children_of(device).map(|c| c.id));
+        // Not the presented nodes. A child with its own manifest reads the shared stream and
+        // keeps what names it — that is the Hue and Caséta arrangement above. A node is the
+        // other kind of child: its parent already parsed the frame and re-aimed the result with
+        // `HostCall::ForNode`, so handing it the same bytes runs the same module once per zone
+        // to reach the same conclusion, and a panel with forty of them does that forty times a
+        // line.
+        out.extend(
+            rt.project
+                .children_of(device)
+                .filter(|c| !c.properties.contains_key(Runtime::NODE_PROPERTY))
+                .map(|c| c.id),
+        );
     }
     out
 }
@@ -669,6 +956,7 @@ fn fetch_all(
 /// Same rule as [`pump`]: the reading happens with the runtime released, because a rack of
 /// serial devices at 50 ms each would otherwise hold it for a second at a time, every tick.
 pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
+    hear_mqtt(rt, io);
     // Anything that should be streaming and is not gets dialled again before we read. The
     // address comes out of the project under the lock; the socket is opened without it, which
     // is the same bargain the rest of this module makes.

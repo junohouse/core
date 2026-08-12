@@ -201,3 +201,101 @@ fn tx_commands_emit_bytes() {
         }]
     );
 }
+
+/// A parameter substituted into an IR code *name*, then resolved against the table.
+///
+/// The two features are tested apart and are used together: an Apple TV over IR is one `dpad`
+/// command whose `key` argument picks the code, rather than eight near-identical lines. If
+/// substitution ran after resolution — or if resolution only looked at literals — the emitter
+/// would be handed the string "up" and the remote would do nothing, with no error anywhere.
+#[test]
+fn a_substituted_parameter_still_resolves_as_an_ir_code_name() {
+    let d = Declarative::parse(
+        r#"
+command.dpad = { control = 1, invoke = "send", args = { code = "{key}" } }
+
+[ir]
+format = "pronto"
+codes.up = "0000 006C 0022 0002 UP"
+codes.down = "0000 006C 0022 0002 DOWN"
+"#,
+        1,
+    )
+    .unwrap();
+    let mut inst = Instance::new(1);
+
+    assert_eq!(
+        d.on_command(&mut inst, 1, "dpad", &args(&[("key", json!("up"))])),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "send".into(),
+            args: args(&[("code", json!("0000 006C 0022 0002 UP"))]),
+        }]
+    );
+    assert_eq!(
+        d.on_command(&mut inst, 1, "dpad", &args(&[("key", json!("down"))])),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "send".into(),
+            args: args(&[("code", json!("0000 006C 0022 0002 DOWN"))]),
+        }]
+    );
+
+    // A key with no code in the table passes the name through rather than inventing one. The
+    // emitter refuses it, which is a visible failure — an Apple TV has no IR Home, and quietly
+    // sending Menu instead would go back one level and look like it worked.
+    assert_eq!(
+        d.on_command(&mut inst, 1, "dpad", &args(&[("key", json!("home"))])),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "send".into(),
+            args: args(&[("code", json!("home"))]),
+        }]
+    );
+}
+
+/// A ramp resolves its code too — not only a one-shot `send`.
+///
+/// `resolve_ir` used to run for `invoke = "send"` alone, so `start_repeat` handed the emitter
+/// the literal string "volume_up" instead of a pronto payload. Nothing reported it: an
+/// unresolved name is also what a deliberately-absent code produces, so a command that could
+/// never work looked exactly like a table with a missing row.
+///
+/// This is what a held volume key is built out of, so it is the difference between a ramp and
+/// an emitter quietly refusing every frame of one.
+#[test]
+fn a_repeat_resolves_its_ir_code_the_same_as_a_single_send() {
+    let d = Declarative::parse(
+        r#"
+command.hold = { control = 2, invoke = "start_repeat", args = { code = "{what}" } }
+command.release = { control = 2, invoke = "stop_repeat" }
+
+[ir]
+format = "pronto"
+codes.volume_up = "0000 006C VOLUP"
+"#,
+        1,
+    )
+    .unwrap();
+    let mut inst = Instance::new(1);
+
+    assert_eq!(
+        d.on_command(&mut inst, 1, "hold", &args(&[("what", json!("volume_up"))])),
+        vec![HostCall::Invoke {
+            control: 2,
+            cmd: "start_repeat".into(),
+            args: args(&[("code", json!("0000 006C VOLUP"))]),
+        }],
+        "a ramp must carry a pronto payload, not the name of one"
+    );
+
+    // The other half of the pair carries nothing, and must not acquire a `code` on the way out.
+    assert_eq!(
+        d.on_command(&mut inst, 1, "release", &Args::new()),
+        vec![HostCall::Invoke {
+            control: 2,
+            cmd: "stop_repeat".into(),
+            args: Args::new(),
+        }]
+    );
+}

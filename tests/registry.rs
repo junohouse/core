@@ -12,7 +12,7 @@ const INDEX: &str = r#"{
       "id": "sony.bravia.ip",
       "name": "Sony Bravia (IP)",
       "manufacturer": "Sony",
-      "repo": "Juno-Certified-Drivers/sony-bravia-ip",
+      "repo": "junohouse/sony-bravia-ip",
       "proxies": ["tv", "media_player"],
       "runtime": "wasm",
       "discovery": { "mdns": ["_bravia._tcp"], "mac_oui": ["FC:F1:52"] },
@@ -25,7 +25,7 @@ const INDEX: &str = r#"{
     {
       "id": "acme.relay8",
       "name": "Acme 8-Relay Board",
-      "repo": "Juno-Certified-Drivers/acme-relay8",
+      "repo": "junohouse/acme-relay8",
       "proxies": ["relay"],
       "runtime": "declarative",
       "discovery": { "mdns": ["_acme._tcp"] },
@@ -150,7 +150,7 @@ fn sideloaded_drivers_stay_labelled_and_are_never_auto_updated() {
         driver_id: "sony.bravia.ip".into(),
         version: "1.0.0".into(),
         origin: Origin::Certified {
-            repo: "Juno-Certified-Drivers/sony-bravia-ip".into(),
+            repo: "junohouse/sony-bravia-ip".into(),
             version: "1.0.0".into(),
         },
     });

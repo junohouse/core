@@ -9,9 +9,10 @@ import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
   DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
-  SignalEnds, SpatialPreview, Suggestion, Unreviewed, WorldModel, AutomationAudit,
+  SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Floorplan,
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
+  WorldModel,
 } from "./types";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -195,7 +196,6 @@ export const api = {
 
   importWorld: (world: unknown) =>
     post<{ ok?: boolean; report?: string[]; problems?: string[]; error?: string }>("/world-model/import", world),
-
   previewAutomation: (doc: unknown) =>
     post<SpatialPreview>("/automation/preview", doc),
 
@@ -328,16 +328,6 @@ export const api = {
    *  temperature. Only explicitly labelled dummies — core refuses anything else. */
   setDummyState: (binding: number, key: string, value: unknown) =>
     post<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", { binding, key, value }),
-
-  /** Say a device reported something, as though it had.
-   *
-   *  Unlike `setDummyState` this works on hardware somebody owns — it does not go through the
-   *  driver — so a rule that starts with a keypad press can be tried without walking to the
-   *  keypad. `fired` is how many rules ran, which is the answer worth showing. */
-  reportEvent: (binding: number, name: string, params: Record<string, unknown> = {}) =>
-    post<{ ok?: boolean; fired?: number; error?: string }>("/device/event", {
-      binding, name, params, surface: "ui",
-    }),
 
   /** What this one device has actually said, newest first — state and events interleaved,
    *  because the question a driver bring-up asks is chronological. */
@@ -519,6 +509,45 @@ export const api = {
   saveFloorplan: (plan: Floorplan) =>
     put<{ ok?: boolean; unlinked?: number[]; error?: string;
           problems?: string[] }>("/floorplan", plan),
+
+  /** Where the scan being traced over is served from.
+   *
+   *  A URL rather than a fetch, because what wants it is an `<image href>` inside the drawing's
+   *  `<svg>` — the browser loads it, caches it and re-renders it without a data URL of a
+   *  multi-megabyte photograph passing through React state sixty times a second during a pan.
+   *  Core answers it with `X-Content-Type-Options: nosniff`, which is the half of the trust
+   *  boundary that lives on this side of the wire. */
+  underlayUrl: "/floorplan/underlay",
+
+  /** Keep a scan to trace over. Raw bytes, sniffed by core — the `Content-Type` this sends is not
+   *  believed, and a `.png` full of SVG is refused rather than stored.
+   *
+   *  This does **not** put the picture on the plan. Where it sits is a plan edit and rides the
+   *  ordinary `PUT /floorplan`, so dropping an image and then closing the tab leaves the drawing
+   *  exactly as it was. */
+  putUnderlay: (file: File | Blob) =>
+    upload<{ ok?: boolean; bytes?: number; mime?: string; error?: string }>(
+      "/floorplan/underlay", file),
+
+  removeUnderlay: () =>
+    json<{ ok?: boolean; error?: string }>("/floorplan/underlay", { method: "DELETE" }),
+
+  /** Whether the controller is holding a scan, and how big it is, without downloading it. `HEAD` on
+   *  the same route, which axum answers from the `get` handler with the headers and no body — so the
+   *  nudge to throw an 8 MB drafting aid away can say how big it is on a page that has only just
+   *  been opened.
+   *
+   *  `held` is asked separately from `bytes` because they are different questions and the drawing
+   *  board needs the first one. The picture and the rectangle on the plan that points at it are two
+   *  writes, and anything that reverses only the second — an Undo, a refused save — leaves bytes in
+   *  `config.db` that no document mentions, riding in every export from then on. A panel keyed on
+   *  the rectangle cannot offer to delete those; one keyed on this can. `bytes` stays `null` when the
+   *  controller does not send a length, which costs a number in a sentence and nothing else. */
+  underlayHeld: async (): Promise<{ held: boolean; bytes: number | null }> => {
+    const r = await fetch("/floorplan/underlay", { method: "HEAD" });
+    const n = Number(r.headers.get("content-length"));
+    return { held: r.ok, bytes: r.ok && Number.isFinite(n) && n > 0 ? n : null };
+  },
 
   simulate: (device: number, sensor_id: string, detected: boolean) =>
     post<Record<string, unknown>>("/simulate", { device, sensor_id, detected }),
