@@ -267,9 +267,17 @@ impl DriverModule for Declarative {
                         Err(e) => return vec![HostCall::warn(format!("`{cmd}`: {e}"))],
                     }
                 }
-                if invoke == "send" {
-                    self.resolve_ir(&mut out);
-                }
+                // Any call carrying a `code`, not just `send`.
+                //
+                // It used to be `send` alone, which meant `start_repeat` — the command a volume
+                // ramp is built out of — handed the emitter the literal string "volume_up"
+                // instead of a pronto payload. Nothing reported it: an unresolved name is also
+                // what the deliberately-absent-code case produces, so the failure looked like a
+                // missing table entry rather than a command that could never resolve.
+                //
+                // Gated on the driver having an `[ir]` table at all, so nothing else that
+                // happens to take a `code` argument is touched.
+                self.resolve_ir(&mut out);
                 vec![HostCall::Invoke {
                     control,
                     cmd: invoke.clone(),
