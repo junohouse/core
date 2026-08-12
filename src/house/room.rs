@@ -87,7 +87,7 @@ impl Runtime {
                     .get("step")
                     .and_then(Value::as_u64)
                     .map(|s| s.clamp(1, 100) as i16)
-                    .unwrap_or(10);
+                    .unwrap_or(20);
                 Ok(self.nudge(room, if command == "dim_up" { step } else { -step }))
             }
             "activate_scene" => {
@@ -453,11 +453,7 @@ impl Runtime {
         };
 
         for step in steps {
-            let Some(name) = self
-                .project
-                .binding(step.binding)
-                .map(|b| b.name.clone())
-            else {
+            let Some(name) = self.project.binding(step.binding).map(|b| b.name.clone()) else {
                 continue;
             };
             match self.command(step.binding, &step.command, &step.args) {
@@ -528,7 +524,9 @@ impl Runtime {
                     }
                 }
                 Some(b) => {
-                    let (Some(a), Some(b)) = (of_plan(a), of_plan(b)) else { continue };
+                    let (Some(a), Some(b)) = (of_plan(a), of_plan(b)) else {
+                        continue;
+                    };
                     // Two shapes both linked to one core room is not refused anywhere, and it
                     // would otherwise report the kitchen as being next to the kitchen.
                     if a == b {

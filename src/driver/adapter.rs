@@ -99,6 +99,10 @@ pub struct Adapter {
     outbound: VecDeque<String>,
     /// What each coordinator last said it had.
     nodes: std::collections::BTreeMap<u32, Vec<Node>>,
+    /// The coordinator's own live state and adapter-defined detail. Unlike process health, this
+    /// can say that a child process is alive while its radio is recovering, and it carries short
+    /// operational phases such as Zigbee's join-open / join-closed state to the configurator.
+    status: std::collections::BTreeMap<u32, (bool, String)>,
     /// Correlation for commands in flight.
     next_token: u64,
     /// Set by the reader thread when the child's stdout closes, which is the only reliable
@@ -162,6 +166,12 @@ impl Adapter {
         // whose key is gone orphans every device on it. The state belongs with the house, not
         // with the code that reads it.
         let _ = std::fs::create_dir_all(state);
+        // The adapter runs with its unpacked package as CWD.  A relative state path would
+        // therefore become `<package>/data/...` and vanish when that package is refreshed,
+        // exactly when a reboot or driver upgrade needs the TLS identity and mesh backup most.
+        // Canonicalising after creation makes the environment value absolute while preserving
+        // the caller's house-relative layout on disk.
+        let state = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
         cmd.env("JUNO_ADAPTER_STATE", state);
 
         let mut child = cmd.spawn()?;
@@ -212,6 +222,7 @@ impl Adapter {
             child: Some(child),
             outbound: VecDeque::new(),
             nodes: std::collections::BTreeMap::new(),
+            status: std::collections::BTreeMap::new(),
             next_token: 1,
             ended,
             dropped: 0,
@@ -263,6 +274,14 @@ impl Adapter {
 
     pub fn set_nodes(&mut self, coord: u32, nodes: Vec<Node>) {
         self.nodes.insert(coord, nodes);
+    }
+
+    pub fn set_status(&mut self, coord: u32, online: bool, detail: String) {
+        self.status.insert(coord, (online, detail));
+    }
+
+    pub fn status(&self, coord: u32) -> Option<(bool, String)> {
+        self.status.get(&coord).cloned()
     }
 
     /// Whether the child has stopped talking. The only signal worth trusting: a process can
@@ -499,6 +518,7 @@ mod tests {
             child: None,
             outbound: VecDeque::new(),
             nodes: std::collections::BTreeMap::new(),
+            status: std::collections::BTreeMap::new(),
             next_token: 1,
             ended: Arc::new(AtomicBool::new(false)),
             dropped: 0,
@@ -583,6 +603,26 @@ impl Adapters {
                 Some((id.clone(), !a.ended(), a.dropped, a.restarts))
             })
             .collect()
+    }
+
+    /// The last radio-level state reported for one coordinator. Process health alone is not
+    /// enough: a Node process can be alive after its coordinator session has stopped.
+    pub fn coordinator_status(&self, driver_id: &str, coord: u32) -> Option<(bool, String)> {
+        let adapter = self.running.lock().get(driver_id).cloned()?;
+        let status = adapter.lock().status(coord);
+        status
+    }
+
+    pub fn set_coordinator_status(
+        &self,
+        driver_id: &str,
+        coord: u32,
+        online: bool,
+        detail: String,
+    ) {
+        if let Some(adapter) = self.running.lock().get(driver_id).cloned() {
+            adapter.lock().set_status(coord, online, detail);
+        }
     }
 
     /// Start an adapter that should be running and is not.
@@ -737,6 +777,15 @@ impl Adapters {
         }
         self.open.remove(driver_id);
         self.backoff.remove(driver_id);
+    }
+
+    /// Stop every protocol process and forget its open coordinators. Testing Mode uses this to
+    /// guarantee that a fake report cannot race a Zigbee/Hue frame from the physical house.
+    pub fn stop_all(&mut self) {
+        let ids: Vec<String> = self.running.lock().keys().cloned().collect();
+        for id in ids {
+            self.stop(&id);
+        }
     }
 
     /// Which drivers are running but no longer wanted.

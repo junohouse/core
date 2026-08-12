@@ -15,7 +15,7 @@ use common::*;
 use junod::house::automation::Automation;
 use junod::house::project::Position;
 use junod::house::sun::SunEvent;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// The canonical pair of rules: on with movement, off once the room has been quiet a while.
 fn hall_with_occupancy_rules(wait: u32) -> Hall {
@@ -64,6 +64,43 @@ fn the_light_goes_off_once_the_room_has_been_empty_long_enough() {
     assert_eq!(state(&hall.rt, hall.lamp, "on"), json!(false));
     assert_eq!(fired.len(), 1, "one rule ran: {fired:?}");
     assert_eq!(fired[0].name, "Hall light off when empty");
+}
+
+#[test]
+fn testing_mode_runs_real_automations_but_restores_state_and_run_counts() {
+    let mut hall = hall_with_occupancy_rules(600);
+    hall.rt.set_testing_mode(true);
+
+    let events = hall
+        .rt
+        .simulate_report(hall.sensor, "detected", json!(true), None)
+        .expect("the simulated sensor report is valid");
+    let fired = hall.rt.fire(&events);
+    assert_eq!(fired.len(), 1, "the real rule runs: {fired:?}");
+    assert_eq!(state(&hall.rt, hall.lamp, "on"), json!(true));
+    assert_eq!(
+        hall.rt
+            .automations()
+            .iter()
+            .find(|rule| rule.name.contains("on with movement"))
+            .unwrap()
+            .runs,
+        1
+    );
+
+    hall.rt.set_testing_mode(false);
+    assert_eq!(state(&hall.rt, hall.sensor, "detected"), Value::Null);
+    assert_eq!(state(&hall.rt, hall.lamp, "on"), Value::Null);
+    assert_eq!(
+        hall.rt
+            .automations()
+            .iter()
+            .find(|rule| rule.name.contains("on with movement"))
+            .unwrap()
+            .runs,
+        0,
+        "a test run is not a real automation run"
+    );
 }
 
 #[test]
@@ -439,4 +476,3 @@ fn the_sun_event_names_are_the_ones_people_write() {
     let sunrise: SunEvent = serde_json::from_str("\"sunrise\"").unwrap();
     assert_eq!(sunrise, SunEvent::Sunrise);
 }
-

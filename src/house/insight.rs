@@ -751,17 +751,280 @@ fn read(row: &crate::house::store::StoredSuggestion) -> Option<Suggestion> {
 /// Detector names are `&'static str` in memory and text on disk. Mapping back through a known
 /// list keeps an unrecognised name — an older or newer build's detector — from becoming a leak.
 fn detector_name(stored: &str) -> &'static str {
-    const KNOWN: [&str; 4] = [
+    const KNOWN: [&str; 6] = [
         "sensor_to_load",
         "load_off_when_empty",
         "time_of_day",
         "co_occurrence",
+        "proposed",
+        "initial_setup",
     ];
     KNOWN
         .iter()
         .find(|k| **k == stored)
         .copied()
         .unwrap_or("unknown")
+}
+
+/// Hold a floorplan-derived initial setup idea for installer approval.
+///
+/// This deliberately does not claim the household already follows the routine: unlike mined
+/// suggestions, its evidence is spatial/design reasoning. Core still performs the same contract,
+/// conflict, history, and world-model preflight and stores the result in the same durable review
+/// queue. Nothing is activated here; only [`crate::api::accept_suggestion`] may cross that line.
+pub fn stage_initial_setup(
+    rt: &Runtime,
+    store: &Store,
+    mut draft: Automation,
+    why: &str,
+    now: i64,
+) -> Result<(Suggestion, Verification), String> {
+    draft.id = 0;
+    draft.created_by = "ai".into();
+    draft.runs = 0;
+    draft.last_run = None;
+    draft.enabled = true;
+
+    // Geometry can justify convenience, not access or climate policy. Keep those out of this
+    // particular queue even if their device contracts are valid; a resident may still author
+    // them deliberately through the ordinary editor/assistant flow.
+    for action in &draft.actions {
+        match action {
+            Action::Device { binding, .. } => {
+                let kind = rt
+                    .project
+                    .binding(*binding)
+                    .map(|binding| binding.proxy_type.as_str())
+                    .unwrap_or_default();
+                if matches!(kind, "lock" | "thermostat") {
+                    return Err(format!(
+                        "initial floor-plan setup does not infer {kind} behavior"
+                    ));
+                }
+            }
+            Action::Room { command, .. }
+                if !matches!(
+                    command.as_str(),
+                    "all_lights_on" | "all_lights_off" | "dim_up" | "dim_down"
+                ) =>
+            {
+                return Err(format!(
+                    "initial floor-plan setup cannot infer the room command `{command}`"
+                ));
+            }
+            Action::Room { .. } => {}
+        }
+    }
+
+    let verification = verify(rt, Some(store), &draft, now);
+    if !verification.ok {
+        return Err(verification.problems.join("; "));
+    }
+    if !verification.conflicts.is_empty() {
+        return Err(format!(
+            "would fight enabled rule{} {}",
+            if verification.conflicts.len() == 1 { "" } else { "s" },
+            verification.conflicts.join(", ")
+        ));
+    }
+    let fingerprint = fingerprint(&draft);
+    if let Some(row) = store
+        .suggestions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|row| row.fingerprint == fingerprint)
+    {
+        return Err(format!("already {} / {}", row.status, row.review));
+    }
+
+    let evidence = why.trim();
+    if evidence.is_empty() {
+        return Err("the proposal needs a short reason tied to the house layout".into());
+    }
+    let warning_note = if verification.warnings.is_empty() {
+        "Core verified its device contracts and world-model simulation.".to_string()
+    } else {
+        format!("Core verified it with advisory notes: {}", verification.warnings.join(" · "))
+    };
+    let spoken = format!("Would you like me to add {}?", draft.name);
+    let doc = serde_json::to_string(&Stored {
+        kind: "initial_setup".into(),
+        draft: draft.clone(),
+        support: 0,
+        days: 0,
+        precision: 1.0,
+        evidence: evidence.to_string(),
+        review_notes: warning_note.clone(),
+        spoken: spoken.clone(),
+    })
+    .map_err(|e| e.to_string())?;
+    let id = store
+        .save_suggestion(&fingerprint, &doc, Status::Proposed.tag())
+        .map_err(|e| e.to_string())?;
+    store
+        .set_suggestion_review(id, &doc, Review::Approved.tag(), &warning_note)
+        .map_err(|e| e.to_string())?;
+
+    let suggestion = Suggestion {
+        id,
+        kind: "initial_setup",
+        fingerprint,
+        draft,
+        support: 0,
+        days: 0,
+        precision: 1.0,
+        evidence: evidence.to_string(),
+        status: Status::Proposed,
+        review: Review::Approved,
+        review_notes: warning_note,
+        spoken,
+    };
+    store
+        .record_automation_audit(
+            "proposed",
+            "initial_setup_ai",
+            None,
+            Some(id),
+            &suggestion.draft.name,
+            verification.status,
+            &json!({ "because": suggestion.evidence, "verification": verification }),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((suggestion, verification))
+}
+
+/// Replace the document behind a pending suggestion without activating it.
+///
+/// The installer review queue is the safety boundary: both a hand edit and an AI-requested
+/// change come back here, are checked against the *current* project, and remain a proposed row.
+/// Accepting the suggestion is still the only operation that can install the resulting rule.
+pub fn revise_suggestion(
+    rt: &Runtime,
+    store: &Store,
+    id: i64,
+    mut draft: Automation,
+    note: &str,
+    source: &str,
+    now: i64,
+) -> Result<(Suggestion, Verification), String> {
+    let row = store
+        .suggestions()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| format!("no suggestion {id}"))?;
+    let mut suggestion = read(&row).ok_or("that suggestion cannot be read")?;
+    if suggestion.status != Status::Proposed || !suggestion.review.offerable() {
+        return Err(format!("suggestion {id} is not waiting for an installer"));
+    }
+
+    draft.id = 0;
+    draft.created_by = if source == "ai" { "ai" } else { "ui" }.into();
+    draft.runs = 0;
+    draft.last_run = None;
+    if draft.name.trim().is_empty() {
+        return Err("a routine needs a name".into());
+    }
+    draft.name = draft.name.trim().to_string();
+
+    // AI changes to an initial floor-plan proposal keep the same low-risk policy as generation.
+    // An installer can still deliberately author other behavior in the ordinary rule editor.
+    if source == "ai" && suggestion.kind == "initial_setup" {
+        for action in &draft.actions {
+            match action {
+                Action::Device { binding, .. } => {
+                    let kind = rt
+                        .project
+                        .binding(*binding)
+                        .map(|binding| binding.proxy_type.as_str())
+                        .unwrap_or_default();
+                    if matches!(kind, "lock" | "thermostat") {
+                        return Err(format!(
+                            "initial floor-plan setup does not infer {kind} behavior"
+                        ));
+                    }
+                }
+                Action::Room { command, .. }
+                    if !matches!(
+                        command.as_str(),
+                        "all_lights_on" | "all_lights_off" | "dim_up" | "dim_down"
+                    ) =>
+                {
+                    return Err(format!(
+                        "initial floor-plan setup cannot infer the room command `{command}`"
+                    ));
+                }
+                Action::Room { .. } => {}
+            }
+        }
+    }
+
+    let verification = verify(rt, Some(store), &draft, now);
+    if !verification.ok {
+        return Err(verification.problems.join("; "));
+    }
+    if !verification.conflicts.is_empty() {
+        return Err(format!(
+            "would fight enabled rule{} {}",
+            if verification.conflicts.len() == 1 { "" } else { "s" },
+            verification.conflicts.join(", ")
+        ));
+    }
+
+    let requested = note.trim();
+    let verification_note = if verification.warnings.is_empty() {
+        "Core re-verified its device contracts and world-model simulation.".to_string()
+    } else {
+        format!(
+            "Core re-verified it with advisory notes: {}",
+            verification.warnings.join(" · ")
+        )
+    };
+    let review_notes = if requested.is_empty() {
+        verification_note
+    } else {
+        format!(
+            "{} revision: {} {}",
+            if source == "ai" { "AI" } else { "Installer" },
+            requested,
+            verification_note
+        )
+    };
+    let spoken = format!("Would you like me to add {}?", draft.name);
+    let doc = serde_json::to_string(&Stored {
+        kind: suggestion.kind.to_string(),
+        draft: draft.clone(),
+        support: suggestion.support,
+        days: suggestion.days,
+        precision: suggestion.precision,
+        evidence: suggestion.evidence.clone(),
+        review_notes: review_notes.clone(),
+        spoken: spoken.clone(),
+    })
+    .map_err(|error| error.to_string())?;
+    let changed = store
+        .set_suggestion_review(id, &doc, Review::Amended.tag(), &review_notes)
+        .map_err(|error| error.to_string())?;
+    if !changed {
+        return Err(format!("no suggestion {id}"));
+    }
+
+    suggestion.draft = draft;
+    suggestion.review = Review::Amended;
+    suggestion.review_notes = review_notes;
+    suggestion.spoken = spoken;
+    store
+        .record_automation_audit(
+            "revised",
+            if source == "ai" { "assistant" } else { "ui" },
+            None,
+            Some(id),
+            &suggestion.draft.name,
+            verification.status,
+            &json!({ "request": requested, "verification": verification }),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok((suggestion, verification))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1620,12 +1883,7 @@ pub struct Verification {
 /// The result is intentionally complete enough to persist as an audit record. That makes a
 /// later question — "why did we decide this rule was okay?" — answerable from the controller,
 /// instead of depending on an assistant's transient text response.
-pub fn verify(
-    rt: &Runtime,
-    store: Option<&Store>,
-    draft: &Automation,
-    now: i64,
-) -> Verification {
+pub fn verify(rt: &Runtime, store: Option<&Store>, draft: &Automation, now: i64) -> Verification {
     let problems = rt.check_automation(draft);
     let conflicts = conflicts(rt, draft);
     let mut warnings = conflicts
@@ -1633,12 +1891,21 @@ pub fn verify(
         .map(|name| format!("would fight the enabled rule `{name}`"))
         .collect::<Vec<_>>();
     let spatial = serde_json::to_value(draft)
-        .map(|doc| rt.project.world.preview_automation(&rt.project, &doc))
+        .map(|doc| rt.project.world.preview_automation(
+            &rt.project,
+            rt.all_state(),
+            &doc,
+            Some(rt.automation_conditions_hold(draft)),
+        ))
         .unwrap_or_else(|_| json!({ "findings": [] }));
     if let Some(findings) = spatial.get("findings").and_then(Value::as_array) {
         warnings.extend(findings.iter().filter_map(|f| {
-            (f.get("level").and_then(Value::as_str) == Some("warning"))
-                .then(|| f.get("message").and_then(Value::as_str).unwrap_or_default().to_string())
+            (f.get("level").and_then(Value::as_str) == Some("warning")).then(|| {
+                f.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            })
         }));
     }
 
@@ -1696,14 +1963,18 @@ pub fn conflicts(rt: &Runtime, draft: &Automation) -> Vec<String> {
         })
     };
     let opposite = |a: &str, b: &str| matches!((a, b), ("on", "off") | ("off", "on"));
-    let Some(mine) = trigger_of(draft) else { return Vec::new() };
+    let Some(mine) = trigger_of(draft) else {
+        return Vec::new();
+    };
 
     rt.automations()
         .iter()
         .filter(|existing| existing.enabled && trigger_of(existing).as_ref() == Some(&mine))
         .filter(|existing| {
             draft.actions.iter().any(|new| match new {
-                Action::Device { binding, command, .. } => existing.actions.iter().any(|old| {
+                Action::Device {
+                    binding, command, ..
+                } => existing.actions.iter().any(|old| {
                     matches!(old, Action::Device { binding: other, command: old_command, .. }
                         if other == binding && opposite(command, old_command))
                 }),
@@ -2145,7 +2416,10 @@ fn weekday_of(unix: i64, _tz: i64) -> u8 {
 
 /// How many different local days these timestamps fall on.
 fn distinct_days(times: &[i64], _tz: i64) -> usize {
-    let mut days: Vec<i64> = times.iter().map(|t| crate::house::clock::local_day(*t)).collect();
+    let mut days: Vec<i64> = times
+        .iter()
+        .map(|t| crate::house::clock::local_day(*t))
+        .collect();
     days.sort_unstable();
     days.dedup();
     days.len()

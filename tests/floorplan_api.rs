@@ -128,7 +128,9 @@ fn a_plan_as_drawn_before_storeys(living: u32, kitchen: u32) -> Value {
 
 /// The rooms of the one floor a bungalow has.
 fn ground_rooms(plan: &Value) -> &Vec<Value> {
-    plan["storeys"][0]["rooms"].as_array().expect("a ground floor with rooms on it")
+    plan["storeys"][0]["rooms"]
+        .as_array()
+        .expect("a ground floor with rooms on it")
 }
 
 fn rooms_of(rt: &Runtime) -> (u32, u32) {
@@ -193,7 +195,11 @@ fn a_plan_drawn_before_storeys_existed_keeps_its_rooms() {
     );
 
     let back = request(port, "GET", "/floorplan", None);
-    assert_eq!(back, a_plan(living, kitchen), "the same house, now on a floor");
+    assert_eq!(
+        back,
+        a_plan(living, kitchen),
+        "the same house, now on a floor"
+    );
 
     // Spelled out as well as compared whole, so a failure says which half was lost rather than
     // printing two plans side by side and leaving somebody to diff them.
@@ -205,7 +211,10 @@ fn a_plan_drawn_before_storeys_existed_keeps_its_rooms() {
     assert_eq!(back["storeys"][0]["items"][0]["id"], json!("i1"));
     // And the arrangement, which is the half that could not survive unaltered: it said where
     // without saying which floor, and there was only one floor for it to have meant.
-    assert_eq!(back["placement"]["rooms"][living.to_string()]["storey"], json!("0"));
+    assert_eq!(
+        back["placement"]["rooms"][living.to_string()]["storey"],
+        json!("0")
+    );
 }
 
 #[test]

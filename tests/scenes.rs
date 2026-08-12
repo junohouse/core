@@ -70,7 +70,8 @@ fn level(rt: &Runtime, binding: u32) -> u64 {
 }
 
 fn set(rt: &mut Runtime, binding: u32, command: &str, args: Args) {
-    rt.command(binding, command, &args).expect("the light obeys");
+    rt.command(binding, command, &args)
+        .expect("the light obeys");
 }
 
 /// The point of the whole thing: two lights at different levels, kept and put back.
@@ -80,13 +81,23 @@ fn set(rt: &mut Runtime, binding: u32, command: &str, args: Args) {
 #[test]
 fn a_scene_remembers_each_light_separately() {
     let (mut rt, lounge, lamp, downlight) = house();
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(40))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(40))]),
+    );
     set(&mut rt, downlight, "on", Args::new());
 
     let scene = rt.capture_scene(&[lounge], "Relax").expect("captures");
 
     // Somebody wrecks it.
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(100))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(100))]),
+    );
     set(&mut rt, downlight, "off", Args::new());
     assert_eq!(level(&rt, lamp), 100);
 
@@ -103,7 +114,12 @@ fn a_scene_remembers_each_light_separately() {
 #[test]
 fn capture_asks_each_light_only_for_what_it_can_do() {
     let (mut rt, lounge, lamp, _downlight) = house();
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(55))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(55))]),
+    );
 
     let scene = rt.capture_scene(&[lounge], "Evening").expect("captures");
     let steps = &rt.project.scene(scene).expect("saved").steps;
@@ -133,7 +149,12 @@ fn capture_asks_each_light_only_for_what_it_can_do() {
 #[test]
 fn capture_skips_state_core_derives_for_itself() {
     let (mut rt, lounge, lamp, _) = house();
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(30))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(30))]),
+    );
     assert_eq!(
         rt.state_of(lamp).and_then(|s| s.get("on")).cloned(),
         Some(json!(true)),
@@ -152,9 +173,19 @@ fn capture_skips_state_core_derives_for_itself() {
 #[test]
 fn a_room_activates_a_scene_by_name() {
     let (mut rt, lounge, lamp, _) = house();
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(25))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(25))]),
+    );
     rt.capture_scene(&[lounge], "Relax").expect("captures");
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(90))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(90))]),
+    );
 
     let args = Args::from([("name".to_string(), json!("relax"))]);
     let outcome = rt
@@ -168,7 +199,12 @@ fn a_room_activates_a_scene_by_name() {
 #[test]
 fn a_room_asked_for_a_scene_it_does_not_have_says_which_it_has() {
     let (mut rt, lounge, lamp, _) = house();
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(25))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(25))]),
+    );
     rt.capture_scene(&[lounge], "Relax").expect("captures");
 
     let args = Args::from([("name".to_string(), json!("Bedtime"))]);
@@ -182,15 +218,32 @@ fn a_room_asked_for_a_scene_it_does_not_have_says_which_it_has() {
 #[test]
 fn saving_the_same_name_twice_replaces_it() {
     let (mut rt, lounge, lamp, _) = house();
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(20))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(20))]),
+    );
     let first = rt.capture_scene(&[lounge], "Relax").expect("captures");
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(60))]));
-    let second = rt.capture_scene(&[lounge], "Relax").expect("captures again");
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(60))]),
+    );
+    let second = rt
+        .capture_scene(&[lounge], "Relax")
+        .expect("captures again");
 
     assert_eq!(first, second, "the same scene, brought up to date");
     assert_eq!(rt.project.scenes.len(), 1);
 
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(5))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(5))]),
+    );
     rt.activate_scene(second);
     assert_eq!(level(&rt, lamp), 60, "and it is the newer arrangement");
 }
@@ -201,9 +254,20 @@ fn saving_the_same_name_twice_replaces_it() {
 fn a_house_wide_scene_is_reachable_from_any_room() {
     let (mut rt, lounge, lamp, _) = house();
     let study = rt.project.add_room("study", "Study");
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(15))]));
-    rt.capture_scene(&[], "Bedtime").expect("captures the house");
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(80))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(15))]),
+    );
+    rt.capture_scene(&[], "Bedtime")
+        .expect("captures the house");
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(80))]),
+    );
 
     let args = Args::from([("name".to_string(), json!("Bedtime"))]);
     rt.room_command(study, "activate_scene", &args)
@@ -224,7 +288,9 @@ fn capturing_one_room_of_an_open_plan_captures_the_space() {
 
     let (mut rt, lounge, lamp, _) = house();
     let kitchen = rt.project.add_room("kitchen", "Kitchen");
-    let device = rt.add_device("juno.virtual.light", "Kitchen Lamp").expect("adds");
+    let device = rt
+        .add_device("juno.virtual.light", "Kitchen Lamp")
+        .expect("adds");
     let kitchen_lamp = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
     rt.project.assign(kitchen, kitchen_lamp);
 
@@ -261,18 +327,40 @@ fn capturing_one_room_of_an_open_plan_captures_the_space() {
         "the fixture has to actually draw one space or this proves nothing",
     );
 
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(30))]));
-    set(&mut rt, kitchen_lamp, "set_level", Args::from([("level".into(), json!(70))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(30))]),
+    );
+    set(
+        &mut rt,
+        kitchen_lamp,
+        "set_level",
+        Args::from([("level".into(), json!(70))]),
+    );
 
     // Saved from the lounge alone.
     let scene = rt.capture_scene(&[lounge], "Evening").expect("captures");
     let saved = rt.project.scene(scene).expect("saved");
-    assert_eq!(saved.rooms.len(), 2, "it covers the space, not the room: {:?}", saved.rooms);
-    assert!(saved.steps.iter().any(|s| s.binding == kitchen_lamp),
-            "the kitchen lamp is part of what somebody was looking at");
+    assert_eq!(
+        saved.rooms.len(),
+        2,
+        "it covers the space, not the room: {:?}",
+        saved.rooms
+    );
+    assert!(
+        saved.steps.iter().any(|s| s.binding == kitchen_lamp),
+        "the kitchen lamp is part of what somebody was looking at"
+    );
 
     // And it is offered from either side of the archway.
-    set(&mut rt, kitchen_lamp, "set_level", Args::from([("level".into(), json!(5))]));
+    set(
+        &mut rt,
+        kitchen_lamp,
+        "set_level",
+        Args::from([("level".into(), json!(5))]),
+    );
     let args = Args::from([("name".to_string(), json!("Evening"))]);
     rt.room_command(kitchen, "activate_scene", &args)
         .expect("the kitchen knows a scene of its own space");
@@ -284,19 +372,42 @@ fn capturing_one_room_of_an_open_plan_captures_the_space() {
 fn a_scene_can_be_given_several_rooms() {
     let (mut rt, lounge, lamp, _) = house();
     let study = rt.project.add_room("study", "Study");
-    let device = rt.add_device("juno.virtual.light", "Desk Lamp").expect("adds");
+    let device = rt
+        .add_device("juno.virtual.light", "Desk Lamp")
+        .expect("adds");
     let desk = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
     rt.project.assign(study, desk);
 
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(20))]));
-    set(&mut rt, desk, "set_level", Args::from([("level".into(), json!(80))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(20))]),
+    );
+    set(
+        &mut rt,
+        desk,
+        "set_level",
+        Args::from([("level".into(), json!(80))]),
+    );
 
-    let scene = rt.capture_scene(&[lounge, study], "Working").expect("captures");
-    assert_eq!(rt.project.scene(scene).expect("saved").rooms, vec![lounge, study]);
+    let scene = rt
+        .capture_scene(&[lounge, study], "Working")
+        .expect("captures");
+    assert_eq!(
+        rt.project.scene(scene).expect("saved").rooms,
+        vec![lounge, study]
+    );
 
-    set(&mut rt, desk, "set_level", Args::from([("level".into(), json!(1))]));
+    set(
+        &mut rt,
+        desk,
+        "set_level",
+        Args::from([("level".into(), json!(1))]),
+    );
     let args = Args::from([("name".to_string(), json!("Working"))]);
-    rt.room_command(lounge, "activate_scene", &args).expect("offered here");
+    rt.room_command(lounge, "activate_scene", &args)
+        .expect("offered here");
     assert_eq!(level(&rt, desk), 80, "and it reaches the other room");
 }
 
@@ -304,12 +415,16 @@ fn a_scene_can_be_given_several_rooms() {
 #[test]
 fn a_scene_is_kept_across_a_restart() {
     let (mut rt, lounge, lamp, _) = house();
-    set(&mut rt, lamp, "set_level", Args::from([("level".into(), json!(35))]));
+    set(
+        &mut rt,
+        lamp,
+        "set_level",
+        Args::from([("level".into(), json!(35))]),
+    );
     rt.capture_scene(&[lounge], "Relax").expect("captures");
 
     let doc = serde_json::to_string(&rt.project).expect("the project serialises");
-    let back: junod::house::project::Project =
-        serde_json::from_str(&doc).expect("and comes back");
+    let back: junod::house::project::Project = serde_json::from_str(&doc).expect("and comes back");
     assert_eq!(back.scenes.len(), 1);
     assert_eq!(back.scenes[0].title, "Relax");
     assert!(!back.scenes[0].steps.is_empty());
@@ -428,6 +543,57 @@ fn a_scene_can_be_written_rather_than_captured() {
     );
 }
 
+/// An editor names the exact scene it has open. Renaming must keep its identity so keypad and
+/// automation references do not point at a stale copy under the old title.
+#[test]
+fn a_written_scene_can_be_renamed_and_edited_by_id() {
+    let (rt, lounge, lamp, _) = house();
+    let port = start(rt);
+    let first = post_scene(port, json!({
+        "title": "Reading", "rooms": [lounge],
+        "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 35 } }],
+    }));
+    let id = first["scene"].as_u64().expect("the saved scene id");
+    let edited = post_scene(port, json!({
+        "id": id, "title": "Late Reading", "rooms": [lounge],
+        "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 18 } }],
+    }));
+    assert_eq!(edited["scene"], json!(id), "the stable id is preserved: {edited}");
+    let scenes = saved_scenes(port);
+    assert_eq!(scenes.len(), 1, "rename did not leave an old copy: {scenes:?}");
+    assert_eq!(scenes[0]["title"], "Late Reading");
+    assert_eq!(scenes[0]["steps"][0]["args"]["level"], 18);
+}
+
+/// Preview and bridge translation are both read-only views over the Core scene. A direct light
+/// remains a command target today; bridge children are grouped under their physical controller
+/// for a future native-scene publisher.
+#[test]
+fn scene_preview_and_deployment_plan_do_not_activate_it() {
+    let (rt, lounge, lamp, _) = house();
+    let before = level(&rt, lamp);
+    let port = start(rt);
+    let saved = post_scene(port, json!({
+        "title": "Preview", "rooms": [lounge],
+        "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 27 } }],
+    }));
+    let id = saved["scene"].as_u64().unwrap();
+    let preview = request(port, "POST", "/scene/preview", Some(&json!({"scene": id}).to_string()));
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["bridge_writes"], false);
+    assert_eq!(preview["deployment"]["write_mode"], "plan_only");
+    assert_eq!(preview["deployment"]["targets"][0]["strategy"], "device_commands");
+    assert_eq!(preview["preview"]["ok"], true);
+    // The HTTP server owns the runtime now, so its project feed is the observable proof no
+    // command was sent: the live binding state remains where it began.
+    let project = request(port, "GET", "/project", None);
+    let state = project["devices"].as_array().unwrap().iter()
+        .flat_map(|device| device["bindings"].as_array().into_iter().flatten())
+        .find(|binding| binding["id"] == lamp).unwrap();
+    let current = state["values"]["level"].as_u64().unwrap_or(0);
+    assert_eq!(current, before);
+}
+
 /// The ordering bug, from the outside. Two rooms clicked in the other order is the same scene.
 ///
 /// `put_scene` matches on exact vector equality, and the drawing board's room list is whatever
@@ -437,7 +603,9 @@ fn a_scene_can_be_written_rather_than_captured() {
 fn writing_one_scene_with_its_rooms_the_other_way_round_does_not_make_a_second() {
     let (mut rt, lounge, lamp, _) = house();
     let study = rt.project.add_room("study", "Study");
-    let device = rt.add_device("juno.virtual.light", "Desk Lamp").expect("adds");
+    let device = rt
+        .add_device("juno.virtual.light", "Desk Lamp")
+        .expect("adds");
     let desk = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
     rt.project.assign(study, desk);
     let port = start(rt);
@@ -449,13 +617,27 @@ fn writing_one_scene_with_its_rooms_the_other_way_round_does_not_make_a_second()
             "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": level } }],
         })
     };
-    assert_eq!(post_scene(port, written(json!([lounge, study]), 30))["ok"], json!(true));
-    assert_eq!(post_scene(port, written(json!([study, lounge]), 60))["ok"], json!(true));
+    assert_eq!(
+        post_scene(port, written(json!([lounge, study]), 30))["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        post_scene(port, written(json!([study, lounge]), 60))["ok"],
+        json!(true)
+    );
 
     let scenes = saved_scenes(port);
     assert_eq!(scenes.len(), 1, "one scene, brought up to date: {scenes:?}");
-    assert_eq!(scenes[0]["rooms"], json!([lounge, study]), "and in a settled order");
-    assert_eq!(scenes[0]["steps"][0]["args"]["level"], json!(60), "the newer arrangement");
+    assert_eq!(
+        scenes[0]["rooms"],
+        json!([lounge, study]),
+        "and in a settled order"
+    );
+    assert_eq!(
+        scenes[0]["steps"][0]["args"]["level"],
+        json!(60),
+        "the newer arrangement"
+    );
 }
 
 /// A binding id nobody issued is refused, and nothing is stored.
@@ -496,7 +678,10 @@ fn a_scene_asking_a_fixture_for_something_it_cannot_do_is_refused() {
             "steps": [{ "binding": downlight, "command": "set_level", "args": { "level": 40 } }],
         }),
     );
-    assert!(answer.get("error").is_some(), "a switch has no level: {answer}");
+    assert!(
+        answer.get("error").is_some(),
+        "a switch has no level: {answer}"
+    );
     assert!(saved_scenes(port).is_empty());
 }
 
@@ -506,7 +691,10 @@ fn a_scene_with_no_steps_is_refused() {
     let (rt, lounge, _, _) = house();
     let port = start(rt);
 
-    let answer = post_scene(port, json!({ "title": "Nothing", "rooms": [lounge], "steps": [] }));
+    let answer = post_scene(
+        port,
+        json!({ "title": "Nothing", "rooms": [lounge], "steps": [] }),
+    );
     assert!(answer.get("error").is_some(), "{answer}");
     assert!(saved_scenes(port).is_empty());
 }
@@ -531,19 +719,28 @@ fn a_step_the_contract_would_refuse_on_the_way_out_is_refused_on_the_way_in() {
         })
     };
     for args in [
-        json!({}),                        // `level` is required
-        json!({ "level": 999 }),          // and bounded 0..=100
-        json!({ "level": "banana" }),     // and a number
+        json!({}),                          // `level` is required
+        json!({ "level": 999 }),            // and bounded 0..=100
+        json!({ "level": "banana" }),       // and a number
         json!({ "level": 10, "bogus": 1 }), // and the only one there is
     ] {
         let answer = post_scene(port, written(args.clone()));
-        assert!(answer.get("error").is_some(), "{args} was accepted: {answer}");
+        assert!(
+            answer.get("error").is_some(),
+            "{args} was accepted: {answer}"
+        );
     }
-    assert!(saved_scenes(port).is_empty(), "and none of them was written");
+    assert!(
+        saved_scenes(port).is_empty(),
+        "and none of them was written"
+    );
 
     // The same command with arguments the contract does take still goes through, so the check is
     // refusing the arguments rather than the route.
-    assert_eq!(post_scene(port, written(json!({ "level": 40 })))["ok"], json!(true));
+    assert_eq!(
+        post_scene(port, written(json!({ "level": 40 })))["ok"],
+        json!(true)
+    );
     assert_eq!(saved_scenes(port).len(), 1);
 }
 
@@ -557,19 +754,28 @@ fn a_step_the_contract_would_refuse_on_the_way_out_is_refused_on_the_way_in() {
 fn saving_the_same_name_over_a_wider_set_of_rooms_replaces_it() {
     let (mut rt, lounge, lamp, _) = house();
     let study = rt.project.add_room("study", "Study");
-    let device = rt.add_device("juno.virtual.light", "Desk Lamp").expect("adds");
+    let device = rt
+        .add_device("juno.virtual.light", "Desk Lamp")
+        .expect("adds");
     let desk = rt.project.bindings_of(device).map(|b| b.id).next().unwrap();
     rt.project.assign(study, desk);
     let port = start(rt);
 
-    let written = |rooms: Value, steps: Value| json!({ "title": "Evening", "rooms": rooms, "steps": steps });
+    let written =
+        |rooms: Value, steps: Value| json!({ "title": "Evening", "rooms": rooms, "steps": steps });
     let one = json!([{ "binding": lamp, "command": "set_level", "args": { "level": 30 } }]);
     let two = json!([
         { "binding": lamp, "command": "set_level", "args": { "level": 30 } },
         { "binding": desk, "command": "set_level", "args": { "level": 15 } },
     ]);
-    assert_eq!(post_scene(port, written(json!([lounge]), one))["ok"], json!(true));
-    assert_eq!(post_scene(port, written(json!([lounge, study]), two))["ok"], json!(true));
+    assert_eq!(
+        post_scene(port, written(json!([lounge]), one))["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        post_scene(port, written(json!([lounge, study]), two))["ok"],
+        json!(true)
+    );
 
     let scenes = saved_scenes(port);
     assert_eq!(scenes.len(), 1, "one scene, widened: {scenes:?}");
@@ -604,9 +810,17 @@ fn re_saving_a_scene_stored_before_the_rooms_were_sorted_replaces_it() {
         }),
     );
     assert_eq!(answer["ok"], json!(true), "{answer}");
-    assert_eq!(answer["scene"], json!(1), "the one already there, not a new one");
+    assert_eq!(
+        answer["scene"],
+        json!(1),
+        "the one already there, not a new one"
+    );
 
     let scenes = saved_scenes(port);
     assert_eq!(scenes.len(), 1, "{scenes:?}");
-    assert_eq!(scenes[0]["rooms"], json!([lounge, study]), "and settled on the way through");
+    assert_eq!(
+        scenes[0]["rooms"],
+        json!([lounge, study]),
+        "and settled on the way through"
+    );
 }

@@ -28,7 +28,9 @@ fn journal(rt: &mut junod::runtime::Runtime) -> Vec<(u32, String, serde_json::Va
             } => Some((binding, key, value, cause)),
             // This helper is about values over time; an event has none. `recorded_events` below
             // is the one that looks at those.
-            Journalled::Fired { .. } | Journalled::Notification { .. } => None,
+            Journalled::Fired { .. }
+            | Journalled::Failed { .. }
+            | Journalled::Notification { .. } => None,
         })
         .collect()
 }

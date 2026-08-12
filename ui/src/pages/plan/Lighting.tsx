@@ -24,12 +24,11 @@
  *
  * ## Preview drives the real house, and the page says so
  *
- * There is no dry run anywhere in core. `activate_scene` and a hand-issued command both go
- * `Runtime::command` → dispatch → outbox → `transport::pump`, and every non-GET persists and
- * journals on the way. So the *drawing* is the preview — the wash on the canvas is the composed
- * level and costs nothing — and touching the house is a button somebody presses on purpose, with
- * **Put it back** beside it. Never a slider drag: `components/widgets.tsx` commits on release for
- * this exact reason, and here even the release only composes.
+ * Core now has a deterministic world-model scene preview, and the legacy drawing gives the same
+ * immediate no-change feedback locally — the wash on the canvas is the composed level and costs
+ * nothing. Touching the house remains a button somebody presses on purpose, with **Put it back**
+ * beside it. Never a slider drag: `components/widgets.tsx` commits on release for this exact
+ * reason, and here even the release only composes.
  *
  * **Put it back** is entirely client-side. Core has no snapshot and no restore, and the honest
  * shape for one is not an endpoint — it is this tab remembering what `/project` was reporting
@@ -63,7 +62,7 @@ const said = (command: string, args: Record<string, unknown>) => {
 
 export function Lighting({
   project, fixtures, roomOf, sel, setSel, composed, setComposed, name, setName, space,
-  preview, setPreview,
+  sceneId, setSceneId, preview, setPreview,
 }: {
   project: Project;
   /** The lights on the floor being shown, already coloured by the composition. */
@@ -77,6 +76,8 @@ export function Lighting({
   setComposed: (next: Composed) => void;
   name: string;
   setName: (name: string) => void;
+  sceneId: number | null;
+  setSceneId: (id: number | null) => void;
   space: Space | null;
   /** What the house was doing before **Try it** first touched it, as the commands that put it
    *  back. Held by the page rather than here so that switching to the draw layer with the lights
@@ -162,11 +163,50 @@ export function Lighting({
     setRefused(null);
     setBusy("save");
     try {
-      const r = await api.saveScene(name, rooms, list);
+      const r = await api.saveScene(name, rooms, list, sceneId ?? undefined);
       if (r.error) setRefused(r.error);
-      else toast(`Saved “${name.trim()}”. It is on ${rooms.length === 1 ? "that room" : "those rooms"} now.`);
+      else {
+        if (typeof r.scene === "number") setSceneId(r.scene);
+        toast(`${sceneId === null ? "Saved" : "Updated"} “${name.trim()}”. It is on ${rooms.length === 1 ? "that room" : "those rooms"} now.`);
+      }
     } catch (e) {
       setRefused(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const load = (id: number | null) => {
+    setRefused(null);
+    setSceneId(id);
+    if (id === null) {
+      setName("");
+      setComposed({});
+      return;
+    }
+    const scene = project.scenes.find((candidate) => candidate.id === id);
+    if (!scene) return;
+    const next: Composed = {};
+    for (const step of scene.steps) {
+      next[step.binding] = tell(next[step.binding] ?? {}, step.command, step.args);
+    }
+    setName(scene.title);
+    setComposed(next);
+  };
+
+  const remove = async () => {
+    if (sceneId === null) return;
+    setBusy("remove");
+    setRefused(null);
+    try {
+      const result = await api.removeScene(sceneId);
+      if (result.error) setRefused(result.error);
+      else {
+        toast(`Removed “${name}”.`);
+        load(null);
+      }
+    } catch (error) {
+      setRefused(String(error));
     } finally {
       setBusy(null);
     }
@@ -205,6 +245,21 @@ export function Lighting({
             <p>{refused}</p>
           </div>
         )}
+
+        <div className="group">Scenes stored on Core</div>
+        <label className="pl-num wide">
+          <span>Open</span>
+          <select value={sceneId ?? ""} onChange={(event) => load(event.target.value ? Number(event.target.value) : null)}>
+            <option value="">New scene</option>
+            {project.scenes.map((scene) => <option key={scene.id} value={scene.id}>{scene.title}</option>)}
+          </select>
+        </label>
+        <div className="pl-try">
+          <button className="act" onClick={() => load(null)}>New</button>
+          <button className="act danger" disabled={sceneId === null || !!busy}
+                  onClick={() => void remove()}>{busy === "remove" ? "Removing…" : "Delete"}</button>
+        </div>
+        <p className="pl-hint">Scenes live in Core. Loading one here edits the same id, including when it is renamed.</p>
 
         {/* Every light on the floor, whether it is in the scene or not.
             The list is not a convenience beside the canvas — it is the second complete surface,
@@ -286,7 +341,7 @@ export function Lighting({
         </p>
         <button className="act primary pl-wide" disabled={!!busy || list.length === 0}
                 onClick={() => void save()}>
-          {busy === "save" ? "Saving…" : "Save this as a scene"}
+          {busy === "save" ? "Saving…" : sceneId === null ? "Save this as a scene" : "Update scene"}
         </button>
         <p className="pl-hint">
           Saving the same name over any of the same rooms replaces it rather than making a second
@@ -298,9 +353,9 @@ export function Lighting({
 
         <div className="group">Try it in the room</div>
         <p className="pl-hint">
-          This moves the real lights. There is no dry run in the controller — every command goes to
-          the hardware and is journalled — so the drawing is the only preview that costs nothing.
-          <strong> Put it back</strong> replays what the fixtures were doing before the first try.
+          The drawing above is the safe preview. This button moves the real lights and every
+          command is journalled. <strong>Put it back</strong> replays what the fixtures were doing
+          before the first try.
         </p>
         <div className="pl-try">
           <button className="act" disabled={!!busy || list.length === 0}

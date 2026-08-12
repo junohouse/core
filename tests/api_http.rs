@@ -50,6 +50,63 @@ fn start_with(store: Option<Arc<Mutex<Store>>>) -> u16 {
     panic!("core never came up on {port}");
 }
 
+/// Same wire-level startup as [`start`], but with named demo bindings.  Voice's deterministic
+/// directory needs a realistic room/device association rather than the intentionally empty
+/// runtime used by most API framing checks.
+fn start_demo() -> u16 {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .unwrap()
+        .port();
+    let rt = Arc::new(Mutex::new(
+        junod::demo::house(ProxyRegistry::bundled().expect("bundled proxies load"))
+            .expect("demo house"),
+    ));
+    std::thread::spawn(move || {
+        let _ = api::serve_with(rt, &format!("127.0.0.1:{port}"), None);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("core never came up on {port}");
+}
+
+/// Core with the always-available, screen-controlled motion sensor already placed in a room.
+fn start_simulator() -> (u16, u32) {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut runtime = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    assert!(runtime.load_simulators() > 0, "simulator drivers load");
+    let device = runtime
+        .add_device("dummy.sensor.motion", "Test Motion")
+        .expect("motion simulator can be added");
+    let binding = runtime
+        .project
+        .binding_of(device, 1)
+        .expect("simulator's primary binding");
+    let room = runtime.project.add_room("lab", "Lab");
+    runtime.project.assign(room, binding);
+
+    let rt = Arc::new(Mutex::new(runtime));
+    std::thread::spawn(move || {
+        let _ = api::serve_with(rt, &format!("127.0.0.1:{port}"), None);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return (port, binding);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("core never came up on {port}");
+}
+
 /// A request, and the raw response. `(status, body)`.
 fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -131,6 +188,144 @@ fn the_whole_surface_answers_over_http() {
     assert!(
         empty["error"].is_string(),
         "an empty batch is a mistake, not a no-op"
+    );
+}
+
+#[test]
+fn rooms_keep_the_legacy_count_and_offer_the_voice_device_directory() {
+    let response = get_json(start_demo(), "/rooms");
+    let rooms = response["rooms"].as_array().expect("room list");
+    let named = rooms
+        .iter()
+        .find(|room| room["devices"].as_u64().unwrap_or(0) > 0)
+        .expect("demo has a room with a device");
+    let names = named["device_names"].as_array().expect("voice directory");
+    let directory = named["device_directory"]
+        .as_array()
+        .expect("voice command directory");
+
+    assert_eq!(names.len() as u64, named["devices"].as_u64().unwrap());
+    assert_eq!(directory.len(), names.len());
+    assert!(
+        names.iter().all(|name| name.is_string()),
+        "canonical names only: {names:?}"
+    );
+    assert!(
+        directory.iter().all(|device| {
+            device["name"].is_string()
+                && device["aliases"].is_array()
+                && device["commands"].is_array()
+        }),
+        "canonical names, spoken aliases and Core contract commands: {directory:?}"
+    );
+}
+
+#[test]
+fn item_and_room_context_can_be_authored_over_the_configurator_api() {
+    let port = start_demo();
+    let before = get_json(port, "/project");
+    let device = before["devices"][0]["id"].as_u64().expect("a demo device");
+    let room = before["rooms"][0]["id"].as_u64().expect("a demo room");
+
+    let item = post_json(
+        port,
+        "/device/context",
+        json!({
+            "device": device,
+            "aliases": [" reading light ", "Reading Light"],
+            "description": " Beside the sofa ",
+            "notes": ["Used for books"],
+            "facts": {"purpose": "reading", "watts": 9},
+        }),
+    );
+    assert_eq!(item["ok"], true, "{item}");
+
+    let room_reply = post_json(
+        port,
+        "/room/update",
+        json!({
+            "room": room,
+            "aliases": [" den "],
+            "labels": ["Open-Plan", "open-plan"],
+            "description": " West-facing windows ",
+            "notes": ["Bright after lunch"],
+            "facts": {"seating": 6},
+        }),
+    );
+    assert_eq!(room_reply["ok"], true, "{room_reply}");
+
+    let after = get_json(port, "/project");
+    let item = after["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["id"].as_u64() == Some(device))
+        .unwrap();
+    assert_eq!(item["aliases"], json!(["reading light"]));
+    assert_eq!(item["description"], "Beside the sofa");
+    assert_eq!(item["facts"]["watts"], 9);
+
+    let room = after["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["id"].as_u64() == Some(room))
+        .unwrap();
+    assert_eq!(room["labels"], json!(["open-plan"]));
+    assert_eq!(room["facts"]["seating"], 6);
+}
+
+#[test]
+fn dummy_sensor_reports_cross_the_real_core_event_path() {
+    let (port, binding) = start_simulator();
+
+    let project = get_json(port, "/project");
+    let device = project["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["name"] == "Test Motion")
+        .expect("simulator is in the configurator project");
+    assert_eq!(device["dummy"], true, "configurator labels it: {device}");
+
+    let offered: Vec<_> = project["drivers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|driver| driver["driver_id"].as_str())
+        .collect();
+    assert!(offered.contains(&"dummy.light"), "{offered:?}");
+    assert!(offered.contains(&"dummy.lock"), "{offered:?}");
+    assert!(
+        !offered.contains(&"dummy.device"),
+        "the copy restore driver is internal: {offered:?}"
+    );
+
+    let before = get_json(port, "/snapshot");
+    let tile = &before["rooms"][0]["devices"][0];
+    assert_eq!(tile["dummy"], true, "webui labels it: {tile}");
+    assert!(
+        tile["states"]
+            .as_array()
+            .is_some_and(|states| !states.is_empty()),
+        "webui receives a schema for fake reports: {tile}"
+    );
+
+    let sent = post_json(
+        port,
+        "/dev/set",
+        json!({ "binding": binding, "key": "detected", "value": true }),
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert!(
+        sent["events"].as_array().is_some(),
+        "events are returned: {sent}"
+    );
+
+    let after = get_json(port, "/snapshot");
+    assert_eq!(
+        after["rooms"][0]["devices"][0]["raw"]["detected"], true,
+        "the injected report becomes Core state"
     );
 }
 
@@ -300,6 +495,118 @@ fn suggestions_are_offered_accepted_and_then_not_offered_again() {
             .any(|s| s["id"].as_i64() == Some(id)),
         "already accepted: {again}"
     );
+}
+
+#[test]
+fn initial_ai_setup_is_verified_and_waits_for_an_installer_before_activation() {
+    let (port, lamp, sensor) = start_initial_setup_house();
+    let before = get_json(port, "/automations");
+    assert_eq!(before["automations"].as_array().map(Vec::len), Some(0));
+
+    let document = json!({
+        "name": "Hall motion light",
+        "enabled": true,
+        "created_by": "ai",
+        "trigger": [{
+            "kind": "state", "binding": sensor, "key": "detected", "to": true
+        }],
+        "condition": [],
+        "action": [{
+            "kind": "device", "binding": lamp, "command": "on", "args": {}
+        }]
+    });
+    let staged = post_json(
+        port,
+        "/automation/setup/proposals",
+        json!({"proposals": [{
+            "automation": document,
+            "why": "The Hall Sensor and Hall Light are placed together on the hall path."
+        }]}),
+    );
+    assert_eq!(staged["ok"], true, "{staged}");
+    assert_eq!(staged["proposals"][0]["kind"], "initial_setup");
+    assert_eq!(staged["proposals"][0]["review"], "approved");
+    assert_eq!(staged["proposals"][0]["verification"]["ok"], true);
+
+    let still_waiting = get_json(port, "/automations");
+    assert_eq!(
+        still_waiting["automations"].as_array().map(Vec::len),
+        Some(0),
+        "generation must not make a live rule: {still_waiting}"
+    );
+    let queue = get_json(port, "/suggestions");
+    let proposal = queue["suggestions"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["kind"] == "initial_setup"))
+        .expect("the durable installer queue");
+    let id = proposal["id"].as_i64().expect("proposal id");
+
+    let accepted = post_json(port, "/suggestions/accept", json!({"suggestion": id}));
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    let live = get_json(port, "/automations");
+    assert!(live["automations"].as_array().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule["name"] == "Hall motion light" && rule["created_by"] == "ai"
+        })
+    }), "installer approval should activate the AI-authored rule: {live}");
+}
+
+#[test]
+fn revising_a_setup_suggestion_stays_staged_until_the_revised_rule_is_approved() {
+    let (port, lamp, sensor) = start_initial_setup_house();
+    let document = json!({
+        "name": "Hall motion light",
+        "enabled": true,
+        "created_by": "ai",
+        "trigger": [{
+            "kind": "state", "binding": sensor, "key": "detected", "to": true
+        }],
+        "condition": [],
+        "action": [{
+            "kind": "device", "binding": lamp, "command": "on", "args": {}
+        }]
+    });
+    let staged = post_json(
+        port,
+        "/automation/setup/proposals",
+        json!({"proposals": [{
+            "automation": document,
+            "why": "The sensor and light cover the same hall path."
+        }]}),
+    );
+    let id = staged["proposals"][0]["id"].as_i64().expect("proposal id");
+
+    let mut revised_document = document;
+    revised_document["name"] = json!("Gentle hall arrival");
+    let revised = post_json(
+        port,
+        "/suggestions/revise",
+        json!({
+            "suggestion": id,
+            "automation": revised_document,
+            "note": "Use a gentler installer-facing name.",
+            "source": "ui"
+        }),
+    );
+    assert_eq!(revised["ok"], true, "{revised}");
+    assert_eq!(revised["suggestion"]["doc"]["name"], "Gentle hall arrival");
+    assert_eq!(revised["suggestion"]["review"], "amended");
+    assert_eq!(
+        get_json(port, "/automations")["automations"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "saving a revision must not activate it"
+    );
+
+    let accepted = post_json(port, "/suggestions/accept", json!({"suggestion": id}));
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    let live = get_json(port, "/automations");
+    assert!(live["automations"].as_array().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule["name"] == "Gentle hall arrival" && rule["created_by"] == "ui"
+        })
+    }), "approval should activate the revised document: {live}");
 }
 
 #[test]
@@ -578,6 +885,59 @@ fn nothing_is_recorded_when_the_house_is_not_keeping_history() {
     // must work identically with nowhere to write.
 }
 
+#[test]
+fn house_settings_are_shared_validated_and_persisted() {
+    let store = Arc::new(Mutex::new(Store::memory().expect("an in-memory store")));
+    let port = start_with(Some(Arc::clone(&store)));
+    let initial = get_json(port, "/house-settings");
+    assert_eq!(initial["name"], "Home", "{initial}");
+    assert!(initial["timezone"].is_string(), "{initial}");
+
+    let saved = post_json(
+        port,
+        "/house-settings",
+        json!({
+            "name": "Sanjeev House",
+            "description": "Two floors joined by the foyer stairs.",
+            "address": "123 Main St, San Francisco, CA 94105",
+            "timezone": "America/Los_Angeles",
+            "latitude": 37.7749,
+            "longitude": -122.4194,
+            "testing_mode": true,
+        }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["name"], "Sanjeev House");
+    assert_eq!(saved["address"], "123 Main St, San Francisco, CA 94105");
+    assert_eq!(saved["timezone"], "America/Los_Angeles");
+    assert_eq!(saved["position"]["latitude"], 37.7749);
+    assert_eq!(saved["testing_mode"], true);
+    assert!(saved["local_time"].is_string());
+    assert!(saved["sunrise"].is_string());
+
+    let project = get_json(port, "/project");
+    let snapshot = get_json(port, "/snapshot");
+    assert_eq!(project["house"]["name"], "Sanjeev House");
+    assert_eq!(snapshot["house"]["name"], "Sanjeev House");
+
+    let rejected = post_json(
+        port,
+        "/house-settings",
+        json!({ "name": "Should not stick", "timezone": "West/Of/The/Moon" }),
+    );
+    assert!(rejected["error"].is_string(), "{rejected}");
+    assert_eq!(get_json(port, "/house-settings")["name"], "Sanjeev House");
+
+    let on_disk = store.lock().load_project().unwrap().unwrap();
+    assert_eq!(on_disk.settings.name, "Sanjeev House");
+    assert_eq!(
+        on_disk.settings.address,
+        "123 Main St, San Francisco, CA 94105"
+    );
+    assert_eq!(on_disk.settings.timezone, "America/Los_Angeles");
+    assert_eq!(on_disk.position.unwrap().longitude, -122.4194);
+}
+
 /// Core on a free port, with a store and a Hall holding one lamp and one occupancy sensor.
 ///
 /// The binding ids are returned rather than assumed: they come off the same counter as device
@@ -633,6 +993,263 @@ fn start_house() -> (u16, Arc<Mutex<Store>>, House) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!("core never came up on {port}");
+}
+
+/// The smallest completed installation: one drawn floor and both Hall devices placed on it.
+fn start_initial_setup_house() -> (u16, u32, u32) {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut hall = common::Hall::build(0);
+    let lamp = hall.lamp;
+    let sensor = hall.sensor;
+    let mut placements = serde_json::Map::new();
+    for (binding, x) in [(lamp, 2.0), (sensor, 3.0)] {
+        placements.insert(
+            binding.to_string(),
+            json!({
+                "floor_id": "ground", "x": x, "y": 2.0,
+                "coverage": {"kind": "omni", "range": 5.0, "beam_deg": 360.0}
+            }),
+        );
+    }
+    hall.rt.project.world = serde_json::from_value(json!({
+        "floors": [{
+            "id": "ground", "name": "Ground floor", "elevation": 0.0,
+            "width": 8.0, "depth": 6.0,
+            "spaces": [{
+                "id": "hall-space", "name": "Hall", "room_id": hall.room,
+                "points": [
+                    {"x": 0.0, "y": 0.0}, {"x": 8.0, "y": 0.0},
+                    {"x": 8.0, "y": 6.0}, {"x": 0.0, "y": 6.0}
+                ]
+            }]
+        }],
+        "placements": Value::Object(placements)
+    }))
+    .expect("a valid completed world model");
+    assert!(hall.rt.project.world.check().is_empty());
+
+    let store = Arc::new(Mutex::new(Store::memory().expect("an in-memory store")));
+    let rt = Arc::new(Mutex::new(hall.rt));
+    std::thread::spawn(move || {
+        let _ = api::serve_with(rt, &format!("127.0.0.1:{port}"), Some(store));
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return (port, lamp, sensor);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("core never came up on {port}");
+}
+
+#[test]
+fn fake_reports_are_refused_for_real_devices() {
+    let (port, _store, house) = start_house();
+    let answer = post_json(
+        port,
+        "/dev/set",
+        json!({ "binding": house.sensor, "key": "detected", "value": true }),
+    );
+    assert_eq!(answer["error"], "only a dummy device can be set by hand");
+}
+
+#[test]
+fn any_configured_device_can_be_copied_as_an_exact_persistent_dummy() {
+    let (port, store, house) = start_house();
+    let before = get_json(port, "/project");
+    let source = before["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| {
+            device["bindings"]
+                .as_array()
+                .is_some_and(|bindings| bindings.iter().any(|binding| binding["id"] == house.lamp))
+        })
+        .unwrap();
+    let source_id = source["id"].as_u64().unwrap();
+    let source_binding = &source["bindings"][0];
+
+    let made = post_json(port, "/device/dummy-copy", json!({ "device": source_id }));
+    assert_eq!(made["ok"], true, "{made}");
+    let copy_id = made["device"].as_u64().unwrap();
+
+    let after = get_json(port, "/project");
+    let copy = after["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["id"] == copy_id)
+        .unwrap();
+    assert_eq!(copy["dummy"], true, "{copy}");
+    assert_eq!(copy["simulated"], true, "{copy}");
+    assert_eq!(copy["driver_id"], "dummy.device");
+    assert_eq!(copy["simulated_from"], "test.lamp");
+    assert_eq!(copy["bindings"][0]["kind"], source_binding["kind"]);
+    assert_eq!(copy["bindings"][0]["commands"], source_binding["commands"]);
+    assert_eq!(
+        copy["bindings"][0]["capabilities"],
+        source_binding["capabilities"]
+    );
+    assert_eq!(copy["bindings"][0]["room"], "Hall");
+
+    let copy_binding = copy["bindings"][0]["id"].as_u64().unwrap();
+    let command = post_json(
+        port,
+        "/call",
+        json!({
+            "name": "device_command",
+            "arguments": {
+                "device": copy_binding.to_string(),
+                "command": "set_level",
+                "args": { "level": 35 }
+            }
+        }),
+    );
+    assert!(command.get("error").is_none(), "{command}");
+    let snapshot = get_json(port, "/snapshot");
+    let tile = snapshot["rooms"][0]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tile| tile["id"] == copy_binding)
+        .unwrap();
+    assert_eq!(tile["raw"]["level"], 35, "{tile}");
+
+    let saved = store.lock().load_project().unwrap().unwrap();
+    let saved_copy = saved.device(copy_id as u32).expect("copy was persisted");
+    assert_eq!(
+        saved_copy
+            .simulation
+            .as_ref()
+            .map(|copy| copy.source_driver.as_str()),
+        Some("test.lamp")
+    );
+
+    // The copy's internal restore driver does not assume what kind of device was copied. It
+    // binds quietly, then commands continue through the saved resolved contract.
+    use junod::driver::manifest::Manifest;
+    use std::sync::Arc as StdArc;
+    let mut restored = Runtime::new(ProxyRegistry::bundled().unwrap());
+    restored.load_simulators();
+    restored
+        .load_driver(
+            Manifest::parse(common::Lamp::MANIFEST).unwrap(),
+            StdArc::new(common::Lamp),
+        )
+        .unwrap();
+    let sensor_manifest = Manifest::parse(&common::MotionSensor::manifest(0)).unwrap();
+    restored
+        .load_driver(sensor_manifest, StdArc::new(common::MotionSensor))
+        .unwrap();
+    let problems = restored.restore(&store.lock()).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    restored.bind_all().expect("every restored device binds");
+    restored
+        .command(
+            copy_binding as u32,
+            "set_level",
+            &junod::driver::Args::from([("level".into(), json!(61))]),
+        )
+        .expect("the restored copy is still controllable");
+    assert_eq!(
+        restored
+            .state_of(copy_binding as u32)
+            .and_then(|state| state.get("level")),
+        Some(&json!(61))
+    );
+}
+
+#[test]
+fn testing_mode_simulates_real_bindings_then_restores_the_live_house() {
+    let (port, store, house) = start_house();
+    let entered = post_json(port, "/testing-mode", json!({ "enabled": true }));
+    assert_eq!(entered["testing_mode"], true, "{entered}");
+
+    let project = get_json(port, "/project");
+    assert_eq!(project["testing_mode"], true);
+    assert!(
+        project["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|device| device["simulated"] == true),
+        "{project}"
+    );
+    let snapshot = get_json(port, "/snapshot");
+    assert_eq!(snapshot["testing_mode"], true);
+    assert!(
+        snapshot["rooms"][0]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tile| tile["dummy"] == true)
+    );
+
+    let report = post_json(
+        port,
+        "/dev/set",
+        json!({ "binding": house.sensor, "key": "detected", "value": true }),
+    );
+    assert_eq!(report["ok"], true, "{report}");
+    let light = post_json(
+        port,
+        "/call",
+        json!({
+            "name": "device_command",
+            "arguments": {
+                "device": "Hall Light",
+                "command": "set_level",
+                "args": { "level": 42 }
+            }
+        }),
+    );
+    assert!(light.get("error").is_none(), "{light}");
+
+    let simulated = get_json(port, "/snapshot");
+    let tiles = simulated["rooms"][0]["devices"].as_array().unwrap();
+    assert_eq!(
+        tiles
+            .iter()
+            .find(|tile| tile["id"] == house.sensor)
+            .unwrap()["raw"]["detected"],
+        true
+    );
+    assert_eq!(
+        tiles.iter().find(|tile| tile["id"] == house.lamp).unwrap()["raw"]["level"],
+        42
+    );
+
+    let left = post_json(port, "/testing-mode", json!({ "enabled": false }));
+    assert_eq!(left["testing_mode"], false, "{left}");
+    let restored = get_json(port, "/snapshot");
+    assert_eq!(restored["testing_mode"], false);
+    let tiles = restored["rooms"][0]["devices"].as_array().unwrap();
+    assert_ne!(
+        tiles
+            .iter()
+            .find(|tile| tile["id"] == house.sensor)
+            .unwrap()["raw"]["detected"],
+        true
+    );
+    assert_ne!(
+        tiles.iter().find(|tile| tile["id"] == house.lamp).unwrap()["raw"]["level"],
+        42
+    );
+    assert!(tiles.iter().all(|tile| tile["dummy"] == false));
+
+    let persisted = store.lock().load_state().unwrap();
+    assert_ne!(
+        persisted
+            .get(&house.sensor)
+            .and_then(|state| state.get("detected")),
+        Some(&json!(true)),
+        "test readings must never survive a restart"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

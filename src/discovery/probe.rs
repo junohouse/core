@@ -125,15 +125,20 @@ pub fn scan(wants: &[Want]) -> Vec<Found> {
                     .iter()
                     .map(|h| {
                         let addr = SocketAddr::from((Ipv4Addr::new(a, b, c, *h), want.port));
-                        s.spawn(move || knock(addr, want).map(|confirmed| Found {
-                            driver_id: want.driver_id.clone(),
-                            address: addr.ip().to_string(),
-                            port: want.port,
-                            confirmed,
-                        }))
+                        s.spawn(move || {
+                            knock(addr, want).map(|confirmed| Found {
+                                driver_id: want.driver_id.clone(),
+                                address: addr.ip().to_string(),
+                                port: want.port,
+                                confirmed,
+                            })
+                        })
                     })
                     .collect();
-                handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
             });
             out.extend(hits);
         }
@@ -227,6 +232,9 @@ mod tests {
             send: None,
             expect: None,
         };
-        assert_eq!(knock(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &want), None);
+        assert_eq!(
+            knock(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &want),
+            None
+        );
     }
 }

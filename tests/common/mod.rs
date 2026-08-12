@@ -237,7 +237,10 @@ impl DriverModule for Jukebox {
                 ]),
             ),
             "search" => {
-                let q = call.get("query").and_then(Value::as_str).unwrap_or_default();
+                let q = call
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 (
                     "search_results",
                     json!([{ "id": format!("hit:{q}"), "name": q, "playable": true }]),
@@ -333,8 +336,8 @@ pub struct Hall {
 
 impl Hall {
     pub fn build(auto_clear: u32) -> Hall {
-        use junod::driver::manifest::Manifest;
         use driver_sdk::proxy::ProxyRegistry;
+        use junod::driver::manifest::Manifest;
         use junod::runtime::Runtime;
         use std::sync::Arc;
 

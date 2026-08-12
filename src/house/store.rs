@@ -647,9 +647,14 @@ impl Store {
                             "INSERT INTO automation_audit
                                 (at, phase, source, automation, suggestion, name, outcome, detail)
                              VALUES (?1, 'failed', 'runtime', ?2, NULL, ?3, 'error', ?4)",
-                            params![at, automation, name, serde_json::to_string(&serde_json::json!({
-                                "problems": problems,
-                            }))?],
+                            params![
+                                at,
+                                automation,
+                                name,
+                                serde_json::to_string(&serde_json::json!({
+                                    "problems": problems,
+                                }))?
+                            ],
                         )?;
                         written += 1;
                     }
@@ -898,7 +903,13 @@ impl Store {
                 (at, phase, source, automation, suggestion, name, outcome, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                unix_now(), phase, source, automation, suggestion, name, outcome,
+                unix_now(),
+                phase,
+                source,
+                automation,
+                suggestion,
+                name,
+                outcome,
                 serde_json::to_string(detail)?,
             ],
         )?;
@@ -933,7 +944,8 @@ impl Store {
     /// so keeping it longer than the house timeline would be both misleading and too invasive.
     pub fn prune_automation_audit_before(&self, cutoff: i64) -> Result<usize> {
         Ok(self.history.execute(
-            "DELETE FROM automation_audit WHERE at < ?1", params![cutoff],
+            "DELETE FROM automation_audit WHERE at < ?1",
+            params![cutoff],
         )?)
     }
 
@@ -1442,7 +1454,10 @@ mod audit_tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].phase, "activated");
         assert_eq!(entries[1].automation, Some(7));
-        assert_eq!(entries[1].detail["warnings"][0], "history replay: not enough history");
+        assert_eq!(
+            entries[1].detail["warnings"][0],
+            "history replay: not enough history"
+        );
     }
 
     #[test]
@@ -1471,7 +1486,11 @@ mod audit_tests {
             )
             .expect("writes runtime failure");
 
-        let entry = store.automation_audit(1).expect("reads").pop().expect("one entry");
+        let entry = store
+            .automation_audit(1)
+            .expect("reads")
+            .pop()
+            .expect("one entry");
         assert_eq!(entry.phase, "failed");
         assert_eq!(entry.outcome, "error");
         assert_eq!(entry.detail["problems"][0], "Porch Light: unreachable");
@@ -1484,8 +1503,8 @@ impl Runtime {
     /// Write everything worth keeping.
     pub fn save(&self, store: &Store) -> Result<()> {
         store.save_project(&self.project)?;
-        store.save_automations(self.automations())?;
-        store.save_state(self.all_state())?;
+        store.save_automations(&self.durable_automations())?;
+        store.save_state(self.durable_state())?;
         for device in self.project.devices.iter().map(|d| d.id) {
             if let Some(inst) = self.instance(device) {
                 store.save_scratch(device, &inst.scratch)?;
@@ -1522,6 +1541,11 @@ impl Runtime {
         scratch: BTreeMap<DeviceId, BTreeMap<String, Value>>,
     ) -> Vec<String> {
         let mut problems = Vec::new();
+        if project.settings.timezone.trim().is_empty() {
+            crate::house::clock::reset();
+        } else if let Err(error) = crate::house::clock::configure(&project.settings.timezone) {
+            problems.push(format!("house timezone: {error}"));
+        }
         for device in &project.devices {
             if !self.driver_loaded(&device.driver_id) {
                 problems.push(format!(

@@ -493,14 +493,13 @@ fn main() -> Result<()> {
                 );
             }
 
-            // Fake hardware, before `restore`, for the same reason the real drivers are: a
-            // saved project referring to a driver that is not loaded yet is refused.
-            if junod::driver::dummy::dev_mode() {
-                println!(
-                    "dev mode: {} dummy driver(s) — one per contract, plus the usual sensors",
-                    rt.load_dummies()
-                );
-            }
+            // Contract-generated simulators are available in an ordinary project. They go in
+            // before `restore`, for the same reason real drivers do: a saved virtual item or
+            // contract-accurate device copy still names its driver after a restart.
+            println!(
+                "{} simulator driver(s) — full dummy device catalogue",
+                rt.load_simulators()
+            );
 
             for problem in rt.restore(&store)? {
                 eprintln!("restoring: {problem}");

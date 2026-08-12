@@ -453,6 +453,26 @@ pub struct Runtime {
     /// declared, for the same reason `node_contracts` is: the manifest describes the kind of
     /// thing, and only the project knows which devices ended up inside this one.
     group_contracts: BTreeMap<BindingId, Resolved>,
+    /// Present only while the whole house is running against contract-generated stand-ins.
+    /// The saved project is untouched; leaving the mode restores this exact operational state.
+    testing: Option<TestingSnapshot>,
+    /// Per-binding scratch for simulated toggles and other stateful contract behavior. Kept
+    /// apart from real driver instances so a test cannot change a pairing token or driver cache.
+    simulation_instances: BTreeMap<BindingId, Instance>,
+}
+
+#[derive(Clone)]
+struct TestingSnapshot {
+    state: BTreeMap<BindingId, Args>,
+    rooms: BTreeMap<crate::house::project::RoomId, Args>,
+    browse: BTreeMap<BindingId, BrowseResults>,
+    next_poll: BTreeMap<DeviceId, std::time::Instant>,
+    timers: Vec<Pending>,
+    presence: BTreeMap<crate::house::project::RoomId, i64>,
+    arrived: Option<i64>,
+    empty_since: Option<i64>,
+    last_schedule_minute: Option<i64>,
+    automation_runs: BTreeMap<crate::house::automation::AutomationId, (u64, Option<String>)>,
 }
 
 /// One page of what a driver was asked to list.
@@ -536,7 +556,102 @@ impl Runtime {
             pending: BTreeMap::new(),
             node_contracts: BTreeMap::new(),
             group_contracts: BTreeMap::new(),
+            testing: None,
+            simulation_instances: BTreeMap::new(),
         }
+    }
+
+    /// True when commands and reports are isolated from physical drivers and bridges.
+    pub fn testing_mode(&self) -> bool {
+        self.testing.is_some()
+    }
+
+    /// Enter or leave temporary whole-house simulation.
+    ///
+    /// Entering snapshots observable state, stops adapter processes, drops queued wire work and
+    /// starts simulated bindings from the current readings. Leaving restores the snapshot and
+    /// lets normal adapter supervision reconnect on its next tick.
+    pub fn set_testing_mode(&mut self, enabled: bool) {
+        if enabled == self.testing_mode() {
+            return;
+        }
+        self.outbox.clear();
+        self.inbox.lock().clear();
+        self.simulation_instances.clear();
+        if enabled {
+            self.adapters.stop_all();
+            self.testing = Some(TestingSnapshot {
+                state: self.state.clone(),
+                rooms: self.rooms.clone(),
+                browse: self.browse.clone(),
+                next_poll: std::mem::take(&mut self.next_poll),
+                timers: self.timers.clone(),
+                presence: self.presence.clone(),
+                arrived: self.arrived,
+                empty_since: self.empty_since,
+                last_schedule_minute: self.last_schedule_minute,
+                automation_runs: self
+                    .automations
+                    .iter()
+                    .map(|automation| {
+                        (
+                            automation.id,
+                            (automation.runs, automation.last_run.clone()),
+                        )
+                    })
+                    .collect(),
+            });
+            self.record_log(
+                None,
+                "info",
+                "testing mode enabled — physical I/O disconnected",
+            );
+        } else if let Some(snapshot) = self.testing.take() {
+            self.state = snapshot.state;
+            self.rooms = snapshot.rooms;
+            self.browse = snapshot.browse;
+            self.next_poll = snapshot.next_poll;
+            self.timers = snapshot.timers;
+            self.presence = snapshot.presence;
+            self.arrived = snapshot.arrived;
+            self.empty_since = snapshot.empty_since;
+            self.last_schedule_minute = snapshot.last_schedule_minute;
+            for automation in &mut self.automations {
+                if let Some((runs, last_run)) = snapshot.automation_runs.get(&automation.id) {
+                    automation.runs = *runs;
+                    automation.last_run = last_run.clone();
+                } else {
+                    automation.runs = 0;
+                    automation.last_run = None;
+                }
+            }
+            self.record_log(None, "info", "testing mode disabled — real state restored");
+        }
+        self.touched();
+    }
+
+    /// State written to disk while Testing Mode is active must remain the real snapshot.
+    pub(crate) fn durable_state(&self) -> &BTreeMap<BindingId, Args> {
+        self.testing
+            .as_ref()
+            .map_or(&self.state, |saved| &saved.state)
+    }
+
+    /// Preserve edits to rules made during a test, but never persist their simulated run count.
+    pub(crate) fn durable_automations(&self) -> Vec<crate::house::automation::Automation> {
+        let mut automations = self.automations.clone();
+        if let Some(saved) = &self.testing {
+            for automation in &mut automations {
+                if let Some((runs, last_run)) = saved.automation_runs.get(&automation.id) {
+                    automation.runs = *runs;
+                    automation.last_run = last_run.clone();
+                } else {
+                    automation.runs = 0;
+                    automation.last_run = None;
+                }
+            }
+        }
+        automations
     }
 
     // -- who is about ------------------------------------------------------------------------
@@ -720,6 +835,12 @@ impl Runtime {
 
     /// Note a state change for history, with whatever caused it.
     fn journal_state(&mut self, binding: BindingId, key: &str, value: &Value) {
+        if self.testing_mode() {
+            let device = self.project.binding(binding).map(|item| item.device);
+            self.push_log(device, "info", format!("test: {key} → {value}"));
+            self.bump_revision();
+            return;
+        }
         // A person doing something is also the signal that they are busy — noted here because
         // this is the one place every state change already passes through with its cause.
         if self.cause.is_person() {
@@ -784,6 +905,13 @@ impl Runtime {
     /// in the house and every screen watching it should re-read. A press that ticked nothing was
     /// invisible to the dashboard even while it was busy firing rules.
     fn journal_notification(&mut self, binding: BindingId, name: &str, args: &Args) {
+        if self.testing_mode() {
+            let device = self.project.binding(binding).map(|item| item.device);
+            let detail = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
+            self.push_log(device, "info", format!("test event `{name}` {detail}"));
+            self.bump_revision();
+            return;
+        }
         if self.cause.is_person() {
             self.last_person_command = self.now();
         }
@@ -826,6 +954,9 @@ impl Runtime {
         name: &str,
     ) {
         self.bump_revision();
+        if self.testing_mode() {
+            return;
+        }
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -844,6 +975,9 @@ impl Runtime {
         name: &str,
         problems: &[String],
     ) {
+        if self.testing_mode() {
+            return;
+        }
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
@@ -1321,17 +1455,24 @@ impl Runtime {
         best.map(|(_, p)| p)
     }
 
-    /// Load a dummy driver for every proxy contract, plus one per sensor kind.
+    /// Load the contract-generated simulator catalogue available in every project.
     ///
-    /// Dev mode only, and the caller is the one that checks — see
-    /// [`crate::driver::dummy::dev_mode`]. Returns how many were loaded.
-    ///
-    /// They go through the ordinary loader, which validates each manifest against the
-    /// contracts exactly as it would a package off the registry: a dummy that only loaded
-    /// because it was ours would be a mock of the wrong thing.
+    /// Every proxy is available under Dummy, not just switches and sensors. The same generic
+    /// behavior powers persistent copies and whole-house Testing Mode, so a new proxy becomes
+    /// simulatable without a second implementation here.
+    pub fn load_simulators(&mut self) -> usize {
+        self.load_dummy_manifests(crate::driver::dummy::simulator_manifests(&self.proxies))
+    }
+
+    /// Compatibility spelling for callers that used to request the full dev-only catalogue.
+    /// The ordinary simulator set is now already complete.
     pub fn load_dummies(&mut self) -> usize {
+        self.load_dummy_manifests(crate::driver::dummy::manifests(&self.proxies))
+    }
+
+    fn load_dummy_manifests(&mut self, manifests: Vec<crate::driver::manifest::Manifest>) -> usize {
         let mut loaded = 0;
-        for manifest in crate::driver::dummy::manifests(&self.proxies) {
+        for manifest in manifests {
             let Some(contract) = manifest
                 .proxy
                 .first()
@@ -1340,11 +1481,16 @@ impl Runtime {
             else {
                 continue;
             };
-            let module = Arc::new(crate::driver::dummy::Dummy::new(
-                manifest.driver.name.clone(),
-                contract,
-                1,
-            ));
+            let module: Arc<dyn DriverModule> =
+                if manifest.driver.id == crate::driver::dummy::DEVICE_DRIVER {
+                    Arc::new(crate::driver::dummy::DeviceCopy)
+                } else {
+                    Arc::new(crate::driver::dummy::Dummy::new(
+                        manifest.driver.name.clone(),
+                        contract,
+                        1,
+                    ))
+                };
             if self
                 .load_driver_from(manifest, module, crate::driver::dummy::ORIGIN, None)
                 .is_ok()
@@ -1369,13 +1515,20 @@ impl Runtime {
         if !self.drivers.contains_key(driver_id) {
             return None;
         }
-        std::fs::read_to_string(self.plugin_dir.join(driver_id).join("ui").join("index.html")).ok()
+        std::fs::read_to_string(
+            self.plugin_dir
+                .join(driver_id)
+                .join("ui")
+                .join("index.html"),
+        )
+        .ok()
     }
 
     /// Every driver this controller can use — the list the configurator adds devices from.
     pub fn available_drivers(&self) -> Vec<crate::driver::Available> {
         self.drivers
             .values()
+            .filter(|driver| driver.manifest.driver.id != crate::driver::dummy::DEVICE_DRIVER)
             .map(|d| crate::driver::Available {
                 driver_id: d.manifest.driver.id.clone(),
                 name: d.manifest.driver.name.clone(),
@@ -1436,6 +1589,72 @@ impl Runtime {
             .ok_or_else(|| format!("driver `{driver_id}` is not loaded"))?
             .manifest;
         let device = self.project.install(&manifest.clone(), Some(name));
+        self.instances.insert(device, Instance::new(device));
+        Ok(device)
+    }
+
+    /// Make a persistent dummy copy of any configured device, retaining all of its resolved
+    /// bindings/capabilities, room assignments, world placement, context and current state.
+    pub fn clone_as_dummy(&mut self, source: DeviceId) -> Result<DeviceId, String> {
+        let source_device = self
+            .project
+            .device(source)
+            .cloned()
+            .ok_or_else(|| format!("no device {source}"))?;
+        if source_device.simulation.is_some() {
+            return Err("that device is already a dummy copy".into());
+        }
+        let source_bindings: Vec<_> = self.project.bindings_of(source).cloned().collect();
+        if source_bindings.is_empty() {
+            return Err("that device has no controllable or reportable bindings".into());
+        }
+        let mut definitions = Vec::new();
+        for binding in &source_bindings {
+            let contract = self
+                .contract_of(binding.id)
+                .cloned()
+                .ok_or_else(|| format!("{} has no resolved contract", binding.name))?;
+            let binding_name = if binding.name == source_device.name {
+                format!("{} (Dummy)", source_device.name)
+            } else {
+                format!("{} (Dummy)", binding.name)
+            };
+            definitions.push((
+                binding.local,
+                binding.proxy_type.clone(),
+                binding_name,
+                contract,
+            ));
+        }
+        let name = format!("{} (Dummy)", source_device.name);
+        let (device, added) =
+            self.project
+                .install_simulation(&name, &source_device.driver_id, &definitions);
+        if let Some(copy) = self
+            .project
+            .devices
+            .iter_mut()
+            .find(|item| item.id == device)
+        {
+            copy.context = source_device.context;
+        }
+        for (original, copied) in source_bindings.iter().zip(added.iter()) {
+            if let Some(room) = self
+                .project
+                .rooms
+                .iter()
+                .find(|room| room.bindings.contains(&original.id))
+                .map(|room| room.id)
+            {
+                self.project.assign(room, *copied);
+            }
+            if let Some(pose) = self.project.world.placements.get(&original.id).cloned() {
+                self.project.world.placements.insert(*copied, pose);
+            }
+            if let Some(state) = self.state.get(&original.id).cloned() {
+                self.state.insert(*copied, state);
+            }
+        }
         self.instances.insert(device, Instance::new(device));
         Ok(device)
     }
@@ -1591,10 +1810,24 @@ impl Runtime {
 
         for b in &bindings {
             self.state.remove(b);
+            self.simulation_instances.remove(b);
             self.group_contracts.remove(b);
             // Its dot on the plan too, or the next device to be issued this id inherits
             // where the old one stood.
             self.project.floorplan.forget_binding(*b);
+            self.project.world.placements.remove(b);
+        }
+        for floor in &mut self.project.world.floors {
+            for boundary in &mut floor.boundaries {
+                for opening in &mut boundary.openings {
+                    if opening
+                        .contact_binding
+                        .is_some_and(|binding| bindings.contains(&binding))
+                    {
+                        opening.contact_binding = None;
+                    }
+                }
+            }
         }
         self.project.bindings.retain(|b| b.device != device);
         self.project.devices.retain(|d| d.id != device);
@@ -1663,6 +1896,9 @@ impl Runtime {
     /// so core needs no list of which drivers poll. `on_bind` is reused deliberately rather
     /// than inventing an `on_poll`: "tell me where you stand" is the same question.
     pub fn poll_due(&mut self) -> Vec<Event> {
+        if self.testing_mode() {
+            return Vec::new();
+        }
         let now = std::time::Instant::now();
         let due: Vec<(DeviceId, u64)> = self
             .project
@@ -1707,7 +1943,11 @@ impl Runtime {
                 Err(e) => {
                     let msg = format!("poll failed: {e}");
                     self.record_log(Some(device), "warn", msg.clone());
-                    events.push(Event::Log { device, level: "warn".into(), msg });
+                    events.push(Event::Log {
+                        device,
+                        level: "warn".into(),
+                        msg,
+                    });
                 }
             }
         }
@@ -1726,6 +1966,9 @@ impl Runtime {
         note: &str,
         args: &Args,
     ) -> Result<Vec<Event>, DispatchError> {
+        if self.testing_mode() {
+            return Ok(Vec::new());
+        }
         let mut events = Vec::new();
         let Some((module, _)) = self.driver_for(device) else {
             return Err(DispatchError::NoDriver(device));
@@ -1812,6 +2055,9 @@ impl Runtime {
         name: &str,
         args: &Args,
     ) -> Result<Vec<Event>, DispatchError> {
+        if self.testing_mode() {
+            return Ok(Vec::new());
+        }
         let mut events = Vec::new();
         self.attributed(Cause::Device, |rt| {
             rt.emit(binding, name, args, 0, &mut events)
@@ -1967,24 +2213,42 @@ impl Runtime {
     /// service) and the durable automation audit (which records decisions rather than every
     /// wire observation). A log line is observable operational state, so it wakes `/events` and
     /// a Logs page can update without polling.
-    pub fn record_log(&mut self, device: Option<DeviceId>, level: impl Into<String>, message: impl Into<String>) {
+    pub fn record_log(
+        &mut self,
+        device: Option<DeviceId>,
+        level: impl Into<String>,
+        message: impl Into<String>,
+    ) {
         self.push_log(device, level, message);
         self.bump_revision();
     }
 
-    fn push_log(&mut self, device: Option<DeviceId>, level: impl Into<String>, message: impl Into<String>) {
+    fn push_log(
+        &mut self,
+        device: Option<DeviceId>,
+        level: impl Into<String>,
+        message: impl Into<String>,
+    ) {
         if self.logs.len() >= MAX_LOGS {
             self.logs.pop_front();
         }
         self.logs.push_back(LogEntry {
-            at: self.now(), device, level: level.into(), message: message.into(),
+            at: self.now(),
+            device,
+            level: level.into(),
+            message: message.into(),
         });
     }
 
     /// Newest-first bounded operational log. `limit` is capped so a dashboard cannot turn a
     /// diagnostic request into a large render while a busy mesh is reporting.
     pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
-        self.logs.iter().rev().take(limit.min(MAX_LOGS)).cloned().collect()
+        self.logs
+            .iter()
+            .rev()
+            .take(limit.min(MAX_LOGS))
+            .cloned()
+            .collect()
     }
 
     fn bump_revision(&mut self) {
@@ -2023,6 +2287,15 @@ impl Runtime {
     }
 
     pub fn contract_of(&self, binding: BindingId) -> Option<&Resolved> {
+        let binding_record = self.project.binding(binding)?;
+        if let Some(contract) = self
+            .project
+            .device(binding_record.device)
+            .and_then(|device| device.simulation.as_ref())
+            .and_then(|simulation| simulation.contracts.get(&binding_record.local))
+        {
+            return Some(contract);
+        }
         // An adapter node first: its contract was resolved against what that one device said it
         // could do, and the manifest it would otherwise fall through to describes a coordinator.
         if let Some(resolved) = self.node_contracts.get(&binding) {
@@ -2033,7 +2306,7 @@ impl Runtime {
         if let Some(resolved) = self.group_contracts.get(&binding) {
             return Some(resolved);
         }
-        let b = self.project.binding(binding)?;
+        let b = binding_record;
         let driver_id = &self.project.device(b.device)?.driver_id;
         self.drivers.get(driver_id)?.contracts.get(&b.local)
     }
@@ -2107,10 +2380,7 @@ impl Runtime {
     pub fn recompute_group_contract(&mut self, group: DeviceId) {
         let bindings: Vec<BindingId> = self.project.bindings_of(group).map(|b| b.id).collect();
         for binding in bindings {
-            let Some(proxy_type) = self
-                .project
-                .binding(binding)
-                .map(|b| b.proxy_type.clone())
+            let Some(proxy_type) = self.project.binding(binding).map(|b| b.proxy_type.clone())
             else {
                 continue;
             };
@@ -2121,7 +2391,12 @@ impl Runtime {
             let member_bindings: Vec<BindingId> = self
                 .members_of(group)
                 .into_iter()
-                .flat_map(|m| self.project.bindings_of(m).map(|b| b.id).collect::<Vec<_>>())
+                .flat_map(|m| {
+                    self.project
+                        .bindings_of(m)
+                        .map(|b| b.id)
+                        .collect::<Vec<_>>()
+                })
                 .filter(|b| {
                     self.project
                         .binding(*b)
@@ -2162,7 +2437,12 @@ impl Runtime {
         let proxy_type = b.proxy_type.clone();
         self.members_of(b.device)
             .into_iter()
-            .flat_map(|m| self.project.bindings_of(m).map(|x| x.id).collect::<Vec<_>>())
+            .flat_map(|m| {
+                self.project
+                    .bindings_of(m)
+                    .map(|x| x.id)
+                    .collect::<Vec<_>>()
+            })
             .filter(|x| {
                 self.project
                     .binding(*x)
@@ -2200,7 +2480,12 @@ impl Runtime {
             let members: Vec<BindingId> = self
                 .members_of(group)
                 .into_iter()
-                .flat_map(|m| self.project.bindings_of(m).map(|b| b.id).collect::<Vec<_>>())
+                .flat_map(|m| {
+                    self.project
+                        .bindings_of(m)
+                        .map(|b| b.id)
+                        .collect::<Vec<_>>()
+                })
                 .filter(|b| {
                     self.project
                         .binding(*b)
@@ -2433,6 +2718,11 @@ impl Runtime {
     /// they park frames on the inbox and return — so this is the only place adapter traffic
     /// becomes state, and it runs with the lock already held, exactly like every other tick.
     pub fn tick_adapters(&mut self) -> Vec<Event> {
+        if self.testing_mode() {
+            self.inbox.lock().clear();
+            self.adapters.stop_all();
+            return Vec::new();
+        }
         let mut events = Vec::new();
         let coordinators = self.coordinators();
 
@@ -2527,9 +2817,21 @@ impl Runtime {
             Up::Hello { .. } | Up::Result { .. } => {}
             Up::Log { level, message } => {
                 self.record_log(None, level.clone(), message.clone());
-                events.push(Event::Log { device: 0, level, msg: message });
+                events.push(Event::Log {
+                    device: 0,
+                    level,
+                    msg: message,
+                });
             }
-            Up::Status { coord, online, .. } => {
+            Up::Status {
+                coord,
+                online,
+                detail,
+            } => {
+                if let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone()) {
+                    self.adapters
+                        .set_coordinator_status(&driver_id, coord, online, detail);
+                }
                 // A coordinator is a device like any other, so this is an ordinary
                 // notification on its bridge binding rather than a second kind of state.
                 let local = self
@@ -2554,6 +2856,9 @@ impl Runtime {
                     );
                     self.cause = before;
                 }
+                // `detail` carries visible operational phases even when `online` does not change
+                // (for example a Zigbee network opening for joins), so it needs its own redraw.
+                self.touched();
             }
             Up::Config { coord, config } => {
                 // Stored verbatim and never read here — see `Up::Config`. It comes straight
@@ -2607,7 +2912,11 @@ impl Runtime {
                         {
                             self.node_contracts.insert(binding, resolved);
                         }
-                        events.extend(self.force_state(binding, "online", Value::Bool(node.online)));
+                        events.extend(self.force_state(
+                            binding,
+                            "online",
+                            Value::Bool(node.online),
+                        ));
                     }
                 }
                 // Rewritten rather than merged: a node that has left the mesh stops being
@@ -2664,8 +2973,11 @@ impl Runtime {
             .then_some("Zigbee adapter")
             .unwrap_or("adapter");
         let payload = match frame {
-            Up::Config { coord, .. } => format!(r#"{{\"f\":\"config\",\"coord\":{coord},\"config\":\"[redacted]\"}}"#),
-            _ => serde_json::to_string(frame).unwrap_or_else(|_| "[could not serialise frame]".into()),
+            Up::Config { coord, .. } => {
+                format!(r#"{{\"f\":\"config\",\"coord\":{coord},\"config\":\"[redacted]\"}}"#)
+            }
+            _ => serde_json::to_string(frame)
+                .unwrap_or_else(|_| "[could not serialise frame]".into()),
         };
         self.record_log(device, "debug", format!("raw {source} ← {payload}"));
     }
@@ -2739,7 +3051,12 @@ impl Runtime {
             let members: Vec<BindingId> = self
                 .members_of(device)
                 .into_iter()
-                .flat_map(|m| self.project.bindings_of(m).map(|b| b.id).collect::<Vec<_>>())
+                .flat_map(|m| {
+                    self.project
+                        .bindings_of(m)
+                        .map(|b| b.id)
+                        .collect::<Vec<_>>()
+                })
                 .filter(|b| {
                     self.project
                         .binding(*b)
@@ -2765,6 +3082,15 @@ impl Runtime {
             };
         }
 
+        if self.testing_mode()
+            || self
+                .project
+                .device(device)
+                .is_some_and(|candidate| candidate.simulation.is_some())
+        {
+            return self.dispatch_simulated(binding, cmd, args, depth, events);
+        }
+
         let (module, _) = self
             .driver_for(device)
             .ok_or(DispatchError::NoDriver(device))?;
@@ -2775,6 +3101,89 @@ impl Runtime {
         let calls = module.on_command(inst, local, cmd, args);
 
         self.process(device, calls, depth, events)
+    }
+
+    fn dispatch_simulated(
+        &mut self,
+        binding: BindingId,
+        cmd: &str,
+        args: &Args,
+        depth: u32,
+        events: &mut Vec<Event>,
+    ) -> Result<(), DispatchError> {
+        let (device, local, contract, proxy) = {
+            let binding_record = self
+                .project
+                .binding(binding)
+                .ok_or(DispatchError::UnknownBinding(binding))?;
+            let contract = self
+                .contract_of(binding)
+                .cloned()
+                .ok_or(DispatchError::UnknownBinding(binding))?;
+            let proxy = self
+                .proxies
+                .get(&contract.proxy_type)
+                .cloned()
+                .ok_or_else(|| DispatchError::UnknownProxy(contract.proxy_type.clone()))?;
+            (binding_record.device, binding_record.local, contract, proxy)
+        };
+        let seed = self.state.get(&binding).cloned().unwrap_or_default();
+        let calls = {
+            let instance = self.simulation_instances.entry(binding).or_insert_with(|| {
+                let mut instance = Instance::new(device);
+                instance.scratch = seed;
+                instance
+            });
+            crate::driver::dummy::Dummy::resolved("Simulation".into(), proxy, local, &contract)
+                .on_command(instance, local, cmd, args)
+        };
+        self.process(device, calls, depth, events)
+    }
+
+    /// Set a state key or fire a declared event through the same contract-generated behavior
+    /// used by a persistent dummy and Testing Mode.
+    pub fn simulate_report(
+        &mut self,
+        binding: BindingId,
+        key: &str,
+        value: Value,
+        params: Option<Value>,
+    ) -> Result<Vec<Event>, DispatchError> {
+        let (device, local, contract, proxy) = {
+            let binding_record = self
+                .project
+                .binding(binding)
+                .ok_or(DispatchError::UnknownBinding(binding))?;
+            let contract = self
+                .contract_of(binding)
+                .cloned()
+                .ok_or(DispatchError::UnknownBinding(binding))?;
+            let proxy = self
+                .proxies
+                .get(&contract.proxy_type)
+                .cloned()
+                .ok_or_else(|| DispatchError::UnknownProxy(contract.proxy_type.clone()))?;
+            (binding_record.device, binding_record.local, contract, proxy)
+        };
+        let seed = self.state.get(&binding).cloned().unwrap_or_default();
+        let mut input = Args::new();
+        input.insert("key".into(), Value::String(key.to_string()));
+        input.insert("value".into(), value);
+        if let Some(params) = params {
+            input.insert("params".into(), params);
+        }
+        let calls = {
+            let instance = self.simulation_instances.entry(binding).or_insert_with(|| {
+                let mut instance = Instance::new(device);
+                instance.scratch = seed;
+                instance
+            });
+            crate::driver::dummy::Dummy::resolved("Simulation".into(), proxy, local, &contract)
+                .on_event(instance, 0, crate::driver::dummy::SET, &input)
+        };
+        let mut events = Vec::new();
+        self.process(device, calls, 0, &mut events)?;
+        Ok(events)
     }
 
     /// Run a driver-declared action on a device.
@@ -2806,6 +3215,17 @@ impl Runtime {
             .clone();
         decl.validate_args(args)
             .map_err(|e| DispatchError::BadAction(name.to_string(), e))?;
+
+        if self.testing_mode() {
+            let msg = format!("test: device action `{name}` suppressed");
+            self.record_log(Some(device), "info", msg.clone());
+            events.push(Event::Log {
+                device,
+                level: "info".into(),
+                msg,
+            });
+            return Ok(());
+        }
 
         let (module, _) = self
             .driver_for(device)

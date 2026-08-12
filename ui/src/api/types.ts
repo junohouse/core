@@ -65,6 +65,17 @@ export type Device = {
   id: number;
   name: string;
   driver_id: string;
+  /** No hardware exists behind this device; its controls inject reports into Core. */
+  dummy: boolean;
+  /** This device is currently handled by the simulator, persistently or in Testing Mode. */
+  simulated: boolean;
+  /** Original driver retained by a persistent contract-accurate dummy copy. */
+  simulated_from: string | null;
+  /** Words and meaning authored for people and the assistant, never sent to the driver. */
+  aliases: string[];
+  description: string;
+  notes: string[];
+  facts: Record<string, unknown>;
   properties: Record<string, unknown>;
   /** Own properties plus anything inherited from a bridge. */
   inherited: Record<string, unknown>;
@@ -132,8 +143,11 @@ export type Room = {
   icon?: string;
   floor: string;
   aliases: string[];
+  labels: string[];
   description: string;
   notes: string[];
+  learned: string[];
+  facts: Record<string, unknown>;
   bindings: number[];
 };
 
@@ -141,42 +155,116 @@ export type WorldPoint = { x: number; y: number };
 export type WorldRect = { x: number; y: number; w: number; h: number };
 export type WorldOpening = {
   id: string; kind: "door" | "window" | "archway"; at: number; width: number;
+  style: string; height: number; sill_height: number; swing: string; flip_side: boolean;
+  contact_binding?: number;
 };
 export type WorldBoundary = {
   id: string; start: WorldPoint; end: WorldPoint;
-  kind: "wall" | "half_wall" | "open"; height: number; openings: WorldOpening[];
+  kind: "wall" | "half_wall" | "open"; height: number; thickness: number;
+  curve?: WorldPoint; color: string; texture: string; interior_color: string;
+  interior_texture: string; exterior_color: string; exterior_texture: string;
+  openings: WorldOpening[];
 };
 export type WorldSpace = {
-  id: string; name: string; room_id?: number; points: WorldPoint[];
+  id: string; name: string; room_id?: number; points: WorldPoint[]; color: string;
+  floor_texture: string; category: string; label_offset?: WorldPoint;
 };
 export type WorldConnector = {
   id: string; kind: "stairs" | "void" | "double_height"; rect: WorldRect; to_floor?: string;
+  to_connector?: string;
+  heading_deg: number; riser_count: number; direction: string; style: string;
 };
 export type WorldFurniture = {
   id: string; kind: string; x: number; y: number; width: number; depth: number;
-  height: number; heading_deg: number;
+  height: number; heading_deg: number; color: string; material: string; locked: boolean;
 };
+export type WorldColumn = {
+  id: string; x: number; y: number; shape: string; diameter: number; height: number;
+  heading_deg: number; color: string;
+};
+export type WorldGuide = { id: string; orientation: string; position: number };
+export type WorldMeasurement = { id: string; start: WorldPoint; end: WorldPoint };
+export type WorldAnnotation = { id: string; start: WorldPoint; end: WorldPoint; label: string; offset: number };
+export type WorldTextAnnotation = {
+  id: string; x: number; y: number; text: string; font_size: number; color: string; heading_deg: number;
+};
+export type WorldEntourage = {
+  id: string; def_id: string; x: number; y: number; width: number; heading_deg: number;
+  opacity: number; locked: boolean;
+};
+export type WorldEntourageDef = { id: string; name: string; data_url: string; aspect: number };
+export type WorldBackground = {
+  data_url: string; position: WorldPoint; scale: number; opacity: number; heading_deg: number; locked: boolean;
+};
+export type WorldElementGroup = { id: string; element_ids: string[] };
 export type WorldFloor = {
   id: string; name: string; elevation: number; width: number; depth: number;
+  origin: WorldPoint; heading_deg: number;
   ceiling_height: number; spaces: WorldSpace[]; boundaries: WorldBoundary[];
-  connectors: WorldConnector[]; furniture: WorldFurniture[];
+  connectors: WorldConnector[]; furniture: WorldFurniture[]; columns: WorldColumn[];
+  guides: WorldGuide[]; measurements: WorldMeasurement[]; annotations: WorldAnnotation[];
+  text_annotations: WorldTextAnnotation[]; entourage: WorldEntourage[];
+  background?: WorldBackground; groups: WorldElementGroup[];
 };
 export type Coverage = {
   kind: "omni" | "cone"; range: number; beam_deg: number;
 };
 export type DevicePose = {
-  floor_id: string; x: number; y: number; height: number; heading_deg: number; coverage: Coverage;
+  floor_id: string; additional_floor_ids?: string[]; x: number; y: number;
+  mount: "unspecified" | "ceiling" | "wall" | "floor_lamp" | "tabletop" | "freestanding";
+  height: number; heading_deg: number; coverage: Coverage;
 };
 export type WorldModel = {
   version: number; floors: WorldFloor[]; placements: Record<string, DevicePose>;
+  entourage_defs: WorldEntourageDef[];
 };
 export type LogEntry = {
   at: number; device?: number; level: string; message: string;
 };
+
+/** One tool result from the separate Juno AI service.  Core still executes and validates the
+ * command; this shape is only what the command tester needs to render its outcome. */
+export type AiToolCall = {
+  name: string;
+  arguments: Record<string, unknown>;
+  result: Record<string, unknown>;
+};
+
+export type AiTurn = {
+  reply: string;
+  room: string | null;
+  tool_calls: AiToolCall[];
+  seconds: number;
+  /** Older running AI servers omit this; current cascade servers identify the winning tier. */
+  route?: "nlp" | "small" | "large" | string;
+  timing?: { parse?: number; small?: number; large?: number; rounds?: number };
+};
 export type SpatialPreview = {
   ok?: boolean; observed_spaces: string[]; illuminated_spaces: string[];
   findings: { level: "warning" | "info"; binding?: number; spaces?: string[]; message: string }[];
+  simulation?: AutomationSimulation;
   error?: string;
+};
+
+export type AutomationSimulationStep = {
+  order: number; phase: "trigger" | "condition" | "action"; status: string;
+  summary: string; binding?: number | null; name?: string; kind?: string;
+  room?: string | null; target_kind?: "device" | "group" | "room" | string;
+  floor?: string | null; floors?: string[]; space?: string | null; command?: string;
+  args?: Record<string, unknown>; state?: Record<string, unknown>; before?: Record<string, unknown>;
+  level_before?: number | null; level_after?: number | null; effective_range_m?: number | null;
+  reaches?: string[];
+  /** Physical effects contained by one logical group action. */
+  effects?: AutomationSimulationEffect[];
+};
+export type AutomationSimulationEffect = {
+  binding: number; name?: string; kind?: string; room?: string | null;
+  floor?: string | null; floors?: string[]; space?: string | null;
+  command?: string; level_before?: number | null; level_after?: number | null;
+  effective_range_m?: number | null; reaches?: string[];
+};
+export type AutomationSimulation = {
+  name: string; condition_status: boolean | null; steps: AutomationSimulationStep[]; affected_floors: string[];
 };
 
 /** What a rule would have done against the recorded household timeline. The counts are a
@@ -252,6 +340,32 @@ export type Suggestion = {
   spoken?: string;
   /** What this would have done against the actual recent house timeline. */
   replay?: AutomationBacktest;
+};
+
+/** Result of the dedicated post-installation reasoning pass. Candidates have already gone
+ * through Core's no-change verifier, but remain suggestions until an installer accepts them. */
+export type InitialAutomationSetup = {
+  ok?: boolean;
+  proposals?: Array<Suggestion & { verification?: AutomationVerification }>;
+  rejected?: Array<{ index: number; name?: string; error: string }>;
+  rounds?: number;
+  seconds?: number;
+  route?: "small" | "large";
+  error?: string;
+  detail?: string;
+};
+
+/** A staged suggestion after either an installer edit or a read-only AI revision pass. */
+export type SuggestionRevision = {
+  ok?: boolean;
+  suggestion?: Suggestion;
+  verification?: AutomationVerification;
+  change?: string;
+  rounds?: number;
+  seconds?: number;
+  route?: "small" | "large" | string;
+  error?: string;
+  detail?: string;
 };
 
 /** A routine the miner found that nothing has reviewed yet.
@@ -334,6 +448,10 @@ export type Scene = {
 };
 
 export type Project = {
+  /** Whole-house identity, clock, location and operational summary. */
+  house: HouseSettings;
+  /** Physical adapters are stopped and every configured binding is simulated temporarily. */
+  testing_mode: boolean;
   rooms: Room[];
   scenes: Scene[];
   devices: Device[];
@@ -341,9 +459,29 @@ export type Project = {
   automations: Automation[];
   discoverable: { driver_id: string; name: string }[];
   proxies: Proxy[];
-  /** Dev mode: the dummy drivers exist and their state can be set by hand. On in the
-   *  container, off on a real controller. */
+  /** Compatibility flag for older configurators: at least one dummy driver is available. */
   dev: boolean;
+};
+
+export type HouseSettings = {
+  ok?: boolean;
+  name: string;
+  description: string;
+  address: string;
+  timezone: string;
+  timezone_configured: boolean;
+  position: { latitude: number; longitude: number } | null;
+  local_time: string;
+  sunrise: string | null;
+  sunset: string | null;
+  testing_mode: boolean;
+  counts: { rooms: number; devices: number; automations: number; scenes: number };
+};
+
+export type AddressMatch = {
+  address: string;
+  latitude: number;
+  longitude: number;
 };
 
 /** A driver the catalog says would claim a device found on the network.
@@ -415,7 +553,15 @@ export type Adapter = {
   manufacturer: string;
   version: string;
   devices: number;
-  coordinators: { id: number; name: string; children: number; offering: number }[];
+  coordinators: {
+    id: number;
+    name: string;
+    children: number;
+    offering: number;
+    /** Radio-level health and phase, distinct from the adapter process being alive. */
+    online: boolean | null;
+    detail: string | null;
+  }[];
   /** False with no coordinator is the resting state, not a fault — nothing spawns until
    *  there is a system to talk to. False *with* one is the fault. */
   running: boolean;

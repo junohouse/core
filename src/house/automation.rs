@@ -721,6 +721,13 @@ impl Runtime {
         }
     }
 
+    /// Evaluate a draft's conditions against the current house without firing it. The world
+    /// simulator uses the same evaluator as the live engine, so its animation cannot disagree
+    /// with whether the rule would currently pass its gate.
+    pub fn automation_conditions_hold(&self, automation: &Automation) -> bool {
+        automation.conditions.iter().all(|condition| self.holds(condition))
+    }
+
     /// Run every automation triggered by `events`, and by anything those automations cause.
     ///
     /// Called by [`Runtime::command`]'s caller rather than inside it, so a device command and
@@ -1188,6 +1195,10 @@ pub struct DraftAutomation {
     /// Device whose change starts it. Absent when the rule runs on the clock instead.
     #[serde(default)]
     pub when_device: Option<String>,
+    /// Room containing the trigger device. Kept separate from `when_device` because imported
+    /// devices commonly share a generic name (`Occupancy sensor`) across every room.
+    #[serde(default)]
+    pub when_room: Option<String>,
     /// Time of day it runs, `HH:MM`. "Every morning at seven" names no device at all.
     #[serde(default)]
     pub when_time: Option<String>,
@@ -1239,8 +1250,18 @@ fn authored_by_ai() -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DraftAction {
-    /// A device name, or a room name when `is_room` is set.
+    /// An individual device or an existing device-group name. Optional only when
+    /// `target_room` names a whole-room action.
+    #[serde(default)]
     pub device: String,
+    /// A room whose devices should be addressed together. This is the clear spelling exposed to
+    /// AI tools; `is_room` plus `device = <room>` remains accepted for older callers.
+    #[serde(default)]
+    pub target_room: Option<String>,
+    /// Room containing this particular device. Each lookup carries its own scope so a bathroom
+    /// sensor may drive a hall light without either generic device name becoming ambiguous.
+    #[serde(default)]
+    pub room: Option<String>,
     pub command: String,
     #[serde(default)]
     pub args: Args,
@@ -1260,7 +1281,7 @@ impl DraftAutomation {
             out.push(device.clone());
         }
         for action in &self.then {
-            if !action.is_room {
+            if action.target_room.is_none() && !action.is_room && !action.device.is_empty() {
                 out.push(action.device.clone());
             }
         }
@@ -1269,6 +1290,41 @@ impl DraftAutomation {
 
     /// Resolve names to bindings and pick a sensible default trigger key.
     pub fn compile(&self, rt: &Runtime, room: Option<RoomId>) -> Result<Automation, String> {
+        let resolve_scope = |named: &Option<String>| -> Result<Option<RoomId>, String> {
+            named
+                .as_ref()
+                .map(|name| {
+                    crate::api::ai::resolve_room(&rt.project, name).map_err(|e| e.to_string())
+                })
+                .transpose()
+        };
+
+        // A model may express “bathroom lights” as a room action while calling its trigger only
+        // “Zigbee occupancy sensor”. If exactly one room is explicit anywhere in that draft, it
+        // is safe and considerably more useful to scope the unnamed lookup there. More than one
+        // room remains explicit-per-device territory and is never guessed.
+        let mut named_scopes = Vec::new();
+        if let Some(id) = resolve_scope(&self.when_room)? {
+            named_scopes.push(id);
+        }
+        for action in &self.then {
+            let candidate = action
+                .target_room
+                .as_ref()
+                .or_else(|| action.is_room.then_some(&action.device))
+                .or(action.room.as_ref());
+            if let Some(name) = candidate {
+                let id =
+                    crate::api::ai::resolve_room(&rt.project, name).map_err(|e| e.to_string())?;
+                if !named_scopes.contains(&id) {
+                    named_scopes.push(id);
+                }
+            }
+        }
+        let draft_scope = resolve_scope(&self.when_room)?
+            .or_else(|| (named_scopes.len() == 1).then(|| named_scopes[0]))
+            .or(room);
+
         let trigger = match (&self.when_sun, &self.when_time, &self.when_device) {
             (Some(event), _, _) => Trigger::Sun {
                 event: *event,
@@ -1280,8 +1336,8 @@ impl DraftAutomation {
                 days: self.when_days.clone(),
             },
             (None, None, Some(device)) => {
-                let binding =
-                    crate::api::ai::resolve_device(rt, device, room).map_err(|e| e.to_string())?;
+                let binding = crate::api::ai::resolve_device(rt, device, draft_scope)
+                    .map_err(|e| e.to_string())?;
 
                 // A press is not a state, so it is named outright instead of inferred. There is
                 // nothing about a keypad that is different after somebody uses it, and so nothing
@@ -1357,7 +1413,10 @@ impl DraftAutomation {
                                 sends.join(", ")
                             ),
                             (false, true) => {
-                                format!("{device} has no `{key}` — it reports {}", states.join(", "))
+                                format!(
+                                    "{device} has no `{key}` — it reports {}",
+                                    states.join(", ")
+                                )
                             }
                             (true, true) => format!("{device} reports nothing to trigger on"),
                         });
@@ -1389,8 +1448,12 @@ impl DraftAutomation {
 
         let mut actions = Vec::new();
         for a in &self.then {
-            if a.is_room {
-                let room_id = crate::api::ai::resolve_room(&rt.project, &a.device)
+            if let Some(room_name) = a
+                .target_room
+                .as_ref()
+                .or_else(|| a.is_room.then_some(&a.device))
+            {
+                let room_id = crate::api::ai::resolve_room(&rt.project, room_name)
                     .map_err(|e| e.to_string())?;
                 actions.push(Action::Room {
                     room: room_id,
@@ -1398,7 +1461,11 @@ impl DraftAutomation {
                     args: a.args.clone(),
                 });
             } else {
-                let binding = crate::api::ai::resolve_device(rt, &a.device, room)
+                if a.device.trim().is_empty() {
+                    return Err("each action needs a device/group or target_room".into());
+                }
+                let action_scope = resolve_scope(&a.room)?.or(draft_scope);
+                let binding = crate::api::ai::resolve_device(rt, &a.device, action_scope)
                     .map_err(|e| e.to_string())?;
                 actions.push(Action::Device {
                     binding,

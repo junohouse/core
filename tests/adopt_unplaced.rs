@@ -45,7 +45,11 @@ fn a_device_adopted_with_no_room_is_unplaced_rather_than_refused() {
         .adopt_under(&a_light("Landing"), "juno.virtual.light", None, None, None)
         .expect("adopts with no room");
 
-    let bindings: Vec<u32> = rt.project.bindings_of(adopted.device).map(|b| b.id).collect();
+    let bindings: Vec<u32> = rt
+        .project
+        .bindings_of(adopted.device)
+        .map(|b| b.id)
+        .collect();
     assert!(!bindings.is_empty(), "it still has its bindings");
     for id in &bindings {
         assert!(
@@ -63,10 +67,20 @@ fn a_device_adopted_with_a_room_is_still_put_in_it() {
     let kitchen = rt.project.add_room("kitchen", "Kitchen");
 
     let adopted = rt
-        .adopt_under(&a_light("Counter"), "juno.virtual.light", Some(kitchen), None, None)
+        .adopt_under(
+            &a_light("Counter"),
+            "juno.virtual.light",
+            Some(kitchen),
+            None,
+            None,
+        )
         .expect("adopts into a room");
 
-    let bindings: Vec<u32> = rt.project.bindings_of(adopted.device).map(|b| b.id).collect();
+    let bindings: Vec<u32> = rt
+        .project
+        .bindings_of(adopted.device)
+        .map(|b| b.id)
+        .collect();
     assert!(!bindings.is_empty(), "it has bindings to place");
     for id in &bindings {
         assert!(
@@ -100,14 +114,22 @@ fn a_candidate_that_names_its_room_is_placed_there() {
         )
         .expect("adopts");
 
-    assert_eq!(adopted.room.as_deref(), Some("Kitchen"), "and says where it went");
+    assert_eq!(
+        adopted.room.as_deref(),
+        Some("Kitchen"),
+        "and says where it went"
+    );
     let kitchen = rt
         .project
         .rooms
         .iter()
         .find(|r| r.title == "Kitchen")
         .expect("a room named by a candidate is created at adopt time");
-    let bindings: Vec<u32> = rt.project.bindings_of(adopted.device).map(|b| b.id).collect();
+    let bindings: Vec<u32> = rt
+        .project
+        .bindings_of(adopted.device)
+        .map(|b| b.id)
+        .collect();
     for id in &bindings {
         assert!(
             kitchen.bindings.contains(id),
@@ -144,7 +166,12 @@ fn a_batch_naming_the_same_new_room_creates_it_once() {
         .expect("adopts");
     }
 
-    let snugs = rt.project.rooms.iter().filter(|r| r.title == "Snug").count();
+    let snugs = rt
+        .project
+        .rooms
+        .iter()
+        .filter(|r| r.title == "Snug")
+        .count();
     assert_eq!(snugs, 1, "three bulbs in the Snug is one Snug");
     let snug = rt.project.rooms.iter().find(|r| r.title == "Snug").unwrap();
     assert_eq!(snug.bindings.len(), 3, "and all three are in it");
@@ -177,9 +204,15 @@ fn infrastructure_naming_a_room_does_not_create_one() {
         rt.is_infrastructure(adopted.device),
         "the fixture has to actually be infrastructure or this proves nothing",
     );
-    assert_eq!(adopted.room, None, "and it reports having been placed nowhere");
+    assert_eq!(
+        adopted.room, None,
+        "and it reports having been placed nowhere"
+    );
     assert!(
-        !rt.project.rooms.iter().any(|r| r.title == "Airing Cupboard"),
+        !rt.project
+            .rooms
+            .iter()
+            .any(|r| r.title == "Airing Cupboard"),
         "a bridge must not create a room by being adopted",
     );
 }
@@ -195,7 +228,11 @@ fn an_unplaced_device_can_be_filed_afterwards() {
         .adopt_under(&a_light("Landing"), "juno.virtual.light", None, None, None)
         .expect("adopts with no room");
 
-    let bindings: Vec<u32> = rt.project.bindings_of(adopted.device).map(|b| b.id).collect();
+    let bindings: Vec<u32> = rt
+        .project
+        .bindings_of(adopted.device)
+        .map(|b| b.id)
+        .collect();
     for id in &bindings {
         rt.project.assign(hall, *id);
     }

@@ -77,6 +77,38 @@ fn an_unknown_tool_is_refused_not_ignored() {
     );
 }
 
+#[test]
+fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
+    let mut rt = house();
+    let light = rt.project.bindings.iter().find(|binding| binding.name == "Hall Light")
+        .map(|binding| binding.id).unwrap();
+    let before = rt.state_of(light).cloned();
+    let created = ai::execute(&mut rt, &ai::ToolCall {
+        name: "save_scene".into(),
+        arguments: serde_json::json!({
+            "name": "Evening", "rooms": [],
+            "lights": [{ "device": "Hall Light", "level": 35 }],
+        }),
+    }, &ai::Ctx::room_only(None));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(rt.project.scenes[0].steps[0].args["level"], 35);
+    assert_eq!(rt.state_of(light).cloned(), before, "composition is preview-only");
+
+    let id = rt.project.scenes[0].id;
+    let edited = ai::execute(&mut rt, &ai::ToolCall {
+        name: "save_scene".into(),
+        arguments: serde_json::json!({
+            "scene": id.to_string(), "name": "Late Evening",
+            "lights": [{ "device": light.to_string(), "level": 18 }],
+        }),
+    }, &ai::Ctx::room_only(None));
+    assert_eq!(edited["ok"], true, "{edited}");
+    assert_eq!(rt.project.scenes.len(), 1);
+    assert_eq!(rt.project.scenes[0].id, id);
+    assert_eq!(rt.project.scenes[0].title, "Late Evening");
+    assert_eq!(rt.project.scenes[0].steps[0].args["level"], 18);
+}
+
 /// Descriptions and schemas are prompt content on every single turn, so their shape is a
 /// budget question, not a style one.
 #[test]
@@ -160,6 +192,77 @@ fn a_command_with_no_device_is_refused() {
     };
     let out = ai::execute(&mut rt, &call, &ai::Ctx::room_only(None));
     assert!(ai::failed(&out), "expected a refusal, got {out}");
+}
+
+#[test]
+fn ai_can_target_every_light_in_a_room_with_one_automation_action() {
+    use junod::house::automation::Action;
+
+    let mut rt = house();
+    let hall = rt.project.add_room("hall", "Hall");
+    let lamp = rt.project.bindings[0].id;
+    rt.project.assign(hall, lamp);
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "create_automation".into(),
+            arguments: serde_json::json!({
+                "name": "Hall bedtime",
+                "when_time": "22:00",
+                "then": [{
+                    "target_room": "Hall",
+                    "command": "all_lights_off"
+                }]
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    let rule = rt.automations().first().expect("automation was saved");
+    assert_eq!(rule.actions.len(), 1, "room intent was expanded: {rule:?}");
+    assert!(matches!(
+        &rule.actions[0],
+        Action::Room { room, command, .. }
+            if *room == hall && command == "all_lights_off"
+    ));
+}
+
+#[test]
+fn automation_tools_advertise_groups_and_explicit_room_targets() {
+    for tool_name in ["create_automation", "update_automation"] {
+        let tool = ai::tool(tool_name).expect("tool exists");
+        let schema = (tool.schema)();
+        let action = &schema["properties"]["then"]["items"];
+        assert!(action["properties"].get("target_room").is_some(), "{schema}");
+        assert_eq!(action["required"], serde_json::json!(["command"]));
+    }
+}
+
+/// The command tester is a diagnostic surface, so a green `ok` and a derived state are not a
+/// sufficient receipt. Preserve the runtime events that caused that state for callers to show.
+#[test]
+fn a_device_command_returns_its_runtime_events() {
+    let mut rt = house();
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "device_command".into(),
+            arguments: serde_json::json!({ "device": "Hall Light", "command": "on" }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert!(
+        out["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty()),
+        "the action receipt lost its events: {out}"
+    );
+    assert!(out["problems"].is_array(), "{out}");
+    assert!(out["fired"].is_array(), "{out}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -321,6 +424,59 @@ fn both_tiers_are_told_the_same_thing_about_telling_the_truth() {
 }
 
 #[test]
+fn both_tiers_infer_only_low_risk_comfort_from_environmental_cues() {
+    let rt = house();
+    let local = junod::api::ai::system_prompt(&rt, None, None);
+    let upstairs = junod::api::ai::house_prompt(&rt, None, None);
+    for prompt in [&local, &upstairs] {
+        assert!(prompt.contains("IMPLIED ENVIRONMENTAL INTENT"), "{prompt}");
+        assert!(prompt.contains("good morning"), "{prompt}");
+        assert!(prompt.contains("LIVE device and sensor states"), "{prompt}");
+        assert!(prompt.contains("Never infer an unlock"), "{prompt}");
+        assert!(
+            prompt.contains("Do not touch another room from a social cue"),
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn item_context_is_shown_beside_its_live_state_in_the_room_card() {
+    let mut rt = house();
+    let room = rt.project.add_room("study", "Study");
+    let binding = rt.project.bindings[0].id;
+    let device = rt.project.bindings[0].device;
+    rt.project.assign(room, binding);
+    let context = &mut rt
+        .project
+        .devices
+        .iter_mut()
+        .find(|d| d.id == device)
+        .unwrap()
+        .context;
+    context.aliases = vec!["reading light".into()];
+    context.description = "Task light beside the desk".into();
+    context
+        .facts
+        .insert("purpose".into(), serde_json::json!("reading"));
+
+    let card = ai::room_digest(&rt, room);
+    assert!(
+        card.contains("Hall Light (also: reading light) — light"),
+        "{card}"
+    );
+    assert!(
+        card.contains("About this item: Task light beside the desk"),
+        "{card}"
+    );
+    assert!(card.contains("purpose: \"reading\""), "{card}");
+    assert!(
+        card.contains("off"),
+        "the live device state was not included: {card}"
+    );
+}
+
+#[test]
 fn the_house_prompt_does_not_carry_the_local_tiers_worked_examples() {
     // Not an omission — a decision. Every worked example downstairs is a mistake a small model
     // made, and handed to a capable one they read as the boundary of what it may consider. The
@@ -371,7 +527,12 @@ fn what_is_outside_reads_as_a_sentence_not_a_state_object() {
 
 /// A kitchen and a dining room joined by an archway, with a window on the kitchen's outside
 /// wall, and a cupboard nobody has drawn. Returns the three room ids in that order.
-fn open_plan() -> (Runtime, junod::house::project::RoomId, junod::house::project::RoomId, junod::house::project::RoomId) {
+fn open_plan() -> (
+    Runtime,
+    junod::house::project::RoomId,
+    junod::house::project::RoomId,
+    junod::house::project::RoomId,
+) {
     use junod::floorplan::{Along, Cut, Floorplan, Opening, OpeningKind, PlanRoom, Shape};
 
     let mut rt = house();
@@ -379,7 +540,12 @@ fn open_plan() -> (Runtime, junod::house::project::RoomId, junod::house::project
     let dining = rt.project.add_room("dining", "Dining");
     let cupboard = rt.project.add_room("cupboard", "Cupboard");
     // Free text somebody typed in System Design, saying the same thing as the storey's name.
-    rt.project.rooms.iter_mut().find(|r| r.id == kitchen).unwrap().floor = "Ground Floor".into();
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|r| r.id == kitchen)
+        .unwrap()
+        .floor = "Ground Floor".into();
 
     let shape = |id: &str, x: f64, w: f64, room| PlanRoom {
         id: id.into(),
@@ -422,7 +588,9 @@ fn the_room_card_says_where_the_room_is_when_somebody_has_drawn_it() {
     // wording and its cost are both the thing under test — a clause that grew a comma is a
     // clause somebody should have to look at.
     assert!(
-        card.contains("On the plan: 4.2 x 3.1 m on Ground, next to Dining (open), and a window outside.\n"),
+        card.contains(
+            "On the plan: 4.2 x 3.1 m on Ground, next to Dining (open), and a window outside.\n"
+        ),
         "{card}"
     );
     // "Ground Floor" and "Ground" are the same floor said twice, and the room card does not pay
@@ -438,7 +606,10 @@ fn a_room_with_no_devices_still_says_where_it_is() {
     let (rt, _, dining, _) = open_plan();
     let card = ai::room_digest(&rt, dining);
     assert!(card.contains("No devices."), "{card}");
-    assert!(card.contains("On the plan: 4.0 x 3.1 m on Ground, next to Kitchen (open)."), "{card}");
+    assert!(
+        card.contains("On the plan: 4.0 x 3.1 m on Ground, next to Kitchen (open)."),
+        "{card}"
+    );
 }
 
 /// Silence, not "I don't know". A guess about what is next to a room nobody drew is worse than
@@ -531,7 +702,12 @@ fn a_command_reaches_history_as_the_surface_it_arrived_on() {
 #[test]
 fn a_floor_whose_name_merely_contains_the_storeys_is_not_the_same_floor() {
     let (mut rt, _, dining, _) = open_plan();
-    rt.project.rooms.iter_mut().find(|r| r.id == dining).unwrap().floor = "Underground".into();
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|r| r.id == dining)
+        .unwrap()
+        .floor = "Underground".into();
     let card = ai::room_digest(&rt, dining);
     assert!(card.contains("on Ground (Underground)"), "{card}");
 }
@@ -554,9 +730,15 @@ fn the_outside_openings_read_as_a_list_rather_than_a_chain_of_ands() {
         height: 0.0,
     };
     let ground = &mut rt.project.floorplan.storeys[0];
-    ground.openings.push(on_an_outside_wall("w2", OpeningKind::Window, 1.0, 0.0));
-    ground.openings.push(on_an_outside_wall("d2", OpeningKind::Door, 2.0, 3.1));
-    ground.openings.push(on_an_outside_wall("a2", OpeningKind::Archway, 3.0, 0.0));
+    ground
+        .openings
+        .push(on_an_outside_wall("w2", OpeningKind::Window, 1.0, 0.0));
+    ground
+        .openings
+        .push(on_an_outside_wall("d2", OpeningKind::Door, 2.0, 3.1));
+    ground
+        .openings
+        .push(on_an_outside_wall("a2", OpeningKind::Archway, 3.0, 0.0));
     let plan = &rt.project.floorplan;
     assert!(plan.check().is_empty(), "{:?}", plan.check());
 

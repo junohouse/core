@@ -49,10 +49,10 @@
 
 pub mod api;
 pub mod demo;
-pub mod group;
 pub mod discovery;
 pub mod driver;
 pub mod floorplan;
+pub mod group;
 pub mod house;
 pub mod runtime;
 pub mod transport;

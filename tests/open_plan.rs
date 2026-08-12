@@ -7,8 +7,10 @@
 //! having somebody declare it — which is the whole reason to put the geometry in the controller.
 
 use driver_sdk::proxy::ProxyRegistry;
-use junod::floorplan::{Along, Floorplan, Handed, Item, ItemKind, Opening, OpeningKind, PlanRoom,
-                       Shape, StairShape, Going, Cut, Storey};
+use junod::floorplan::{
+    Along, Cut, Floorplan, Going, Handed, Item, ItemKind, Opening, OpeningKind, PlanRoom, Shape,
+    StairShape, Storey,
+};
 use junod::runtime::Runtime;
 
 fn room(id: &str, x: f64, w: f64) -> PlanRoom {
@@ -44,8 +46,11 @@ fn terrace(joins: Vec<Opening>) -> Floorplan {
     let mut plan = Floorplan::default();
     plan.w = 12.0;
     plan.h = 4.0;
-    plan.storeys[0].rooms =
-        vec![room("kitchen", 0.0, 4.0), room("dining", 4.0, 4.0), room("living", 8.0, 4.0)];
+    plan.storeys[0].rooms = vec![
+        room("kitchen", 0.0, 4.0),
+        room("dining", 4.0, 4.0),
+        room("living", 8.0, 4.0),
+    ];
     plan.storeys[0].openings = joins;
     plan
 }
@@ -54,7 +59,10 @@ fn terrace(joins: Vec<Opening>) -> Floorplan {
 fn an_archway_makes_two_rooms_one_space() {
     let plan = terrace(vec![joining("a1", OpeningKind::Archway, 4.0)]);
     assert!(plan.check().is_empty(), "{:?}", plan.check());
-    assert_eq!(plan.open_spaces(), vec![vec!["kitchen".to_string(), "dining".to_string()]]);
+    assert_eq!(
+        plan.open_spaces(),
+        vec![vec!["kitchen".to_string(), "dining".to_string()]]
+    );
 }
 
 /// A door is shut. Drawing one between the kitchen and the hall does not make them one room,
@@ -62,7 +70,10 @@ fn an_archway_makes_two_rooms_one_space() {
 #[test]
 fn a_door_joins_nothing() {
     let plan = terrace(vec![joining("d1", OpeningKind::Door, 4.0)]);
-    assert!(plan.open_spaces().is_empty(), "a door is not an opening in this sense");
+    assert!(
+        plan.open_spaces().is_empty(),
+        "a door is not an opening in this sense"
+    );
 }
 
 #[test]
@@ -75,7 +86,10 @@ fn a_window_between_rooms_joins_nothing_either() {
 #[test]
 fn a_half_wall_makes_one_space_too() {
     let plan = terrace(vec![joining("h1", OpeningKind::HalfWall, 4.0)]);
-    assert_eq!(plan.open_spaces(), vec![vec!["kitchen".to_string(), "dining".to_string()]]);
+    assert_eq!(
+        plan.open_spaces(),
+        vec![vec!["kitchen".to_string(), "dining".to_string()]]
+    );
 }
 
 /// The case the whole thing is for: openness runs through. A kitchen open to a dining room that
@@ -89,7 +103,11 @@ fn openness_carries_across_a_middle_room() {
     // In the order the plan lists them, so a space reads left-to-right the way it is drawn.
     assert_eq!(
         plan.open_spaces(),
-        vec![vec!["kitchen".to_string(), "dining".to_string(), "living".to_string()]],
+        vec![vec![
+            "kitchen".to_string(),
+            "dining".to_string(),
+            "living".to_string()
+        ]],
     );
 }
 
@@ -102,7 +120,10 @@ fn a_closed_room_is_not_reported_as_its_own_space() {
     ]);
     let spaces = plan.open_spaces();
     assert_eq!(spaces.len(), 1, "one space, not one per room");
-    assert!(!spaces[0].contains(&"living".to_string()), "the living room is behind a door");
+    assert!(
+        !spaces[0].contains(&"living".to_string()),
+        "the living room is behind a door"
+    );
 }
 
 /// A half wall has a height and it has to be a half of one. Everything else does not.
@@ -145,7 +166,10 @@ fn an_archway_does_not_join_two_floors() {
     });
 
     assert!(plan.check().is_empty(), "{:?}", plan.check());
-    assert!(plan.open_spaces().is_empty(), "one room on each floor is one room, twice");
+    assert!(
+        plan.open_spaces().is_empty(),
+        "one room on each floor is one room, twice"
+    );
 }
 
 /// And a storey's own openings still join its own rooms, with the answer flat because a room id
@@ -187,7 +211,12 @@ fn wired(joins: Vec<Opening>) -> Runtime {
 }
 
 fn id_of(rt: &Runtime, key: &str) -> junod::house::project::RoomId {
-    rt.project.rooms.iter().find(|r| r.key == key).expect("a room by that name").id
+    rt.project
+        .rooms
+        .iter()
+        .find(|r| r.key == key)
+        .expect("a room by that name")
+        .id
 }
 
 /// `open_spaces` answers "what am I standing in"; this is the other half, and the half a model
@@ -199,13 +228,19 @@ fn next_to_names_the_rooms_and_what_is_between() {
         joining("a1", OpeningKind::Archway, 4.0),
         joining("d1", OpeningKind::Door, 8.0),
     ]);
-    let (kitchen, dining, living) =
-        (id_of(&rt, "kitchen"), id_of(&rt, "dining"), id_of(&rt, "living"));
+    let (kitchen, dining, living) = (
+        id_of(&rt, "kitchen"),
+        id_of(&rt, "dining"),
+        id_of(&rt, "living"),
+    );
 
     // The middle room sees both walls, each with what is actually in it.
     assert_eq!(
         rt.next_to(dining),
-        (vec![(kitchen, OpeningKind::Archway), (living, OpeningKind::Door)], vec![]),
+        (
+            vec![(kitchen, OpeningKind::Archway), (living, OpeningKind::Door)],
+            vec![]
+        ),
     );
     // And the ends see one each, so the relation is not being reported one way only.
     assert_eq!(rt.next_to(kitchen).0, vec![(dining, OpeningKind::Archway)]);
@@ -214,7 +249,10 @@ fn next_to_names_the_rooms_and_what_is_between() {
     // An opening on a wall with nothing on the other side of it is the outdoors. There is
     // nowhere else in the system that says a room has daylight.
     let rt = wired(vec![joining("w1", OpeningKind::Window, 0.0)]);
-    assert_eq!(rt.next_to(id_of(&rt, "kitchen")), (vec![], vec![OpeningKind::Window]));
+    assert_eq!(
+        rt.next_to(id_of(&rt, "kitchen")),
+        (vec![], vec![OpeningKind::Window])
+    );
 
     // A house nobody has drawn says nothing, rather than saying it does not know.
     let rt = wired(vec![]);
@@ -232,8 +270,10 @@ fn two_rooms_stacked_on_different_floors_are_not_next_to_each_other() {
     plan.h = 4.0;
     let mut ground = room("kitchen", 0.0, 4.0);
     let mut first = room("bedroom", 0.0, 4.0);
-    let (kitchen, bedroom) =
-        (rt.project.add_room("kitchen", "Kitchen"), rt.project.add_room("bedroom", "Bedroom"));
+    let (kitchen, bedroom) = (
+        rt.project.add_room("kitchen", "Kitchen"),
+        rt.project.add_room("bedroom", "Bedroom"),
+    );
     ground.room_id = Some(kitchen);
     first.room_id = Some(bedroom);
     plan.storeys[0].rooms = vec![ground];
@@ -250,10 +290,18 @@ fn two_rooms_stacked_on_different_floors_are_not_next_to_each_other() {
     });
     rt.project.floorplan = plan;
 
-    assert!(rt.project.floorplan.check().is_empty(), "{:?}", rt.project.floorplan.check());
+    assert!(
+        rt.project.floorplan.check().is_empty(),
+        "{:?}",
+        rt.project.floorplan.check()
+    );
     // Each archway touches one room on its own floor, so each room has an outside wall and no
     // neighbour. What it must not have is the other one.
-    assert_eq!(rt.next_to(kitchen).0, vec![], "the bedroom is above, not beside");
+    assert_eq!(
+        rt.next_to(kitchen).0,
+        vec![],
+        "the bedroom is above, not beside"
+    );
     assert_eq!(rt.next_to(bedroom).0, vec![]);
 }
 
@@ -309,7 +357,11 @@ fn a_plan_from_before_these_existed_still_loads() {
     let plan: Floorplan = serde_json::from_str(older).expect("an older plan still parses");
     assert!(plan.check().is_empty(), "{:?}", plan.check());
     let ground = &plan.storeys[0];
-    assert_eq!(ground.items[0].stair, StairShape::Straight, "it was a straight flight, and is");
+    assert_eq!(
+        ground.items[0].stair,
+        StairShape::Straight,
+        "it was a straight flight, and is"
+    );
     assert_eq!(ground.openings[0].height, 0.0);
     assert!(plan.open_spaces().is_empty());
 }
@@ -321,8 +373,14 @@ fn a_plan_from_before_these_existed_still_loads() {
 /// model as having no way into the dining room.
 #[test]
 fn a_wall_carrying_a_hatch_and_a_door_is_reported_as_a_door() {
-    let hatch = Opening { y: 0.8, ..joining("w1", OpeningKind::Window, 4.0) };
-    let door = Opening { y: 3.2, ..joining("d1", OpeningKind::Door, 4.0) };
+    let hatch = Opening {
+        y: 0.8,
+        ..joining("w1", OpeningKind::Window, 4.0)
+    };
+    let door = Opening {
+        y: 3.2,
+        ..joining("d1", OpeningKind::Door, 4.0)
+    };
 
     for drawn in [vec![hatch.clone(), door.clone()], vec![door, hatch]] {
         let rt = wired(drawn);
@@ -343,7 +401,12 @@ fn a_wall_carrying_a_hatch_and_a_door_is_reported_as_a_door() {
 fn a_door_on_the_inner_wall_of_an_l_is_not_called_the_outdoors() {
     // An 8 x 8 L with the top-right quarter bitten out, and a study drawn in the bite. The one
     // real wall between them is the L's inner segment at x = 4.
-    let living = PlanRoom { shape: Shape::L, w: 8.0, h: 8.0, ..room("living", 0.0, 8.0) };
+    let living = PlanRoom {
+        shape: Shape::L,
+        w: 8.0,
+        h: 8.0,
+        ..room("living", 0.0, 8.0)
+    };
     let study = room("study", 4.0, 4.0);
 
     let mut plan = Floorplan::default();
@@ -365,7 +428,10 @@ fn a_door_on_the_inner_wall_of_an_l_is_not_called_the_outdoors() {
 /// reordering the array changed which rooms the model was told are next to each other, silently.
 #[test]
 fn three_rooms_at_one_corner_are_three_pairs_however_they_are_listed() {
-    let at = |id: &str, x: f64, y: f64| PlanRoom { y, ..room(id, x, 4.0) };
+    let at = |id: &str, x: f64, y: f64| PlanRoom {
+        y,
+        ..room(id, x, 4.0)
+    };
     let (a, b, c) = (at("a", 0.0, 0.0), at("b", 4.0, 0.0), at("c", 0.0, 4.0));
 
     let pairs = |rooms: Vec<PlanRoom>| {
@@ -373,8 +439,10 @@ fn three_rooms_at_one_corner_are_three_pairs_however_they_are_listed() {
         plan.w = 8.0;
         plan.h = 8.0;
         plan.storeys[0].rooms = rooms;
-        plan.storeys[0].openings =
-            vec![Opening { y: 4.0, ..joining("a1", OpeningKind::Archway, 4.0) }];
+        plan.storeys[0].openings = vec![Opening {
+            y: 4.0,
+            ..joining("a1", OpeningKind::Archway, 4.0)
+        }];
         assert!(plan.check().is_empty(), "{:?}", plan.check());
         let mut named: Vec<String> = plan
             .neighbours()

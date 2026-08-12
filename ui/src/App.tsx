@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { Toaster } from "sonner";
-import { api, type Project } from "./api";
+import { toast, Toaster } from "sonner";
+import { api, type Project, type SpatialPreview } from "./api";
 import { heldPreview } from "./lib/scene";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
@@ -9,26 +9,33 @@ import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
 import { WorldModelPage } from "./pages/world/WorldModelPage";
 import { LogsPage } from "./pages/logs/LogsPage";
+import { CommandTesterPage } from "./pages/commands/CommandTesterPage";
 import { FloorplanPage } from "./pages/plan/FloorplanPage";
+import { HouseSettingsPage } from "./pages/settings/HouseSettingsPage";
 import logo from "./juno-logo.svg";
+import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simulation";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "world" | "plan" | "automations" | "logs";
+type View = "design" | "world" | "plan" | "automations" | "commands" | "logs" | "settings";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "world", label: "World Model" },
-  { id: "plan", label: "Floorplan" },
   { id: "automations", label: "Automations" },
+  { id: "commands", label: "Command Tester" },
   { id: "logs", label: "Logs" },
+  { id: "settings", label: "House Settings" },
 ];
 
 export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<View>("design");
+  const [switchingTest, setSwitchingTest] = useState(false);
+  const [worldSimulation, setWorldSimulation] = useState<SpatialPreview | null>(null);
+  const [simulationReturnView, setSimulationReturnView] = useState<View>("automations");
 
   const refresh = useCallback(async () => {
     try {
@@ -44,6 +51,30 @@ export default function App() {
   // there is intentionally no interval fetch here.
   useEffect(() => { void refresh(); }, [refresh]);
   useHouseEvents(refresh);
+
+  useEffect(() => {
+    const open = (event: Event) => {
+      const request = (event as CustomEvent<WorldSimulationRequest>).detail;
+      setSimulationReturnView(view);
+      setWorldSimulation(request.preview); setView("world");
+    };
+    window.addEventListener(WORLD_SIMULATION_EVENT, open);
+    return () => window.removeEventListener(WORLD_SIMULATION_EVENT, open);
+  }, [view]);
+
+  const toggleTesting = async (enabled: boolean) => {
+    setSwitchingTest(true);
+    try {
+      const result = await api.setTestingMode(enabled);
+      if (result.error) toast.error(result.error);
+      else toast.success(enabled ? "Testing" : "Live");
+      await refresh();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setSwitchingTest(false);
+    }
+  };
 
   if (error && !project) {
     return (
@@ -70,7 +101,25 @@ export default function App() {
           </button>
         ))}
         <span className="grow" />
+        <button
+          className={`testing-toggle${project.testing_mode ? " on" : ""}`}
+          disabled={switchingTest}
+          onClick={() => void toggleTesting(!project.testing_mode)}
+          title="Disconnect physical bridges and simulate the configured house"
+        >
+          {project.testing_mode ? "Testing Mode · On" : "Testing Mode"}
+        </button>
       </div>
+
+      {project.testing_mode && (
+        <div className="testing-banner" role="status">
+          <b>TESTING</b>
+          <span>Physical bridges are disconnected. Every configured device is simulated.</span>
+          <button disabled={switchingTest} onClick={() => void toggleTesting(false)}>
+            Return to live house
+          </button>
+        </div>
+      )}
 
       {/* System Design and the Floorplan fill `.work` themselves — it is
           `flex:1; min-height:0; overflow:hidden` and both are a full-height layout with their own
@@ -80,12 +129,20 @@ export default function App() {
         {view === "design"
           ? <SystemDesign project={project} refresh={refresh} />
           : view === "world"
-          ? <WorldModelPage project={project} />
+          ? <WorldModelPage project={project} refresh={refresh} simulation={worldSimulation}
+              onCloseSimulation={() => {
+                setWorldSimulation(null);
+                setView(simulationReturnView);
+              }} />
           : view === "plan"
           ? <FloorplanPage project={project} />
           : view === "automations"
             ? <div className="pane"><AutomationsPage project={project} refresh={refresh} /></div>
-            : <LogsPage project={project} />}
+            : view === "commands"
+            ? <CommandTesterPage project={project} refresh={refresh} />
+            : view === "logs"
+            ? <LogsPage project={project} />
+            : <HouseSettingsPage project={project} refresh={refresh} />}
       </div>
 
       <footer className="status">

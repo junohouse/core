@@ -10,13 +10,14 @@ import { DiscoveryPanel } from "./Discovery";
  *  A child is not draggable and cannot be picked, because it is not something anybody adds —
  *  adding the bridge is what brings it. It is listed so that searching for "bulb" finds the
  *  bridge that has them. */
-function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids }: {
+function DriverRow({ d, picked, setPicked, project, onMenu, child, nested, twisty, kids }: {
   d: CatalogDriver;
   picked: string | null;
   setPicked: (id: string | null) => void;
   project: Project;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
   child?: boolean;
+  nested?: boolean;
   twisty?: { open: boolean; toggle: () => void };
   kids?: number;
 }) {
@@ -26,7 +27,8 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids 
          text={child ? `Comes with ${d.parent}`
                : remote ? "Drag onto a room — it will be fetched and added"
                : "Drag onto a room, or select and Add"}>
-      <div className={"item" + (picked === d.driver_id ? " sel" : "") + (child ? " child" : "")}
+      <div className={"item" + (picked === d.driver_id ? " sel" : "")
+                       + (child || nested ? " child" : "")}
            // Registry drivers drag too. Dropping one onto a room fetches it and then adds it —
            // the drop is the decision, so there is nothing to press first.
            draggable={!child}
@@ -61,6 +63,26 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids 
         </div>
       </div>
     </Tip>
+  );
+}
+
+/** A visual folder, not a driver. Dummy sensors and switches are separate drivers because each
+ * carries a different proxy contract, but presenting them as adjacent top-level rows makes that
+ * implementation detail the catalogue's dominant feature. Children remain draggable drivers. */
+function DriverGroupRow({ name, detail, open, toggle }: {
+  name: string; detail: string; open: boolean; toggle: () => void;
+}) {
+  return (
+    <div className="item" role="button" tabIndex={0} aria-expanded={open}
+         onClick={toggle} onKeyDown={(event) => activate(event, toggle)}>
+      <button className="item-tw" aria-label={open ? "Collapse" : "Expand"}
+              aria-expanded={open}
+              onClick={(event) => { event.stopPropagation(); toggle(); }}>
+        {open ? "▾" : "▸"}
+      </button>
+      <div className="item-name">{name}</div>
+      <div className="item-meta">{detail}</div>
+    </div>
   );
 }
 
@@ -127,9 +149,6 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
 
   useEffect(() => { load(); }, [load]);
 
-  // In dev mode 29 of the 39 drivers are dummies, and a search for a light finds five of them
-  // before the real one.
-  //
   // The filters combine rather than replace each other: "in the project" and "dummy" together
   // is a real question — which of these fakes did I actually put in the house — and a chip row
   // where picking one drops the last is a radio button wearing a chip's clothes.
@@ -166,18 +185,36 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   const tree = useMemo(() => {
     const byId = new Map((catalog ?? []).map((d) => [d.driver_id, d]));
     const out = new Map<string, { driver: CatalogDriver; children: CatalogDriver[] }>();
+    const dummies: CatalogDriver[] = [];
     const node = (d: CatalogDriver) => {
       let n = out.get(d.driver_id);
       if (!n) out.set(d.driver_id, (n = { driver: d, children: [] }));
       return n;
     };
     for (const d of shown) {
+      if (d.origin === "dummy") {
+        dummies.push(d);
+        continue;
+      }
       const parent = d.parent ? byId.get(d.parent) : undefined;
       // The parent is shown even when the search only matched the child — otherwise a hit
       // appears under nothing, or not at all.
       if (parent) node(parent).children.push(d); else node(d);
     }
-    return [...out.values()];
+    const drivers = [...out.values()].map((entry) => ({
+      kind: "driver" as const, key: entry.driver.driver_id, ...entry,
+    }));
+    const groups = dummies.length > 0 ? [{
+      kind: "group" as const,
+      key: "dummy-items",
+      name: "Dummy",
+      children: dummies.sort((a, b) => a.name.localeCompare(b.name)),
+    }] : [];
+    return [...drivers, ...groups].sort((a, b) => {
+      const aName = a.kind === "group" ? a.name : a.driver.name;
+      const bName = b.kind === "group" ? b.name : b.driver.name;
+      return aName.localeCompare(bName);
+    });
   }, [shown, catalog]);
 
 
@@ -215,8 +252,23 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
             )}
           </div>
           <div className="panel-body">
-            {tree.map(({ driver: d, children }) => {
-              const open = expandAll || openDrivers.has(d.driver_id);
+            {tree.map((entry) => {
+              const open = expandAll || openDrivers.has(entry.key);
+              if (entry.kind === "group") {
+                return (
+                  <div key={entry.key}>
+                    <DriverGroupRow name={entry.name}
+                                    detail={`${entry.children.length} virtual item${entry.children.length === 1 ? "" : "s"}`}
+                                    open={open}
+                                    toggle={() => setOpenDrivers((prev) => toggleIn(prev, entry.key))} />
+                    {open && entry.children.map((child) => (
+                      <DriverRow key={child.driver_id} d={child} picked={picked}
+                                 setPicked={setPicked} project={project} onMenu={onMenu} nested />
+                    ))}
+                  </div>
+                );
+              }
+              const { driver: d, children } = entry;
               return (
                 <div key={d.driver_id}>
                   <DriverRow d={d} picked={picked} setPicked={setPicked} project={project}

@@ -101,11 +101,11 @@ impl Channel {
 /// A free function rather than a method, because the type is the SDK's and reaching out to
 /// the network is ours. Which side owns which is exactly the split this module is about.
 pub fn fetch_index(url: &str) -> Result<Index, String> {
-        let body = crate::transport::Http::fetch_url(url)?;
-        let src = String::from_utf8(body).map_err(|_| format!("{url} is not UTF-8"))?;
-        let index = Index::parse(&src).map_err(|e| format!("{url} is not a valid index: {e}"))?;
-        index.check_schema()?;
-        Ok(index)
+    let body = crate::transport::Http::fetch_url(url)?;
+    let src = String::from_utf8(body).map_err(|_| format!("{url} is not UTF-8"))?;
+    let index = Index::parse(&src).map_err(|e| format!("{url} is not a valid index: {e}"))?;
+    index.check_schema()?;
+    Ok(index)
 }
 
 /// Download a build into `dir` and return where it landed.
@@ -113,7 +113,10 @@ pub fn fetch_index(url: &str) -> Result<Index, String> {
 /// The digest is checked before the file is written, not after: a package that failed
 /// verification must never exist on disk, because the next thing to walk that directory
 /// would install it without asking where it came from.
-pub fn download_release(release: &Release, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+pub fn download_release(
+    release: &Release,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
     let bytes = crate::transport::Http::fetch_url(&release.url)?;
 
     if release.sha256.trim().is_empty() {

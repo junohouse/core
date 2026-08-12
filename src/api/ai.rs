@@ -179,6 +179,38 @@ pub fn resolve_room_exactly(project: &Project, query: &str) -> Result<RoomId, Re
     best(query, candidates)
 }
 
+/// How well a binding's installer-authored item aliases match a phrase.
+///
+/// Aliases live on the physical device so a sensor with several proxy bindings remains one
+/// authored item. Resolution still returns a binding, which lets the usual ambiguity handling
+/// ask when one alias genuinely names more than one controllable surface.
+fn item_alias_score(rt: &Runtime, binding: BindingId, query: &str) -> u32 {
+    rt.project
+        .binding(binding)
+        .and_then(|b| rt.project.device(b.device))
+        .map(|d| {
+            d.context
+                .aliases
+                .iter()
+                .map(|alias| score(alias, query))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+fn item_has_exact_alias(rt: &Runtime, binding: BindingId, query: &str) -> bool {
+    rt.project
+        .binding(binding)
+        .and_then(|b| rt.project.device(b.device))
+        .is_some_and(|d| {
+            d.context
+                .aliases
+                .iter()
+                .any(|alias| norm(alias) == norm(query))
+        })
+}
+
 /// Find a device by name, and only by name.
 ///
 /// The counterpart to [`resolve_device`], which is generous on purpose: a person saying "kitchen
@@ -194,7 +226,13 @@ pub fn resolve_device_exactly(rt: &Runtime, query: &str) -> Result<BindingId, Re
         .project
         .bindings
         .iter()
-        .map(|b| (score(&b.name, query), b.name.clone(), b.id))
+        .map(|b| {
+            (
+                score(&b.name, query).max(item_alias_score(rt, b.id, query)),
+                b.name.clone(),
+                b.id,
+            )
+        })
         .filter(|(s, _, _)| *s >= 60)
         .collect();
     if candidates.is_empty() {
@@ -237,7 +275,7 @@ pub fn resolve_device(
         .project
         .bindings
         .iter()
-        .filter(|b| norm(&b.name) == norm(query))
+        .filter(|b| norm(&b.name) == norm(query) || item_has_exact_alias(rt, b.id, query))
         .map(|b| b.id)
         .collect();
     if let [only] = exact[..] {
@@ -303,6 +341,13 @@ fn accounted_for(rt: &Runtime, query: &str) -> bool {
         let in_devices = rt.project.bindings.iter().any(|b| {
             norm(&b.name).split(' ').any(|w| w == word)
                 || norm(&b.proxy_type).split(' ').any(|w| w == word)
+                || rt.project.device(b.device).is_some_and(|device| {
+                    device
+                        .context
+                        .aliases
+                        .iter()
+                        .any(|alias| norm(alias).split(' ').any(|w| w == word))
+                })
         });
         in_rooms || in_devices
     })
@@ -368,7 +413,7 @@ fn resolve_by(
             let raw = if by_type {
                 score(&b.proxy_type, query).min(40)
             } else {
-                score(&b.name, query)
+                score(&b.name, query).max(item_alias_score(rt, b.id, query))
             };
             let mut s = if raw >= floor { raw } else { 0 };
             // A tie between rooms resolves to the one being spoken in.
@@ -779,7 +824,13 @@ fn outdoors(kind: crate::floorplan::OpeningKind) -> &'static str {
 /// the model is not given is silence; a fact it is given wrongly is the thing this line exists to
 /// avoid.
 fn same_floor(floor: &str, storey: &str) -> bool {
-    let tidy = |s: &str| s.trim().to_lowercase().trim_end_matches("floor").trim().to_string();
+    let tidy = |s: &str| {
+        s.trim()
+            .to_lowercase()
+            .trim_end_matches("floor")
+            .trim()
+            .to_string()
+    };
     tidy(floor) == tidy(storey)
 }
 
@@ -859,7 +910,11 @@ fn plan_line(rt: &Runtime, r: &crate::house::project::Room) -> Option<String> {
             true => last.clone(),
             false => format!("{} and {last}", rest.join(", ")),
         };
-        let joiner = if named.is_empty() { ", with " } else { ", and " };
+        let joiner = if named.is_empty() {
+            ", with "
+        } else {
+            ", and "
+        };
         let _ = write!(line, "{joiner}{listed} outside");
     }
 
@@ -919,10 +974,16 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
     }
 
     let _ = writeln!(out, "Devices:");
+    let mut described_items = std::collections::BTreeSet::new();
     for &b in &r.bindings {
         let Some(binding) = rt.project.binding(b) else {
             continue;
         };
+        let device = rt.project.device(binding.device);
+        let aliases = device
+            .filter(|device| !device.context.aliases.is_empty())
+            .map(|device| format!(" (also: {})", device.context.aliases.join(", ")))
+            .unwrap_or_default();
         let commands = rt
             .contract_of(b)
             .map(|c| {
@@ -933,11 +994,21 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
                     .join(" ")
             })
             .unwrap_or_default();
+        let group_members = rt
+            .member_bindings_of(b)
+            .into_iter()
+            .filter_map(|member| rt.project.binding(member).map(|binding| binding.name.clone()))
+            .collect::<Vec<_>>();
+        let group_note = (!group_members.is_empty())
+            .then(|| format!(" group of [{}]", group_members.join(", ")))
+            .unwrap_or_default();
         let _ = write!(
             out,
-            "  [{b}] {} — {} — {}",
+            "  [{b}] {}{} — {}{} — {}",
             binding.name,
+            aliases,
             binding.proxy_type,
+            group_note,
             state_summary(rt, b),
         );
         // Read-only devices (a sensor) have no commands; a trailing dash would imply they do.
@@ -982,6 +1053,34 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
             }
         } else {
             let _ = writeln!(out, " — {commands}");
+        }
+        // One physical item may expose more than one binding. Its role only needs saying once;
+        // aliases stay on every binding line because any of those surfaces may be resolved by
+        // the words a person actually uses.
+        if let Some(device) = device.filter(|device| described_items.insert(device.id)) {
+            let mut context = Vec::new();
+            if !device.context.description.trim().is_empty() {
+                context.push(device.context.description.trim().to_string());
+            }
+            context.extend(
+                device
+                    .context
+                    .notes
+                    .iter()
+                    .map(|note| note.trim())
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_string),
+            );
+            context.extend(
+                device
+                    .context
+                    .facts
+                    .iter()
+                    .map(|(key, value)| format!("{key}: {value}")),
+            );
+            if !context.is_empty() {
+                let _ = writeln!(out, "    About this item: {}", context.join("; "));
+            }
         }
     }
     out
@@ -1064,32 +1163,39 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_world_model",
-        description: "Physical layout context: floors, open-plan spaces, barriers, stairs, and placed light/sensor coverage. Use for questions about where something can see, reach, or affect.",
-        schema: || json!({ "type": "object", "properties": {
+        description: "Compact spatial scene graph of the home: floor/room polygons, barriers and openings, stairs, contained furniture and devices, live device state, and configured versus brightness-adjusted reach. Use for layout or environmental reasoning.",
+        schema: || {
+            json!({ "type": "object", "properties": {
             "floor": { "type": "string", "description": "Optional floor name to narrow the answer" }
-        } }),
+        } })
+        },
         run: get_world_model,
     },
     Tool {
         name: "preview_automation",
-        description: "Preview a saved-format automation against the physical model. It reports sensor-observed and light-covered spaces and advisory geometry gaps; it never changes the house.",
-        schema: || json!({ "type": "object", "properties": {
+        description: "Simulate a saved-format automation without changing the house. Returns an ordered trigger/condition/action trace, current and projected light levels, brightness-adjusted wall-clipped reach, affected floors/spaces, and geometry gaps. Use while designing or explaining a spatial rule.",
+        schema: || {
+            json!({ "type": "object", "properties": {
             "automation": { "type": "object", "description": "Automation document with trigger and action arrays" }
-        }, "required": ["automation"] }),
+        }, "required": ["automation"] })
+        },
         run: preview_automation,
     },
     Tool {
         name: "verify_automation",
         description: "Run the full no-change preflight for a saved-format automation: contract validation, conflicting enabled rules, historical replay when available, and advisory physical coverage. Use before creating or changing a rule when a person wants to understand its impact.",
-        schema: || json!({ "type": "object", "properties": {
+        schema: || {
+            json!({ "type": "object", "properties": {
             "automation": { "type": "object", "description": "Automation document with trigger, condition and action arrays" }
-        }, "required": ["automation"] }),
+        }, "required": ["automation"] })
+        },
         run: verify_automation,
     },
     Tool {
         name: "propose_automation",
         description: "Submit an evidence-backed automation idea for review, without turning it on. Use for a suggested, inferred, or proactive rule — never create_automation — and include the exact historical claim core should measure. Core refuses unsupported ideas and holds verified ones for review and household approval.",
-        schema: || json!({ "type": "object", "properties": {
+        schema: || {
+            json!({ "type": "object", "properties": {
             "because": { "type": "string", "description": "Why this might help; it is kept for the reviewer, not treated as evidence." },
             "routine": { "type": "object", "description": "Draft rule in the same form as create_automation: name, when_device/time, optional condition fields, then actions." },
             "claim": { "type": "object", "properties": {
@@ -1101,7 +1207,8 @@ pub const TOOLS: &[Tool] = &[
                 "then_becomes": {},
                 "within_seconds": { "type": "integer", "description": "1–3600 seconds after the occasion" }
             }, "required": ["when_device", "then_device"] }
-        }, "required": ["routine", "claim"] }),
+        }, "required": ["routine", "claim"] })
+        },
         run: propose_automation,
     },
     Tool {
@@ -1172,11 +1279,13 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "create_automation",
         description: "Write a rule: when a device changes, or at a time of day, do something. \
-                      Say the device in words; names are resolved for you.",
+                      Target an existing light group as one device, or use target_room for every \
+                      light in a room; names are resolved for you.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "name": { "type": "string" },
-                "when_device": { "type": "string", "description": "Device whose change starts it, e.g. 'Bedroom Sensor'. Omit for a rule that runs on the clock." },
+                "when_device": { "type": "string", "description": "Device whose change starts it, e.g. 'Occupancy sensor'. Omit for a rule that runs on the clock." },
+                "when_room": { "type": "string", "description": "Room containing when_device. Include whenever a room is named or a generic device name may exist in several rooms." },
                 "when_time": { "type": "string", "description": "Time of day it runs, 24-hour HH:MM. Use this instead of when_device for \"every morning at seven\"." },
                 "when_days": { "type": "array", "items": { "type": "integer" }, "description": "Days when_time applies to, 0 Sunday to 6 Saturday. Omit for every day." },
                 "when_key": { "type": "string", "description": "State key. Omit to infer: sensors use `detected`, lights `on`." },
@@ -1187,27 +1296,52 @@ pub const TOOLS: &[Tool] = &[
                                   "description": "Optional [\"22:00\", \"06:00\"] window" },
                 "then": { "type": "array", "description": "Actions to run",
                   "items": { "type": "object", "properties": {
-                      "device": { "type": "string" },
-                      "command": { "type": "string" },
+                      "device": { "type": "string", "description": "One device or an existing device-group name/id. Prefer a group when all its members should do the same thing." },
+                      "target_room": { "type": "string", "description": "Whole room name/id. Use instead of device with all_lights_on or all_lights_off." },
+                      "room": { "type": "string", "description": "Room containing device/group, only to disambiguate it. This is not a whole-room target; use target_room for that." },
+                      "command": { "type": "string", "description": "For target_room lighting use all_lights_on or all_lights_off." },
                       "args": { "type": "object" },
-                      "is_room": { "type": "boolean" } },
-                    "required": ["device", "command"] } } },
+                      "is_room": { "type": "boolean", "description": "Legacy room-target spelling; prefer target_room." } },
+                    "required": ["command"] } } },
               "required": ["name", "then"] })
         },
         run: create_automation,
     },
     Tool {
+        name: "list_scenes",
+        description: "List Core scenes with their rooms, exact light commands, world-model preview, and the Hue/Lutron/other controller targets they could later be published to.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: list_scenes,
+    },
+    Tool {
         name: "save_scene",
-        description: "Save how a room is set right now, under a name — \"save this as Relax\". \
-                      Captures what every light in the room is currently doing; it does not take \
-                      a description, because the room in front of you is the description.",
+        description: "Create or edit a Core scene. With no lights, captures current room state. \
+                      With lights, set exact levels from 0 to 100 without changing the house. \
+                      Give scene when editing so renames preserve the same scene id.",
         schema: || {
             json!({ "type": "object", "properties": {
-                "name": { "type": "string", "description": "What to call it, e.g. 'Relax'" },
-                "room": { "type": "string", "description": "Room to capture. Omit for the one being spoken in; say 'house' for the whole house." } },
-              "required": ["name"] })
+                "scene": { "type": "string", "description": "Existing scene name or id to edit" },
+                "name": { "type": "string", "description": "New scene name, or a rename when scene is present" },
+                "room": { "type": "string", "description": "One room. Omit for the one being spoken in; say 'house' for the whole house." },
+                "rooms": { "type": "array", "items": { "type": "string" }, "description": "Rooms a cross-room scene covers" },
+                "lights": { "type": "array", "description": "Exact light arrangement. Omit to capture live state. In an edit, only listed lights change.",
+                  "items": { "type": "object", "properties": {
+                    "device": { "type": "string", "description": "Light name or binding id" },
+                    "room": { "type": "string", "description": "Room containing this light; use for duplicate names" },
+                    "level": { "type": ["number", "null"], "minimum": 0, "maximum": 100, "description": "0 is off; null removes the light from the scene" },
+                    "include": { "type": "boolean", "description": "False removes this light from the scene" }
+                  }, "required": ["device"] } }
+              } })
         },
         run: save_scene,
+    },
+    Tool {
+        name: "delete_scene",
+        description: "Remove a Core scene by name or id.",
+        schema: || json!({ "type": "object", "properties": {
+            "scene": { "type": "string" }
+        }, "required": ["scene"] }),
+        run: delete_scene,
     },
     Tool {
         name: "list_automations",
@@ -1240,12 +1374,14 @@ pub const TOOLS: &[Tool] = &[
         name: "update_automation",
         description: "Change an existing rule. Give the rule by name or id and only the parts \
                       that change; the rest is kept. Use this rather than deleting and \
-                      recreating, which loses how often it has run.",
+                      recreating, which loses how often it has run. An action may target an \
+                      existing device group, or target_room for every light in a room.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "automation": { "type": "string", "description": "Name or id of the rule to change" },
                 "name": { "type": "string", "description": "Rename it" },
                 "when_device": { "type": "string" },
+                "when_room": { "type": "string", "description": "Room containing the new trigger device" },
                 "when_time": { "type": "string", "description": "24-hour HH:MM" },
                 "when_sun": { "type": "string", "enum": ["sunrise", "sunset"] },
                 "when_offset_minutes": { "type": "integer", "description": "Minutes from sunrise/sunset; negative is before" },
@@ -1258,11 +1394,13 @@ pub const TOOLS: &[Tool] = &[
                 "only_between": { "type": "array", "items": { "type": "string" } },
                 "only_between_sun": { "type": "array", "items": { "type": "string", "enum": ["sunrise", "sunset"] } },
                 "then": { "type": "array", "items": { "type": "object", "properties": {
-                    "device": { "type": "string" },
-                    "command": { "type": "string" },
+                    "device": { "type": "string", "description": "One device or an existing device-group name/id. Prefer a group when all its members should do the same thing." },
+                    "target_room": { "type": "string", "description": "Whole room name/id. Use instead of device with all_lights_on or all_lights_off." },
+                    "room": { "type": "string", "description": "Room containing device/group, only to disambiguate it." },
+                    "command": { "type": "string", "description": "For target_room lighting use all_lights_on or all_lights_off." },
                     "args": { "type": "object" },
-                    "is_room": { "type": "boolean" } },
-                  "required": ["device", "command"] } } },
+                    "is_room": { "type": "boolean", "description": "Legacy room-target spelling; prefer target_room." } },
+                  "required": ["command"] } } },
               "required": ["automation"] })
         },
         run: update_automation,
@@ -1536,6 +1674,38 @@ fn list_rooms(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
             "room": r.title,
             "aliases": r.aliases,
             "devices": r.bindings.len(),
+            // A small, read-only directory for deterministic voice parsing.  ``devices``
+            // remains the count that existing callers render; names are a separate field so
+            // a first-tier parser can refuse an unknown individual device instead of sending a
+            // partially valid compound to Core.
+            "device_names": r.bindings.iter().filter_map(|id| {
+                rt.project.binding(*id).map(|binding| binding.name.clone())
+            }).collect::<Vec<_>>(),
+            // The companion data is deliberately structured rather than asking the first tier
+            // to assume every named device is a light.  A known front-door lock, for example,
+            // must not accept a made-up `off` command beside an otherwise valid compound.
+            "device_directory": r.bindings.iter().filter_map(|id| {
+                let binding = rt.project.binding(*id)?;
+                let device = rt.project.device(binding.device)?;
+                let commands = rt.contract_of(*id)
+                    .map(|contract| contract.commands.clone())
+                    .unwrap_or_default();
+                let members = rt.member_bindings_of(*id);
+                let member_names = members.iter().filter_map(|member| {
+                    rt.project.binding(*member).map(|binding| binding.name.clone())
+                }).collect::<Vec<_>>();
+                Some(json!({
+                    "id": binding.id,
+                    "name": binding.name,
+                    "kind": binding.proxy_type,
+                    "aliases": device.context.aliases,
+                    "commands": commands,
+                    "is_group": rt.is_group(binding.device),
+                    "group": rt.group_binding_of(*id),
+                    "members": members,
+                    "member_names": member_names,
+                }))
+            }).collect::<Vec<_>>(),
         })).collect::<Vec<_>>()
     })
 }
@@ -1555,12 +1725,39 @@ fn get_world_model(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         return json!({ "ok": true, "reading": true, "world": null,
             "note": "No physical world model has been drawn yet." });
     }
-    let mut world = rt.project.world.context(&rt.project);
+    let mut world = rt
+        .project
+        .world
+        .context_with_state(&rt.project, rt.all_state());
     if let Some(query) = str_arg(a, "floor") {
         let needle = query.to_lowercase();
+        let mut kept = std::collections::BTreeSet::new();
         if let Some(floors) = world.get_mut("floors").and_then(Value::as_array_mut) {
-            floors.retain(|floor| floor.get("name").and_then(Value::as_str)
-                .is_some_and(|name| name.to_lowercase().contains(&needle)));
+            floors.retain(|floor| {
+                let matches = floor
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.to_lowercase().contains(&needle));
+                if matches {
+                    if let Some(id) = floor.get("id").and_then(Value::as_str) {
+                        kept.insert(id.to_string());
+                    }
+                }
+                matches
+            });
+        }
+        if let Some(devices) = world.get_mut("placed_devices").and_then(Value::as_array_mut) {
+            devices.retain(|device| device.get("floors").and_then(Value::as_array)
+                .is_some_and(|floors| floors.iter().filter_map(Value::as_str)
+                    .any(|floor| kept.contains(floor)))
+                || device.get("floor").and_then(Value::as_str)
+                    .is_some_and(|floor| kept.contains(floor)));
+            for device in devices {
+                if let Some(appearances) = device.get_mut("floor_appearances").and_then(Value::as_array_mut) {
+                    appearances.retain(|appearance| appearance.get("floor").and_then(Value::as_str)
+                        .is_some_and(|floor| kept.contains(floor)));
+                }
+            }
         }
     }
     json!({ "ok": true, "reading": true, "world": world })
@@ -1570,7 +1767,15 @@ fn preview_automation(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let Some(doc) = a.get("automation") else {
         return json!({ "error": "automation is required" });
     };
-    let mut preview = rt.project.world.preview_automation(&rt.project, doc);
+    let conditions_hold = serde_json::from_value::<crate::house::automation::Automation>(doc.clone())
+        .ok()
+        .map(|rule| rt.automation_conditions_hold(&rule));
+    let mut preview = rt.project.world.preview_automation(
+        &rt.project,
+        rt.all_state(),
+        doc,
+        conditions_hold,
+    );
     preview["reading"] = json!(true);
     preview
 }
@@ -1583,9 +1788,8 @@ fn verify_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         Ok(rule) => rule,
         Err(e) => return json!({ "error": format!("could not read that rule: {e}") }),
     };
-    let verification = crate::house::insight::verify(
-        rt, cx.store, &rule, crate::house::automation::unix_now(),
-    );
+    let verification =
+        crate::house::insight::verify(rt, cx.store, &rule, crate::house::automation::unix_now());
     json!({ "ok": verification.ok, "verification": verification })
 }
 
@@ -1595,9 +1799,12 @@ fn propose_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     };
     let proposal: crate::house::insight::Proposal = match serde_json::from_value(a.clone()) {
         Ok(proposal) => proposal,
-        Err(e) => return json!({ "error": format!("a proposal needs a routine and a checkable claim: {e}") }),
+        Err(e) => {
+            return json!({ "error": format!("a proposal needs a routine and a checkable claim: {e}") });
+        }
     };
-    match crate::house::insight::propose(rt, store, &proposal, crate::house::automation::unix_now()) {
+    match crate::house::insight::propose(rt, store, &proposal, crate::house::automation::unix_now())
+    {
         Ok(suggestion) => json!({
             "ok": true,
             "routine": suggestion.id,
@@ -1625,11 +1832,23 @@ fn list_devices(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
                 .is_none_or(|r| r.bindings.contains(&b.id))
         })
         .map(|b| {
+            let members = rt.member_bindings_of(b.id);
+            let member_names = members
+                .iter()
+                .filter_map(|member| rt.project.binding(*member).map(|binding| binding.name.clone()))
+                .collect::<Vec<_>>();
             json!({
                 "id": b.id,
                 "name": b.name,
                 "kind": b.proxy_type,
                 "state": state_summary(rt, b.id),
+                "commands": rt.contract_of(b.id)
+                    .map(|contract| contract.commands.clone())
+                    .unwrap_or_default(),
+                "is_group": rt.is_group(b.device),
+                "group": rt.group_binding_of(b.id),
+                "members": members,
+                "member_names": member_names,
             })
         })
         .collect();
@@ -1691,6 +1910,10 @@ fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
                     "ok": true,
                     "device": rt.project.binding(binding).map(|b| b.name.clone()),
                     "state": state_summary(rt, binding),
+                    "did": outcome.steps,
+                    "events": outcome.events,
+                    "problems": outcome.problems,
+                    "fired": outcome.fired,
                 })
             }
         }
@@ -1813,29 +2036,220 @@ fn browse_media(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     }
 }
 
+fn resolve_scene(rt: &Runtime, query: &str, room: Option<RoomId>) -> Result<u32, ResolveError> {
+    if let Ok(id) = query.trim().parse::<u32>()
+        && rt.project.scene(id).is_some()
+    {
+        return Ok(id);
+    }
+    let candidates = rt
+        .project
+        .scenes
+        .iter()
+        .filter(|scene| room.is_none_or(|room| scene.rooms.is_empty() || scene.rooms.contains(&room)))
+        .map(|scene| {
+            (
+                score(&scene.title, query).max(score(&scene.key, query)),
+                scene.title.clone(),
+                scene.id,
+            )
+        })
+        .collect();
+    best(query, candidates)
+}
+
+fn requested_scene_rooms(
+    rt: &Runtime,
+    a: &Value,
+) -> Result<Option<Vec<RoomId>>, ResolveError> {
+    let mut named: Vec<String> = a
+        .get("rooms")
+        .and_then(Value::as_array)
+        .map(|rooms| rooms.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let explicit = a.get("rooms").is_some() || a.get("room").is_some();
+    if named.is_empty()
+        && let Some(room) = str_arg(a, "room")
+    {
+        named.push(room);
+    }
+    if !explicit {
+        return Ok(None);
+    }
+    if named.is_empty()
+        || named.iter().any(|room| matches!(room.trim(), "house" | "whole house" | "everywhere"))
+    {
+        return Ok(Some(Vec::new()));
+    }
+    let mut rooms = Vec::new();
+    for name in named {
+        rooms.push(resolve_room(&rt.project, &name)?);
+    }
+    rooms.sort_unstable();
+    rooms.dedup();
+    Ok(Some(rooms))
+}
+
+fn scene_result(rt: &Runtime, scene: &crate::house::scene::Scene) -> Value {
+    let actions: Vec<Value> = scene.steps.iter().map(|step| json!({
+        "kind": "device", "binding": step.binding,
+        "command": step.command, "args": step.args,
+    })).collect();
+    let preview = rt.project.world.preview_automation(
+        &rt.project,
+        rt.all_state(),
+        &json!({ "name": scene.title, "trigger": [], "condition": [], "action": actions }),
+        Some(true),
+    );
+    json!({
+        "id": scene.id,
+        "name": scene.title,
+        "rooms": scene.rooms.iter().filter_map(|id| rt.project.room(*id).map(|room| room.title.clone())).collect::<Vec<_>>(),
+        "steps": scene.steps.iter().map(|step| json!({
+            "binding": step.binding,
+            "device": rt.project.binding(step.binding).map(|binding| binding.name.clone()),
+            "command": step.command,
+            "args": step.args,
+        })).collect::<Vec<_>>(),
+        "preview": preview,
+        "deployment": rt.project.scene_deployment(scene),
+        "stored_on": "core",
+        "bridge_writes": false,
+    })
+}
+
+fn list_scenes(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
+    json!({
+        "ok": true,
+        "reading": true,
+        "scenes": rt.project.scenes.iter().map(|scene| scene_result(rt, scene)).collect::<Vec<_>>(),
+        "storage": "core",
+        "bridge_writes": false,
+    })
+}
+
 fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
-    let Some(name) = str_arg(a, "name") else {
+    let existing_id = match str_arg(a, "scene") {
+        Some(query) => match resolve_scene(rt, &query, cx.room) {
+            Ok(id) => Some(id),
+            Err(error) => return json!({ "error": error.to_string() }),
+        },
+        None => None,
+    };
+    let existing = existing_id.and_then(|id| rt.project.scene(id)).cloned();
+    let name = str_arg(a, "name")
+        .or_else(|| existing.as_ref().map(|scene| scene.title.clone()));
+    let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
         return json!({ "error": "what should it be called?" });
     };
-    // "house" said out loud is the one word people reach for, and it is not a room.
-    let said = str_arg(a, "room");
-    let rooms: Vec<crate::house::project::RoomId> = match said.as_deref().map(str::trim) {
-        Some("house") | Some("whole house") | Some("everywhere") => Vec::new(),
-        Some(q) if !q.is_empty() => match resolve_room(&rt.project, q) {
-            Ok(r) => vec![r],
-            Err(e) => return json!({ "error": e.to_string() }),
-        },
-        // Where it was said. The room is always explicit and never guessed from words.
-        //
-        // One room, which `capture_scene` widens to the whole open space if the plan says this
-        // one has no wall between it and the next. Somebody at the kitchen speaker in an open
-        // plan is looking at three rooms and means all of them.
-        _ => cx.room.into_iter().collect(),
+    let requested_rooms = match requested_scene_rooms(rt, a) {
+        Ok(rooms) => rooms,
+        Err(error) => return json!({ "error": error.to_string() }),
     };
-    match rt.capture_scene(&rooms, &name) {
-        Ok(id) => json!({ "ok": true, "scene": id, "saved": name }),
-        Err(e) => json!({ "error": e }),
+
+    // The terse voice form remains capture: "save this as Relax" does not need the assistant
+    // to enumerate fixtures it can already read. An explicit edit, or a lights array, is a
+    // composition and never changes a physical light while it is being designed.
+    if existing.is_none() && a.get("lights").is_none() {
+        let rooms = requested_rooms.unwrap_or_else(|| cx.room.into_iter().collect());
+        return match rt.capture_scene(&rooms, &name) {
+            Ok(id) => {
+                let scene = rt.project.scene(id).expect("a captured scene exists");
+                json!({ "ok": true, "scene": scene_result(rt, scene) })
+            }
+            Err(error) => json!({ "error": error }),
+        };
     }
+
+    let mut steps = existing
+        .as_ref()
+        .map(|scene| scene.steps.clone())
+        .unwrap_or_default();
+    if let Some(lights) = a.get("lights").and_then(Value::as_array) {
+        for light in lights {
+            let Some(device_name) = light.get("device").and_then(Value::as_str) else {
+                return json!({ "error": "every scene light needs a device" });
+            };
+            let room = light
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|room| resolve_room(&rt.project, room).ok())
+                .or_else(|| requested_rooms.as_ref().and_then(|rooms| (rooms.len() == 1).then(|| rooms[0])))
+                .or(cx.room);
+            let binding_id = match device_name.trim().parse::<BindingId>() {
+                Ok(id) if rt.project.binding(id).is_some() => id,
+                _ => match resolve_device(rt, device_name, room) {
+                    Ok(id) => id,
+                    Err(error) => return json!({ "error": error.to_string() }),
+                },
+            };
+            let Some(binding) = rt.project.binding(binding_id) else {
+                return json!({ "error": format!("no binding {binding_id}") });
+            };
+            if !matches!(binding.proxy_type.as_str(), "light" | "switch") {
+                return json!({ "error": format!("{} is not a light", binding.name) });
+            }
+            steps.retain(|step| step.binding != binding_id);
+            let remove = light.get("include").and_then(Value::as_bool) == Some(false)
+                || light.get("level").is_some_and(Value::is_null);
+            if remove {
+                continue;
+            }
+            let Some(level) = light.get("level").and_then(Value::as_f64) else {
+                return json!({ "error": format!("a level is required for {}", binding.name) });
+            };
+            if !(0.0..=100.0).contains(&level) {
+                return json!({ "error": format!("{}'s level must be 0 to 100", binding.name) });
+            }
+            let level = level.round() as u64;
+            let Some(contract) = rt.contract_of(binding_id) else {
+                return json!({ "error": format!("{}'s driver is not loaded", binding.name) });
+            };
+            let (command, args) = if level == 0 {
+                ("off".to_string(), Args::new())
+            } else if contract.commands.iter().any(|command| command == "set_level") {
+                ("set_level".to_string(), Args::from([("level".into(), json!(level))]))
+            } else {
+                ("on".to_string(), Args::new())
+            };
+            steps.push(crate::house::scene::SceneStep { binding: binding_id, command, args });
+        }
+    }
+    if steps.is_empty() {
+        return json!({ "error": "a scene with no lights is not a scene" });
+    }
+    let rooms = requested_rooms
+        .or_else(|| existing.as_ref().map(|scene| scene.rooms.clone()))
+        .unwrap_or_else(|| {
+            let mut rooms: Vec<RoomId> = steps.iter()
+                .filter_map(|step| rt.project.room_of(step.binding))
+                .collect();
+            rooms.sort_unstable();
+            rooms.dedup();
+            rooms
+        });
+    let id = match existing_id {
+        Some(id) => match rt.project.update_scene(id, &name, rooms, steps) {
+            Ok(id) => id,
+            Err(error) => return json!({ "error": error }),
+        },
+        None => rt.project.put_scene(&name, rooms, steps),
+    };
+    let scene = rt.project.scene(id).expect("a saved scene exists");
+    json!({ "ok": true, "scene": scene_result(rt, scene) })
+}
+
+fn delete_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(query) = str_arg(a, "scene") else {
+        return json!({ "error": "scene is required" });
+    };
+    let id = match resolve_scene(rt, &query, cx.room) {
+        Ok(id) => id,
+        Err(error) => return json!({ "error": error.to_string() }),
+    };
+    let title = rt.project.scene(id).map(|scene| scene.title.clone()).unwrap_or_default();
+    rt.project.remove_scene(id);
+    json!({ "ok": true, "deleted": title })
 }
 
 fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
@@ -1873,7 +2287,10 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         Ok(outcome) => json!({
             "ok": true,
             "did": outcome.steps,
+            "events": outcome.events,
             "problems": outcome.problems,
+            "fired": outcome.fired,
+            "volume": outcome.volume,
         }),
         Err(e) => json!({
             "error": e,
@@ -1915,7 +2332,10 @@ fn create_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     };
     let summary = describe(rt, &compiled);
     let verification = crate::house::insight::verify(
-        rt, cx.store, &compiled, crate::house::automation::unix_now(),
+        rt,
+        cx.store,
+        &compiled,
+        crate::house::automation::unix_now(),
     );
     if !verification.ok {
         return json!({ "error": verification.problems.join("; "), "verification": verification });
@@ -2104,9 +2524,8 @@ fn update_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         });
     }
 
-    let verification = crate::house::insight::verify(
-        rt, cx.store, &rule, crate::house::automation::unix_now(),
-    );
+    let verification =
+        crate::house::insight::verify(rt, cx.store, &rule, crate::house::automation::unix_now());
     if !verification.ok {
         return json!({ "error": verification.problems.join("; "), "verification": verification });
     }
@@ -2150,21 +2569,21 @@ fn compile_actions(
     use crate::house::automation::Action;
     let mut out = Vec::new();
     for item in then {
-        let device = item
-            .get("device")
-            .and_then(Value::as_str)
-            .ok_or("each action needs a device")?;
+        let target_room = item.get("target_room").and_then(Value::as_str);
+        let device = target_room.or_else(|| item.get("device").and_then(Value::as_str));
         let command = item
             .get("command")
             .and_then(Value::as_str)
             .ok_or("each action needs a command")?
             .to_string();
         let args = nested_args(item);
-        if item
+        if target_room.is_some()
+            || item
             .get("is_room")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
+            let device = device.ok_or("each room action needs target_room")?;
             let id = resolve_room(&rt.project, device).map_err(|e| e.to_string())?;
             out.push(Action::Room {
                 room: id,
@@ -2172,7 +2591,14 @@ fn compile_actions(
                 args,
             });
         } else {
-            let binding = resolve_device(rt, device, room).map_err(|e| e.to_string())?;
+            let device = device.ok_or("each action needs a device/group or target_room")?;
+            let scope = item
+                .get("room")
+                .and_then(Value::as_str)
+                .map(|name| resolve_room(&rt.project, name).map_err(|e| e.to_string()))
+                .transpose()?
+                .or(room);
+            let binding = resolve_device(rt, device, scope).map_err(|e| e.to_string())?;
             out.push(Action::Device {
                 binding,
                 command,
@@ -2546,6 +2972,28 @@ const HOUSE_BODY: &str = "WHY YOU HAVE THIS TURN\n\
          you were not plainly asked to. Everything else: act, then say what you did.\n\
          \n";
 
+/// Short utterances whose literal words are social but whose useful meaning can be environmental.
+/// Shared by both tiers: the local model sees the live current-room card; the frontier model sees
+/// the same room inside the whole house. The safety boundary is intentionally narrow — inference
+/// is welcome for reversible comfort, never for access or standing policy.
+const IMPLICIT_ENVIRONMENT_GUIDANCE: &str = "IMPLIED ENVIRONMENTAL INTENT\n\
+         A short social or activity phrase can carry an environmental request. Before treating it \
+         as chatter, compare what it implies with the current time, the authored room and item \
+         context, and the LIVE device and sensor states below. Act only when those facts make a \
+         useful comfort change clear.\n\
+         For example, \"good morning\" in a room that is still evidently in its night state can \
+         mean bring this room into a comfortable daytime state. Use current light levels, \
+         illuminance, blinds, media and room notes to decide; do not turn on lights merely because \
+         they are off when daylight already suits the room. If the environment already fits, make \
+         no call. \"Hello\", \"thanks\" and other purely social phrases do not by themselves \
+         justify changing the house.\n\
+         Inference is limited to reversible comfort changes in the CURRENT room: lighting, blinds, \
+         explicitly relevant media, and small temperature adjustments. Never infer an unlock, an \
+         open door or garage, an alarm or camera change, a deletion, device adoption, purchase, or \
+         a new or changed automation. Those require plain words from the person. Do not touch \
+         another room from a social cue. When no change is needed, answer socially and briefly.\n\
+         \n";
+
 const TRUTH: &str = "TRUTH\n\
          Use only the devices and commands listed. A command that is not listed does not \
          exist on that device: say so plainly rather than substituting a different one. If a \
@@ -2560,11 +3008,16 @@ const TRUTH: &str = "TRUTH\n\
 const SPATIAL_GUIDANCE: &str = "SPATIAL CONTEXT\n\
          When a question depends on layout, sight, coverage, a barrier, an open plan, stairs, \
          or which light or sensor affects a place, call get_world_model before answering. It is \
-         a reading, not a command. If there is no model, say that rather than guessing.\n\
+         a reading, not a command. Read it as a scene graph: containment and connector relations \
+         are authoritative; live_state is current; configured_reaches is maximum geometry; \
+         currently_reaches is reduced by actual light output. If there is no model, say that \
+         rather than guessing.\n\
          Before creating or changing an automation whose effect depends on where a sensor sees \
-         or a light reaches, use verify_automation when you have a rule document. It combines \
-         contract checks, conflicts, historical replay and the advisory spatial preview; explain \
-         any warning plainly.\n\
+         or a light reaches, use verify_automation when you have a rule document, and inspect its \
+         spatial.simulation trace rather than reasoning from names alone. It uses the live rule \
+         evaluator and projects each action without changing the house. It combines contract \
+         checks, conflicts, historical replay and the spatial simulation; explain any warning \
+         plainly.\n\
          \n";
 
 const AUTOMATION_GUARDRAIL: &str = "AUTOMATION PROPOSALS\n\
@@ -2573,6 +3026,9 @@ const AUTOMATION_GUARDRAIL: &str = "AUTOMATION PROPOSALS\n\
          proactively must use propose_automation instead. It needs a routine and a checkable \
          historical claim. Core measures that claim, replays the rule, and holds a verified \
          proposal for review and household approval; never say it is enabled until that happened.\n\
+         For lighting actions, prefer one existing light-group binding when every member should \
+         do the same thing. For every light in a room, use target_room with all_lights_on or \
+         all_lights_off. Use individual light actions only when their behavior or levels differ.\n\
          \n";
 
 /// The system prompt. Deliberately byte-stable for a given room so the local runtime's KV
@@ -2587,6 +3043,7 @@ pub fn system_prompt(
     let mut p = String::from(PREAMBLE);
     p.push_str(SPEAKING);
     p.push_str(LOCAL_BODY);
+    p.push_str(IMPLICIT_ENVIRONMENT_GUIDANCE);
     p.push_str(SPATIAL_GUIDANCE);
     p.push_str(AUTOMATION_GUARDRAIL);
     p.push_str(TRUTH);
@@ -2595,6 +3052,14 @@ pub fn system_prompt(
     // the room card changes when the house does.
     if let Some(part) = daypart {
         let _ = write!(p, "\nRight now it is {}.", part.phrase());
+    }
+    if !rt.project.settings.description.trim().is_empty() {
+        let _ = write!(
+            p,
+            "\nAbout {}: {}",
+            rt.project.settings.name,
+            rt.project.settings.description.trim()
+        );
     }
     // Just the names — a line, not a second room card. Enough for the assistant to act on
     // another room in one call instead of spending a turn asking which rooms exist, which
@@ -2640,6 +3105,7 @@ pub fn house_prompt(
     let mut p = String::from(PREAMBLE);
     p.push_str(SPEAKING);
     p.push_str(HOUSE_BODY);
+    p.push_str(IMPLICIT_ENVIRONMENT_GUIDANCE);
     p.push_str(SPATIAL_GUIDANCE);
     p.push_str(AUTOMATION_GUARDRAIL);
     p.push_str(TRUTH);
@@ -2648,6 +3114,14 @@ pub fn house_prompt(
         let _ = write!(p, "\nRight now it is {}.", part.phrase());
     }
     let _ = write!(p, "\nThe clock here: {}.", crate::house::clock::describe());
+    if !rt.project.settings.description.trim().is_empty() {
+        let _ = write!(
+            p,
+            "\nAbout {}: {}",
+            rt.project.settings.name,
+            rt.project.settings.description.trim()
+        );
+    }
     if let Some(outside) = outside_digest(rt) {
         let _ = write!(p, "\nOutside: {outside}.");
     }
