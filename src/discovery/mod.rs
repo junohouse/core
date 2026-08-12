@@ -284,6 +284,7 @@ fn drive(
                 open,
                 accept,
                 send,
+                send_bytes,
                 read_ms,
                 close,
                 note,
@@ -292,10 +293,18 @@ fn drive(
                     say(&note);
                 }
                 let mut next = Args::new();
-                match exchange(&mut lines, id, open, accept, &send, read_ms, close) {
-                    Ok((id, received, peer)) => {
+                match exchange(&mut lines, id, open, accept, &send, &send_bytes, read_ms, close) {
+                    Ok((id, heard, peer)) => {
                         next.insert("session".into(), json!(id));
-                        next.insert("received".into(), json!(received));
+                        // One key or the other, never both: which one is there tells the driver
+                        // which shape it is being answered in, and an empty `received_bytes` is
+                        // "nothing arrived yet" rather than "not a binary session".
+                        match heard {
+                            Heard::Text(text) => next.insert("received".into(), json!(text)),
+                            Heard::Bytes(bytes) => {
+                                next.insert("received_bytes".into(), json!(bytes))
+                            }
+                        };
                         // Who dialled in. Only an accepted session has one, and without it a
                         // driver that was found by being connected to would have to ask an
                         // installer to type an address core already knows.
@@ -389,15 +398,27 @@ fn make_identity(common_name: &str) -> Result<(String, String), String> {
 /// Everything protocol-shaped is missing from this on purpose. Core does not know where a
 /// message ends, which replies are acknowledgements, or what counts as an answer — that is
 /// the knowledge that makes a driver a driver, and it stays there.
+/// What a session step heard back, in whichever shape it asked for.
+///
+/// An enum rather than two fields because exactly one of them is ever meaningful, and a pair
+/// where one half is always empty is the kind of thing a caller eventually reads the wrong half
+/// of. A pairing handshake that silently used the lossy half would fail as a crypto error a long
+/// way from here.
+enum Heard {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
 fn exchange(
     lines: &mut BTreeMap<u32, Line>,
     id: Option<u32>,
     open: Option<Connect>,
     accept: Option<Accept>,
     send: &str,
+    send_bytes: &[u8],
     read_ms: u32,
     close: bool,
-) -> Result<(u32, String, Option<String>), String> {
+) -> Result<(u32, Heard, Option<String>), String> {
     let mut peer = None;
     let id = match id {
         Some(id) => {
@@ -433,15 +454,25 @@ fn exchange(
     };
 
     let line = lines.get_mut(&id).expect("just inserted or checked");
-    if !send.is_empty() {
-        line.send(send.as_bytes())?;
-    }
-    let received = line.read_available(Duration::from_millis(read_ms as u64));
+    let wait = Duration::from_millis(read_ms as u64);
+
+    // Asking with bytes answers with bytes, for the whole step. A handshake is bytes in both
+    // directions or it is neither — reading a ChaCha20 reply through the text path would replace
+    // most of it, and a driver cannot tell that happened.
+    let heard = if !send_bytes.is_empty() {
+        line.send(send_bytes)?;
+        Heard::Bytes(line.read_bytes_available(wait))
+    } else {
+        if !send.is_empty() {
+            line.send(send.as_bytes())?;
+        }
+        Heard::Text(line.read_available(wait))
+    };
 
     if close {
         lines.remove(&id);
     }
-    Ok((id, received, peer))
+    Ok((id, heard, peer))
 }
 
 /// Listen for the device to dial us, saying so over mDNS while we wait.

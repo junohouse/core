@@ -84,6 +84,7 @@ impl DriverModule for Pairer {
                     key: None,
                 }),
                 send: "hello from juno\n".into(),
+                send_bytes: Vec::new(),
                 read_ms: 3000,
                 close: true,
                 note: "waiting for the panel".into(),

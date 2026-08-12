@@ -89,6 +89,29 @@ pub struct Io {
     /// Topics each device has asked for, kept so a reconnect asks again. A subscription lives on
     /// the broker, and the broker is the thing that just rebooted.
     subscribed: BTreeMap<DeviceId, Vec<String>>,
+    /// Devices whose transport said `binary`. Remembered here because [`Self::listen`] has no
+    /// runtime to ask — it runs without the project lock on purpose, and reading a manifest
+    /// there would put one back.
+    binary: std::collections::BTreeSet<DeviceId>,
+}
+
+/// Bytes off a framed connection, as the single `rx` the driver will frame itself.
+///
+/// Under `bytes` rather than `data`, and that separation is the point: a driver written for the
+/// text path finds the key it looks for simply absent, rather than a frame that has been through
+/// a lossy decode and looks almost right. Core does no framing here at all — it cannot know where
+/// one message ends, which is the same bargain `SetupStep::Session` already makes.
+///
+/// A JSON array of numbers rather than base64. It costs about four times the bytes, on a boundary
+/// that is in-process and measured in kilobytes; `serde_json` already does it, and a dependency in
+/// both core and the SDK to save that is the worse trade.
+fn bytes_heard(heard: Vec<u8>) -> Vec<Args> {
+    if heard.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Args::new();
+    args.insert("bytes".into(), json!(heard));
+    vec![args]
 }
 
 /// Where a held connection is and how to authenticate to it.
@@ -104,6 +127,8 @@ struct LineSpec {
     /// the moment its socket dropped and stayed deaf until a driver happened to write again. A
     /// panel that reboots at 3am is exactly the case, and nothing in the house would report it.
     keepalive: bool,
+    /// This connection carries framed bytes, not lines of text. See [`Io::send_and_hear`].
+    binary: bool,
 }
 
 /// How to wrap a held connection.
@@ -195,7 +220,17 @@ impl Io {
             .ok_or("no address set on this device")?
             .to_string();
         let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
-        let port = transport.and_then(|t| t.port).unwrap_or(23);
+        // A device's own `Port` wins over the manifest's, for the same reason `Address` is a
+        // property rather than a manifest field: a port is per *device* whenever it came from
+        // mDNS. A Companion link and a HAP accessory both pick a port at boot and announce it
+        // in their SRV record, so the manifest cannot name one — and a manifest default of 23
+        // silently dialled telnet at whatever was listening there instead.
+        let port = inst
+            .property("Port")
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .or_else(|| transport.and_then(|t| t.port))
+            .unwrap_or(23);
         // Whether this driver does mutual TLS is read off its manifest rather than a second
         // transport flag: a driver that presents a client certificate has to have somewhere to
         // keep one, so declaring the property *is* the declaration. A Caséta bridge does and
@@ -219,7 +254,8 @@ impl Io {
             }
         };
         let keepalive = transport.is_some_and(|t| t.keepalive);
-        Ok(Some(LineSpec { host, port, secure, keepalive }))
+        let binary = transport.is_some_and(|t| t.binary);
+        Ok(Some(LineSpec { host, port, secure, keepalive, binary }))
     }
 
     /// Send on a held connection and hear whatever comes straight back.
@@ -246,6 +282,9 @@ impl Io {
         let keepalive = spec.as_ref().is_some_and(|s| s.keepalive)
             || self.reopen.contains_key(&device);
         if let Some(spec) = spec {
+            if spec.binary {
+                self.binary.insert(device);
+            }
             let line = match &spec.secure {
                 Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
                 Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
@@ -267,6 +306,7 @@ impl Io {
 
             self.lines.insert(device, line);
         }
+        let binary = self.binary.contains(&device);
         let line = self
             .lines
             .get_mut(&device)
@@ -275,6 +315,21 @@ impl Io {
             self.lines.remove(&device); // force a reconnect next time
             return Err(e);
         }
+
+        // A framed protocol reads bytes and frames them itself. Going through the text path
+        // would do two things to it, either of which is fatal: `read_line` cuts a frame at the
+        // first `0x0A` inside a length or a ciphertext, and `String` replaces every byte that
+        // is not valid UTF-8 — which, for the ChaCha20 output an encrypted session is made of,
+        // is most of them. Neither is recoverable afterwards, so the split is here rather than
+        // a decoding problem left to the driver.
+        if binary {
+            let heard = line.read_bytes_available(Duration::from_millis(250));
+            if keepalive {
+                self.reopen.insert(device, data.to_vec());
+            }
+            return Ok(bytes_heard(heard));
+        }
+
         let heard = line.read_available(Duration::from_millis(250));
 
         // A driver asking for an event stream gets its bytes reassembled from here on, and the
@@ -418,6 +473,17 @@ impl Io {
 
         let devices: Vec<DeviceId> = self.lines.keys().copied().collect();
         for device in devices {
+            // A framed connection is read as bytes and never reassembled here — see
+            // `send_and_hear`. This is the path that carries an unsolicited push, which for
+            // Companion is the whole point of holding the socket at all.
+            if self.binary.contains(&device) {
+                let Some(line) = self.lines.get_mut(&device) else {
+                    continue;
+                };
+                let data = line.read_bytes_available(Duration::from_millis(50));
+                heard.extend(bytes_heard(data).into_iter().map(|args| (device, args)));
+                continue;
+            }
             let Some(line) = self.lines.get_mut(&device) else {
                 continue;
             };
