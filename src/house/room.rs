@@ -438,7 +438,7 @@ impl Runtime {
         ("activate_scene", "Scene", &["name"]),
         ("watch", "Watch", &["source"]),
         ("listen", "Listen", &["source"]),
-        ("launch_app", "Channel", &["app"]),
+        ("launch_app", "Channel", &["app", "content_id", "content_kind"]),
         ("set_volume", "Set volume", &["percent"]),
         ("volume_up", "Volume up", &[]),
         ("volume_down", "Volume down", &[]),
@@ -742,12 +742,21 @@ impl Runtime {
     /// "Netflix in the bedroom" is a room-level thought, and making it a room-level command
     /// is the difference between one call and a look-up followed by a device name. The
     /// assistant reaches for this shape on its own; the surface may as well have it.
+    ///
+    /// `content_id` carries it further: "play Severance in the den" is the same one call, with
+    /// the title resolved to whatever the service calls it. Which box it lands on then matters
+    /// in a way it did not before — see the choice below.
     fn launch_app(&mut self, room: RoomId, args: &Args) -> Result<Outcome, String> {
         let app = args
             .get("app")
             .and_then(Value::as_str)
             .ok_or("launch_app needs an app")?
             .to_string();
+        let content_id = args.get("content_id").and_then(Value::as_str).map(str::to_string);
+        let content_kind = args
+            .get("content_kind")
+            .and_then(Value::as_str)
+            .map(str::to_string);
 
         let bindings: Vec<BindingId> = self
             .project
@@ -755,18 +764,35 @@ impl Runtime {
             .map(|r| r.bindings.clone())
             .unwrap_or_default();
 
+        let can_launch = |me: &Self, b: BindingId| {
+            me.project
+                .binding(b)
+                .is_some_and(|x| x.proxy_type == "media_player")
+                && me
+                    .contract_of(b)
+                    .is_some_and(|c| c.supports("launch_app"))
+        };
+
         // ponytail: first player that can do it. A room with two boxes needs the person to
         // say which, and that is a device_command — not a guess made here.
+        //
+        // With one exception, and it is not a preference but a correctness rule: asking for a
+        // *title* and landing on a box that ignores `content_id` opens the app on its home
+        // screen and reports success. A room with an Apple TV and a games console both showing
+        // Netflix would do that half the time, at random, depending on binding order. So when a
+        // title was asked for, a player that says it can deep link wins — and if none can, the
+        // fallback below still runs and the driver says what it actually did.
         let target = bindings
-            .into_iter()
+            .iter()
+            .copied()
             .find(|b| {
-                self.project
-                    .binding(*b)
-                    .is_some_and(|x| x.proxy_type == "media_player")
+                content_id.is_some()
+                    && can_launch(self, *b)
                     && self
                         .contract_of(*b)
-                        .is_some_and(|c| c.supports("launch_app"))
+                        .is_some_and(|c| c.cap("has_deep_link").as_bool() == Some(true))
             })
+            .or_else(|| bindings.iter().copied().find(|b| can_launch(self, *b)))
             .ok_or_else(|| {
                 // A dead end that names the way out. The assistant asked the wrong room —
                 // usually the room the conversation was about rather than the room with the
@@ -802,10 +828,25 @@ impl Runtime {
             .unwrap_or_default();
         let mut call = Args::new();
         call.insert("app".into(), Value::from(app.clone()));
+        if let Some(id) = &content_id {
+            call.insert("content_id".into(), Value::from(id.clone()));
+        }
+        if let Some(kind) = &content_kind {
+            call.insert("content_kind".into(), Value::from(kind.clone()));
+        }
+
+        // The step reads as what was asked for, not as what was sent: "Netflix" when it was the
+        // app, "Netflix (a title)" when a content id came too. Naming the id itself would put a
+        // service's internal guid in front of somebody, which tells them nothing.
+        let what = if content_id.is_some() {
+            format!("{app} (a title)")
+        } else {
+            app.clone()
+        };
 
         match self.command(target, "launch_app", &call) {
             Ok(events) => Ok(Outcome {
-                steps: vec![format!("{name}: {app}")],
+                steps: vec![format!("{name}: {what}")],
                 events,
                 ..Outcome::default()
             }),
