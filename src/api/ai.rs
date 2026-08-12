@@ -485,7 +485,10 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
                 optional: p.optional,
                 min: if celsius_param { min.map(to_f) } else { min },
                 max: if celsius_param { max.map(to_f) } else { max },
-                values: from_device.unwrap_or_else(|| p.values.clone()),
+                // Discovered beats declared, and declared is already narrowed to this device:
+                // offering a key the hardware does not have is how the assistant confidently
+                // asks for something that can only be refused.
+                values: from_device.unwrap_or_else(|| p.allowed(&caps)),
                 doc: p.doc.clone(),
             }
         })
