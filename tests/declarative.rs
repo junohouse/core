@@ -201,3 +201,55 @@ fn tx_commands_emit_bytes() {
         }]
     );
 }
+
+/// A parameter substituted into an IR code *name*, then resolved against the table.
+///
+/// The two features are tested apart and are used together: an Apple TV over IR is one `dpad`
+/// command whose `key` argument picks the code, rather than eight near-identical lines. If
+/// substitution ran after resolution — or if resolution only looked at literals — the emitter
+/// would be handed the string "up" and the remote would do nothing, with no error anywhere.
+#[test]
+fn a_substituted_parameter_still_resolves_as_an_ir_code_name() {
+    let d = Declarative::parse(
+        r#"
+command.dpad = { control = 1, invoke = "send", args = { code = "{key}" } }
+
+[ir]
+format = "pronto"
+codes.up = "0000 006C 0022 0002 UP"
+codes.down = "0000 006C 0022 0002 DOWN"
+"#,
+        1,
+    )
+    .unwrap();
+    let mut inst = Instance::new(1);
+
+    assert_eq!(
+        d.on_command(&mut inst, 1, "dpad", &args(&[("key", json!("up"))])),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "send".into(),
+            args: args(&[("code", json!("0000 006C 0022 0002 UP"))]),
+        }]
+    );
+    assert_eq!(
+        d.on_command(&mut inst, 1, "dpad", &args(&[("key", json!("down"))])),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "send".into(),
+            args: args(&[("code", json!("0000 006C 0022 0002 DOWN"))]),
+        }]
+    );
+
+    // A key with no code in the table passes the name through rather than inventing one. The
+    // emitter refuses it, which is a visible failure — an Apple TV has no IR Home, and quietly
+    // sending Menu instead would go back one level and look like it worked.
+    assert_eq!(
+        d.on_command(&mut inst, 1, "dpad", &args(&[("key", json!("home"))])),
+        vec![HostCall::Invoke {
+            control: 1,
+            cmd: "send".into(),
+            args: args(&[("code", json!("home"))]),
+        }]
+    );
+}
