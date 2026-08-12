@@ -11,8 +11,11 @@
 //!   install, because a light that forgot to say it dims produces a missing slider three layers
 //!   away from the cause, and the installer is the only person who can fix it.
 //!
-//! Python and WASM runtimes plug in behind the same [`DriverModule`] trait, so core has one
-//! dispatch path rather than three.
+//! - [`wasm`] — the same driver, sandboxed. What a package from outside our own CI is loaded
+//!   as, because a native plugin has the controller's privileges and this does not.
+//!
+//! A Python runtime plugs in behind the same [`DriverModule`] trait, so core has one dispatch
+//! path rather than several.
 
 pub mod catalog;
 pub mod adapter;
@@ -22,6 +25,7 @@ pub mod lint;
 pub use driver_sdk::manifest;
 pub use driver_sdk::package;
 pub mod plugin;
+pub mod wasm;
 
 pub use driver_sdk::host;
 
@@ -30,3 +34,4 @@ pub use declarative::Declarative;
 pub use host::{Args, DeviceId, DriverModule, HostCall, Instance};
 pub use package::{Available, Package};
 pub use plugin::Plugin;
+pub use wasm::WasmDriver;

@@ -1106,6 +1106,14 @@ impl Runtime {
                     crate::driver::Plugin::from_bytes(&payload, &payload_name, &dir)?
                         .for_driver(&this),
                 ),
+                // The same arrangement as a native plugin — a handle each onto one loaded
+                // module — with the module in a sandbox. Compiled once and cached as machine
+                // code beside the package, so the second start is a mapping rather than a
+                // compile; `driver::wasm` says why that matters on a small controller.
+                Runtime::Wasm => Arc::new(
+                    crate::driver::WasmDriver::from_bytes(&payload, &payload_name, &dir)?
+                        .for_driver(&this),
+                ),
                 // Every driver in an adapter package addresses the same process; which one a
                 // frame is for is carried by `coord`, not by having a module each.
                 Runtime::Adapter => Arc::new(crate::driver::RemoteModule::new(
