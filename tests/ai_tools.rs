@@ -1417,3 +1417,79 @@ fn a_room_correction_keeps_the_previous_title_as_a_spoken_alias() {
         Err(ai::ResolveError::NotFound(_))
     ));
 }
+
+#[test]
+fn ai_can_replace_add_and_remove_room_aliases_as_one_edit() {
+    let mut rt = runtime();
+    let room = rt.project.add_room("opaque-import-id", "Living Room");
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|candidate| candidate.id == room)
+        .unwrap()
+        .aliases = vec!["Den".into(), "Lounge".into()];
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "correct_room".into(),
+            arguments: serde_json::json!({
+                "room": "Living Room",
+                "title": "Common Room",
+                "aliases": [" Family Room ", "Den"],
+                "add_aliases": ["Great Room", "den"],
+                "remove_aliases": ["Den"],
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["room"], "Common Room");
+    assert_eq!(
+        out["aliases"],
+        serde_json::json!(["Family Room", "Great Room", "Living Room"])
+    );
+    assert_eq!(ai::resolve_room(&rt.project, "Common Room"), Ok(room));
+    assert_eq!(ai::resolve_room(&rt.project, "Family Room"), Ok(room));
+    assert_eq!(ai::resolve_room(&rt.project, "Great Room"), Ok(room));
+    assert_eq!(ai::resolve_room(&rt.project, "Living Room"), Ok(room));
+    assert!(matches!(
+        ai::resolve_room(&rt.project, "opaque-import-id"),
+        Err(ai::ResolveError::NotFound(_))
+    ));
+}
+
+#[test]
+fn ai_refuses_a_room_alias_that_already_names_another_room_atomically() {
+    let mut rt = runtime();
+    let living = rt.project.add_room("living", "Living Room");
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|candidate| candidate.id == living)
+        .unwrap()
+        .context
+        .description = "Original".into();
+    rt.project.add_room("kitchen", "Kitchen");
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "correct_room".into(),
+            arguments: serde_json::json!({
+                "room": "Living Room",
+                "description": "This must not be partially applied",
+                "add_alias": "Kitchen",
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert!(ai::failed(&out), "{out}");
+    assert_eq!(
+        rt.project.room(living).unwrap().context.description,
+        "Original"
+    );
+    assert!(rt.project.room(living).unwrap().aliases.is_empty());
+}

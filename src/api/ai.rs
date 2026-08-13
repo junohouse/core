@@ -1765,12 +1765,19 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "correct_room",
-        description: "Correct a canonical room name, description, or spoken alias. Prefer this over storing the correction as a memory.",
+        description: "Edit a room's canonical name, description, or spoken aliases. Use aliases \
+                      to replace the complete alias list, add_alias/add_aliases to append, and \
+                      remove_alias/remove_aliases to delete. Prefer this over storing room names \
+                      as memory.",
         schema: || {
             json!({ "type": "object", "properties": {
             "room": { "type": "string" }, "title": { "type": "string" },
             "description": { "type": "string" }, "add_alias": { "type": "string" },
-            "remove_alias": { "type": "string" }
+            "remove_alias": { "type": "string" },
+            "aliases": { "type": "array", "items": { "type": "string" }, "maxItems": 32,
+                "description": "Replace every spoken alias. Use [] to clear them." },
+            "add_aliases": { "type": "array", "items": { "type": "string" }, "maxItems": 32 },
+            "remove_aliases": { "type": "array", "items": { "type": "string" }, "maxItems": 32 }
         }, "required": ["room"] })
         },
         run: correct_room,
@@ -3487,6 +3494,39 @@ fn corrected_text(a: &Value, key: &str, max: usize) -> Result<Option<String>, St
     Ok(Some(value.to_string()))
 }
 
+fn corrected_text_list(
+    a: &Value,
+    key: &str,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(value) = a.get(key) else {
+        return Ok(None);
+    };
+    let Some(values) = value.as_array() else {
+        return Err(format!("{key} must be a list of text"));
+    };
+    if values.len() > max_items {
+        return Err(format!("{key} may contain at most {max_items} aliases"));
+    }
+    let mut corrected = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(value) = value.as_str() else {
+            return Err(format!("every {key} entry must be text"));
+        };
+        let value = value.trim();
+        if value.chars().count() > max_chars {
+            return Err(format!(
+                "each {key} entry must be at most {max_chars} characters"
+            ));
+        }
+        if !value.is_empty() {
+            corrected.push(value.to_string());
+        }
+    }
+    Ok(Some(corrected))
+}
+
 fn correct_house(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let name = match corrected_text(a, "name", 80) {
         Ok(v) => v,
@@ -3535,32 +3575,95 @@ fn correct_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         Ok(v) => v,
         Err(e) => return json!({"error":e}),
     };
-    if title.is_none() && description.is_none() && add_alias.is_none() && remove_alias.is_none() {
+    let aliases = match corrected_text_list(a, "aliases", 32, 80) {
+        Ok(v) => v,
+        Err(e) => return json!({"error":e}),
+    };
+    let add_aliases = match corrected_text_list(a, "add_aliases", 32, 80) {
+        Ok(v) => v,
+        Err(e) => return json!({"error":e}),
+    };
+    let remove_aliases = match corrected_text_list(a, "remove_aliases", 32, 80) {
+        Ok(v) => v,
+        Err(e) => return json!({"error":e}),
+    };
+    if title.is_none()
+        && description.is_none()
+        && add_alias.is_none()
+        && remove_alias.is_none()
+        && aliases.is_none()
+        && add_aliases.is_none()
+        && remove_aliases.is_none()
+    {
         return json!({ "error": "nothing to correct" });
     }
+    // Stage the complete correction before touching the project. An alias conflict must not leave
+    // half of a combined title/description/alias edit behind.
+    let mut corrected = rt
+        .project
+        .rooms
+        .iter()
+        .find(|room| room.id == id)
+        .cloned()
+        .expect("resolved room exists");
+    if let Some(aliases) = aliases {
+        corrected.aliases = aliases;
+    }
+    // Replace aliases before renaming so Room::rename can retain the former current title. A
+    // combined edit must not accidentally make yesterday's household name stop resolving.
+    if let Some(title) = title
+        && let Err(error) = corrected.rename(&title)
+    {
+        return json!({ "error": error });
+    }
+    if let Some(description) = description {
+        corrected.context.description = description;
+    }
+    if let Some(alias) = add_alias.filter(|v| !v.is_empty()) {
+        corrected.aliases.push(alias);
+    }
+    if let Some(additions) = add_aliases {
+        corrected.aliases.extend(additions);
+    }
+    if let Some(alias) = remove_alias {
+        corrected
+            .aliases
+            .retain(|value| !value.eq_ignore_ascii_case(&alias));
+    }
+    if let Some(removals) = remove_aliases {
+        corrected.aliases.retain(|value| {
+            !removals
+                .iter()
+                .any(|alias| value.eq_ignore_ascii_case(alias))
+        });
+    }
+    corrected.tidy_aliases();
+
+    for alias in &corrected.aliases {
+        if let Some(other) = rt.project.rooms.iter().find(|room| {
+            room.id != id
+                && (norm(&room.title) == norm(alias)
+                    || room.aliases.iter().any(|known| norm(known) == norm(alias)))
+        }) {
+            return json!({
+                "error": format!("alias `{alias}` already names {}", other.title),
+            });
+        }
+    }
+
     let room = rt
         .project
         .rooms
         .iter_mut()
         .find(|room| room.id == id)
         .expect("resolved room exists");
-    if let Some(title) = title
-        && let Err(error) = room.rename(&title)
-    {
-        return json!({ "error": error });
-    }
-    if let Some(description) = description {
-        room.context.description = description;
-    }
-    if let Some(alias) = add_alias.filter(|v| !v.is_empty()) {
-        room.aliases.push(alias);
-    }
-    if let Some(alias) = remove_alias {
-        room.aliases
-            .retain(|value| !value.eq_ignore_ascii_case(&alias));
-    }
-    room.tidy_aliases();
-    json!({ "ok": true, "room": room.title, "silent": true })
+    *room = corrected;
+    json!({
+        "ok": true,
+        "room": room.title,
+        "aliases": room.aliases,
+        "silent": true,
+    })
 }
 
 fn correct_device(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
