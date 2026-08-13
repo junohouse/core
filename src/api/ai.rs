@@ -1502,6 +1502,18 @@ pub const TOOLS: &[Tool] = &[
         run: room_command,
     },
     Tool {
+        name: "house_command",
+        description: "Control every light in the house with one command. Use all_lights_on, \
+                      optionally with args.level, or all_lights_off. Do not enumerate rooms.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "command": { "type": "string", "enum": ["all_lights_on", "all_lights_off"] },
+                "args": { "type": "object", "description": "Optional {\"level\": 30} for all_lights_on" }
+            }, "required": ["command"] })
+        },
+        run: house_command,
+    },
+    Tool {
         name: "discover",
         description: "Find devices on the network that are not set up yet. Use before adopting anything.",
         schema: || json!({ "type": "object", "properties": {} }),
@@ -2712,6 +2724,120 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             "available": crate::runtime::Runtime::COMMANDS.iter()
                 .map(|(name, _, _)| *name).collect::<Vec<_>>(),
         }),
+    }
+}
+
+fn house_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(command) = str_arg(a, "command") else {
+        return json!({ "error": "command is required" });
+    };
+    if !matches!(command.as_str(), "all_lights_on" | "all_lights_off") {
+        return json!({
+            "error": format!("unsupported whole-house command `{command}`"),
+            "available": ["all_lights_on", "all_lights_off"],
+        });
+    }
+
+    // Copy the editable room identities before executing. Applying a command mutably borrows the
+    // runtime, while this directory belongs to the project inside it. More importantly, this is
+    // deliberately the current room list: imported/stable keys are not household room identity.
+    let rooms: Vec<(RoomId, String)> = rt
+        .project
+        .rooms
+        .iter()
+        .map(|room| (room.id, room.title.clone()))
+        .collect();
+    let args = nested_args(a);
+    let mut completed = Vec::new();
+    let mut unassigned_completed = Vec::new();
+    let mut errors = Vec::new();
+
+    for (room, title) in rooms {
+        let issued = Issued::new(
+            Command::Room {
+                room,
+                command: command.clone(),
+                args: args.clone(),
+            },
+            Cause::Person(cx.surface),
+            rt.now(),
+        );
+        match issued.apply(rt) {
+            Ok(outcome) => completed.push(json!({
+                "room": title,
+                "did": outcome.steps,
+                "events": outcome.events,
+                "problems": outcome.problems,
+                "fired": outcome.fired,
+            })),
+            Err(error) => errors.push(format!("{title}: {error}")),
+        }
+    }
+
+    // A configured fixture can temporarily be outside every room while an installer is drawing
+    // or reorganising the house. "Every light" still includes it. Group members are already
+    // covered when their logical group belongs to a room; otherwise address the physical member
+    // directly so an unassigned group cannot make a real load disappear from this command.
+    let unassigned: Vec<(BindingId, String, bool)> = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|binding| {
+            matches!(binding.proxy_type.as_str(), "light" | "switch")
+                && rt.project.room_of(binding.id).is_none()
+                && !rt.is_group(binding.device)
+                && rt
+                    .group_binding_of(binding.id)
+                    .is_none_or(|group| rt.project.room_of(group).is_none())
+        })
+        .map(|binding| {
+            (
+                binding.id,
+                binding.name.clone(),
+                rt.contract_of(binding.id)
+                    .is_some_and(|contract| contract.supports("set_level")),
+            )
+        })
+        .collect();
+    for (binding, name, dims) in unassigned {
+        let (device_command, device_args) = match command.as_str() {
+            "all_lights_off" => ("off".to_string(), Args::new()),
+            _ if dims && args.contains_key("level") => ("set_level".to_string(), args.clone()),
+            _ => ("on".to_string(), Args::new()),
+        };
+        let issued = Issued::new(
+            Command::Device {
+                binding,
+                command: device_command.clone(),
+                args: device_args,
+            },
+            Cause::Person(cx.surface),
+            rt.now(),
+        );
+        match issued.apply(rt) {
+            Ok(outcome) => unassigned_completed.push(json!({
+                "device": name,
+                "did": device_command,
+                "events": outcome.events,
+            })),
+            Err(error) => errors.push(format!("{name}: {error}")),
+        }
+    }
+
+    if errors.is_empty() {
+        json!({
+            "ok": true,
+            "command": command,
+            "rooms": completed,
+            "unassigned": unassigned_completed,
+        })
+    } else {
+        json!({
+            "error": errors.join("; "),
+            "command": command,
+            "rooms": completed,
+            "unassigned": unassigned_completed,
+        })
     }
 }
 

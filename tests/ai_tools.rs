@@ -126,6 +126,63 @@ fn trusted_room_controls_use_stable_id_after_the_display_name_changes() {
 }
 
 #[test]
+fn ai_can_switch_every_light_in_the_house_with_one_command() {
+    let mut rt = house();
+    rt.add_device("test.lamp", "Kitchen Light")
+        .expect("a second lamp");
+    rt.add_device("test.lamp", "Unassigned Light")
+        .expect("an unassigned third lamp");
+    let hall = rt.project.add_room("hall", "Hall");
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let mut lights = rt
+        .project
+        .bindings
+        .iter()
+        .map(|binding| binding.id)
+        .collect::<Vec<_>>();
+    lights.sort_unstable();
+    assert_eq!(lights.len(), 3);
+    rt.project.assign(hall, lights[0]);
+    rt.project.assign(kitchen, lights[1]);
+
+    let on = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "house_command".into(),
+            arguments: serde_json::json!({
+                "command": "all_lights_on",
+                "args": { "level": 37 },
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(on["ok"], true, "{on}");
+    assert_eq!(on["rooms"].as_array().map(Vec::len), Some(2));
+    assert_eq!(on["unassigned"].as_array().map(Vec::len), Some(1));
+    for light in &lights {
+        let state = rt.state_of(*light).expect("light has state");
+        assert_eq!(state.get("on"), Some(&Value::Bool(true)));
+        assert_eq!(state.get("level"), Some(&Value::from(37)));
+    }
+
+    let off = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "house_command".into(),
+            arguments: serde_json::json!({ "command": "all_lights_off" }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(off["ok"], true, "{off}");
+    for light in &lights {
+        assert_eq!(
+            rt.state_of(*light).and_then(|state| state.get("on")),
+            Some(&Value::Bool(false))
+        );
+    }
+}
+
+#[test]
 fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
     let mut rt = house();
     let light = rt

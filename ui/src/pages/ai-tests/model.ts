@@ -20,7 +20,9 @@ export type TestExpectation =
 
 export type TestCheck = { passed: boolean; label: string; detail: string };
 
-export type TestExchange = { prompt: string; turn: AiTurn };
+/** The snapshot after this turn makes a multi-turn run a real timeline instead of collapsing
+ * several actions into one final before/after jump. Optional only for browser-saved v1 runs. */
+export type TestExchange = { prompt: string; turn: AiTurn; after?: HouseSnapshot };
 
 export type TestRun = {
   ranAt: string;

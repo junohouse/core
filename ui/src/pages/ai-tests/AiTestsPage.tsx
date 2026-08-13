@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, CheckCircle2, LoaderCircle, Pencil, Play, Plus, RotateCcw, Sparkles, Trash2, X, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { api, type HouseSnapshot, type Project, type WorldModel } from "../../api";
@@ -36,6 +36,7 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
   const [creating, setCreating] = useState(false);
   const [aiRequest, setAiRequest] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
+  const autoRunStarted = useRef(false);
 
   useEffect(() => {
     try {
@@ -56,6 +57,18 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
     ? selected.result.checks
     : selected?.expected.map((condition) => ({ passed: false,
       label: expectationLabel(condition), detail: selected.result?.error ? "Run did not complete." : "Not run yet." })) ?? [];
+
+  // Opening this workspace is an instruction to preview the selected case. Never cross the
+  // physical boundary automatically: if Testing Mode is off, the safety card remains the only
+  // next step. Once it is on, run exactly once for this page mount (StrictMode mounts included).
+  useEffect(() => {
+    if (autoRunStarted.current || !project.testing_mode || !selected) return;
+    autoRunStarted.current = true;
+    void runScenario(selected);
+    // `runScenario` intentionally belongs to this render: page-load means the selected scenario
+    // as it exists now, not every later edit or sidebar selection.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.testing_mode, selected?.id]);
 
   function replace(next: AiTestScenario) {
     setScenarios((current) => current.map((scenario) => scenario.id === next.id ? next : scenario));
@@ -85,14 +98,16 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
       }
       before = await api.snapshot();
       let currentRoom = scenario.room;
+      let after = before;
       for (const prompt of scenario.prompts) {
         const safety = await api.snapshot();
         if (!safety.testing_mode) throw new Error("Testing Mode ended; the scenario was stopped before its next AI turn.");
         const turn = await api.askAi(prompt, currentRoom, sessionId);
-        exchanges.push({ prompt, turn });
+        after = await api.snapshot();
+        exchanges.push({ prompt, turn, after });
         if (turn.room) currentRoom = turn.room;
       }
-      const after = await api.snapshot();
+      if (scenario.prompts.length === 0) after = await api.snapshot();
       const checks = evaluateExpectations(scenario.expected, before, after, exchanges);
       replace({ ...scenario, verdict: "pending", result: {
         ranAt: new Date().toISOString(), before, after, exchanges, checks,
@@ -229,7 +244,8 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
         </section>
 
         {selected.result && <WorldDiff project={project} world={world}
-          before={selected.result.before} after={selected.result.after} />}
+          before={selected.result.before} after={selected.result.after}
+          exchanges={selected.result.exchanges} />}
 
         <section className="ai-test-oracle card">
           <div className="ai-test-section-head"><b>Expected result</b>
