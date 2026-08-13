@@ -185,12 +185,18 @@ fn an_action_belongs_to_the_devices_it_applies_to() {
     let presence = names(&rt, adopted["presence"]);
     assert!(presence.contains(&"set_presence_hold".to_string()));
     assert!(presence.contains(&"set_sensitivity".to_string()));
-    assert!(presence.contains(&"remove_node".to_string()), "it is a node");
+    assert!(
+        presence.contains(&"remove_node".to_string()),
+        "it is a node"
+    );
     assert!(
         !presence.contains(&"permit_join".to_string()),
         "opening the mesh is the radio's, not a sensor's"
     );
-    assert!(!presence.contains(&"backup".to_string()), "no scope means own");
+    assert!(
+        !presence.contains(&"backup".to_string()),
+        "no scope means own"
+    );
 
     // A PIR spells the hold differently and still gets it — the list is alternatives. It has no
     // sensitivity, so it is not offered one.

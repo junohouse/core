@@ -504,15 +504,21 @@ export function check(): string {
     id, kind, name, state: "", values: {}, commands: [], states: [], events: [], room: null,
   });
   const device = (id: number, name: string, bindings: ReturnType<typeof bind>[], group = false) => ({
-    id, name, driver_id: "demo", properties: {}, inherited: {}, missing: [],
+    id, name, driver_id: "demo", dummy: false, simulated: false, simulated_from: null,
+    aliases: [], description: "", notes: [], facts: {},
+    properties: {}, inherited: {}, missing: [],
     parent: null, children: [], group: null, members: [], is_group: group, bindings,
   });
   const project: Project = {
+    house: { name: "Home", description: "", address: "", timezone: "UTC", timezone_configured: false,
+      position: null, local_time: "00:00", sunrise: null, sunset: null, testing_mode: false,
+      counts: { rooms: 2, devices: 4, automations: 0, scenes: 0 } },
+    testing_mode: false,
     rooms: [
       { id: 2, key: "kitchen", title: "Kitchen", floor: "", aliases: [], description: "",
-        notes: [], bindings: [10, 11] },
+        labels: [], notes: [], learned: [], facts: {}, bindings: [10, 11] },
       { id: 9, key: "loft", title: "Loft", floor: "", aliases: [], description: "",
-        notes: [], bindings: [12] },
+        labels: [], notes: [], learned: [], facts: {}, bindings: [12] },
     ],
     scenes: [], drivers: [], automations: [], discoverable: [], proxies: [], dev: false,
     devices: [

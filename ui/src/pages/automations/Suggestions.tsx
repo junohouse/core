@@ -1,13 +1,154 @@
 import { useState } from "react";
-import { api, type Suggestion, type Unreviewed } from "../../api";
-import type { Doc } from "../../lib/doc";
+import { api, type InitialAutomationSetup, type Suggestion, type Unreviewed } from "../../api";
+import { animateAutomation } from "../../lib/simulation";
 
 export type Noticed = {
   suggestions: Suggestion[];
   events: number;
   observed_days: number;
   window_days: number;
+  initial_setup_started?: boolean;
 };
+
+/** The post-installation pass: reason from the drawing, simulate, then stop at a human gate.
+ *
+ * The cards are deliberately distinct from history-mined habits. These are design suggestions,
+ * not claims about how the residents already behave, and every one needs an explicit installer
+ * decision before it can become a live rule.
+ */
+export function InitialAiSetup({ suggestions, started, onEdit, onChanged, onError }: {
+  suggestions: Suggestion[];
+  started: boolean;
+  onEdit: (suggestion: Suggestion) => void;
+  onChanged: () => void;
+  onError: (error: string) => void;
+}) {
+  const [busy, setBusy] = useState<"generate" | number | null>(null);
+  const [last, setLast] = useState<InitialAutomationSetup | null>(null);
+
+  async function generate() {
+    setBusy("generate");
+    onError("");
+    try {
+      const result = await api.initialAiSetup();
+      setLast(result);
+      if (result.error) {
+        onError([result.error, result.detail].filter(Boolean).join(" — "));
+      } else {
+        onChanged();
+      }
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function decide(suggestion: Suggestion, accept: boolean) {
+    setBusy(suggestion.id);
+    onError("");
+    try {
+      const result = accept
+        ? await api.acceptSuggestion(suggestion.id)
+        : await api.dismissSuggestion(suggestion.id);
+      if (result.error) onError(result.error);
+      else onChanged();
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function animate(suggestion: Suggestion) {
+    setBusy(suggestion.id);
+    onError("");
+    try {
+      const result = await api.verifyAutomation(suggestion.doc);
+      if (result.error || !result.verification) {
+        onError(result.error ?? "No world-model simulation was returned.");
+      } else {
+        animateAutomation(suggestion.doc, result.verification.spatial);
+      }
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (suggestions.length === 0) {
+    return (
+      <div className="card initial-ai-setup">
+        <div className="row between initial-ai-head">
+          <div>
+            <h3>
+              Initial AI setup
+              <span className={`tag ${started ? "on" : "accent"}`}>
+                {started ? "reviewed" : "ready"}
+              </span>
+            </h3>
+            <p>
+              {started
+                ? "Every floor-plan suggestion has been approved or denied."
+                : "Have the AI inspect the completed floor plan, test useful rules in the world model, and prepare an installer review list."}
+            </p>
+          </div>
+          <button className="act primary" disabled={busy !== null} onClick={() => void generate()}>
+            {busy === "generate" ? "Analyzing…" : started ? "Analyze again" : "Analyze house"}
+          </button>
+        </div>
+        <p className="initial-ai-safety">No rule or device is changed during analysis.</p>
+        {last && !last.error && (
+          <p className="initial-ai-meta">
+            Checked by the {last.route ?? "AI"} tier
+            {last.seconds != null ? ` in ${last.seconds}s` : ""}.
+            {last.rejected?.length ? ` ${last.rejected.length} candidate${last.rejected.length === 1 ? " was" : "s were"} rejected by Core.` : ""}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <section className="initial-ai-review">
+      <div className="row between">
+        <div>
+          <h2>Initial AI setup</h2>
+          <p>Preview each rule in the house, ask the AI for a change, or edit it manually before deciding.</p>
+        </div>
+        <span className="tag accent">{suggestions.length} to review</span>
+      </div>
+      {suggestions.map((suggestion) => (
+        <div className="card initial-ai-proposal" key={suggestion.id}>
+          <h3>
+            <span>{suggestion.summary}</span>
+            <span className="tag on">simulated</span>
+          </h3>
+          <p>{suggestion.evidence}</p>
+          {suggestion.review_notes && (
+            <p className="initial-ai-verification">{suggestion.review_notes}</p>
+          )}
+          <div className="row suggestion-actions">
+            <button className="act" disabled={busy !== null}
+                    onClick={() => void animate(suggestion)}>Preview animation</button>
+            <AiRevision suggestion={suggestion} disabled={busy !== null}
+                        onChanged={onChanged} onError={onError} />
+            <button className="act" disabled={busy !== null}
+                    onClick={() => onEdit(suggestion)}>Edit manually</button>
+            <span className="spread row">
+              <button className="act primary" disabled={busy !== null}
+                      onClick={() => void decide(suggestion, true)}>Approve</button>
+              <button className="act danger" disabled={busy !== null}
+                      onClick={() => void decide(suggestion, false)}>Deny</button>
+            </span>
+          </div>
+        </div>
+      ))}
+      <p className="initial-ai-safety">Nothing becomes active until its Approve button is pressed.</p>
+    </section>
+  );
+}
 
 /** Routines the miner found that nothing has reviewed yet.
  *
@@ -50,7 +191,7 @@ export function AwaitingReview({ routines }: { routines: Unreviewed[] }) {
  */
 export function Noticing({ noticed, onEdit, onChanged, onError }: {
   noticed: Noticed | null;
-  onEdit: (doc: Doc) => void;
+  onEdit: (suggestion: Suggestion) => void;
   onChanged: () => void;
   onError: (e: string) => void;
 }) {
@@ -67,6 +208,23 @@ export function Noticing({ noticed, onEdit, onChanged, onError }: {
         : await api.dismissSuggestion(id, what === "snooze" ? 30 : undefined);
       if (r.error) onError(String(r.error));
       else onChanged();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function animate(suggestion: Suggestion) {
+    setBusy(suggestion.id);
+    onError("");
+    try {
+      const result = await api.verifyAutomation(suggestion.doc);
+      if (result.error || !result.verification) {
+        onError(result.error ?? "No world-model simulation was returned.");
+      } else {
+        animateAutomation(suggestion.doc, result.verification.spatial);
+      }
+    } catch (error) {
+      onError(String(error));
     } finally {
       setBusy(null);
     }
@@ -104,23 +262,6 @@ export function Noticing({ noticed, onEdit, onChanged, onError }: {
           <h3>
             {s.summary}
             <span className="tag">{s.confidence}% of the time</span>
-            <span className="spread row">
-              <button className="act primary" disabled={busy === s.id}
-                      onClick={() => act(s.id, "accept")}>
-                Add this rule
-              </button>
-              {/* As prominent as Accept on purpose. A mined rule is a starting point, and the
-                  delay or the room is exactly the kind of thing somebody will want to nudge
-                  before living with it. */}
-              <button className="act" disabled={busy === s.id}
-                      onClick={() => onEdit({ ...s.doc, id: undefined })}>
-                Edit first
-              </button>
-              <button className="act" disabled={busy === s.id}
-                      onClick={() => act(s.id, "snooze")}>Not now</button>
-              <button className="act danger" disabled={busy === s.id}
-                      onClick={() => act(s.id, "dismiss")}>No</button>
-            </span>
           </h3>
           {/* The reason it is being offered. Without this the panel is a machine issuing
               instructions; with it, it is showing its working. */}
@@ -145,8 +286,83 @@ export function Noticing({ noticed, onEdit, onChanged, onError }: {
             Replay: {s.replay.summary}
             {s.replay.self_affecting ? " (upper bound: it changes state it also reads)" : ""}
           </p>}
+          <div className="row suggestion-actions">
+            <button className="act" disabled={busy === s.id}
+                    onClick={() => void animate(s)}>Preview animation</button>
+            <AiRevision suggestion={s} disabled={busy === s.id}
+                        onChanged={onChanged} onError={onError} />
+            {/* A mined rule remains a staged suggestion after manual editing. */}
+            <button className="act" disabled={busy === s.id} onClick={() => onEdit(s)}>
+              Edit manually
+            </button>
+            <span className="spread row">
+              <button className="act primary" disabled={busy === s.id}
+                      onClick={() => void act(s.id, "accept")}>Add this rule</button>
+              <button className="act" disabled={busy === s.id}
+                      onClick={() => void act(s.id, "snooze")}>Not now</button>
+              <button className="act danger" disabled={busy === s.id}
+                      onClick={() => void act(s.id, "dismiss")}>No</button>
+            </span>
+          </div>
         </div>
       ))}
     </div>
+  );
+}
+
+/** Inline change request for either kind of staged proposal. The dedicated AI endpoint exposes
+ * no control or activation tools, and this closes only after Core has stored the verified edit. */
+function AiRevision({ suggestion, disabled, onChanged, onError }: {
+  suggestion: Suggestion;
+  disabled: boolean;
+  onChanged: () => void;
+  onError: (error: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [request, setRequest] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!request.trim()) return;
+    setBusy(true);
+    onError("");
+    try {
+      const result = await api.reviseSuggestionWithAi(suggestion.id, request.trim());
+      if (result.error) {
+        onError([result.error, result.detail].filter(Boolean).join(" — "));
+      } else {
+        setOpen(false);
+        setRequest("");
+        onChanged();
+      }
+    } catch (error) {
+      onError(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button className="act" disabled={disabled || busy}
+              onClick={() => setOpen((shown) => !shown)}>
+        Ask AI to change
+      </button>
+      {open && (
+        <form className="suggestion-revision" onSubmit={(event) => void submit(event)}>
+          <input autoFocus value={request}
+                 placeholder="What should the AI change?"
+                 onChange={(event) => setRequest(event.target.value)} />
+          <button className="act primary" disabled={busy || !request.trim()} type="submit">
+            {busy ? "Revising…" : "Revise"}
+          </button>
+          <button className="act" disabled={busy} type="button" onClick={() => setOpen(false)}>
+            Cancel
+          </button>
+          <span className="suggestion-revision-note">Verified and kept pending</span>
+        </form>
+      )}
+    </>
   );
 }

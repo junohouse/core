@@ -26,11 +26,11 @@
 //! It does **not** come with a floorplan. Building one is the point; a plan already drawn
 //! would be somebody else's flat.
 
-use crate::driver::{Args, DriverModule, HostCall, Instance};
 use crate::driver::manifest::LocalId;
+use crate::driver::{Args, DriverModule, HostCall, Instance};
 use crate::house::project::RoomId;
-use driver_sdk::proxy::ProxyRegistry;
 use crate::runtime::Runtime;
+use driver_sdk::proxy::ProxyRegistry;
 use serde_json::{Value, json};
 
 /// Every virtual driver's id starts with this, which is how anything that cares — an export
@@ -65,7 +65,14 @@ pub struct Virtual {
 /// reports one icon URL per app and core fetches it from the device, and there is no device
 /// here to fetch from. A control surface draws the initials instead, which is the fallback it
 /// has to have anyway for the seconds a real player spends unreachable.
-const APPS: &[&str] = &["Netflix", "YouTube", "Prime Video", "Disney+", "iPlayer", "Spotify"];
+const APPS: &[&str] = &[
+    "Netflix",
+    "YouTube",
+    "Prime Video",
+    "Disney+",
+    "iPlayer",
+    "Spotify",
+];
 
 impl Virtual {
     fn proxy_type(&self, proxy: LocalId) -> &'static str {
@@ -130,7 +137,11 @@ impl Virtual {
         if level as f64 == now {
             return Vec::new();
         }
-        vec![HostCall::notify(proxy, "level_changed", pair("level", json!(level)))]
+        vec![HostCall::notify(
+            proxy,
+            "level_changed",
+            pair("level", json!(level)),
+        )]
     }
 
     fn switch(&self, inst: &mut Instance, proxy: LocalId, cmd: &str) -> Vec<HostCall> {
@@ -145,7 +156,11 @@ impl Virtual {
         if on == was {
             return Vec::new();
         }
-        vec![HostCall::notify(proxy, "switch_changed", pair("on", json!(on)))]
+        vec![HostCall::notify(
+            proxy,
+            "switch_changed",
+            pair("on", json!(on)),
+        )]
     }
 
     fn tv(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
@@ -162,7 +177,11 @@ impl Virtual {
                 if next == on {
                     return Vec::new();
                 }
-                vec![HostCall::notify(proxy, "power_changed", pair("on", json!(next)))]
+                vec![HostCall::notify(
+                    proxy,
+                    "power_changed",
+                    pair("on", json!(next)),
+                )]
             }
             "set_volume" | "volume_up" | "volume_down" => {
                 let next = match cmd {
@@ -176,7 +195,11 @@ impl Virtual {
                 if next as f64 == volume {
                     return Vec::new();
                 }
-                vec![HostCall::notify(proxy, "volume_changed", pair("level", json!(next)))]
+                vec![HostCall::notify(
+                    proxy,
+                    "volume_changed",
+                    pair("level", json!(next)),
+                )]
             }
             "set_mute" | "mute_toggle" => {
                 let was = Self::flag(inst, proxy, "mute");
@@ -188,12 +211,20 @@ impl Virtual {
                 if next == was {
                     return Vec::new();
                 }
-                vec![HostCall::notify(proxy, "mute_changed", pair("mute", json!(next)))]
+                vec![HostCall::notify(
+                    proxy,
+                    "mute_changed",
+                    pair("mute", json!(next)),
+                )]
             }
             "set_input" => {
                 let c = args.get("connection").cloned().unwrap_or(json!(0));
                 Self::put(inst, proxy, "connection", c.clone());
-                vec![HostCall::notify(proxy, "input_changed", pair("connection", c))]
+                vec![HostCall::notify(
+                    proxy,
+                    "input_changed",
+                    pair("connection", c),
+                )]
             }
             _ => Vec::new(),
         }
@@ -208,7 +239,11 @@ impl Virtual {
                     _ => "stopped",
                 };
                 Self::put(inst, proxy, "transport", json!(state));
-                vec![HostCall::notify(proxy, "transport_changed", pair("state", json!(state)))]
+                vec![HostCall::notify(
+                    proxy,
+                    "transport_changed",
+                    pair("state", json!(state)),
+                )]
             }
             "launch_app" => {
                 let Some(app) = args.get("app").and_then(Value::as_str) else {
@@ -256,12 +291,24 @@ impl Virtual {
                 // A real blind stops where it is, so the position is left alone deliberately —
                 // reporting it as open or closed would be the lie that makes `stop` useless.
                 Self::put(inst, proxy, "moving", json!(false));
-                vec![HostCall::notify(proxy, "moving_changed", pair("moving", json!(false)))]
+                vec![HostCall::notify(
+                    proxy,
+                    "moving_changed",
+                    pair("moving", json!(false)),
+                )]
             }
             "set_tilt" => {
-                let tilt = args.get("tilt").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0);
+                let tilt = args
+                    .get("tilt")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 100.0);
                 Self::put(inst, proxy, "tilt", json!(tilt));
-                vec![HostCall::notify(proxy, "tilt_changed", pair("tilt", json!(tilt)))]
+                vec![HostCall::notify(
+                    proxy,
+                    "tilt_changed",
+                    pair("tilt", json!(tilt)),
+                )]
             }
             _ => Vec::new(),
         }
@@ -273,10 +320,19 @@ impl Virtual {
             "lock" | "unlock" => {
                 let locked = cmd == "lock";
                 Self::put(inst, proxy, "locked", json!(locked));
-                vec![HostCall::notify(proxy, "lock_changed", pair("locked", json!(locked)))]
+                vec![HostCall::notify(
+                    proxy,
+                    "lock_changed",
+                    pair("locked", json!(locked)),
+                )]
             }
             "set_auto_lock" => {
-                Self::put(inst, proxy, "auto_lock", args.get("enabled").cloned().unwrap_or(json!(false)));
+                Self::put(
+                    inst,
+                    proxy,
+                    "auto_lock",
+                    args.get("enabled").cloned().unwrap_or(json!(false)),
+                );
                 Vec::new()
             }
             _ => Vec::new(),
@@ -368,21 +424,33 @@ impl Virtual {
                 vec![HostCall::notify(proxy, "mode_changed", pair("mode", mode))]
             }
             "set_heat_setpoint" | "set_cool_setpoint" => {
-                let which = if cmd == "set_heat_setpoint" { "heat" } else { "cool" };
+                let which = if cmd == "set_heat_setpoint" {
+                    "heat"
+                } else {
+                    "cool"
+                };
                 let c = args.get("celsius").cloned().unwrap_or(json!(20.0));
                 Self::put(inst, proxy, which, c.clone());
                 vec![HostCall::Notify {
                     proxy,
                     name: "setpoint_changed".into(),
-                    args: [("which".to_string(), json!(which)), ("celsius".to_string(), c)]
-                        .into_iter()
-                        .collect(),
+                    args: [
+                        ("which".to_string(), json!(which)),
+                        ("celsius".to_string(), c),
+                    ]
+                    .into_iter()
+                    .collect(),
                 }]
             }
             // The contract has no notification for the fan, so there is nothing truthful to
             // report. Remembered, and silent.
             "set_fan_mode" => {
-                Self::put(inst, proxy, "fan", args.get("mode").cloned().unwrap_or(json!("auto")));
+                Self::put(
+                    inst,
+                    proxy,
+                    "fan",
+                    args.get("mode").cloned().unwrap_or(json!("auto")),
+                );
                 Vec::new()
             }
             _ => Vec::new(),
@@ -394,24 +462,48 @@ impl Virtual {
     /// Reached on adoption and on every re-bind, so a tile is never blank waiting for
     /// somebody to press something.
     fn standing(&self, inst: &mut Instance, proxy: LocalId, ty: &str) -> Vec<HostCall> {
-        let mut calls = vec![HostCall::notify(proxy, "online_changed", pair("online", json!(true)))];
+        let mut calls = vec![HostCall::notify(
+            proxy,
+            "online_changed",
+            pair("online", json!(true)),
+        )];
         match ty {
             "light" => {
                 let level = Self::num(inst, proxy, "level", 0.0).round() as u64;
-                calls.push(HostCall::notify(proxy, "level_changed", pair("level", json!(level))));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "level_changed",
+                    pair("level", json!(level)),
+                ));
             }
             "switch" | "relay" => {
                 let on = Self::flag(inst, proxy, "on");
-                calls.push(HostCall::notify(proxy, "switch_changed", pair("on", json!(on))));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "switch_changed",
+                    pair("on", json!(on)),
+                ));
             }
             "blind" => {
                 let at = Self::num(inst, proxy, "position", 0.0);
-                calls.push(HostCall::notify(proxy, "position_changed", pair("position", json!(at))));
-                calls.push(HostCall::notify(proxy, "moving_changed", pair("moving", json!(false))));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "position_changed",
+                    pair("position", json!(at)),
+                ));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "moving_changed",
+                    pair("moving", json!(false)),
+                ));
             }
             "lock" => {
                 let locked = Self::flag(inst, proxy, "locked");
-                calls.push(HostCall::notify(proxy, "lock_changed", pair("locked", json!(locked))));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "lock_changed",
+                    pair("locked", json!(locked)),
+                ));
             }
             "security_partition" => {
                 let status = Self::get(inst, proxy, "status");
@@ -426,14 +518,29 @@ impl Virtual {
             "tv" => {
                 let on = Self::flag(inst, proxy, "on");
                 let volume = Self::num(inst, proxy, "volume", 20.0).round() as u64;
-                calls.push(HostCall::notify(proxy, "power_changed", pair("on", json!(on))));
-                calls.push(HostCall::notify(proxy, "volume_changed", pair("level", json!(volume))));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "power_changed",
+                    pair("on", json!(on)),
+                ));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "volume_changed",
+                    pair("level", json!(volume)),
+                ));
             }
             "media_player" => {
                 let transport = Self::get(inst, proxy, "transport");
-                let transport =
-                    if transport.is_null() { json!("stopped") } else { transport };
-                calls.push(HostCall::notify(proxy, "transport_changed", pair("state", transport)));
+                let transport = if transport.is_null() {
+                    json!("stopped")
+                } else {
+                    transport
+                };
+                calls.push(HostCall::notify(
+                    proxy,
+                    "transport_changed",
+                    pair("state", transport),
+                ));
                 calls.push(HostCall::Notify {
                     proxy,
                     name: "apps_changed".into(),
@@ -472,7 +579,11 @@ impl Virtual {
             "sensor" => match self.sensor {
                 Some(Seed::Number(v)) => {
                     let v = Self::num(inst, proxy, "value", v);
-                    calls.push(HostCall::notify(proxy, "value_changed", pair("value", json!(v))));
+                    calls.push(HostCall::notify(
+                        proxy,
+                        "value_changed",
+                        pair("value", json!(v)),
+                    ));
                 }
                 Some(Seed::Boolean(b)) => {
                     let b = Self::get(inst, proxy, "detected").as_bool().unwrap_or(b);
@@ -491,7 +602,6 @@ impl Virtual {
 }
 
 impl DriverModule for Virtual {
-
     fn on_command(
         &self,
         inst: &mut Instance,
@@ -684,7 +794,13 @@ capabilities = { has_forecast = true, has_rain = true, has_wind = true }
     },
     Kind {
         id: "juno.virtual.io",
-        proxies: &[(1, "relay"), (2, "relay"), (3, "contact"), (4, "ir_out"), (5, "serial_port")],
+        proxies: &[
+            (1, "relay"),
+            (2, "relay"),
+            (3, "contact"),
+            (4, "ir_out"),
+            (5, "serial_port"),
+        ],
         sensor: None,
         manifest: r#"
 [driver]
@@ -888,8 +1004,13 @@ pub fn load(rt: &mut Runtime) -> Result<(), String> {
     for kind in KINDS {
         let manifest = crate::driver::manifest::Manifest::parse(kind.manifest)
             .map_err(|e| format!("{}: {e}", kind.id))?;
-        rt.load_driver_from(manifest, std::sync::Arc::new(kind.module()), "virtual", None)
-            .map_err(|errs| format!("{}: {}", kind.id, errs.join(", ")))?;
+        rt.load_driver_from(
+            manifest,
+            std::sync::Arc::new(kind.module()),
+            "virtual",
+            None,
+        )
+        .map_err(|errs| format!("{}: {}", kind.id, errs.join(", ")))?;
     }
     Ok(())
 }
@@ -1020,7 +1141,8 @@ mod tests {
             .unwrap();
         let binding = rt.project.binding_of(lamp, 1).unwrap();
 
-        rt.command(binding, "set_level", &args(&[("level", json!(30))])).unwrap();
+        rt.command(binding, "set_level", &args(&[("level", json!(30))]))
+            .unwrap();
         assert_eq!(rt.state_of(binding).unwrap()["level"], json!(30));
 
         rt.command(binding, "off", &Args::new()).unwrap();
@@ -1048,7 +1170,8 @@ mod tests {
             rt.project.binding_of(ids[0], 1).unwrap(),
             rt.project.binding_of(ids[1], 1).unwrap(),
         );
-        rt.command(a, "set_level", &args(&[("level", json!(40))])).unwrap();
+        rt.command(a, "set_level", &args(&[("level", json!(40))]))
+            .unwrap();
         assert_eq!(rt.state_of(a).unwrap()["level"], json!(40));
         assert_eq!(rt.state_of(b).unwrap()["level"], json!(0));
     }
@@ -1107,6 +1230,9 @@ mod tests {
     }
 
     fn args(pairs: &[(&str, Value)]) -> Args {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
     }
 }

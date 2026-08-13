@@ -5,6 +5,7 @@ import {
   fromYaml, isGroup, toYaml, type Condition, type Doc, type Trigger,
 } from "../../lib/doc";
 import { allBindings } from "../../lib/project";
+import { animateAutomation } from "../../lib/simulation";
 // Monaco is most of this application's weight and belongs to one tab of one panel. Split out,
 // so opening the configurator does not pay for an editor most sessions never open.
 const CodeEditor = lazy(() =>
@@ -21,9 +22,14 @@ type Zone = "when" | "if" | "then";
 
 /** The rule itself. Conditions and actions are dragged in from the right, and the
  *  same document is editable as text. */
-export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onError }: {
+export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onError,
+  saveDocument = api.saveAutomation, saveLabel }: {
   project: Project; doc: Doc; setDoc: (d: Doc) => void; onAddTrigger: () => void;
   onSaved: () => void; onError: (e: string | null) => void;
+  saveDocument?: (doc: Doc) => Promise<{
+    error?: string; verification?: AutomationVerification;
+  }>;
+  saveLabel?: string;
 }) {
   const [over, setOver] = useState<{ zone: Zone; path: number[] } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -178,7 +184,7 @@ export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onErro
     onError(null);
     setBusy(true);
     try {
-      const r = await api.saveAutomation({ ...doc, name: doc.name.trim() });
+      const r = await saveDocument({ ...doc, name: doc.name.trim() });
       if (r.verification) setVerification(r.verification);
       if (r.error) onError(r.error); else onSaved();
     } catch (e) { onError(String(e)); } finally { setBusy(false); }
@@ -190,6 +196,18 @@ export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onErro
       const result = await api.verifyAutomation(doc);
       if (result.error) onError(result.error); else if (result.verification) setVerification(result.verification);
     } catch (e) { onError(String(e)); }
+  }
+
+  async function animateImpact() {
+    onError(null); setBusy(true);
+    try {
+      const result = await api.verifyAutomation(doc);
+      if (result.error || !result.verification) onError(result.error ?? "No simulation was returned.");
+      else {
+        setVerification(result.verification);
+        animateAutomation(doc, result.verification.spatial);
+      }
+    } catch (e) { onError(String(e)); } finally { setBusy(false); }
   }
 
   /** Which slot the pointer is between, so the drop lands where the line is drawn. */
@@ -286,10 +304,13 @@ export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onErro
             </button>
           </span>
           <button className="act primary" disabled={busy || codeError !== null} onClick={save}>
-            {doc.id ? "Save changes" : "Save rule"}
+            {saveLabel ?? (doc.id ? "Save changes" : "Save rule")}
           </button>
           <button className="act" disabled={codeError !== null} onClick={() => void previewImpact()}>
             Verify rule
+          </button>
+          <button className="act" disabled={busy || codeError !== null} onClick={() => void animateImpact()}>
+            Animate in world
           </button>
         </div>
 

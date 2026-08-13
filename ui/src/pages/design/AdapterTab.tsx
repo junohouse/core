@@ -99,6 +99,10 @@ export function AdapterTab({ device, project, refresh }: {
     <div className="ctl">
       <Health adapter={adapter} coordinators={adapter?.coordinators.length ?? 0} />
 
+      {device.driver_id === "juno.zigbee" && (
+        <JoinStatus coordinator={adapter?.coordinators.find((c) => c.id === device.id) ?? null} />
+      )}
+
       {nodes.length > 0 && (
         <>
           <div className="panel-head" style={{ paddingLeft: 0 }}>
@@ -151,6 +155,26 @@ export function AdapterTab({ device, project, refresh }: {
           on most it is a button held until the light blinks. It appears here when it joins.
         </p>
       )}
+    </div>
+  );
+}
+
+function JoinStatus({ coordinator }: {
+  coordinator: Adapter["coordinators"][number] | null;
+}) {
+  const waiting = coordinator?.online === true && coordinator.detail === "join:open";
+  const unavailable = coordinator?.online === false;
+  return (
+    <div className="ctl-row" style={{ gap: 10, alignItems: "center", marginBottom: 14 }}>
+      <span className={"dot " + (waiting ? "near" : unavailable ? "far" : "")} />
+      <b>{waiting ? "Waiting for devices" : unavailable ? "Zigbee unavailable" : "Network closed"}</b>
+      <span className="sub">
+        {waiting
+          ? "Put devices into pairing mode"
+          : unavailable
+            ? "Reconnecting to the coordinator"
+            : "Open the network to pair devices"}
+      </span>
     </div>
   );
 }

@@ -8,7 +8,9 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::api::ai::{ResolveError, resolve_device};
+use junod::house::automation::{Action, DraftAutomation, Trigger};
 use junod::runtime::Runtime;
+use serde_json::json;
 
 fn rt() -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
@@ -55,6 +57,28 @@ fn a_full_name_works_from_anywhere_in_the_house() {
     assert_eq!(resolve_device(&rt, "Foyer 1", Some(kitchen)), Ok(wanted));
 }
 
+/// An item alias is authored specifically so household language does not have to mirror a bridge
+/// or driver's display name. It participates in the same exact resolution, including room ties.
+#[test]
+fn an_installer_authored_item_alias_resolves_the_binding() {
+    let mut rt = rt();
+    let lounge = rt.project.add_room("lounge", "Living Room");
+    let wanted = add(&mut rt, lounge, "Hue light 7");
+    let device = rt.project.binding(wanted).unwrap().device;
+    rt.project
+        .devices
+        .iter_mut()
+        .find(|d| d.id == device)
+        .unwrap()
+        .context
+        .aliases = vec!["reading light".into()];
+
+    assert_eq!(
+        resolve_device(&rt, "reading light", Some(lounge)),
+        Ok(wanted)
+    );
+}
+
 /// The exact-match shortcut must not swallow a real ambiguity: two devices genuinely called
 /// the same thing is still a question worth asking.
 #[test]
@@ -86,7 +110,10 @@ fn naming_a_room_still_scopes_the_search() {
     let wanted = add(&mut rt, kitchen, "Ceiling");
     add(&mut rt, bedroom, "Lamp");
 
-    assert_eq!(resolve_device(&rt, "kitchen ceiling", Some(bedroom)), Ok(wanted));
+    assert_eq!(
+        resolve_device(&rt, "kitchen ceiling", Some(bedroom)),
+        Ok(wanted)
+    );
 }
 
 /// A bare number still has no good answer. Nothing is called `1`, so this stays the tie it
@@ -102,4 +129,71 @@ fn a_bare_number_is_still_not_a_name() {
         matches!(resolve_device(&rt, "1", Some(foyer)), Err(_)),
         "`1` on its own names nothing",
     );
+}
+
+/// Automation device names are scoped independently. This is the real-house shape: three
+/// imported sensors have exactly the same display name, but the spoken room identifies one.
+#[test]
+fn an_automation_resolves_each_duplicate_name_in_its_own_room() {
+    let mut rt = rt();
+    let foyer = rt.project.add_room("foyer", "Foyer");
+    let bathroom = rt.project.add_room("bathroom", "Bathroom");
+    let hall = rt.project.add_room("hall", "Hall");
+    add(&mut rt, foyer, "Occupancy sensor");
+    let bathroom_sensor = add(&mut rt, bathroom, "Occupancy sensor");
+    add(&mut rt, hall, "Occupancy sensor");
+    let bathroom_light = add(&mut rt, bathroom, "Ceiling light");
+    add(&mut rt, hall, "Ceiling light");
+
+    let draft: DraftAutomation = serde_json::from_value(json!({
+        "name": "Bathroom arrival",
+        "when_device": "Occupancy sensor",
+        "when_room": "Bathroom",
+        "then": [{
+            "device": "Ceiling light",
+            "room": "Bathroom",
+            "command": "on"
+        }]
+    }))
+    .expect("draft parses");
+    let rule = draft
+        .compile(&rt, Some(foyer))
+        .expect("room scopes remove both ambiguities");
+
+    assert!(
+        matches!(rule.triggers[0], Trigger::State { binding, .. } if binding == bathroom_sensor)
+    );
+    assert!(matches!(rule.actions[0], Action::Device { binding, .. } if binding == bathroom_light));
+}
+
+/// The model often expresses “turn the bathroom lights on” as a room action. That one explicit
+/// room is enough to scope an otherwise generic trigger name even if it omitted `when_room`.
+#[test]
+fn one_explicit_room_action_scopes_an_unnamed_trigger_lookup() {
+    let mut rt = rt();
+    let foyer = rt.project.add_room("foyer", "Foyer");
+    let bathroom = rt.project.add_room("bathroom", "Bathroom");
+    let hall = rt.project.add_room("hall", "Hall");
+    add(&mut rt, foyer, "Occupancy sensor");
+    let bathroom_sensor = add(&mut rt, bathroom, "Occupancy sensor");
+    add(&mut rt, hall, "Occupancy sensor");
+
+    let draft: DraftAutomation = serde_json::from_value(json!({
+        "name": "Bathroom arrival",
+        "when_device": "Occupancy sensor",
+        "then": [{
+            "device": "Bathroom",
+            "command": "all_lights_on",
+            "is_room": true
+        }]
+    }))
+    .expect("draft parses");
+    let rule = draft
+        .compile(&rt, Some(foyer))
+        .expect("the only named room scopes the trigger");
+
+    assert!(
+        matches!(rule.triggers[0], Trigger::State { binding, .. } if binding == bathroom_sensor)
+    );
+    assert!(matches!(rule.actions[0], Action::Room { room, .. } if room == bathroom));
 }

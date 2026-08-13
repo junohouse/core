@@ -7,8 +7,8 @@
 //! dimmer collapses into a device that can only mean one thing, which is the state of affairs the
 //! contract exists to end.
 
-use driver_sdk::proxy::ProxyRegistry;
 use driver_sdk::host::{ImportedAction, ImportedRule};
+use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::Args;
 use junod::driver::dummy::SET;
 use junod::house::automation::{Automation, DraftAutomation, Trigger};
@@ -51,7 +51,9 @@ fn house() -> (Runtime, u32, u32) {
         )),
     )
     .expect("the keypad loads");
-    let keypad = rt.add_device("test.keypad", "Hall Keypad").expect("a keypad");
+    let keypad = rt
+        .add_device("test.keypad", "Hall Keypad")
+        .expect("a keypad");
     let lamp = rt.add_device("dummy.light", "Hall Lamp").expect("a lamp");
     (rt, keypad, lamp)
 }
@@ -192,7 +194,10 @@ fn two_keys_of_one_keypad_drive_the_same_lamp_opposite_ways() {
     press_key(&mut rt, keypad, "clicked", 1);
     assert!(is_on(&rt, lamp_b), "key 1 turns it on");
     press_key(&mut rt, keypad, "clicked", 4);
-    assert!(!is_on(&rt, lamp_b), "key 4 turns it off, and key 1's rule did not also run");
+    assert!(
+        !is_on(&rt, lamp_b),
+        "key 4 turns it off, and key 1's rule did not also run"
+    );
 }
 
 /// A trigger naming no key is any key of the remote, which is what "when I touch it" means.
@@ -239,7 +244,9 @@ fn a_rule_matching_a_parameter_that_does_not_exist_is_refused() {
     }))
     .expect("it parses");
 
-    let problems = rt.add_automation(rule).expect_err("clicked carries no colour");
+    let problems = rt
+        .add_automation(rule)
+        .expect_err("clicked carries no colour");
     assert!(
         problems.iter().any(|p| p.contains("colour")),
         "the refusal should name it: {problems:?}"
@@ -277,7 +284,12 @@ fn a_rule_on_an_event_the_device_does_not_send_is_refused() {
     let (keypad_b, lamp_b) = (binding_of(&rt, keypad), binding_of(&rt, lamp));
 
     let problems = rt
-        .add_automation(rule("Quadruple click", keypad_b, "quadruple_clicked", lamp_b))
+        .add_automation(rule(
+            "Quadruple click",
+            keypad_b,
+            "quadruple_clicked",
+            lamp_b,
+        ))
         .expect_err("an event nothing sends is not a rule");
     assert!(
         problems.iter().any(|p| p.contains("quadruple_clicked")),
@@ -371,13 +383,17 @@ fn a_light_changing_is_recorded_once_as_state() {
     let lamp_b = binding_of(&rt, lamp);
     let _ = rt.take_journal();
 
-    rt.command(lamp_b, "on", &Args::new()).expect("the lamp obeys");
+    rt.command(lamp_b, "on", &Args::new())
+        .expect("the lamp obeys");
 
     let (states, events): (Vec<_>, Vec<_>) = rt
         .take_journal()
         .into_iter()
         .partition(|e| matches!(e, Journalled::State { .. }));
-    assert!(!states.is_empty(), "the level change is state, and must be kept");
+    assert!(
+        !states.is_empty(),
+        "the level change is state, and must be kept"
+    );
     assert!(
         events
             .iter()
@@ -407,7 +423,8 @@ fn brighter_steps_each_light_from_where_it_already_is() {
             .expect("one binding");
         rt.project.assign(kitchen, binding);
         let args = Args::from([("level".to_string(), json!(level))]);
-        rt.command(binding, "set_level", &args).expect("takes a level");
+        rt.command(binding, "set_level", &args)
+            .expect("takes a level");
         binding
     };
     let dim = lamp("Dim", 20);
@@ -422,11 +439,15 @@ fn brighter_steps_each_light_from_where_it_already_is() {
 
     rt.room_command(kitchen, "dim_up", &Args::new())
         .expect("the room brightens");
-    assert_eq!((level(&rt, dim), level(&rt, bright)), (30, 90));
+    assert_eq!((level(&rt, dim), level(&rt, bright)), (40, 100));
 
-    rt.room_command(kitchen, "dim_down", &Args::from([("step".into(), json!(25))]))
-        .expect("and dims by a given step");
-    assert_eq!((level(&rt, dim), level(&rt, bright)), (5, 65));
+    rt.room_command(
+        kitchen,
+        "dim_down",
+        &Args::from([("step".into(), json!(25))]),
+    )
+    .expect("and dims by a given step");
+    assert_eq!((level(&rt, dim), level(&rt, bright)), (15, 75));
 }
 
 /// Down leaves a room dim, not dark.
@@ -443,14 +464,18 @@ fn dimming_all_the_way_down_stops_short_of_off() {
     rt.project.assign(kitchen, binding);
 
     for _ in 0..20 {
-        rt.room_command(kitchen, "dim_down", &Args::new()).expect("dims");
+        rt.room_command(kitchen, "dim_down", &Args::new())
+            .expect("dims");
     }
     let level = rt
         .state_of(binding)
         .and_then(|s| s.get("level").cloned())
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    assert_eq!(level, 1, "twenty presses of down should leave it on, at the bottom");
+    assert_eq!(
+        level, 1,
+        "twenty presses of down should leave it on, at the bottom"
+    );
 }
 
 /// A room command the house cannot honour is refused when the rule is saved.
@@ -520,7 +545,9 @@ fn an_imported_rule_arrives_disabled_and_says_where_it_came_from() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
     rt.load_dummies();
     let kitchen = rt.project.add_room("kitchen", "Kitchen");
-    let keypad = rt.add_device("dummy.keypad", "Hall Dimmer").expect("a keypad");
+    let keypad = rt
+        .add_device("dummy.keypad", "Hall Dimmer")
+        .expect("a keypad");
 
     let rule = ImportedRule {
         label: "Hall dimmer — brighter".into(),

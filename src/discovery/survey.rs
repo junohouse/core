@@ -288,10 +288,7 @@ impl Runtime {
                 // Whether it identified itself or merely had the port open. Shown rather than
                 // hidden: "something is listening on the right port" and "this is definitely
                 // the thing" are different claims and must not be offered as one.
-                announced: BTreeMap::from([(
-                    "confirmed".to_string(),
-                    f.confirmed.to_string(),
-                )]),
+                announced: BTreeMap::from([("confirmed".to_string(), f.confirmed.to_string())]),
             });
         }
 
@@ -330,14 +327,12 @@ impl Runtime {
             hit(&h.mdns, &seen.mdns) || hit(&h.ssdp, &seen.ssdp)
         });
 
-        sighting.installed = installed_match
-            .map(|m| m.driver.id.clone())
-            .or_else(|| {
-                matches
-                    .iter()
-                    .map(|e| e.id.clone())
-                    .find(|id| self.driver_loaded(id))
-            });
+        sighting.installed = installed_match.map(|m| m.driver.id.clone()).or_else(|| {
+            matches
+                .iter()
+                .map(|e| e.id.clone())
+                .find(|id| self.driver_loaded(id))
+        });
 
         if sighting.installed.is_none() {
             sighting.candidates = matches

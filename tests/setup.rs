@@ -300,7 +300,10 @@ fn a_skipped_device_is_added_and_marked_unfinished() {
             device["id"]
         ),
     );
-    assert!(!filled.contains("\"error\""), "setting the property failed: {filled}");
+    assert!(
+        !filled.contains("\"error\""),
+        "setting the property failed: {filled}"
+    );
 
     // One down, and the required-but-blank one still outstanding — otherwise answering the
     // easy field would declare the device finished while the key it cannot work without is
@@ -320,7 +323,10 @@ fn a_skipped_device_is_added_and_marked_unfinished() {
             device["id"]
         ),
     );
-    assert!(!filled.contains("\"error\""), "setting the key failed: {filled}");
+    assert!(
+        !filled.contains("\"error\""),
+        "setting the key failed: {filled}"
+    );
 
     let project: Value = serde_json::from_str(&get(port, "/project")).unwrap();
     assert_eq!(

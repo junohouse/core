@@ -4,6 +4,7 @@ import { api, type Project, type Room } from "../../../api";
 import { useDialog } from "../../../components/Dialogs";
 import { Tabs, titled } from "../../../components/Tabs";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
+import { ContextFields } from "./ContextFields";
 import { IconPicker } from "./NewRoom";
 import { Row } from "./PropertyRow";
 
@@ -16,7 +17,10 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
-  const save = (patch: Record<string, unknown>) => api.updateRoom(room.id, patch).then(refresh);
+  const save = async (patch: Record<string, unknown>) => {
+    const result = await api.updateRoom(room.id, patch);
+    if (result.error) toast.error(result.error); else refresh();
+  };
 
   return (
     <>
@@ -38,8 +42,6 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
           <tbody>
             <Row label="Name" value={room.title} onSave={(v) => save({ title: v })} />
             <Row label="Floor" value={room.floor} onSave={(v) => save({ floor: v })} />
-            <Row label="Also called" value={room.aliases.join(", ")}
-                 onSave={(v) => save({ aliases: v.split(",") })} />
             <Row label="Devices" value={String(devices.length)} readOnly />
             <tr>
               <td className="k">Icon</td>
@@ -56,15 +58,7 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
           What someone would know walking in, that the device names do not say. This is what
           makes "turn on the reading light" find the right lamp.
         </p>
-        <table className="pg">
-          <tbody>
-            <Row label="Description" value={room.description}
-                 onSave={(v) => save({ description: v })} />
-            <Row label="Notes" value={room.notes.join(" | ")}
-                 hint="separate with |"
-                 onSave={(v) => save({ notes: v.split("|") })} />
-          </tbody>
-        </table>
+        <ContextFields aliases={room.aliases} description={room.description} onSave={save} />
 
         <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
           <button className="act danger" onClick={async () => {

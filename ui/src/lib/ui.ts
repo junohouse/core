@@ -1,6 +1,7 @@
 /** The three things every pane in here was writing out for itself. */
 
 import { useEffect, useRef, type KeyboardEvent } from "react";
+import { revisionOfSse } from "./sse";
 
 /** Class names, skipping the ones that are off. `cx("tw-row", sel && "sel")` rather than
  *  `"tw-row" + (sel ? " sel" : "")` three times in one JSX attribute. */
@@ -25,13 +26,17 @@ export function toggleIn<T>(set: Set<T>, value: T): Set<T> {
  */
 export function useHouseEvents(read: () => void) {
   const scheduled = useRef<number | null>(null);
+  const lastRevision = useRef<number | null>(null);
   useEffect(() => {
     const events = new EventSource("/events");
     // One Hue scene or mesh inventory can commit dozens of raw ingress records in the same
     // instant. The controller's revision stream correctly wakes for every one, but issuing a
     // full project/log fetch per byte burst makes the browser look delayed. Coalesce only the
     // redraw, never the Core records: the next read still includes every committed entry.
-    events.onmessage = () => {
+    events.onmessage = (event) => {
+      const revision = revisionOfSse(event.data);
+      if (revision === null || revision === lastRevision.current) return;
+      lastRevision.current = revision;
       if (scheduled.current !== null) return;
       scheduled.current = window.setTimeout(() => {
         scheduled.current = null;
@@ -44,6 +49,7 @@ export function useHouseEvents(read: () => void) {
       events.close();
       if (scheduled.current !== null) window.clearTimeout(scheduled.current);
       scheduled.current = null;
+      lastRevision.current = null;
     };
   }, [read]);
 }

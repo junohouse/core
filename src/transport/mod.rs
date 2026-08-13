@@ -296,8 +296,7 @@ impl Io {
             // there, so the vendor's path, subprotocol and key stay in the driver.
             if let Some(h) = ws::is_handshake(&text) {
                 let host = format!("{}:{}", spec.host, spec.port);
-                let sock =
-                    Ws::connect(line, &host, &h.path, h.subprotocol.as_deref(), &h.headers)?;
+                let sock = Ws::connect(line, &host, &h.path, h.subprotocol.as_deref(), &h.headers)?;
                 self.sockets.insert(device, sock);
                 // Kept so a dropped socket is dialled again exactly as it first was.
                 self.reopen.insert(device, data.to_vec());
@@ -1120,7 +1119,10 @@ fn reconcile_hue_buttons(rt: &mut Runtime, args: &Args) -> bool {
         let Some(resource_id) = resource.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let Some(event) = resource.pointer("/button/button_report/event").and_then(Value::as_str) else {
+        let Some(event) = resource
+            .pointer("/button/button_report/event")
+            .and_then(Value::as_str)
+        else {
             continue;
         };
         let Some(notification) = hue_button_notification(event) else {
@@ -1129,7 +1131,8 @@ fn reconcile_hue_buttons(rt: &mut Runtime, args: &Args) -> bool {
         let Some((device, binding, key)) = hue_button_binding(rt, resource_id) else {
             continue;
         };
-        let updated = resource.pointer("/button/button_report/updated")
+        let updated = resource
+            .pointer("/button/button_report/updated")
             .and_then(Value::as_str)
             .unwrap_or(event);
         if let Some(age) = hue_button_age_seconds(updated, rt.now())
@@ -1212,7 +1215,9 @@ fn hue_button_binding(rt: &Runtime, resource_id: &str) -> Option<(DeviceId, u32,
             if value.as_str() != Some(resource_id) {
                 continue;
             }
-            if let Some(binding) = rt.project.bindings_of(device.id)
+            if let Some(binding) = rt
+                .project
+                .bindings_of(device.id)
                 .find(|binding| binding.proxy_type == "keypad")
             {
                 return Some((device.id, binding.id, key));
@@ -1243,8 +1248,13 @@ fn reconcile_hue_lights(rt: &mut Runtime, args: &Args) -> bool {
         if updates.is_empty() {
             continue;
         }
-        let bindings: Vec<_> = rt.project.devices.iter()
-            .filter(|candidate| candidate.properties.get("Light id").and_then(Value::as_str) == Some(id))
+        let bindings: Vec<_> = rt
+            .project
+            .devices
+            .iter()
+            .filter(|candidate| {
+                candidate.properties.get("Light id").and_then(Value::as_str) == Some(id)
+            })
             .flat_map(|candidate| rt.project.bindings_of(candidate.id))
             .filter(|binding| binding.proxy_type == "light")
             .map(|binding| binding.id)
@@ -1276,15 +1286,26 @@ fn hue_light_updates(resource: &Value) -> Vec<(String, Value)> {
             out.push(("level".into(), Value::from(0_u64)));
         }
     }
-    if let Some(brightness) = resource.pointer("/dimming/brightness").and_then(Value::as_f64) {
+    if let Some(brightness) = resource
+        .pointer("/dimming/brightness")
+        .and_then(Value::as_f64)
+    {
         out.push(("brightness".into(), json!(brightness)));
-        out.push(("level".into(), Value::from(brightness.round().clamp(0.0, 100.0) as u64)));
+        out.push((
+            "level".into(),
+            Value::from(brightness.round().clamp(0.0, 100.0) as u64),
+        ));
     }
-    if let Some(mirek) = resource.pointer("/color_temperature/mirek").and_then(Value::as_f64)
+    if let Some(mirek) = resource
+        .pointer("/color_temperature/mirek")
+        .and_then(Value::as_f64)
         && mirek > 0.0
     {
         out.push(("mirek".into(), json!(mirek)));
-        out.push(("kelvin".into(), Value::from((1_000_000.0 / mirek).round() as u64)));
+        out.push((
+            "kelvin".into(),
+            Value::from((1_000_000.0 / mirek).round() as u64),
+        ));
     }
     if let Some(status) = resource.get("status").and_then(Value::as_str) {
         out.push(("online".into(), Value::Bool(status == "connected")));
@@ -1449,7 +1470,7 @@ fn summarise(args: &crate::driver::Args) -> String {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
-    use crate::house::project::{Binding, Device};
+    use crate::house::project::{Binding, Device, ItemContext};
     use driver_sdk::proxy::ProxyRegistry;
     use std::collections::BTreeMap;
 
@@ -1457,10 +1478,12 @@ mod stream_tests {
     fn hue_clip_event_envelope_falls_back_to_its_resources() {
         let args = Args::from([(
             "data".into(),
-            json!(r#"[{"creationtime":"2026-08-10T08:31:21Z","data":[
+            json!(
+                r#"[{"creationtime":"2026-08-10T08:31:21Z","data":[
                 {"id":"first","type":"light","on":{"on":true}},
                 {"id":"second","type":"button","button":{"last_event":"initial_press"}}
-            ]}]"#),
+            ]}]"#
+            ),
         )]);
 
         let unpacked = clip_resources(&args).expect("the outer Hue event is recognised");
@@ -1486,10 +1509,14 @@ mod stream_tests {
             "type": "light", "id": "light-1", "on": { "on": true },
             "dimming": { "brightness": 56.49 }
         }));
-        assert!(updates.contains(&("brightness".into(), json!(56.49))),
-            "no rounding or threshold may discard Hue's reported brightness");
-        assert!(updates.contains(&("level".into(), json!(56))),
-            "the ordinary whole-percent control state remains usable");
+        assert!(
+            updates.contains(&("brightness".into(), json!(56.49))),
+            "no rounding or threshold may discard Hue's reported brightness"
+        );
+        assert!(
+            updates.contains(&("level".into(), json!(56))),
+            "the ordinary whole-percent control state remains usable"
+        );
     }
 
     #[test]
@@ -1499,17 +1526,21 @@ mod stream_tests {
             id: 1,
             driver_id: "signify.hue.bridge".into(),
             name: "Hue Bridge".into(),
+            simulation: None,
             properties: BTreeMap::new(),
             parent: None,
             group: None,
+            context: ItemContext::default(),
         });
         rt.project.devices.push(Device {
             id: 2,
             driver_id: "signify.hue.bulb".into(),
             name: "Kitchen lamp".into(),
+            simulation: None,
             properties: BTreeMap::from([("Light id".into(), json!("light-1"))]),
             parent: Some(1),
             group: None,
+            context: ItemContext::default(),
         });
         rt.project.bindings.push(Binding {
             id: 3,
@@ -1521,9 +1552,15 @@ mod stream_tests {
         assert!(is_hue_bridge(&rt, 1));
 
         for brightness in [59.68, 79.84, 100.0] {
-            assert!(reconcile_hue_lights(&mut rt, &Args::from([("data".into(), json!([
-                { "type": "light", "id": "light-1", "dimming": { "brightness": brightness } }
-            ]))])));
+            assert!(reconcile_hue_lights(
+                &mut rt,
+                &Args::from([(
+                    "data".into(),
+                    json!([
+                        { "type": "light", "id": "light-1", "dimming": { "brightness": brightness } }
+                    ])
+                )])
+            ));
             assert_eq!(
                 rt.state_of(3).and_then(|state| state.get("brightness")),
                 Some(&json!(brightness)),
@@ -1535,14 +1572,19 @@ mod stream_tests {
     fn truncated_hue_packet_recovers_complete_events_without_poisoning_the_next_one() {
         let truncated = Args::from([(
             "data".into(),
-            json!(r#"[{"creationtime":"now","data":[{"type":"light","id":"one"}]},{"creationtime":"later","data":[{"type":"light","id":"two""#),
+            json!(
+                r#"[{"creationtime":"now","data":[{"type":"light","id":"one"}]},{"creationtime":"later","data":[{"type":"light","id":"two""#
+            ),
         )]);
         let recovered = clip_resources(&truncated).expect("the first complete update is safe");
         assert!(recovered.partial_tail);
         assert_eq!(recovered.events, 1);
-        assert_eq!(recovered.resources.get("data"), Some(&json!([
-            {"type":"light", "id":"one"}
-        ])));
+        assert_eq!(
+            recovered.resources.get("data"),
+            Some(&json!([
+                {"type":"light", "id":"one"}
+            ]))
+        );
 
         let next = Args::from([(
             "data".into(),
@@ -1550,9 +1592,12 @@ mod stream_tests {
         )]);
         let independently_parsed = clip_resources(&next).expect("a later event starts fresh");
         assert!(!independently_parsed.partial_tail);
-        assert_eq!(independently_parsed.resources.get("data"), Some(&json!([
-            {"type":"light", "id":"three"}
-        ])));
+        assert_eq!(
+            independently_parsed.resources.get("data"),
+            Some(&json!([
+                {"type":"light", "id":"three"}
+            ]))
+        );
     }
 
     #[test]

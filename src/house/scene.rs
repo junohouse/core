@@ -24,9 +24,11 @@
 //! refused, and no depth guard has to be maintained forever after.
 
 use crate::driver::Args;
+use crate::driver::DeviceId;
 use crate::house::project::{BindingId, Project, RoomId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub type SceneId = u32;
 
@@ -79,6 +81,42 @@ pub struct Scene {
     pub steps: Vec<SceneStep>,
 }
 
+/// One Core scene split into the controller-sized pieces a bridge adapter can eventually
+/// publish natively.
+///
+/// This is intentionally a plan, not a second stored scene format. Core remains authoritative;
+/// a future Hue, Lutron, or other adapter can consume its own target and return the provider's
+/// scene id without the editor having to know any vendor vocabulary. Until then activation keeps
+/// using the ordinary Core commands and building this value performs no device I/O.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SceneDeploymentPlan {
+    pub scene: SceneId,
+    pub title: String,
+    pub write_mode: &'static str,
+    pub targets: Vec<SceneDeploymentTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SceneDeploymentTarget {
+    /// The bridge/coordinator, or the device itself for a directly connected light.
+    pub controller: DeviceId,
+    pub controller_name: String,
+    pub driver_id: String,
+    /// `bridge_scene` may eventually be stored by an adapter. `device_commands` remains a Core
+    /// fan-out because there is no parent controller on which to keep a native scene.
+    pub strategy: &'static str,
+    pub steps: Vec<TranslatedSceneStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TranslatedSceneStep {
+    pub binding: BindingId,
+    pub device: DeviceId,
+    pub local: u32,
+    pub command: String,
+    pub args: Args,
+}
+
 impl Project {
     pub fn scene(&self, id: SceneId) -> Option<&Scene> {
         self.scenes.iter().find(|s| s.id == id)
@@ -101,9 +139,8 @@ impl Project {
     /// "Nightlight" and `nightlight` are one scene as far as anybody speaking is concerned.
     pub fn scene_named(&self, room: Option<RoomId>, name: &str) -> Option<SceneId> {
         let wanted = name.trim().to_lowercase();
-        let matches = |s: &&Scene| {
-            s.title.to_lowercase() == wanted || s.key.to_lowercase() == wanted
-        };
+        let matches =
+            |s: &&Scene| s.title.to_lowercase() == wanted || s.key.to_lowercase() == wanted;
         // One naming this room wins a tie. Two scenes called "Bright" — one covering here, one
         // covering the house — is not a mistake, and the nearer one is what somebody standing in
         // the room meant.
@@ -112,7 +149,11 @@ impl Project {
                 .iter()
                 .find(|s| s.rooms.contains(&r) && matches(s))
         })
-        .or_else(|| self.scenes.iter().find(|s| s.rooms.is_empty() && matches(s)))
+        .or_else(|| {
+            self.scenes
+                .iter()
+                .find(|s| s.rooms.is_empty() && matches(s))
+        })
         .map(|s| s.id)
     }
 
@@ -169,11 +210,102 @@ impl Project {
         id
     }
 
+    /// Edit one exact scene while preserving the id used by keypads and automations.
+    ///
+    /// `put_scene` is deliberately fuzzy because capture has no id and saving "Relax" again is
+    /// naturally an update. An editor *does* have an id. Using it prevents a rename from leaving
+    /// the old scene behind, and refusing a collision prevents two indistinguishable scene names
+    /// from being offered in the same room.
+    pub fn update_scene(
+        &mut self,
+        id: SceneId,
+        title: &str,
+        mut rooms: Vec<RoomId>,
+        steps: Vec<SceneStep>,
+    ) -> Result<SceneId, String> {
+        rooms.sort_unstable();
+        rooms.dedup();
+        let key = scene_key(title);
+        if self.scenes.iter().any(|scene| {
+            scene.id != id
+                && scene.key == key
+                && (scene.rooms == rooms
+                    || scene.rooms.iter().any(|room| rooms.contains(room)))
+        }) {
+            return Err(format!("another `{}` scene already covers one of those rooms", title.trim()));
+        }
+        let Some(scene) = self.scenes.iter_mut().find(|scene| scene.id == id) else {
+            return Err(format!("no scene {id}"));
+        };
+        scene.key = key;
+        scene.title = title.trim().to_string();
+        scene.rooms = rooms;
+        scene.steps = steps;
+        Ok(id)
+    }
+
+    /// Compile a vendor-neutral scene into one target per physical controller.
+    ///
+    /// No adapter is called here. That separation is the safety boundary requested for the
+    /// first implementation: scenes can be designed, simulated and activated from Core today,
+    /// while a later push endpoint can explicitly hand each target to Hue/Lutron/etc. without
+    /// changing the persisted document or accidentally writing a bridge during an edit.
+    pub fn scene_deployment(&self, scene: &Scene) -> SceneDeploymentPlan {
+        let mut groups: BTreeMap<DeviceId, SceneDeploymentTarget> = BTreeMap::new();
+        for step in &scene.steps {
+            let Some(binding) = self.binding(step.binding) else { continue };
+            let Some(device) = self.device(binding.device) else { continue };
+            let controller = self.scene_controller(device.id);
+            let Some(root) = self.device(controller) else { continue };
+            let driver_id = root
+                .simulation
+                .as_ref()
+                .map(|simulation| simulation.source_driver.clone())
+                .unwrap_or_else(|| root.driver_id.clone());
+            let target = groups.entry(controller).or_insert_with(|| SceneDeploymentTarget {
+                controller,
+                controller_name: root.name.clone(),
+                driver_id,
+                strategy: if controller == device.id { "device_commands" } else { "bridge_scene" },
+                steps: Vec::new(),
+            });
+            target.steps.push(TranslatedSceneStep {
+                binding: binding.id,
+                device: device.id,
+                local: binding.local,
+                command: step.command.clone(),
+                args: step.args.clone(),
+            });
+        }
+        SceneDeploymentPlan {
+            scene: scene.id,
+            title: scene.title.clone(),
+            write_mode: "plan_only",
+            targets: groups.into_values().collect(),
+        }
+    }
+
+    fn scene_controller(&self, device: DeviceId) -> DeviceId {
+        let mut current = device;
+        // A corrupt parent cycle must not turn opening the scene editor into an infinite loop.
+        for _ in 0..self.devices.len() {
+            match self.device(current).and_then(|candidate| candidate.parent) {
+                Some(parent) if parent != current => current = parent,
+                _ => break,
+            }
+        }
+        current
+    }
+
     pub fn remove_scene(&mut self, id: SceneId) -> bool {
         let before = self.scenes.len();
         self.scenes.retain(|s| s.id != id);
         self.scenes.len() != before
     }
+}
+
+fn scene_key(title: &str) -> String {
+    title.trim().to_lowercase().replace(' ', "_")
 }
 
 /// Whether a state key is one core works out for itself rather than one a device reported.

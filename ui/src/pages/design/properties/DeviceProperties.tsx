@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { TriangleAlert } from "lucide-react";
+import { toast } from "sonner";
 import {
   api, type ControlConn, type Device, type Driver, type Project, type Room, type SignalConn,
 } from "../../../api";
@@ -12,6 +13,7 @@ import { Actions } from "../Actions";
 import { AdapterTab } from "../AdapterTab";
 import { Controls } from "../controls/Controls";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
+import { ContextFields } from "./ContextFields";
 import { Row } from "./PropertyRow";
 import { Simulate } from "./Simulate";
 
@@ -29,6 +31,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
     useState<
       "properties" | "controls" | "info" | "connections" | "docs"
     >("properties");
+  const [cloning, setCloning] = useState(false);
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
   const own = Object.keys(device.properties);
@@ -39,6 +42,10 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   // The near side of a foreign system: an adapter's own top-level device, not one of the
   // nodes behind it. Only this one has a process and a list of offers to show.
   const isCoordinator = driver?.runtime === "adapter" && device.parent === null;
+  const saveContext = async (patch: Record<string, unknown>) => {
+    const result = await api.updateDeviceContext(device.id, patch);
+    if (result.error) toast.error(result.error); else refresh();
+  };
 
   // Connections only where there is wiring to draw. A Hue bulb has no relays and no HDMI, and
   // an empty tab on every device is a tab nobody learns to ignore.
@@ -126,6 +133,9 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
         Project <span>›</span>
         {bridge && <>{bridge.name} <span>›</span> </>}
         <b>{device.name}</b>
+        {device.dummy
+          ? <span className="tag">dummy</span>
+          : project.testing_mode && <span className="tag warn">test</span>}
       </div>
       <Tabs value={tab} onChange={setTab}
             tabs={tabs.map((t) => ({ id: t, label: titled(t) }))} />
@@ -147,9 +157,17 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
               </tbody>
             </table>
 
-            {/* Added without being set up — Skip setup, or a driver whose flow was cancelled.
-                The tree marks it; this is where the marking is answerable, rather than
-                deleting the device and adding it again to get the questions back. */}
+            <div className="section">Context for the assistant</div>
+            <p className="hint">
+              Spoken names and details that identify this item or explain its role. These are
+              shown to the assistant with the live state and never sent to the driver.
+            </p>
+            <ContextFields aliases={device.aliases} description={device.description}
+                           onSave={saveContext} />
+
+            {/* A restored/imported project can still contain a device whose required properties
+                are missing. The tree marks it; this is where the marking is answerable, rather
+                than deleting the device and adding it again to get the questions back. */}
             {device.missing.length > 0 && driver && (
               <div className="unfinished">
                 <TriangleAlert size={14} strokeWidth={2} />
@@ -163,8 +181,8 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
               </div>
             )}
 
-            {project.dev && driver?.origin === "dummy" && (
-              <Simulate device={device} refresh={refresh} />
+            {(device.dummy || project.testing_mode) && (
+              <Simulate device={device} refresh={refresh} temporary={!device.dummy} />
             )}
 
             {inherited.length > 0 && (
@@ -250,6 +268,30 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
               </>
             )}
 
+            {!device.dummy && (
+              <>
+                <div className="section">Dummy copy</div>
+                <p className="hint">
+                  Make a permanent simulated copy with the same bindings, capabilities, room,
+                  context, placement and current readings. The real device is left unchanged.
+                </p>
+                <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
+                  <button className="act" disabled={cloning} onClick={async () => {
+                    setCloning(true);
+                    try {
+                      const result = await api.cloneDummy(device.id);
+                      if (result.error) toast.error(result.error);
+                      else { toast.success("Created dummy copy"); refresh(); }
+                    } catch (error) {
+                      toast.error(String(error));
+                    } finally {
+                      setCloning(false);
+                    }
+                  }}>{cloning ? "Making copy…" : "Make dummy copy"}</button>
+                </div>
+              </>
+            )}
+
             <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
               <button className="act danger" onClick={async () => {
                 const r = await api.removeDevice(device.id);
@@ -276,7 +318,8 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                   <span className="tag">Status</span>
                   <span style={{ marginLeft: "auto", color: "var(--dim)" }}>{b.state}</span>
                 </div>
-                <Controls binding={b} project={project} refresh={refresh} showCommands={false} />
+                <Controls binding={b} project={project} refresh={refresh} showCommands={false} showReadings={false} />
+                {device.driver_id === "juno.zigbee" && <ZigbeeSensorStats values={b.values} />}
               </div>
             ))}
             {isCoordinator && (
@@ -330,17 +373,19 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 <Row label="Version" value={driver?.version ?? "—"} readOnly />
                 <Row label="Runtime" value={driver?.runtime ?? "—"} readOnly />
                 <Row label="Origin" value={driver?.origin ?? "—"} readOnly />
+                {device.simulated_from &&
+                  <Row label="Copied from driver" value={device.simulated_from} readOnly />}
                 <Row label="Provides" value={driver?.proxies.join(", ") ?? "—"} readOnly />
                 {bridge && <Row label="Behind" value={bridge.name} readOnly />}
                 {device.children.length > 0 &&
                   <Row label="Devices behind it" value={String(device.children.length)} readOnly />}
-                {device.driver_id === "juno.zigbee" && device.bindings.map((binding) => (
-                  <Row key={`linkquality-${binding.id}`}
-                       label={device.bindings.length === 1
-                         ? "Link quality"
-                         : `${binding.name} link quality`}
-                       value={linkQuality(binding.values.linkquality)} readOnly />
-                ))}
+                {device.driver_id === "juno.zigbee" && device.bindings.flatMap((binding) =>
+                  zigbeeStats(binding.values).map(([label, value]) => (
+                    <Row key={`zigbee-${binding.id}-${label}`}
+                         label={device.bindings.length === 1 ? label : `${binding.name} ${label}`}
+                         value={value} readOnly />
+                  )),
+                )}
               </tbody>
             </table>
           </>
@@ -360,3 +405,55 @@ function linkQuality(raw: unknown) {
   const lqi = Math.min(255, Math.round(value));
   return `${lqi}/255 (${Math.round((lqi / 255) * 100)}%)`;
 }
+
+function ZigbeeSensorStats({ values }: { values: Record<string, unknown> }) {
+  const stats = zigbeeStats(values);
+  return (
+    <table className="pg" style={{ marginTop: 8 }}>
+      <tbody>
+        {stats.map(([label, value]) => (
+          <tr key={label}><td className="k">{label}</td><td className="v"><div className="ro">{value}</div></td></tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function zigbeeStats(values: Record<string, unknown>): [string, string][] {
+  const out: [string, string][] = [["Link quality", linkQuality(values.linkquality)]];
+  const add = (key: string, label: string, render: (value: unknown) => string = String) => {
+    const value = values[key];
+    if (value !== undefined && value !== null) out.push([label, render(value)]);
+  };
+  add("battery", "Battery", (value) => `${value}%`);
+  add("voltage", "Battery voltage", (value) => `${value} mV`);
+  add("battery_low", "Battery low", yesNo);
+  add("tamper", "Tamper", yesNo);
+  add("occupancy_sensitivity", "Sensitivity", titleCase);
+  add("occupancy_timeout", "Presence hold", seconds);
+  add("motion_timeout", "Motion hold", seconds);
+  add("illumination", "Illumination", titleCase);
+  if (values.illuminance_lux !== undefined && values.illuminance_lux !== null) {
+    add("illuminance_lux", "Illuminance", (value) => `${value} lx`);
+  } else {
+    add("illuminance", "Illuminance", (value) => `${value} lx`);
+  }
+  add("device_temperature", "Device temperature", (value) => `${value} °C`);
+  add("power_outage_count", "Power outages");
+  add("power_source", "Power source");
+  add("software_build_id", "Firmware");
+  add("last_seen", "Last seen", localTime);
+  add("last_report", "Last report", localTime);
+  return out;
+}
+
+const yesNo = (value: unknown) => value ? "Yes" : "No";
+const titleCase = (value: unknown) => {
+  const text = String(value);
+  return text ? text[0].toUpperCase() + text.slice(1) : text;
+};
+const seconds = (value: unknown) => `${value} s`;
+const localTime = (value: unknown) => {
+  const date = new Date(Number(value));
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
+};

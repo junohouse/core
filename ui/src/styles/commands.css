@@ -1,0 +1,28 @@
+.commands-page { max-width: 920px; margin: 0 auto; }
+.commands-head { display:flex; align-items:start; justify-content:space-between; gap:18px; margin-bottom:20px; }
+.commands-head .act { flex:none; }
+
+.command-compose { background:var(--side); border:1px solid var(--line); border-radius:10px; padding:15px; }
+.command-compose label { margin-top:0; }.command-compose label + .command-source-row { margin-bottom:13px; }
+.command-source-row select { min-width:190px; }
+.command-no-source { color:var(--warn); font-size:12px; margin:-4px 0 13px; }
+.command-input-row { display:flex; gap:9px; align-items:stretch; }.command-input-row textarea { flex:1; min-width:0; resize:vertical; line-height:1.45; }
+.command-send { min-width:86px; display:flex; align-items:center; justify-content:center; gap:6px; }.spin-icon { animation:spin .7s linear infinite; }
+
+.command-history { margin-top:18px; display:flex; flex-direction:column; gap:8px; }
+.command-empty { margin:0; padding:9px 0; }
+.command-result { display:flex; flex-direction:column; gap:10px; border:1px solid var(--line); background:#ffffff06; border-radius:8px; padding:9px 11px; }
+.command-result-summary { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:12px; align-items:center; }
+.command-said { min-width:0; overflow-wrap:anywhere; }.command-said span { color:var(--dim); font-size:11px; margin-right:8px; text-transform:uppercase; letter-spacing:.05em; }
+.command-outcome { display:flex; align-items:center; gap:7px; color:var(--on); font-weight:600; max-width:420px; overflow-wrap:anywhere; }.command-result.working .command-outcome { color:var(--dim); }.command-result.error .command-outcome, .command-result.failed .command-outcome { color:var(--bad); font-weight:400; }
+.command-trace { border-top:1px solid var(--line); padding-top:9px; display:flex; flex-direction:column; gap:8px; }
+.command-trace-meta { display:flex; flex-wrap:wrap; gap:6px 12px; color:var(--dim); font-size:11px; font-variant-numeric:tabular-nums; text-transform:capitalize; }
+.command-no-calls { color:var(--dim); font-size:12px; }
+.command-call { border:1px solid var(--line); border-radius:7px; background:#0002; overflow:hidden; }
+.command-call-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:7px 9px; border-bottom:1px solid var(--line); }
+.command-call-head code { color:var(--ink); overflow-wrap:anywhere; }.command-call-head span { flex:none; font-size:10px; text-transform:uppercase; letter-spacing:.05em; }.command-call-head .ok { color:var(--on); }.command-call-head .failed { color:var(--bad); }
+.command-call-arguments, .command-call-result { display:grid; grid-template-columns:72px minmax(0, 1fr); gap:9px; padding:7px 9px; align-items:start; }
+.command-call-arguments { border-bottom:1px solid var(--line); }.command-call-arguments > span, .command-call-result > span { color:var(--dim); font-size:10px; text-transform:uppercase; letter-spacing:.04em; padding-top:2px; }
+.command-call-arguments code { white-space:pre-wrap; overflow-wrap:anywhere; color:var(--dim); }
+.command-call-result pre { margin:0; max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--ink); font:11px/1.45 var(--mono, monospace); }
+@media (max-width:640px) { .command-input-row { flex-direction:column; }.command-send { min-height:36px; }.command-result-summary { grid-template-columns:1fr; }.command-outcome { max-width:none; }.command-call-arguments, .command-call-result { grid-template-columns:1fr; gap:3px; } }

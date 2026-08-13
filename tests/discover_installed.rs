@@ -44,7 +44,8 @@ impl driver_sdk::host::DriverModule for Nothing {
 fn rt() -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
     let m = junod::driver::manifest::Manifest::parse(LISTENS).expect("parses");
-    rt.load_driver(m, std::sync::Arc::new(Nothing)).expect("loads");
+    rt.load_driver(m, std::sync::Arc::new(Nothing))
+        .expect("loads");
     rt
 }
 
@@ -52,7 +53,8 @@ fn rt() -> Runtime {
 #[test]
 fn an_installed_driver_claims_what_it_declared_with_no_catalog() {
     let rt = rt();
-    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog — the offline case");
+    let empty =
+        Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog — the offline case");
 
     let raw = junod::discovery::survey::RawScan {
         mdns: vec![junod::discovery::mdns::Found {
@@ -78,7 +80,8 @@ fn an_installed_driver_claims_what_it_declared_with_no_catalog() {
 #[test]
 fn a_service_no_installed_driver_declared_is_not_claimed() {
     let rt = rt();
-    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog — the offline case");
+    let empty =
+        Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog — the offline case");
 
     let raw = junod::discovery::survey::RawScan {
         mdns: vec![junod::discovery::mdns::Found {
@@ -93,5 +96,8 @@ fn a_service_no_installed_driver_declared_is_not_claimed() {
 
     let seen = rt.describe_scan(&empty, raw);
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].installed, None, "nothing declared this, so nothing claims it");
+    assert_eq!(
+        seen[0].installed, None,
+        "nothing declared this, so nothing claims it"
+    );
 }

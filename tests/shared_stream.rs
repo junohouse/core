@@ -163,7 +163,9 @@ fn one_stream_reaches_every_device_behind_the_bridge() {
     load(&mut rt, LISTENER, std::sync::Arc::new(Listener));
 
     let hub = rt.add_device("test.listener.hub", "Bridge").expect("adds");
-    let one = rt.add_device("test.listener.light", "Landing").expect("adds");
+    let one = rt
+        .add_device("test.listener.light", "Landing")
+        .expect("adds");
     let two = rt.add_device("test.listener.light", "Porch").expect("adds");
     for (device, id) in [(one, "L1"), (two, "L2")] {
         rt.project
@@ -178,13 +180,25 @@ fn one_stream_reaches_every_device_behind_the_bridge() {
     // One frame, arriving on the bridge's connection, naming only the landing light.
     push(&mut rt, hub, "id=L1 level=42\n");
 
-    assert_eq!(level(&rt, one), json!(42), "the light the frame named moved");
-    assert_eq!(level(&rt, two), json!(null), "the one it did not name did not");
+    assert_eq!(
+        level(&rt, one),
+        json!(42),
+        "the light the frame named moved"
+    );
+    assert_eq!(
+        level(&rt, two),
+        json!(null),
+        "the one it did not name did not"
+    );
 
     // And the other, to show it is the id doing the work rather than the order.
     push(&mut rt, hub, "id=L2 level=7\n");
     assert_eq!(level(&rt, two), json!(7));
-    assert_eq!(level(&rt, one), json!(42), "unchanged by someone else's frame");
+    assert_eq!(
+        level(&rt, one),
+        json!(42),
+        "unchanged by someone else's frame"
+    );
 }
 
 /// Several changes in one frame — a scene recalled on the bridge is one push, not four.
@@ -195,7 +209,9 @@ fn a_frame_carrying_several_changes_updates_each_of_them() {
     load(&mut rt, LISTENER, std::sync::Arc::new(Listener));
 
     let hub = rt.add_device("test.listener.hub", "Bridge").expect("adds");
-    let one = rt.add_device("test.listener.light", "Landing").expect("adds");
+    let one = rt
+        .add_device("test.listener.light", "Landing")
+        .expect("adds");
     let two = rt.add_device("test.listener.light", "Porch").expect("adds");
     for (device, id) in [(one, "L1"), (two, "L2")] {
         rt.project
@@ -225,7 +241,9 @@ fn a_bridges_answer_reaches_the_devices_it_asked_for() {
     load(&mut rt, LISTENER, std::sync::Arc::new(Listener));
 
     let hub = rt.add_device("test.listener.hub", "Bridge").expect("adds");
-    let one = rt.add_device("test.listener.light", "Landing").expect("adds");
+    let one = rt
+        .add_device("test.listener.light", "Landing")
+        .expect("adds");
     let two = rt.add_device("test.listener.light", "Porch").expect("adds");
     for (device, id) in [(one, "L1"), (two, "L2")] {
         rt.project

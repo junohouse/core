@@ -172,7 +172,8 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
     let sofa_binding = rt.project.bindings_of(sofa_device).next().unwrap().id;
     let porch_binding = rt.project.bindings_of(porch_device).next().unwrap().id;
     assert_eq!(
-        rt.state_of(sofa_binding).and_then(|state| state.get("online")),
+        rt.state_of(sofa_binding)
+            .and_then(|state| state.get("online")),
         Some(&Value::Bool(true)),
         "adopting a node keeps the reachability its coordinator just reported"
     );
@@ -224,7 +225,8 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
     );
 
     assert_eq!(
-        rt.state_of(sofa_binding).and_then(|state| state.get("online")),
+        rt.state_of(sofa_binding)
+            .and_then(|state| state.get("online")),
         Some(&Value::Bool(false)),
         "a later inventory refreshes an adopted node's reachability"
     );

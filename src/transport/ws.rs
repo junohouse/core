@@ -112,7 +112,9 @@ impl Ws {
         for (name, value) in headers {
             req = req.header(name.as_str(), value.as_str());
         }
-        let req = req.body(()).map_err(|e| format!("building handshake: {e}"))?;
+        let req = req
+            .body(())
+            .map_err(|e| format!("building handshake: {e}"))?;
 
         let mut line = line;
         // The handshake is a request and an answer, so it needs a deadline long enough for a
@@ -132,7 +134,10 @@ impl Ws {
             HandshakeError::Interrupted(_) => "websocket handshake did not complete".to_string(),
         })?;
 
-        Ok(Ws { sock, closed: false })
+        Ok(Ws {
+            sock,
+            closed: false,
+        })
     }
 
     /// Whether the far end has gone.
@@ -182,7 +187,7 @@ impl Ws {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    break // the deadline, not a failure: nothing more is waiting
+                    break; // the deadline, not a failure: nothing more is waiting
                 }
                 Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
                     self.closed = true;
@@ -250,7 +255,14 @@ mod tests {
 
     fn client(port: u16) -> Ws {
         let line = Line::connect("127.0.0.1", port).unwrap();
-        Ws::connect(line, &format!("127.0.0.1:{port}"), "/websocket/api", None, &[]).unwrap()
+        Ws::connect(
+            line,
+            &format!("127.0.0.1:{port}"),
+            "/websocket/api",
+            None,
+            &[],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -271,12 +283,18 @@ mod tests {
         assert_eq!(h.subprotocol.as_deref(), Some("v1.api.smartspeaker.audio"));
         // The driver's key is carried; the per-connection ones are dropped so the handshake
         // can mint its own and still pass its own accept check.
-        assert_eq!(h.headers, vec![("X-Sonos-Api-Key".into(), "abc-123".into())]);
+        assert_eq!(
+            h.headers,
+            vec![("X-Sonos-Api-Key".into(), "abc-123".into())]
+        );
     }
 
     #[test]
     fn an_ordinary_request_is_not_a_handshake() {
-        assert_eq!(is_handshake("GET /status HTTP/1.1\r\nHost: h\r\n\r\n"), None);
+        assert_eq!(
+            is_handshake("GET /status HTTP/1.1\r\nHost: h\r\n\r\n"),
+            None
+        );
         assert_eq!(
             is_handshake("GET /eventstream/clip/v2 HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n"),
             None
@@ -372,7 +390,10 @@ mod tests {
         }
         assert!(ws.is_closed());
         assert!(msgs.is_empty(), "a close is not a message");
-        assert!(ws.send("anything").is_err(), "and nothing goes out after it");
+        assert!(
+            ws.send("anything").is_err(),
+            "and nothing goes out after it"
+        );
     }
 
     /// Something that answers, but not with an upgrade, is a different problem from something
@@ -397,6 +418,9 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("404 is not an upgrade"),
         };
-        assert!(err.contains("404"), "the status belongs in the message: {err}");
+        assert!(
+            err.contains("404"),
+            "the status belongs in the message: {err}"
+        );
     }
 }

@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Candidate, type Driver, type PickRow, type Project,
          type Session } from "../../api";
-import { Tip } from "../../components/Dialogs";
 
 // Runs whatever a driver's setup flow returns.
 ///
@@ -19,9 +18,8 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   browseDevice?: number;
   /** Finish onto a device that is already in the project rather than adding one.
    *
-   *  This is the second half of Skip setup: a device put in with its settings blank waits in
-   *  the tree marked unfinished, and pairing it later has to fill *that* device in. Adopting
-   *  would leave the first one sitting there, unfinished, next to a working duplicate. */
+   *  Pairing later has to fill *that* device in. Adopting would leave the first one sitting
+   *  there, unfinished, next to a working duplicate. */
   applyTo?: number;
   onDone: () => void; onCancel: () => void;
 }) {
@@ -34,9 +32,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   const [room, setRoom] = useState(presetRoom);
   // `room` from the hub's own placement — see `Candidate.room`.
   const [added, setAdded] = useState<{ name: string; verified: string; room?: string }[] | null>(null);
-  // Its own flag rather than `busy`: a `wait` step polls, and `busy` blinks with every poll —
-  // which would grey out Skip exactly on the screen somebody is trying to escape.
-  const [skipping, setSkipping] = useState(false);
   /** Automations brought over from the far side. All switched off — see `ImportedRule`. */
   const [imported, setImported] = useState<string[]>([]);
   /** Named arrangements brought over. Live, unlike the rules: a scene waits to be asked for. */
@@ -66,26 +61,19 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
-  /** Put the device in the project without finishing setup.
-   *
-   * Two cases, and they are the same case: a flow that is not going to answer — the hardware
-   * is still in a box, the account is not made yet — and a dummy, which has no hardware to
-   * find and nothing to ask. Either way the device belongs in the project now and its address
-   * can be typed in later; the tree marks it unfinished until it is, which is what makes
-   * skipping safe to offer rather than a way to lose track of a device.
-   */
-  async function addAnyway() {
+  /** A dummy has no hardware setup flow, so add it immediately. */
+  async function addDummy() {
     const target = room || project.rooms[0]?.title;
     if (!target) { setErr("Make a room first."); return; }
-    setSkipping(true); setErr(null);
+    setBusy(true); setErr(null);
     try {
       const r = await api.setupAdopt(driver.driver_id, [{
         label: driver.name, kind: "", driver_id: driver.driver_id,
-        properties: {}, verified: "nothing was checked — setup was skipped",
+        properties: {}, verified: "virtual device",
       }], target, browseDevice);
-      if (r.error) { setErr(r.error); setSkipping(false); }
+      if (r.error) { setErr(r.error); setBusy(false); }
       else onDone();
-    } catch (e) { setErr(String(e)); setSkipping(false); }
+    } catch (e) { setErr(String(e)); setBusy(false); }
   }
 
   // Begin as soon as the wizard opens — the driver was already chosen by dropping it.
@@ -95,7 +83,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     // A dummy stands in for hardware that is not here, so there is nothing to discover and
     // nothing to ask. Its flow exists only to reach a one-item list with no choice on it —
     // a screen whose only purpose is to be clicked past.
-    if (driver.origin === "dummy") addAnyway(); else begin(driver.driver_id);
+    if (driver.origin === "dummy") addDummy(); else begin(driver.driver_id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, driver.driver_id]);
 
@@ -144,19 +132,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
-  /** Keeps the device, abandons the questions. In the footer of every screen before the last
-   *  one — including the search that runs before the first, which is exactly where somebody
-   *  whose hardware is still in its box gets stuck. */
-  const Skip = () => (
-    <Tip side="top" text={`Adds ${driver.name} to ${room || project.rooms[0]?.title
-      || "the project"} with its settings blank — marked unfinished in the tree until they
-      are filled in.`}>
-      <button className="act quiet skip" disabled={skipping} onClick={addAnyway}>
-        {skipping ? "Adding…" : "Skip setup"}
-      </button>
-    </Tip>
-  );
-
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   if (!session) {
     return (
@@ -200,10 +175,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
         <div className="wiz-foot">
           {added
             ? <button className="act primary" onClick={onDone}>Done</button>
-            : <>
-                <Skip />
-                <button className="act" onClick={onCancel}>Cancel</button>
-              </>}
+            : <button className="act" onClick={onCancel}>Cancel</button>}
         </div>
       </div>
     );
@@ -220,7 +192,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             <h3>{step.title}</h3>
             <p>{step.body}</p>
             <div className="wiz-foot">
-              <Skip />
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy} onClick={() => advance({})}>
                 {step.continue_label || "Continue"}
@@ -267,7 +238,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
               </div>
             ))}
             <div className="wiz-foot">
-              <Skip />
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy} onClick={() => advance(form)}>
                 Continue
@@ -287,7 +257,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             <p>{step.body}</p>
             <p className="wiz-wait"><i className="spin" />Waiting for the hardware…</p>
             <div className="wiz-foot">
-              <Skip />
               <button className="act" onClick={() => onCancel()}>Cancel</button>
             </div>
           </>
@@ -360,7 +329,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
               </div>
             ))}
             <div className="wiz-foot">
-              <Skip />
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy || picked.size === 0}
                       onClick={() => advance({
@@ -381,8 +349,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             {/* A flow can finish having found nothing — the hardware answered and had no
                 devices behind it. That is an answer, not a blank screen with a button. */}
             {step.devices.length === 0 && (
-              <p>The driver finished without offering anything to add. Skip setup to put
-                 {" "}{driver.name} in anyway and fill its settings in by hand.</p>
+              <p>The driver finished without offering anything to add.</p>
             )}
             <div className="wiz-list">
               {step.devices.map((d, i) => (
@@ -410,7 +377,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
               </div>
             )}
             <div className="wiz-foot">
-              {step.devices.length === 0 && <Skip />}
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy || step.devices.length === 0}
                       onClick={adopt}>
@@ -425,7 +391,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             <h3>Could not continue</h3>
             <p className="err">{step.reason}</p>
             <div className="wiz-foot">
-              <Skip />
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" onClick={() => begin(session.driver_id)}>
                 Try again

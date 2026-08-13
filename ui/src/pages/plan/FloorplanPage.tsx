@@ -248,6 +248,7 @@ export function FloorplanPage({ project }: { project: Project }) {
   const [coverage, setCoverage] = useState(false);
   const [composed, setComposed] = useState<Composed>({});
   const [sceneName, setSceneName] = useState("");
+  const [sceneId, setSceneId] = useState<number | null>(null);
   const [preview, showPreview] = useState<Step[] | null>(heldPreview);
   const setPreview = useCallback((back: Step[] | null) => {
     holdPreview(back);
@@ -1712,6 +1713,7 @@ export function FloorplanPage({ project }: { project: Project }) {
                     setSel={(b) => setSel({ kind: "device", id: String(b) })}
                     composed={composed} setComposed={setComposed}
                     name={sceneName} setName={setSceneName}
+                    sceneId={sceneId} setSceneId={setSceneId}
                     space={space} preview={preview} setPreview={setPreview} />
         )
         : (

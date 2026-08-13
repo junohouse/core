@@ -743,9 +743,12 @@ impl Floorplan {
     /// cue to say nothing rather than to guess. The first match wins if two shapes claim the same
     /// room; nothing refuses that, and picking one is better than describing a room twice.
     pub fn drawn(&self, room: RoomId) -> Option<(&Storey, &PlanRoom)> {
-        self.storeys
-            .iter()
-            .find_map(|s| s.rooms.iter().find(|r| r.room_id == Some(room)).map(|r| (s, r)))
+        self.storeys.iter().find_map(|s| {
+            s.rooms
+                .iter()
+                .find(|r| r.room_id == Some(room))
+                .map(|r| (s, r))
+        })
     }
 
     /// Which drawn rooms share a wall, and what is in it.
@@ -761,7 +764,10 @@ impl Floorplan {
     ///
     /// `None` on the right of a pair is the outdoors — an opening touching one room only.
     pub fn neighbours(&self) -> Vec<(&str, Option<&str>, OpeningKind)> {
-        self.storeys.iter().flat_map(|s| s.joins(self.wall)).collect()
+        self.storeys
+            .iter()
+            .flat_map(|s| s.joins(self.wall))
+            .collect()
     }
 
     /// Which drawn rooms are one space, worked out from the plan rather than declared.
@@ -801,8 +807,11 @@ impl Floorplan {
         let mut spaces = Vec::new();
         for storey in &self.storeys {
             // An opening joins the rooms whose outlines it sits on.
-            let mut parent: BTreeMap<&str, &str> =
-                storey.rooms.iter().map(|r| (r.id.as_str(), r.id.as_str())).collect();
+            let mut parent: BTreeMap<&str, &str> = storey
+                .rooms
+                .iter()
+                .map(|r| (r.id.as_str(), r.id.as_str()))
+                .collect();
 
             // One storey at a time rather than off `neighbours`, because the union-find below is
             // per floor and `find` would index a room that is not in this floor's map.
@@ -933,7 +942,13 @@ impl Floorplan {
 
         span("canvas width", self.w, MIN_PLAN, MAX_PLAN, &mut problems);
         span("canvas height", self.h, MIN_PLAN, MAX_PLAN, &mut problems);
-        span("wall thickness", self.wall, WALL_MIN, WALL_MAX, &mut problems);
+        span(
+            "wall thickness",
+            self.wall,
+            WALL_MIN,
+            WALL_MAX,
+            &mut problems,
+        );
 
         if self.storeys.is_empty() {
             problems.push("a building with no storeys has nowhere to draw".into());
@@ -955,13 +970,18 @@ impl Floorplan {
             if storey.id.is_empty() {
                 // An empty id is also how an arrangement says "nobody has told me which floor",
                 // so a storey with one would swallow every unplaced entry in the document.
-                problems.push(format!("{floor}: a storey needs an id, because a placement names one"));
+                problems.push(format!(
+                    "{floor}: a storey needs an id, because a placement names one"
+                ));
             }
             if !seen.insert(("storey", storey.id.as_str())) {
                 problems.push(format!("{floor}: two storeys share the id `{}`", storey.id));
             }
             if !levels.insert(storey.level) {
-                problems.push(format!("{floor}: two storeys are at level {}", storey.level));
+                problems.push(format!(
+                    "{floor}: two storeys are at level {}",
+                    storey.level
+                ));
             }
             if storey.ceiling_height != 0.0 {
                 span(
@@ -983,12 +1003,36 @@ impl Floorplan {
                 }
                 finite(&at, "x", room.x, &mut problems);
                 finite(&at, "y", room.y, &mut problems);
-                span(&format!("{at} width"), room.w, MIN_ROOM, MAX_PLAN, &mut problems);
-                span(&format!("{at} height"), room.h, MIN_ROOM, MAX_PLAN, &mut problems);
+                span(
+                    &format!("{at} width"),
+                    room.w,
+                    MIN_ROOM,
+                    MAX_PLAN,
+                    &mut problems,
+                );
+                span(
+                    &format!("{at} height"),
+                    room.h,
+                    MIN_ROOM,
+                    MAX_PLAN,
+                    &mut problems,
+                );
                 // The cut is clamped to 0.1–0.9 when the outline is derived, so a value outside
                 // that is not a shape anyone will see — it is a number that got away.
-                span(&format!("{at} cut width"), room.cut.w, 0.1, 0.9, &mut problems);
-                span(&format!("{at} cut height"), room.cut.h, 0.1, 0.9, &mut problems);
+                span(
+                    &format!("{at} cut width"),
+                    room.cut.w,
+                    0.1,
+                    0.9,
+                    &mut problems,
+                );
+                span(
+                    &format!("{at} cut height"),
+                    room.cut.h,
+                    0.1,
+                    0.9,
+                    &mut problems,
+                );
                 turn(&at, room.turn, &mut problems);
             }
 
@@ -999,7 +1043,13 @@ impl Floorplan {
                 }
                 finite(&at, "x", opening.x, &mut problems);
                 finite(&at, "y", opening.y, &mut problems);
-                span(&format!("{at} width"), opening.width, 0.1, MAX_PLAN, &mut problems);
+                span(
+                    &format!("{at} width"),
+                    opening.width,
+                    0.1,
+                    MAX_PLAN,
+                    &mut problems,
+                );
                 // A half wall's height is the one thing about it worth getting wrong: a pony
                 // wall is roughly a metre, and a "half wall" at 2.4 m is a wall.
                 if opening.kind == OpeningKind::HalfWall && opening.height != 0.0 {
@@ -1022,8 +1072,20 @@ impl Floorplan {
                 }
                 finite(&at, "x", item.x, &mut problems);
                 finite(&at, "y", item.y, &mut problems);
-                span(&format!("{at} width"), item.w, MIN_ITEM, MAX_PLAN, &mut problems);
-                span(&format!("{at} height"), item.h, MIN_ITEM, MAX_PLAN, &mut problems);
+                span(
+                    &format!("{at} width"),
+                    item.w,
+                    MIN_ITEM,
+                    MAX_PLAN,
+                    &mut problems,
+                );
+                span(
+                    &format!("{at} height"),
+                    item.h,
+                    MIN_ITEM,
+                    MAX_PLAN,
+                    &mut problems,
+                );
                 turn(&at, item.turn, &mut problems);
                 // A landing at the very top or bottom is not a turn, it is a straight run with a
                 // step off the side — and it draws as a flight with nothing on one arm.
@@ -1091,8 +1153,20 @@ impl Floorplan {
             // MIN_ROOM rather than zero. A zero-area arrangement is not an arrangement, it is a
             // drag that never started — and whatever draws divides by it to lay the devices out
             // inside, which puts every one of them outside the room.
-            span(&format!("{at} width"), on.at.w, MIN_ROOM, MAX_PLAN, &mut problems);
-            span(&format!("{at} height"), on.at.h, MIN_ROOM, MAX_PLAN, &mut problems);
+            span(
+                &format!("{at} width"),
+                on.at.w,
+                MIN_ROOM,
+                MAX_PLAN,
+                &mut problems,
+            );
+            span(
+                &format!("{at} height"),
+                on.at.h,
+                MIN_ROOM,
+                MAX_PLAN,
+                &mut problems,
+            );
         }
         for (id, on) in &self.placement.devices {
             let at = format!("placement of binding {id}");
@@ -1232,7 +1306,10 @@ mod tests {
     /// The ground floor with something on it. Most of these are about one storey, because most
     /// of what `check` looks at does not care which floor it is standing on.
     fn floor(rooms: Vec<PlanRoom>) -> Vec<Storey> {
-        vec![Storey { rooms, ..Default::default() }]
+        vec![Storey {
+            rooms,
+            ..Default::default()
+        }]
     }
 
     /// The legacy document shape, verbatim: no `storeys`, everything at the top.
@@ -1264,14 +1341,20 @@ mod tests {
 
     #[test]
     fn a_wall_six_metres_thick_is_refused() {
-        let plan = Floorplan { wall: 6.0, ..Default::default() };
+        let plan = Floorplan {
+            wall: 6.0,
+            ..Default::default()
+        };
         assert_eq!(plan.check().len(), 1);
     }
 
     #[test]
     fn nan_is_refused_rather_than_stored() {
         let plan = Floorplan {
-            storeys: floor(vec![PlanRoom { x: f64::NAN, ..room("a") }]),
+            storeys: floor(vec![PlanRoom {
+                x: f64::NAN,
+                ..room("a")
+            }]),
             ..Default::default()
         };
         assert!(plan.check().iter().any(|p| p.contains("not a number")));
@@ -1282,7 +1365,11 @@ mod tests {
         let plan = Floorplan {
             w: 0.0,
             wall: 9.0,
-            storeys: floor(vec![PlanRoom { w: 0.1, turn: 7, ..room("a") }]),
+            storeys: floor(vec![PlanRoom {
+                w: 0.1,
+                turn: 7,
+                ..room("a")
+            }]),
             ..Default::default()
         };
         assert_eq!(plan.check().len(), 4);
@@ -1290,7 +1377,10 @@ mod tests {
 
     #[test]
     fn two_rooms_cannot_share_an_id() {
-        let plan = Floorplan { storeys: floor(vec![room("a"), room("a")]), ..Default::default() };
+        let plan = Floorplan {
+            storeys: floor(vec![room("a"), room("a")]),
+            ..Default::default()
+        };
         assert!(plan.check().iter().any(|p| p.contains("share the id")));
     }
 
@@ -1301,7 +1391,10 @@ mod tests {
     fn a_room_id_cannot_be_reused_on_another_storey() {
         let plan = Floorplan {
             storeys: vec![
-                Storey { rooms: vec![room("a")], ..Default::default() },
+                Storey {
+                    rooms: vec![room("a")],
+                    ..Default::default()
+                },
                 Storey {
                     id: "1".into(),
                     name: "First".into(),
@@ -1320,20 +1413,43 @@ mod tests {
         let twice = |id: &str, level: i32| Floorplan {
             storeys: vec![
                 Storey::default(),
-                Storey { id: id.into(), name: "First".into(), level, ..Default::default() },
+                Storey {
+                    id: id.into(),
+                    name: "First".into(),
+                    level,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
-        assert!(twice("0", 1).check().iter().any(|p| p.contains("share the id")));
-        assert!(twice("1", 0).check().iter().any(|p| p.contains("at level 0")));
-        assert!(twice("1", 1).check().is_empty(), "a second floor is not a problem");
+        assert!(
+            twice("0", 1)
+                .check()
+                .iter()
+                .any(|p| p.contains("share the id"))
+        );
+        assert!(
+            twice("1", 0)
+                .check()
+                .iter()
+                .any(|p| p.contains("at level 0"))
+        );
+        assert!(
+            twice("1", 1).check().is_empty(),
+            "a second floor is not a problem"
+        );
     }
 
     #[test]
     fn a_tower_block_is_refused() {
         let plan = Floorplan {
             storeys: (0..MAX_STOREYS as i32 + 1)
-                .map(|n| Storey { id: n.to_string(), name: n.to_string(), level: n, ..Default::default() })
+                .map(|n| Storey {
+                    id: n.to_string(),
+                    name: n.to_string(),
+                    level: n,
+                    ..Default::default()
+                })
                 .collect(),
             ..Default::default()
         };
@@ -1357,7 +1473,15 @@ mod tests {
         let mut plan = Floorplan::default();
         plan.placement.rooms.insert(
             7,
-            On { storey: "attic".into(), at: Rect { x: 0.0, y: 0.0, w: 3.0, h: 3.0 } },
+            On {
+                storey: "attic".into(),
+                at: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 3.0,
+                    h: 3.0,
+                },
+            },
         );
         assert!(plan.check().iter().any(|p| p.contains("no storey `attic`")));
     }
@@ -1371,16 +1495,33 @@ mod tests {
         let mut plan = Floorplan {
             storeys: vec![
                 Storey {
-                    rooms: vec![PlanRoom { room_id: Some(7), ..room("a") }],
+                    rooms: vec![PlanRoom {
+                        room_id: Some(7),
+                        ..room("a")
+                    }],
                     ..Default::default()
                 },
-                Storey { id: "1".into(), name: "First".into(), level: 1, ..Default::default() },
+                Storey {
+                    id: "1".into(),
+                    name: "First".into(),
+                    level: 1,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
-        plan.placement
-            .rooms
-            .insert(7, On { storey: "1".into(), at: Rect { x: 0.0, y: 0.0, w: 9.9, h: 9.9 } });
+        plan.placement.rooms.insert(
+            7,
+            On {
+                storey: "1".into(),
+                at: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 9.9,
+                    h: 9.9,
+                },
+            },
+        );
         assert!(
             plan.check().iter().any(|p| p.contains("drawn on `0`")),
             "{:?}",
@@ -1398,9 +1539,18 @@ mod tests {
     #[test]
     fn a_room_arranged_into_nothing_is_refused() {
         let mut plan = Floorplan::default();
-        plan.placement
-            .rooms
-            .insert(7, On { storey: "0".into(), at: Rect { x: 1.0, y: 1.0, w: 0.0, h: 0.0 } });
+        plan.placement.rooms.insert(
+            7,
+            On {
+                storey: "0".into(),
+                at: Rect {
+                    x: 1.0,
+                    y: 1.0,
+                    w: 0.0,
+                    h: 0.0,
+                },
+            },
+        );
         assert_eq!(plan.check().len(), 2, "{:?}", plan.check());
     }
 
@@ -1436,12 +1586,24 @@ mod tests {
     #[test]
     fn removing_a_room_unlinks_the_shape_that_was_it() {
         let mut plan = Floorplan {
-            storeys: floor(vec![PlanRoom { room_id: Some(7), ..room("a") }]),
+            storeys: floor(vec![PlanRoom {
+                room_id: Some(7),
+                ..room("a")
+            }]),
             ..Default::default()
         };
-        plan.placement
-            .rooms
-            .insert(7, On { storey: "0".into(), at: Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } });
+        plan.placement.rooms.insert(
+            7,
+            On {
+                storey: "0".into(),
+                at: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                },
+            },
+        );
         plan.forget_room(7);
         assert_eq!(plan.storeys[0].rooms[0].room_id, None);
         assert!(plan.placement.rooms.is_empty());
@@ -1485,12 +1647,23 @@ mod tests {
     fn a_plan_drawn_before_storeys_existed_keeps_its_rooms() {
         let plan: Floorplan = serde_json::from_value(as_drawn_before_storeys()).unwrap();
 
-        assert_eq!(plan.storeys.len(), 1, "one floor, because that is what it had");
+        assert_eq!(
+            plan.storeys.len(),
+            1,
+            "one floor, because that is what it had"
+        );
         let ground = &plan.storeys[0];
-        assert_eq!((ground.id.as_str(), ground.name.as_str(), ground.level), ("0", "Ground", 0));
+        assert_eq!(
+            (ground.id.as_str(), ground.name.as_str(), ground.level),
+            ("0", "Ground", 0)
+        );
         assert_eq!(ground.rooms.len(), 1);
         assert_eq!(ground.rooms[0].id, "r1");
-        assert_eq!(ground.rooms[0].room_id, Some(3), "the link to core's kitchen survives");
+        assert_eq!(
+            ground.rooms[0].room_id,
+            Some(3),
+            "the link to core's kitchen survives"
+        );
         assert_eq!(ground.openings.len(), 1);
         assert_eq!(ground.openings[0].id, "o1");
         assert_eq!(ground.items.len(), 1);

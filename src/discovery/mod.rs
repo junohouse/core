@@ -52,6 +52,100 @@ pub struct Session {
 const MAX_STEPS: u32 = 64;
 
 impl Runtime {
+    /// Turn an mDNS result into the coordinator an adapter needs to start.
+    ///
+    /// An adapter is deliberately not a normal setup driver: its process does not exist until
+    /// a coordinator has been adopted, so asking that process to discover the coordinator is a
+    /// circular request. Its manifest already says both what service to look for and which
+    /// address property connects to it. Core owns that small, transport-level bridge from the
+    /// mDNS seed to an ordinary setup candidate; the adapter still owns everything behind the
+    /// coordinator once it starts.
+    fn adapter_discovery_step(&self, driver_id: &str, state: &Value) -> Option<SetupStep> {
+        let manifest = self.manifest_of_driver(driver_id)?;
+        if manifest.driver.runtime != crate::driver::manifest::Runtime::Adapter {
+            return None;
+        }
+        let address_property = manifest
+            .property
+            .iter()
+            .find(|property| property.name.to_lowercase().ends_with("address"))?
+            .name
+            .clone();
+        let kind = manifest
+            .proxy
+            .iter()
+            .find(|proxy| proxy.primary)
+            .or_else(|| manifest.proxy.first())
+            .map(|proxy| proxy.ty.clone())
+            .unwrap_or_default();
+
+        let mut seen = std::collections::BTreeSet::new();
+        let devices = state
+            .get("mdns_candidates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|found| {
+                let address = found.get("address")?.as_str()?.trim();
+                if address.is_empty() {
+                    return None;
+                }
+                let port = found.get("port").and_then(Value::as_u64).unwrap_or(0);
+                let endpoint = if port == 0 {
+                    address.to_string()
+                } else {
+                    format!("{address}:{port}")
+                };
+                seen.insert(endpoint.clone()).then(|| {
+                    let service = found
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mDNS");
+                    let mut properties = BTreeMap::from([(
+                        address_property.clone(),
+                        Value::String(endpoint.clone()),
+                    )]);
+                    // A network address is convenient but is not an identity: DHCP can change
+                    // it, and deleting/re-adding a coordinator gives Core a new numeric id.
+                    // Adapters that declare this optional field receive the immutable identity
+                    // advertised by the device itself, so they can retain their own durable
+                    // state across either event without teaching Core about a specific protocol.
+                    if let (Some(property), Some(access_point_id)) = (
+                        manifest
+                            .property
+                            .iter()
+                            .find(|property| property.name.eq_ignore_ascii_case("access point id")),
+                        found
+                            .get("txt")
+                            .and_then(Value::as_object)
+                            .and_then(|txt| txt.get("ap"))
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.trim().is_empty()),
+                    ) {
+                        properties.insert(
+                            property.name.clone(),
+                            Value::String(access_point_id.to_string()),
+                        );
+                    }
+                    crate::driver::host::Candidate {
+                        label: format!("{} AP · {endpoint}", manifest.driver.name),
+                        kind: kind.clone(),
+                        driver_id: driver_id.to_string(),
+                        properties,
+                        verified: format!("{service} announced this access point"),
+                        room: String::new(),
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        (!devices.is_empty()).then_some(SetupStep::Done {
+            devices,
+            rules: Vec::new(),
+            scenes: Vec::new(),
+        })
+    }
+
     /// Begin a driver's setup flow. If the driver's manifest declares an mDNS service type,
     /// the LAN is scanned for it first — a bridge that is already announcing itself should
     /// never require someone to go find its IP address and type it in.
@@ -898,9 +992,7 @@ impl Runtime {
             let rooms: Vec<crate::house::project::RoomId> = scene
                 .rooms
                 .iter()
-                .filter_map(|named| {
-                    crate::api::ai::resolve_room_exactly(&self.project, named).ok()
-                })
+                .filter_map(|named| crate::api::ai::resolve_room_exactly(&self.project, named).ok())
                 .collect();
 
             let mut steps = Vec::new();
@@ -1019,23 +1111,28 @@ pub fn begin(
     say: &dyn Fn(&str),
     stop: &dyn Fn() -> bool,
 ) -> Result<Session, String> {
-    let session = {
+    let (session, adapter_candidate) = {
         let mut held = rt.lock();
         if !held.driver_loaded(driver_id) {
             return Err(format!("no driver `{driver_id}` is installed"));
         }
         held.next_session += 1;
-        Session {
+        let adapter_candidate = held.adapter_discovery_step(driver_id, &state);
+        let session = Session {
             id: held.next_session,
             driver_id: driver_id.to_string(),
             state,
-            step: SetupStep::Wait {
+            step: adapter_candidate.clone().unwrap_or(SetupStep::Wait {
                 title: "Starting".into(),
                 body: String::new(),
                 retry_ms: 0,
-            },
-        }
+            }),
+        };
+        (session, adapter_candidate.is_some())
     };
+    if adapter_candidate {
+        return Ok(session);
+    }
     drive_shared(rt, session, &Args::new(), true, say, stop)
 }
 

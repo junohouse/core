@@ -11,6 +11,8 @@ import type {
   DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Floorplan,
+  AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
+  WorldModel,
 } from "./types";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -27,6 +29,69 @@ const post = <T>(path: string, body: unknown) =>
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+
+/** The AI server is deliberately separate from Core: it owns model weights and can restart or
+ * move to a stronger host without ever taking device control down.  The configurator normally
+ * finds it on the same LAN host at 7100; `?ai=http://host:port` is a useful override for a
+ * remote model box or a tunnel. */
+function aiBase(): string {
+  const selected = new URLSearchParams(window.location.search).get("ai");
+  return (selected || `http://${window.location.hostname}:7100`).replace(/\/+$/, "");
+}
+
+async function askAi(said: string, room: string, sessionId: string): Promise<AiTurn> {
+  const path = `${aiBase()}/ask`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ said, room, sessionId, minimal: true }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const body = await response.json().catch(() => ({})) as { error?: unknown } & AiTurn;
+  if (!response.ok) throw new Error(typeof body.error === "string" ? body.error : `${path}: ${response.status}`);
+  return body;
+}
+
+async function initialAiSetup(): Promise<InitialAutomationSetup> {
+  const path = `${aiBase()}/setup/automations`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const body = await response.json().catch(() => ({})) as InitialAutomationSetup;
+  if (!response.ok) throw new Error(body.error ?? `${path}: ${response.status}`);
+  return body;
+}
+
+async function reviseSuggestionWithAi(
+  suggestion: number,
+  request: string,
+): Promise<SuggestionRevision> {
+  const path = `${aiBase()}/setup/automations/revise`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ suggestion, request }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const body = await response.json().catch(() => ({})) as SuggestionRevision;
+  if (!response.ok) throw new Error(body.error ?? `${path}: ${response.status}`);
+  return body;
+}
 
 /** A replace. There is exactly one of these and it is the floorplan: core takes the drawing
  *  whole because a plan is edited by one person at a board, and "move this wall 20 cm" is a diff
@@ -88,8 +153,49 @@ async function setupJob(path: string, body: unknown) {
 export const api = {
   project: () => json<Project>("/project"),
 
+  houseSettings: () => json<HouseSettings>("/house-settings"),
+
+  saveHouseSettings: (patch: Partial<Pick<HouseSettings,
+    "name" | "description" | "address" | "timezone" | "testing_mode">> & {
+      latitude?: number; longitude?: number; clear_position?: boolean;
+    }) => post<HouseSettings & { error?: string }>("/house-settings", patch),
+
+  geocodeAddress: (address: string) =>
+    post<{ ok?: boolean; provider?: string; matches?: AddressMatch[]; error?: string }>(
+      "/geocode/address", { address },
+    ),
+
+  /** Temporarily isolate every physical bridge and run the configured house in simulation. */
+  setTestingMode: (enabled: boolean) =>
+    post<{ ok?: boolean; testing_mode?: boolean; error?: string }>("/testing-mode", { enabled }),
+
+  /** Preserve one configured device's exact resolved contracts as a permanent dummy copy. */
+  cloneDummy: (device: number) =>
+    post<{ ok?: boolean; device?: number; error?: string }>("/device/dummy-copy", { device }),
+
+  /** Natural-language command entry point for the configurator.  This never bypasses Core's
+   * tool validation; it only talks to the AI server's `POST /ask` front door. */
+  askAi,
+
+  /** Ask the accuracy tier to inspect and simulate the completed installation. Its only write
+   * is a pending proposal queue; accepting one remains a separate installer action. */
+  initialAiSetup,
+
+  /** Ask the accuracy tier to revise one pending proposal. The AI only gets read/simulation
+   * tools, and Core keeps the verified result staged until a separate approval. */
+  reviseSuggestionWithAi,
+
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
 
+  world: () => json<WorldModel>("/world-model"),
+
+  saveWorld: (world: WorldModel) =>
+    json<{ ok?: boolean; unplaced?: number[]; unattached?: number[]; problems?: string[]; error?: string }>("/world-model", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(world),
+    }),
+
+  importWorld: (world: unknown) =>
+    post<{ ok?: boolean; report?: string[]; problems?: string[]; error?: string }>("/world-model/import", world),
   previewAutomation: (doc: unknown) =>
     post<SpatialPreview>("/automation/preview", doc),
 
@@ -215,8 +321,11 @@ export const api = {
   setProperty: (device: number, name: string, value: unknown) =>
     post<{ ok?: boolean; error?: string }>("/device/property", { device, name, value }),
 
+  updateDeviceContext: (device: number, patch: Record<string, unknown>) =>
+    post<{ ok?: boolean; error?: string }>("/device/context", { device, ...patch }),
+
   /** Put a dummy device where the hardware would be: trip a sensor, open a contact, set a
-   *  temperature. Dev mode only, and only dummies — core refuses anything else. */
+   *  temperature. Only explicitly labelled dummies — core refuses anything else. */
   setDummyState: (binding: number, key: string, value: unknown) =>
     post<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", { binding, key, value }),
 
@@ -257,8 +366,9 @@ export const api = {
    *  person's words come through and resolves names the way the assistant does, while this one is
    *  handed ids the drawing already knows. */
   saveScene: (title: string, rooms: number[],
-              steps: { binding: number; command: string; args: Record<string, unknown> }[]) =>
-    post<{ ok?: boolean; scene?: number; error?: string }>("/scene", { title, rooms, steps }),
+              steps: { binding: number; command: string; args: Record<string, unknown> }[],
+              id?: number) =>
+    post<{ ok?: boolean; scene?: number; error?: string }>("/scene", { id, title, rooms, steps }),
 
   activateScene: (scene: number) =>
     post<{ ok?: boolean; did?: string[]; problems?: string[]; error?: string }>(
@@ -349,7 +459,7 @@ export const api = {
    *  "no habits here" looks broken for the first fortnight. */
   suggestions: () =>
     json<{ suggestions: Suggestion[]; events: number; observed_days: number;
-           window_days: number; error?: string }>("/suggestions"),
+           window_days: number; initial_setup_started?: boolean; error?: string }>("/suggestions"),
 
   /** Routines waiting for a review. Nothing here has been shown to the household. */
   unreviewed: () =>
@@ -365,6 +475,11 @@ export const api = {
   acceptSuggestion: (suggestion: number) =>
     post<{ ok?: boolean; automation?: number; summary?: string; error?: string }>(
       "/suggestions/accept", { suggestion }),
+
+  /** Save a manual edit back into the review queue without creating a live rule. */
+  reviseSuggestion: (suggestion: number, automation: Doc, note: string) =>
+    post<SuggestionRevision>(
+      "/suggestions/revise", { suggestion, automation, note, source: "ui" }),
 
   /** Turn one down. Without `snooze_days` it is never offered again — which is the property
    *  that decides whether this feature is welcome or a nuisance. */

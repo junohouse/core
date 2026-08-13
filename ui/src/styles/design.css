@@ -119,6 +119,29 @@
 .chips button.clear { border-style:dashed; }
 .chips .n { opacity:.6; }
 
+/* Authored AI context. Lists have real add/remove rows instead of asking installers to remember
+   comma and pipe separators; facts stay compact enough to scan beside ordinary properties. */
+.context-fields { display:grid; gap:16px; padding:14px; border-top:1px solid var(--line); }
+.context-field { display:grid; gap:6px; min-width:0; }
+.context-field > input, .context-field > textarea { width:100%; resize:vertical; line-height:1.4; }
+.context-label { color:var(--dim); font-size:11px; font-weight:650; letter-spacing:.06em;
+  text-transform:uppercase; }
+.context-label span { margin-left:6px; font-weight:450; letter-spacing:0; text-transform:none;
+  opacity:.7; }
+.context-list { display:grid; gap:6px; }
+.context-entry, .context-add { display:flex; align-items:flex-start; gap:6px; min-width:0; }
+.context-entry > .context-field, .context-add > input, .context-add > textarea { flex:1; min-width:0; }
+.context-entry .context-field > input, .context-entry .context-field > textarea { width:100%; }
+.context-entry textarea, .context-add textarea { resize:vertical; line-height:1.35; }
+.context-remove { width:30px; height:30px; flex:0 0 30px; border:1px solid var(--line);
+  border-radius:6px; background:transparent; color:var(--dim); font-size:18px; line-height:1; }
+.context-remove:hover { color:var(--bad); border-color:var(--bad); }
+.context-add .act { min-height:30px; }
+.context-fact > .context-field:first-child, .context-fact > input:first-child { flex:0 1 35%; }
+.context-readonly { display:grid; gap:5px; color:var(--dim); font-size:12px; }
+.context-readonly > div { padding:7px 9px; border:1px solid var(--line); border-radius:6px;
+  background:var(--side); }
+
 /* One line a driver, not two: the catalogue is long enough that the list is scrolled more
    than it is read, and a name with its proxies beside it is the whole row. */
 .item { display:flex; align-items:baseline; gap:8px; padding:3px 10px; cursor:grab;

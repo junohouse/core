@@ -24,6 +24,7 @@
 
 use jiff::civil;
 use jiff::tz::TimeZone;
+use std::sync::{OnceLock, RwLock};
 
 /// The house's timezone, resolved once.
 ///
@@ -36,20 +37,52 @@ use jiff::tz::TimeZone;
 /// anybody meant.
 pub const DEFAULT_ZONE: &str = "America/New_York";
 
-fn zone() -> &'static Zone {
-    use std::sync::OnceLock;
-    static ZONE: OnceLock<Zone> = OnceLock::new();
-    ZONE.get_or_init(Zone::from_env)
+fn configured_zone() -> &'static RwLock<Zone> {
+    static ZONE: OnceLock<RwLock<Zone>> = OnceLock::new();
+    ZONE.get_or_init(|| RwLock::new(Zone::from_env()))
+}
+
+fn zone() -> Zone {
+    configured_zone()
+        .read()
+        .expect("house clock lock was poisoned")
+        .clone()
 }
 
 /// How the house works out its own wall clock.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Zone {
     /// A real timezone, with its own history of when the clocks changed.
     Named(TimeZone),
     /// A fixed offset in minutes. Kept because houses already run on it, and dropping it would
     /// silently move every existing schedule by an hour.
     Fixed(i64),
+}
+
+/// Change the live house clock to an IANA time zone.
+///
+/// This is deliberately runtime-configurable: a settings panel that merely writes an environment
+/// variable for the next reboot leaves today's schedules wrong. The chosen name is persisted in
+/// the project by the caller and applied again during restore.
+pub fn configure(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("timezone is required".into());
+    }
+    let timezone = TimeZone::get(name).map_err(|error| {
+        format!("`{name}` is not an IANA timezone like America/Los_Angeles: {error}")
+    })?;
+    *configured_zone()
+        .write()
+        .map_err(|_| "house clock lock was poisoned".to_string())? = Zone::Named(timezone);
+    Ok(())
+}
+
+/// Return to the process configuration for an older/imported project with no stored zone.
+pub fn reset() {
+    if let Ok(mut current) = configured_zone().write() {
+        *current = Zone::from_env();
+    }
 }
 
 impl Zone {
@@ -99,7 +132,7 @@ impl Zone {
 
 /// The local wall-clock time at a unix instant, in the house's zone.
 fn civil_at(unix: i64) -> civil::DateTime {
-    civil_at_in(zone(), unix)
+    civil_at_in(&zone(), unix)
 }
 
 /// As [`civil_at`], against a zone given explicitly.
@@ -139,7 +172,7 @@ fn civil_at_in(zone: &Zone, unix: i64) -> civil::DateTime {
 
 /// Minutes since local midnight.
 pub fn minute_of_day(unix: i64) -> u32 {
-    minute_of_day_in(zone(), unix)
+    minute_of_day_in(&zone(), unix)
 }
 
 fn minute_of_day_in(zone: &Zone, unix: i64) -> u32 {
@@ -149,7 +182,7 @@ fn minute_of_day_in(zone: &Zone, unix: i64) -> u32 {
 
 /// Day of the week, `0` Sunday to `6` Saturday — the convention the automation format uses.
 pub fn weekday(unix: i64) -> u8 {
-    weekday_in(zone(), unix)
+    weekday_in(&zone(), unix)
 }
 
 fn weekday_in(zone: &Zone, unix: i64) -> u8 {
@@ -176,7 +209,7 @@ pub fn local_day(unix: i64) -> i64 {
 /// is a different number in June than in December. Asking for "the" offset without an instant is
 /// the bug this module exists to remove.
 pub fn offset_minutes(unix: i64) -> i64 {
-    match zone() {
+    match &zone() {
         Zone::Named(tz) => {
             let Ok(ts) = jiff::Timestamp::from_second(unix) else {
                 return 0;
@@ -197,21 +230,21 @@ pub fn at_local_time(near: i64, hour: u32, minute: u32) -> Option<i64> {
     let date = civil_at(near).date();
     let time = civil::Time::new(hour as i8, minute as i8, 0, 0).ok()?;
     let wanted = date.to_datetime(time);
-    match zone() {
+    match &zone() {
         Zone::Named(tz) => tz
             .to_zoned(wanted)
             .ok()
             .map(|zoned| zoned.timestamp().as_second()),
         Zone::Fixed(minutes) => {
             let day = local_day(near);
-            Some(day * 86_400 + (hour as i64) * 3600 + (minute as i64) * 60 - minutes * 60)
+            Some(day * 86_400 + (hour as i64) * 3600 + (minute as i64) * 60 - *minutes * 60)
         }
     }
 }
 
 /// What the house calls its own timezone, for showing back to whoever configured it.
 pub fn describe() -> String {
-    match zone() {
+    match &zone() {
         Zone::Named(tz) => tz.iana_name().unwrap_or("system").to_string(),
         Zone::Fixed(0) => "UTC".to_string(),
         Zone::Fixed(minutes) => format!("UTC{:+}:{:02}", minutes / 60, (minutes % 60).abs()),
@@ -299,7 +332,10 @@ mod tests {
     /// failure that hides: the schedules still run, just not when anybody meant.
     #[test]
     fn the_default_zone_is_a_real_place() {
-        assert!(TimeZone::get(DEFAULT_ZONE).is_ok(), "{DEFAULT_ZONE} should resolve");
+        assert!(
+            TimeZone::get(DEFAULT_ZONE).is_ok(),
+            "{DEFAULT_ZONE} should resolve"
+        );
         let ny = Zone::Named(TimeZone::get(DEFAULT_ZONE).unwrap());
         // January is EST, five hours behind.
         assert_eq!(minute_of_day_in(&ny, utc(2026, 1, 15, 12)), 7 * 60);

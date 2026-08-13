@@ -11,7 +11,9 @@ import { coerce } from "../../../lib/project";
  *
  *  Built from the contract's own state keys, like every other control surface here, so a
  *  proxy written tomorrow is simulable the day it lands. */
-export function Simulate({ device, refresh }: { device: Device; refresh: () => void }) {
+export function Simulate({ device, refresh, temporary = false }: {
+  device: Device; refresh: () => void; temporary?: boolean;
+}) {
   const [err, setErr] = useState<string | null>(null);
 
   async function set(binding: number, key: string, value: unknown) {
@@ -24,8 +26,9 @@ export function Simulate({ device, refresh }: { device: Device; refresh: () => v
     <>
       <div className="section">Simulate</div>
       <p className="hint">
-        There is no hardware behind this one. Set what it would be reporting and the house
-        reacts as it would to the real thing.
+        {temporary
+          ? "Testing Mode is handling this device locally. Set what it would report and the house reacts without contacting its bridge."
+          : "There is no hardware behind this one. Set what it would be reporting and the house reacts as it would to the real thing."}
       </p>
       {err && <p className="err" style={{ padding: "0 14px 8px" }}>{err}</p>}
 

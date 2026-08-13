@@ -18,6 +18,8 @@
 //!
 //! ```text
 //!   GET  /health
+//!   GET  /house-settings       identity, clock, location and operating mode; POST updates it
+//!   POST /geocode/address      resolve one U.S. address through the Census Bureau
 //!   GET  /rooms                 every room, with aliases
 //!   GET  /room?name=...         the room digest — what the model reads
 //!   GET  /tools                 tool definitions, OpenAI function-calling shape
@@ -38,11 +40,12 @@
 //!   GET  /project               everything the configurator draws
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
+//!   GET  /scenes                Core scenes plus read-only per-controller deployment plans
+//!   POST /scene                 create/update {id?, title, rooms, steps}; /scene/capture keeps
+//!                               current state, /preview and /plan never send, /activate, /remove
 //!   GET  /floorplan/underlay    the scan being traced over, as bytes
 //!   POST /floorplan/underlay    a PNG or a JPEG, raw; sniffed, capped at 8 MB
 //!   DELETE /floorplan/underlay  throw the scan away once the walls are drawn
-//!   POST /scene                 write one out: {title, rooms, steps}; /scene/capture keeps
-//!                               what a room is already doing, /activate, /remove
 //!   POST /import                replace this controller's project with an exported one
 //!   GET  /drivers               available drivers; POST /drivers/install, /drivers/remove
 //!   POST /setup/start           begin a driver's own setup flow; /setup/advance, /setup/adopt
@@ -60,6 +63,7 @@
 //! - [`ai`] the assistant's tool surface, and [`mcp`] the same surface as MCP.
 
 pub mod ai;
+mod geocode;
 pub mod job;
 pub mod mcp;
 pub mod site;
@@ -68,6 +72,64 @@ use crate::runtime::Runtime;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+#[derive(serde::Deserialize)]
+struct WrittenScene {
+    /// Present when an editor is modifying one exact scene. Capture-style callers omit it and
+    /// retain the convenient same-name replacement semantics of `Project::put_scene`.
+    #[serde(default)]
+    id: Option<crate::house::scene::SceneId>,
+    title: String,
+    #[serde(default)]
+    rooms: Vec<crate::house::project::RoomId>,
+    steps: Vec<crate::house::scene::SceneStep>,
+}
+
+fn validate_written_scene(rt: &Runtime, req: &WrittenScene) -> Result<(), String> {
+    if req.title.trim().is_empty() {
+        return Err("a scene needs a name".into());
+    }
+    if req.steps.is_empty() {
+        return Err("a scene with no steps is not a scene".into());
+    }
+    for room in &req.rooms {
+        if rt.project.room(*room).is_none() {
+            return Err(format!("no room {room}"));
+        }
+    }
+    for step in &req.steps {
+        if rt.project.binding(step.binding).is_none() {
+            return Err(format!("no binding {}", step.binding));
+        }
+        let Some(contract) = rt.contract_of(step.binding) else {
+            return Err(format!("binding {}'s driver is not loaded", step.binding));
+        };
+        let Some(proxy) = rt.proxies.get(&contract.proxy_type) else {
+            return Err(format!("binding {}'s driver is not loaded", step.binding));
+        };
+        if let Err(error) = proxy.validate_call(contract, &step.command, &step.args) {
+            return Err(format!("binding {}: {error}", step.binding));
+        }
+    }
+    Ok(())
+}
+
+fn scene_preview(rt: &Runtime, scene: &crate::house::scene::Scene) -> Value {
+    let actions: Vec<Value> = scene
+        .steps
+        .iter()
+        .map(|step| json!({
+            "kind": "device", "binding": step.binding,
+            "command": step.command, "args": step.args,
+        }))
+        .collect();
+    rt.project.world.preview_automation(
+        &rt.project,
+        rt.all_state(),
+        &json!({ "name": scene.title, "trigger": [], "condition": [], "action": actions }),
+        Some(true),
+    )
+}
 
 /// Serve without writing anything down. The demo house is rebuilt from code each start, so
 /// there is nothing worth keeping; a real controller uses [`serve_with`].
@@ -265,8 +327,16 @@ async fn json_route(
             &param,
             &body,
         );
+        if method == "POST" && path == "/testing-mode" {
+            // Drop every held TCP/WebSocket/SSE session immediately. Runtime has already
+            // stopped adapters and cleared queued output; replacing Io closes the remaining
+            // bridge sockets so Testing Mode is physically isolated as well as logically so.
+            *app.io.lock() = crate::transport::Io::new();
+        }
         // Only a non-GET can have changed anything, so a screen polling costs nothing.
-        settle(&app.rt, &app.io, app.store.as_ref(), method != "GET");
+        // Address lookup is a POST to keep a private address out of URLs, but it is read-only.
+        let changed = method != "GET" && path != "/geocode/address";
+        settle(&app.rt, &app.io, app.store.as_ref(), changed);
         answer
     })
     .await;
@@ -409,7 +479,8 @@ fn housekeeping_loop(
         // own timeout here and nobody else's.
         for problem in crate::transport::pump(&rt, &io) {
             eprintln!("io: {problem}");
-            rt.lock().record_log(None, "warn", format!("transport: {problem}"));
+            rt.lock()
+                .record_log(None, "warn", format!("transport: {problem}"));
         }
         crate::transport::listen(&rt, &io);
 
@@ -423,10 +494,7 @@ fn housekeeping_loop(
 /// or the adapter ABI asynchronous. A boolean plus condvar is sufficient: state is held in the
 /// runtime inbox, and coalescing wakeups means a busy mesh makes one prompt lock acquisition that
 /// drains every queued frame rather than one wake per packet.
-fn adapter_event_loop(
-    rt: Arc<Mutex<Runtime>>,
-    wake: Arc<(Mutex<bool>, parking_lot::Condvar)>,
-) {
+fn adapter_event_loop(rt: Arc<Mutex<Runtime>>, wake: Arc<(Mutex<bool>, parking_lot::Condvar)>) {
     let (pending, ready) = &*wake;
     loop {
         let mut pending = pending.lock();
@@ -514,7 +582,9 @@ impl Housekeeping {
             }
             match store.prune_automation_audit_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => println!("history: pruned {n} automation audit record(s) past the retention window"),
+                Ok(n) => println!(
+                    "history: pruned {n} automation audit record(s) past the retention window"
+                ),
                 Err(e) => eprintln!("history: could not prune automation audit: {e:#}"),
             }
         }
@@ -754,10 +824,144 @@ fn route(
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
 
+        ("POST", "/geocode/address") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(address) = req.get("address").and_then(Value::as_str) else {
+                return json!({ "error": "address must be text" });
+            };
+            match geocode::census(address) {
+                Ok(matches) => json!({
+                    "ok": true,
+                    "provider": "U.S. Census Geocoder",
+                    "matches": matches,
+                }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
+        // Identity and the handful of whole-house facts shared by both frontends. This is one
+        // document because name, timezone and coordinates describe the same installation; a
+        // partial POST keeps fields a panel did not edit.
+        ("GET", "/house-settings") => {
+            let rt = rt.lock();
+            house_settings_json(&rt)
+        }
+
+        ("POST", "/house-settings") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let mut rt = rt.lock();
+            let mut settings = rt.project.settings.clone();
+            let mut position = rt.project.position;
+
+            if let Some(value) = req.get("name") {
+                let Some(name) = value.as_str().map(str::trim) else {
+                    return json!({ "error": "name must be text" });
+                };
+                if name.is_empty() || name.chars().count() > 80 {
+                    return json!({ "error": "name must be 1 to 80 characters" });
+                }
+                settings.name = name.to_string();
+            }
+            if let Some(value) = req.get("description") {
+                let Some(description) = value.as_str().map(str::trim) else {
+                    return json!({ "error": "description must be text" });
+                };
+                if description.chars().count() > 2_000 {
+                    return json!({ "error": "description must be at most 2000 characters" });
+                }
+                settings.description = description.to_string();
+            }
+            if let Some(value) = req.get("address") {
+                let Some(address) = value.as_str().map(str::trim) else {
+                    return json!({ "error": "address must be text" });
+                };
+                if address.chars().count() > 200 {
+                    return json!({ "error": "address must be at most 200 characters" });
+                }
+                settings.address = address.to_string();
+            }
+
+            let timezone = match req.get("timezone") {
+                None => None,
+                Some(value) => match value.as_str() {
+                    Some(value) => Some(value.trim().to_string()),
+                    None => return json!({ "error": "timezone must be an IANA timezone name" }),
+                },
+            };
+
+            let has_latitude = req.get("latitude").is_some();
+            let has_longitude = req.get("longitude").is_some();
+            if has_latitude != has_longitude {
+                return json!({ "error": "latitude and longitude must be changed together" });
+            }
+            if has_latitude {
+                match (
+                    req.get("latitude").and_then(Value::as_f64),
+                    req.get("longitude").and_then(Value::as_f64),
+                ) {
+                    (Some(latitude), Some(longitude))
+                        if (-90.0..=90.0).contains(&latitude)
+                            && (-180.0..=180.0).contains(&longitude) =>
+                    {
+                        position = Some(crate::house::project::Position {
+                            latitude,
+                            longitude,
+                        });
+                    }
+                    _ => return json!({ "error": "that is not a place on Earth" }),
+                }
+            }
+            if req.get("clear_position").and_then(Value::as_bool) == Some(true) {
+                position = None;
+            }
+            let testing_mode = match req.get("testing_mode") {
+                None => None,
+                Some(value) => match value.as_bool() {
+                    Some(value) => Some(value),
+                    None => return json!({ "error": "testing_mode must be true or false" }),
+                },
+            };
+
+            // Last validation and first mutation. Everything above can refuse without leaving a
+            // half-saved identity or position behind.
+            if let Some(timezone) = timezone {
+                if timezone.is_empty() {
+                    crate::house::clock::reset();
+                } else if let Err(error) = crate::house::clock::configure(&timezone) {
+                    return json!({ "error": error });
+                }
+                settings.timezone = timezone;
+            }
+            rt.project.settings = settings;
+            rt.project.position = position;
+            if let Some(enabled) = testing_mode {
+                rt.set_testing_mode(enabled);
+            }
+            house_settings_json(&rt)
+        }
+
+        ("POST", "/testing-mode") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(enabled) = req.get("enabled").and_then(Value::as_bool) else {
+                return json!({ "error": "enabled must be true or false" });
+            };
+            let mut rt = rt.lock();
+            rt.set_testing_mode(enabled);
+            json!({ "ok": true, "testing_mode": rt.testing_mode() })
+        }
+
         // A bounded, newest-first live diagnostic trail. It lives in Runtime so this works for
         // every transport/driver and the configurator never has to scrape a terminal.
         ("GET", "/logs") => {
-            let limit = param("limit").and_then(|value| value.parse::<usize>().ok()).unwrap_or(250);
+            let limit = param("limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(250);
             json!({ "entries": rt.lock().recent_logs(limit) })
         }
 
@@ -941,6 +1145,66 @@ fn route(
             }
         }
 
+        // Floorplan-derived ideas from the dedicated, read-only AI setup pass. The AI server
+        // can inspect and simulate, but this is the only write it receives: durable proposals
+        // waiting for an installer. Each document is independently re-verified here so a model
+        // cannot skip its own preview and nothing is activated by generation alone.
+        ("POST", "/automation/setup/proposals") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store — initial setup proposals cannot be kept" });
+            };
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(candidates) = req.get("proposals").and_then(Value::as_array) else {
+                return json!({ "error": "proposals must be a list" });
+            };
+            if candidates.is_empty() {
+                return json!({ "error": "the AI did not return any automation proposals" });
+            }
+            if candidates.len() > 8 {
+                return json!({ "error": "initial setup is limited to eight focused proposals" });
+            }
+            let rt = rt.lock();
+            if rt.project.world.is_empty() || rt.project.world.placements.is_empty() {
+                return json!({ "error": "draw the floor plan and place devices before running AI setup" });
+            }
+            let store = store.lock();
+            let now = crate::house::automation::unix_now();
+            let mut staged = Vec::new();
+            let mut rejected = Vec::new();
+            for (index, candidate) in candidates.iter().enumerate() {
+                let Some(doc) = candidate.get("automation") else {
+                    rejected.push(json!({ "index": index, "error": "missing automation document" }));
+                    continue;
+                };
+                let draft = match serde_json::from_value::<crate::house::automation::Automation>(doc.clone()) {
+                    Ok(draft) => draft,
+                    Err(error) => {
+                        rejected.push(json!({ "index": index, "error": format!("could not read rule: {error}") }));
+                        continue;
+                    }
+                };
+                let why = candidate.get("why").and_then(Value::as_str).unwrap_or("");
+                match crate::house::insight::stage_initial_setup(&rt, &store, draft, why, now) {
+                    Ok((suggestion, verification)) => {
+                        let mut item = suggestion_json(&rt, &suggestion);
+                        item["verification"] = serde_json::to_value(verification).unwrap_or(Value::Null);
+                        staged.push(item);
+                    }
+                    Err(error) => rejected.push(json!({
+                        "index": index,
+                        "name": doc.get("name").and_then(Value::as_str),
+                        "error": error,
+                    })),
+                }
+            }
+            if staged.is_empty() {
+                return json!({ "error": "no new proposal passed Core verification", "rejected": rejected });
+            }
+            json!({ "ok": true, "proposals": staged, "rejected": rejected })
+        }
+
         // The editor posts the rule document itself — the same shape stored on disk and the
         // same shape the assistant will emit. An `id` means replace that rule rather than add
         // one, so reopening a rule and saving it does not leave a copy behind.
@@ -988,18 +1252,37 @@ fn route(
             };
             match outcome {
                 Ok(id) => {
-                    let phase = if replace.is_some() { "changed" } else { "activated" };
-                    let name = rt.automation(id).map(|a| a.name.clone()).unwrap_or_default();
+                    let phase = if replace.is_some() {
+                        "changed"
+                    } else {
+                        "activated"
+                    };
+                    let name = rt
+                        .automation(id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_default();
                     record_automation_audit(
-                        held.as_deref(), phase, "ui", Some(id), None, &name,
-                        verification.status, json!({ "verification": verification }),
+                        held.as_deref(),
+                        phase,
+                        "ui",
+                        Some(id),
+                        None,
+                        &name,
+                        verification.status,
+                        json!({ "verification": verification }),
                     );
                     json!({ "ok": true, "automation": id, "verification": verification })
                 }
                 Err(problems) => {
                     record_automation_audit(
-                        held.as_deref(), "activated", "ui", replace, None, &rule_name,
-                        "refused", json!({ "problems": problems }),
+                        held.as_deref(),
+                        "activated",
+                        "ui",
+                        replace,
+                        None,
+                        &rule_name,
+                        "refused",
+                        json!({ "problems": problems }),
                     );
                     json!({ "error": problems.join("; ") })
                 }
@@ -1020,11 +1303,19 @@ fn route(
             let rt = rt.lock();
             let held = store.map(|store| store.lock());
             let verification = crate::house::insight::verify(
-                &rt, held.as_deref(), &rule, crate::house::automation::unix_now(),
+                &rt,
+                held.as_deref(),
+                &rule,
+                crate::house::automation::unix_now(),
             );
             record_automation_audit(
-                held.as_deref(), "verified", "ui", (rule.id != 0).then_some(rule.id),
-                None, &rule.name, verification.status,
+                held.as_deref(),
+                "verified",
+                "ui",
+                (rule.id != 0).then_some(rule.id),
+                None,
+                &rule.name,
+                verification.status,
                 json!({ "verification": verification }),
             );
             json!({ "ok": verification.ok, "verification": verification })
@@ -1038,12 +1329,27 @@ fn route(
                 return json!({ "error": "body must be JSON" });
             };
             let rt = rt.lock();
-            let preview = crate::house::insight::preview(&rt, &doc);
+            let conditions_hold = serde_json::from_value::<crate::house::automation::Automation>(doc.clone())
+                .ok()
+                .map(|rule| rt.automation_conditions_hold(&rule));
+            let preview = rt.project.world.preview_automation(
+                &rt.project,
+                rt.all_state(),
+                &doc,
+                conditions_hold,
+            );
             let held = store.map(|store| store.lock());
             record_automation_audit(
-                held.as_deref(), "previewed", "ui",
-                doc.get("id").and_then(Value::as_u64).map(|id| id as u32).filter(|id| *id != 0),
-                None, doc.get("name").and_then(Value::as_str).unwrap_or_default(), "ok",
+                held.as_deref(),
+                "previewed",
+                "ui",
+                doc.get("id")
+                    .and_then(Value::as_u64)
+                    .map(|id| id as u32)
+                    .filter(|id| *id != 0),
+                None,
+                doc.get("name").and_then(Value::as_str).unwrap_or_default(),
+                "ok",
                 json!({ "spatial": preview }),
             );
             preview
@@ -1059,11 +1365,20 @@ fn route(
             let enabled = req.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let mut rt = rt.lock();
             if rt.set_automation_enabled(id as u32, enabled) {
-                let name = rt.automation(id as u32).map(|a| a.name.clone()).unwrap_or_default();
+                let name = rt
+                    .automation(id as u32)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
                 let held = store.map(|store| store.lock());
                 record_automation_audit(
-                    held.as_deref(), if enabled { "enabled" } else { "disabled" }, "ui",
-                    Some(id as u32), None, &name, "ok", json!({ "enabled": enabled }),
+                    held.as_deref(),
+                    if enabled { "enabled" } else { "disabled" },
+                    "ui",
+                    Some(id as u32),
+                    None,
+                    &name,
+                    "ok",
+                    json!({ "enabled": enabled }),
                 );
                 json!({ "ok": true, "enabled": enabled })
             } else {
@@ -1085,9 +1400,17 @@ fn route(
                 Ok(p) => p,
                 Err(e) => return json!({ "error": e.to_string() }),
             };
+            let initial_setup_started = store.suggestions().unwrap_or_default().iter().any(|row| {
+                serde_json::from_str::<Value>(&row.doc).ok()
+                    .and_then(|doc| doc.get("kind").and_then(Value::as_str).map(str::to_owned))
+                    .as_deref() == Some("initial_setup")
+            });
             let (events, oldest) = store.history_span().unwrap_or((0, None));
             json!({
                 "suggestions": pending.iter().map(|s| suggestion_with_replay(&rt, &store, s)).collect::<Vec<_>>(),
+                // Durable across reloads and restarts. Once every setup idea has been decided,
+                // this is how the configurator distinguishes "reviewed" from "never run".
+                "initial_setup_started": initial_setup_started,
                 // So the UI can say "still learning — three days of history" instead of showing
                 // an empty list that reads as broken.
                 "events": events,
@@ -1115,8 +1438,8 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "no store" });
             };
-            let Some(binding) = param("binding")
-                .and_then(|b| b.parse::<crate::house::project::BindingId>().ok())
+            let Some(binding) =
+                param("binding").and_then(|b| b.parse::<crate::house::project::BindingId>().ok())
             else {
                 return json!({ "error": "binding is required" });
             };
@@ -1212,8 +1535,13 @@ fn route(
                 // the same thing is a prompt that needs fixing, and that is invisible otherwise.
                 Err(refused) => {
                     record_automation_audit(
-                        Some(&store), "proposed", "assistant", None, None,
-                        &proposal.routine.name, "refused",
+                        Some(&store),
+                        "proposed",
+                        "assistant",
+                        None,
+                        None,
+                        &proposal.routine.name,
+                        "refused",
                         json!({ "because": proposal.because, "error": refused.because,
                             "detail": refused.detail }),
                     );
@@ -1383,7 +1711,13 @@ fn route(
                 Ok(review) => json!({ "ok": true, "review": review.tag() }),
                 Err(e) => {
                     record_automation_audit(
-                        Some(&store), "reviewed", "reviewer", None, Some(id), "", "refused",
+                        Some(&store),
+                        "reviewed",
+                        "reviewer",
+                        None,
+                        Some(id),
+                        "",
+                        "refused",
                         json!({ "verdict": verdict.verdict, "error": e }),
                     );
                     json!({ "error": e })
@@ -1475,6 +1809,54 @@ fn route(
             accept_suggestion(&mut rt, &store, id)
         }
 
+        // Edit a staged proposal in place. This deliberately cannot create an automation: the
+        // revised document remains in the review queue until a later, explicit accept request.
+        ("POST", "/suggestions/revise") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("suggestion").and_then(Value::as_i64) else {
+                return json!({ "error": "suggestion is required" });
+            };
+            let Some(document) = req.get("automation") else {
+                return json!({ "error": "automation is required" });
+            };
+            let draft = match serde_json::from_value::<crate::house::automation::Automation>(
+                document.clone(),
+            ) {
+                Ok(draft) => draft,
+                Err(error) => {
+                    return json!({ "error": format!("could not read that rule: {error}") });
+                }
+            };
+            let note = req.get("note").and_then(Value::as_str).unwrap_or("");
+            let source = if req.get("source").and_then(Value::as_str) == Some("ai") {
+                "ai"
+            } else {
+                "ui"
+            };
+            let (rt, store) = (rt.lock(), store.lock());
+            match crate::house::insight::revise_suggestion(
+                &rt,
+                &store,
+                id,
+                draft,
+                note,
+                source,
+                crate::house::automation::unix_now(),
+            ) {
+                Ok((suggestion, verification)) => json!({
+                    "ok": true,
+                    "suggestion": suggestion_json(&rt, &suggestion),
+                    "verification": verification,
+                }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
         ("POST", "/suggestions/dismiss") => {
             let Some(store) = store else {
                 return json!({ "error": "no store" });
@@ -1495,7 +1877,13 @@ fn route(
             match store.set_suggestion_status(id, status, until) {
                 Ok(true) => {
                     record_automation_audit(
-                        Some(&store), status, "ui", None, Some(id), "", "ok",
+                        Some(&store),
+                        status,
+                        "ui",
+                        None,
+                        Some(id),
+                        "",
+                        "ok",
                         json!({ "until": until }),
                     );
                     json!({ "ok": true, "status": status })
@@ -1802,12 +2190,14 @@ fn route(
                         .bindings
                         .iter()
                         .filter(|b| b.proxy_type == want && b.device != device)
-                        .map(|b| json!({
-                            "binding": b.id,
-                            "name": b.name,
-                            "device": b.device,
-                            "device_name": name_of(b.device),
-                        }))
+                        .map(|b| {
+                            json!({
+                                "binding": b.id,
+                                "name": b.name,
+                                "device": b.device,
+                                "device_name": name_of(b.device),
+                            })
+                        })
                         .collect();
                     json!({
                         "id": c.id,
@@ -1831,10 +2221,12 @@ fn route(
                         .project
                         .signal_links
                         .iter()
-                        .filter(|l| if is_provider {
-                            l.from_device == device && l.from_connection == c.id
-                        } else {
-                            l.to_device == device && l.to_connection == c.id
+                        .filter(|l| {
+                            if is_provider {
+                                l.from_device == device && l.from_connection == c.id
+                            } else {
+                                l.to_device == device && l.to_connection == c.id
+                            }
                         })
                         .map(|l| {
                             let (d, id) = if is_provider {
@@ -1860,14 +2252,19 @@ fn route(
                         .flat_map(|d| {
                             let far = rt.manifest_of(d.id);
                             far.into_iter().flat_map(move |m| {
-                                m.connection.iter().filter(move |x| {
-                                    x.class == c.class && (x.dir
-                                        == driver_sdk::manifest::Direction::Provider)
-                                        != is_provider
-                                }).map(move |x| json!({
-                                    "device": d.id, "connection": x.id,
-                                    "device_name": d.name, "name": x.name,
-                                }))
+                                m.connection
+                                    .iter()
+                                    .filter(move |x| {
+                                        x.class == c.class
+                                            && (x.dir == driver_sdk::manifest::Direction::Provider)
+                                                != is_provider
+                                    })
+                                    .map(move |x| {
+                                        json!({
+                                            "device": d.id, "connection": x.id,
+                                            "device_name": d.name, "name": x.name,
+                                        })
+                                    })
                             })
                         })
                         .collect();
@@ -2166,13 +2563,10 @@ fn route(
         // Put a dummy device where it would be if the hardware existed: trip a motion sensor,
         // open a door contact, set a temperature.
         //
-        // Only dummies, and only in dev mode. It goes in the same door a driver's own socket
+        // Only explicitly-labelled dummies. It goes in the same door a driver's own socket
         // traffic does, so a hand-tripped sensor validates, journals and fires rules exactly as
-        // the real thing would — which is the only reason mocking a house is worth anything.
+        // the real thing would. Real hardware is refused below regardless of what the UI sends.
         ("POST", "/dev/set") => {
-            if !crate::driver::dummy::dev_mode() {
-                return json!({ "error": "this controller is not in dev mode" });
-            }
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
@@ -2188,40 +2582,31 @@ fn route(
             let Some(b) = rt.project.binding(binding as u32) else {
                 return json!({ "error": format!("no binding {binding}") });
             };
-            let (device, local) = (b.device, b.local);
+            let device = b.device;
             // A real driver would be handed a note it has never heard of. Refusing is cheaper
             // than finding out what each one does with it.
-            if !rt
-                .project
-                .device(device)
-                .is_some_and(|d| d.driver_id.starts_with("dummy."))
+            if !rt.testing_mode()
+                && !rt
+                    .project
+                    .device(device)
+                    .is_some_and(|d| d.driver_id.starts_with("dummy."))
             {
                 return json!({ "error": "only a dummy device can be set by hand" });
             }
-
-            let mut args = crate::driver::Args::new();
-            args.insert("proxy".into(), json!(local));
-            args.insert("key".into(), json!(key));
-            args.insert("value".into(), value);
-            // The rest of the event, when `key` names one rather than a state key — which key of
-            // a keypad was touched. The dummy has read this since it learned to be pressed; this
-            // route never sent it, so every hand-fired press landed on key 1.
-            if let Some(params) = req.get("params") {
-                args.insert("params".into(), params.clone());
-            }
-            let at = rt.now();
-            let issued = crate::house::command::Issued::new(
-                crate::house::command::Command::Report {
-                    device,
-                    note: crate::driver::dummy::SET.into(),
-                    args,
-                },
-                crate::runtime::Cause::Device,
-                at,
-            );
-            match issued.apply(&mut rt) {
-                Ok(outcome) => json!({ "ok": true, "fired": outcome.fired.len() }),
-                Err(e) => json!({ "error": e }),
+            let params = req.get("params").cloned();
+            let result = rt.as_caused_by(crate::runtime::Cause::Device, |rt| {
+                rt.simulate_report(binding as u32, key, value, params)
+            });
+            match result {
+                Ok(events) => {
+                    let fired = rt.fire(&events);
+                    json!({
+                        "ok": true,
+                        "events": events,
+                        "fired": fired.len(),
+                    })
+                }
+                Err(e) => json!({ "error": e.to_string() }),
             }
         }
 
@@ -2352,28 +2737,51 @@ fn route(
                 return json!({ "error": "the world model is not drawable", "problems": problems });
             }
             let mut rt = rt.lock();
-            let known: std::collections::BTreeSet<u32> =
-                rt.project.bindings.iter().map(|binding| binding.id).collect();
+            let known: std::collections::BTreeSet<u32> = rt
+                .project
+                .bindings
+                .iter()
+                .map(|binding| binding.id)
+                .collect();
+            let contacts: std::collections::BTreeSet<u32> = rt
+                .project
+                .bindings
+                .iter()
+                .filter(|binding| binding.proxy_type == "contact")
+                .map(|binding| binding.id)
+                .collect();
             let mut model = model;
-            let unplaced: Vec<u32> = model.placements.keys().copied()
-                .filter(|binding| !known.contains(binding)).collect();
-            model.placements.retain(|binding, _| known.contains(binding));
+            let unplaced: Vec<u32> = model
+                .placements
+                .keys()
+                .copied()
+                .filter(|binding| !known.contains(binding))
+                .collect();
+            model
+                .placements
+                .retain(|binding, _| known.contains(binding));
+            let mut unattached = Vec::new();
+            for floor in &mut model.floors {
+                for boundary in &mut floor.boundaries {
+                    for opening in &mut boundary.openings {
+                        if opening
+                            .contact_binding
+                            .is_some_and(|binding| !contacts.contains(&binding))
+                        {
+                            unattached.extend(opening.contact_binding.take());
+                        }
+                    }
+                }
+            }
             rt.project.world = model;
-            // Folded on the way in, not left sitting in the field. Nothing reads a world model to
-            // answer anything any more — coverage, the automation preview and the room card all
-            // come off the floorplan — so a model accepted and stored would be a document that
-            // saved cleanly and changed nothing about the house, which is the worst way for this
-            // route to stop working. The fold refuses and says so when there is already a plan
-            // drawn, and that report is what the installer needs.
-            let report = crate::world_migration::fold(&mut rt.project);
-            json!({ "ok": true, "unplaced": unplaced, "report": report })
+            json!({ "ok": true, "unplaced": unplaced, "unattached": unattached })
         }
 
         ("POST", "/world-model/import") => {
             let Ok(value) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let (model, mut report) = match crate::world::import_value(value) {
+            let (mut model, mut report) = match crate::world::import_value(value) {
                 Ok(model) => model,
                 Err(error) => return json!({ "error": error }),
             };
@@ -2382,6 +2790,30 @@ fn route(
                 return json!({ "error": "the imported model is not drawable", "problems": problems });
             }
             let mut rt = rt.lock();
+            let contacts: std::collections::BTreeSet<u32> = rt
+                .project
+                .bindings
+                .iter()
+                .filter(|binding| binding.proxy_type == "contact")
+                .map(|binding| binding.id)
+                .collect();
+            let mut unattached = 0usize;
+            for floor in &mut model.floors {
+                for boundary in &mut floor.boundaries {
+                    for opening in &mut boundary.openings {
+                        if opening
+                            .contact_binding
+                            .is_some_and(|binding| !contacts.contains(&binding))
+                        {
+                            opening.contact_binding = None;
+                            unattached += 1;
+                        }
+                    }
+                }
+            }
+            if unattached > 0 {
+                report.push(format!("Ignored {unattached} contact attachment(s) that are not contact inputs in this project."));
+            }
             rt.project.world = model;
             // Same reason as the `PUT` above: a scan that landed nowhere any behaviour reads is a
             // capture somebody waited twenty minutes for and cannot use.
@@ -2479,7 +2911,12 @@ fn route(
             let members: Vec<u32> = req
                 .get("members")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_u64).map(|d| d as u32).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|d| d as u32)
+                        .collect()
+                })
                 .unwrap_or_default();
             if members.is_empty() {
                 return json!({ "error": "a group needs at least one device in it" });
@@ -2570,6 +3007,56 @@ fn route(
             json!({ "ok": true })
         }
 
+        // Human meaning for an installed item. Driver properties say how to reach hardware;
+        // this says what people call it and what role it has in the room. Keeping the two
+        // surfaces separate prevents an authored alias from ever being handed to a driver.
+        ("POST", "/device/context") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            let mut rt = rt.lock();
+            let Some(device) = rt.project.devices.iter_mut().find(|d| d.id == id as u32) else {
+                return json!({ "error": format!("no device {id}") });
+            };
+            if let Some(v) = req.get("aliases").and_then(Value::as_array) {
+                let mut aliases: Vec<String> = v
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                aliases.sort_by_key(|alias| alias.to_lowercase());
+                aliases.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                device.context.aliases = aliases;
+            }
+            if let Some(v) = req.get("description").and_then(Value::as_str) {
+                device.context.description = v.trim().to_string();
+            }
+            if let Some(v) = req.get("notes").and_then(Value::as_array) {
+                device.context.notes = v
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Some(v) = req.get("facts").and_then(Value::as_object) {
+                device.context.facts = v
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        let key = key.trim();
+                        (!key.is_empty()).then(|| (key.to_string(), value.clone()))
+                    })
+                    .collect();
+            }
+            json!({ "ok": true })
+        }
+
         // Room context: what the assistant is told about a room beyond its device list.
         ("POST", "/room/update") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
@@ -2625,6 +3112,15 @@ fn route(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
+                    .collect();
+            }
+            if let Some(v) = req.get("facts").and_then(Value::as_object) {
+                room.context.facts = v
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        let key = key.trim();
+                        (!key.is_empty()).then(|| (key.to_string(), value.clone()))
+                    })
                     .collect();
             }
             json!({ "ok": true })
@@ -2727,6 +3223,20 @@ fn route(
             json!({ "ok": true })
         }
 
+        ("POST", "/device/dummy-copy") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            let mut rt = rt.lock();
+            match rt.clone_as_dummy(device as u32) {
+                Ok(copy) => json!({ "ok": true, "device": copy }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
         ("POST", "/device/remove") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -2767,62 +3277,71 @@ fn route(
             // refused by the parser instead of arriving as a `null` for a check further down to
             // remember. Parsed with the lock not held: a malformed body is the common case at an
             // unauthenticated boundary, and nothing about it needs the house stopped.
-            #[derive(serde::Deserialize)]
-            struct Written {
-                title: String,
-                #[serde(default)]
-                rooms: Vec<crate::house::project::RoomId>,
-                steps: Vec<crate::house::scene::SceneStep>,
-            }
-            let Ok(req) = serde_json::from_slice::<Written>(body) else {
+            let Ok(req) = serde_json::from_slice::<WrittenScene>(body) else {
                 return json!({ "error":
-                    "body is {title, rooms: [room id], steps: [{binding, command, args}]}" });
+                    "body is {id?: scene id, title, rooms: [room id], steps: [{binding, command, args}]}" });
             };
-            if req.title.trim().is_empty() {
-                return json!({ "error": "a scene needs a name" });
-            }
-            // Not saved empty, for the same reason a capture of a silent room is not: an empty
-            // scene is a name on a keypad that does nothing, and the button gives no clue why.
-            if req.steps.is_empty() {
-                return json!({ "error": "a scene with no steps is not a scene" });
-            }
-
             let mut rt = rt.lock();
-            for room in &req.rooms {
-                if rt.project.room(*room).is_none() {
-                    return json!({ "error": format!("no room {room}") });
-                }
+            if let Err(error) = validate_written_scene(&rt, &req) {
+                return json!({ "error": error });
             }
-            for step in &req.steps {
-                if rt.project.binding(step.binding).is_none() {
-                    return json!({ "error": format!("no binding {}", step.binding) });
-                }
-                let Some(contract) = rt.contract_of(step.binding) else {
-                    return json!({ "error":
-                        format!("binding {}'s driver is not loaded", step.binding) });
+            let id = match req.id {
+                Some(id) => match rt.project.update_scene(id, &req.title, req.rooms, req.steps) {
+                    Ok(id) => id,
+                    Err(error) => return json!({ "error": error }),
+                },
+                None => rt.project.put_scene(&req.title, req.rooms, req.steps),
+            };
+            let scene = rt.project.scene(id).expect("a scene just saved").clone();
+            let deployment = rt.project.scene_deployment(&scene);
+            json!({ "ok": true, "scene": id, "document": scene, "deployment": deployment })
+        }
+
+        // Core is the scene authority. This list includes the outbound routing plan so an
+        // installer can see which bridge(s) a scene spans, but merely reading it never writes a
+        // native Hue/Lutron scene.
+        ("GET", "/scenes") => {
+            let rt = rt.lock();
+            let scenes: Vec<Value> = rt.project.scenes.iter().map(|scene| json!({
+                "scene": scene,
+                "deployment": rt.project.scene_deployment(scene),
+            })).collect();
+            json!({ "scenes": scenes, "storage": "core", "bridge_writes": false })
+        }
+
+        // Simulate a saved scene or an unsaved editor draft against the world model. This uses
+        // the same deterministic action trace as automation preview and never dispatches a
+        // command, so dragging a level slider is safe against a real house.
+        ("POST", "/scene/preview") | ("POST", "/scene/plan") => {
+            let Ok(value) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let rt = rt.lock();
+            let scene = if let Some(id) = value.get("scene").and_then(Value::as_u64) {
+                let Some(scene) = rt.project.scene(id as u32) else {
+                    return json!({ "error": format!("no scene {id}") });
                 };
-                // The gate `Runtime::dispatch` puts every command through, applied one step
-                // earlier — the resolved contract, which is the same test `capture_binding`
-                // applies, and deliberately not the `caps` map, which carries every key at its
-                // contract default whether the device meant it or not.
-                //
-                // `supports` alone is not enough and this is the whole reason the arm calls the
-                // real validator instead: it answers "is there such a command" and says nothing
-                // about the arguments, so a step missing a required param, or carrying a level
-                // of 999, or naming a param nobody declared, is stored for good and then refused
-                // by this same contract on every single activation — in a `problems` list a
-                // keypad, a rule and a voice command all discard. Refusing here means the route
-                // refuses exactly what activation would.
-                let Some(proxy) = rt.proxies.get(&contract.proxy_type) else {
+                scene.clone()
+            } else {
+                let Ok(req) = serde_json::from_value::<WrittenScene>(value) else {
                     return json!({ "error":
-                        format!("binding {}'s driver is not loaded", step.binding) });
+                        "body is {scene: id} or {title, rooms, steps}" });
                 };
-                if let Err(e) = proxy.validate_call(contract, &step.command, &step.args) {
-                    return json!({ "error": format!("binding {}: {e}", step.binding) });
+                if let Err(error) = validate_written_scene(&rt, &req) {
+                    return json!({ "error": error });
                 }
-            }
-            let id = rt.project.put_scene(&req.title, req.rooms, req.steps);
-            json!({ "ok": true, "scene": id })
+                crate::house::scene::Scene {
+                    id: req.id.unwrap_or(0),
+                    key: req.title.trim().to_lowercase().replace(' ', "_"),
+                    title: req.title.trim().to_string(),
+                    rooms: req.rooms,
+                    steps: req.steps,
+                }
+            };
+            let deployment = rt.project.scene_deployment(&scene);
+            let preview = (path == "/scene/preview").then(|| scene_preview(&rt, &scene));
+            json!({ "ok": true, "scene": scene, "preview": preview,
+                "deployment": deployment, "bridge_writes": false })
         }
 
         // Save what a room is doing now, under a name.
@@ -3118,9 +3637,12 @@ fn route(
                         .iter()
                         .filter(|x| x.driver_id == d.driver_id && x.parent.is_none())
                         .map(|x| {
+                            let status = rt.adapters.coordinator_status(&d.driver_id, x.id);
                             json!({
                                 "id": x.id,
                                 "name": x.name,
+                                "online": status.as_ref().map(|(online, _)| *online),
+                                "detail": status.as_ref().map(|(_, detail)| detail),
                                 "children": rt
                                     .project
                                     .devices
@@ -3432,11 +3954,23 @@ fn record_tool_audit(
         .and_then(Value::as_str)
         .or_else(|| call.arguments.get("automation").and_then(Value::as_str))
         .unwrap_or_default();
-    let outcome = if result.get("error").is_some() { "refused" }
-        else { result.get("verification").and_then(|v| v.get("status")).and_then(Value::as_str)
-            .unwrap_or("ok") };
+    let outcome = if result.get("error").is_some() {
+        "refused"
+    } else {
+        result
+            .get("verification")
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("ok")
+    };
     record_automation_audit(
-        Some(store), phase, source, automation, suggestion, name, outcome,
+        Some(store),
+        phase,
+        source,
+        automation,
+        suggestion,
+        name,
+        outcome,
         json!({ "tool": call.name, "arguments": call.arguments, "result": result }),
     );
 }
@@ -3756,8 +4290,38 @@ fn mentioned_bindings(a: &crate::house::automation::Automation) -> Vec<u32> {
 /// Rooms and what is in them, plus where the house is — enough to tell a hall from a sitting room
 /// and to know whether "after dark" means anything here. Not the device state: a review is about
 /// whether a routine is sensible, not about what the lamps are doing this second.
+fn house_settings_json(rt: &Runtime) -> Value {
+    let minute = crate::house::clock::minute_of_day(crate::house::automation::unix_now());
+    let sun = rt
+        .project
+        .position
+        .map(|_| rt.sun_times_today())
+        .unwrap_or((None, None));
+    json!({
+        "ok": true,
+        "name": rt.project.settings.name,
+        "description": rt.project.settings.description,
+        "address": rt.project.settings.address,
+        "timezone": crate::house::clock::describe(),
+        "timezone_configured": !rt.project.settings.timezone.trim().is_empty(),
+        "position": rt.project.position,
+        "local_time": format!("{:02}:{:02}", minute / 60, minute % 60),
+        "sunrise": sun.0,
+        "sunset": sun.1,
+        "testing_mode": rt.testing_mode(),
+        "counts": {
+            "rooms": rt.project.rooms.len(),
+            "devices": rt.project.devices.len(),
+            "automations": rt.automations().len(),
+            "scenes": rt.project.scenes.len(),
+        },
+    })
+}
+
 fn house_digest(rt: &Runtime) -> Value {
     json!({
+        "name": rt.project.settings.name,
+        "description": rt.project.settings.description,
         "position": rt.project.position,
         "timezone": crate::house::clock::describe(),
         // Outside. A reviewer judging "warm the house when they get home" needs to know whether
@@ -3788,9 +4352,14 @@ fn house_digest(rt: &Runtime) -> Value {
             "learned": r.context.learned,
             "devices": r.bindings.iter().filter_map(|b| {
                 let binding = rt.project.binding(*b)?;
+                let device = rt.project.device(binding.device)?;
                 Some(json!({
                     "name": binding.name,
                     "kind": binding.proxy_type,
+                    "aliases": device.context.aliases,
+                    "description": device.context.description,
+                    "notes": device.context.notes,
+                    "facts": device.context.facts,
                     "sensor_kind": rt.contract_of(*b)
                         .and_then(|c| c.cap("kind").as_str().map(str::to_string)),
                 }))
@@ -3812,15 +4381,30 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
     };
     let Some(suggestion) = found else {
         record_automation_audit(
-            Some(store), "accepted", "ui", None, Some(id), "", "refused",
+            Some(store),
+            "accepted",
+            "ui",
+            None,
+            Some(id),
+            "",
+            "refused",
             json!({ "error": "no suggestion waiting" }),
         );
         return json!({ "error": format!("no suggestion {id} is waiting") });
     };
 
-    if let Some(clash) = crate::house::insight::conflicts(rt, &suggestion.draft).into_iter().next() {
+    if let Some(clash) = crate::house::insight::conflicts(rt, &suggestion.draft)
+        .into_iter()
+        .next()
+    {
         record_automation_audit(
-            Some(store), "accepted", "ui", None, Some(id), &suggestion.draft.name, "refused",
+            Some(store),
+            "accepted",
+            "ui",
+            None,
+            Some(id),
+            &suggestion.draft.name,
+            "refused",
             json!({ "conflict": clash }),
         );
         return json!({
@@ -3837,9 +4421,18 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
             if let Err(e) = store.set_suggestion_status(id, "accepted", 0) {
                 eprintln!("insight: accepted a suggestion but could not record it: {e:#}");
             }
-            let name = rt.automation(automation).map(|a| a.name.clone()).unwrap_or_default();
+            let name = rt
+                .automation(automation)
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
             record_automation_audit(
-                Some(store), "accepted", "ui", Some(automation), Some(id), &name, "ok",
+                Some(store),
+                "accepted",
+                "ui",
+                Some(automation),
+                Some(id),
+                &name,
+                "ok",
                 json!({ "summary": ai::describe(rt, rt.automation(automation).expect("just added")) }),
             );
             json!({
@@ -3850,8 +4443,14 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
         }
         Err(problems) => {
             record_automation_audit(
-                Some(store), "accepted", "ui", None, Some(id), &suggestion.draft.name,
-                "refused", json!({ "problems": problems }),
+                Some(store),
+                "accepted",
+                "ui",
+                None,
+                Some(id),
+                &suggestion.draft.name,
+                "refused",
+                json!({ "problems": problems }),
             );
             json!({ "error": problems.join("; ") })
         }
@@ -3891,6 +4490,13 @@ fn snapshot(rt: &Runtime) -> Value {
                 .filter_map(|b| {
                     let binding = rt.project.binding(*b)?;
                     let state = rt.state_of(*b);
+                    let contract = rt.contract_of(*b);
+                    let proxy = rt.proxies.get(&binding.proxy_type);
+                    let dummy = rt.testing_mode()
+                        || rt
+                            .project
+                            .device(binding.device)
+                            .is_some_and(|device| device.driver_id.starts_with("dummy."));
                     // "Active" is what makes the dot light up: on, or detecting something.
                     let active = state.is_some_and(|s| {
                         s.get("on").and_then(Value::as_bool).unwrap_or(false)
@@ -3906,23 +4512,36 @@ fn snapshot(rt: &Runtime) -> Value {
                         "kind": binding.proxy_type,
                         "state": ai::state_summary(rt, *b),
                         "active": active,
+                        "dummy": dummy,
                         // The state as the device reported it. `state` above is a sentence for
                         // a person; a UI drawing a dimmer or a channel grid needs the numbers
                         // and the lists behind it.
                         "raw": state,
                         // What this binding will actually accept — a control surface should
                         // offer a volume slider only where there is one.
-                        "commands": rt.contract_of(*b).map(|c| c.commands.clone())
+                        "commands": contract.map(|c| c.commands.clone())
                             .unwrap_or_default(),
                         // And what it will say. A keypad's command list is empty by contract, so
                         // a dashboard reading only `commands` draws a tile that cannot do
                         // anything and does not say why. These are what it *sends*, which is the
                         // only interesting thing about a device that drives nothing.
-                        "events": rt.contract_of(*b).map(|c| c.notifications.clone())
+                        "events": contract.map(|c| c.notifications.clone())
                             .unwrap_or_default(),
+                        // Fake inputs are controlled from their declared state, not from a
+                        // sensor-specific hard-coded panel. The dashboard needs the same schema
+                        // the configurator already receives in `/project`.
+                        "states": proxy.map(|p| p.state.iter().map(|(key, field)| json!({
+                            "key": key,
+                            "type": field.ty,
+                            "title": field.label(key),
+                        })).collect::<Vec<_>>()).unwrap_or_default(),
                         // `key_count` and `key_labels`, so four keys can be drawn and named.
                         // Same word `/project` uses, because it is the same thing.
-                        "capabilities": rt.contract_of(*b).map(|c| c.caps.clone())
+                        "capabilities": contract.map(|c| c.caps.clone())
+                            .unwrap_or_default(),
+                        // `caps` is the compact dashboard spelling retained alongside the
+                        // configurator/MCP spelling above.
+                        "caps": contract.map(|c| c.caps.clone())
                             .unwrap_or_default(),
                         // Grouping, in the terms this feed is already in: bindings, not
                         // devices. A dashboard drawing a room needs to know that three of
@@ -3939,9 +4558,11 @@ fn snapshot(rt: &Runtime) -> Value {
         .collect();
 
     json!({
+        "house": house_settings_json(rt),
         "rooms": rooms,
         "device_count": rt.project.devices.len(),
         "automations": automations_json(rt),
+        "testing_mode": rt.testing_mode(),
     })
 }
 
@@ -4058,6 +4679,13 @@ fn project_json(rt: &Runtime) -> Value {
                 "id": d.id,
                 "name": d.name,
                 "driver_id": d.driver_id,
+                "dummy": d.driver_id.starts_with("dummy."),
+                "simulated": rt.testing_mode() || d.driver_id.starts_with("dummy."),
+                "simulated_from": d.simulation.as_ref().map(|simulation| simulation.source_driver.clone()),
+                "aliases": d.context.aliases,
+                "description": d.context.description,
+                "notes": d.context.notes,
+                "facts": d.context.facts,
                 // A child shows its own properties; the inherited ones belong to the bridge
                 // and are shown there, so nobody edits a copy that is not the real one.
                 "properties": d.properties,
@@ -4098,21 +4726,25 @@ fn project_json(rt: &Runtime) -> Value {
                 "description": r.context.description,
                 "notes": r.context.notes,
                 "learned": r.context.learned,
+                "facts": r.context.facts,
                 "bindings": r.bindings,
             })
         })
         .collect();
 
     json!({
+        "house": house_settings_json(rt),
+        "testing_mode": rt.testing_mode(),
         "rooms": rooms,
         // Flat, with `room` as an id, the same way a room carries its bindings as ids. The
         // client joins them; nesting would mean sending a house-wide scene nowhere or everywhere.
         "scenes": rt.project.scenes.iter()
             .map(crate::house::scene::to_json).collect::<Vec<_>>(),
         "devices": devices,
-        // Whether the dummy drivers exist and can be set by hand. The configurator has no
-        // other way to know, and a Simulate panel on a real controller would be a lie.
-        "dev": crate::driver::dummy::dev_mode(),
+        // Kept for older configurators. Current ones flag each dummy device directly; this says
+        // whether the controller offers any driver whose reports may be set by hand.
+        "dev": rt.available_drivers().iter()
+            .any(|driver| driver.origin == crate::driver::dummy::ORIGIN),
         "drivers": rt.available_drivers(),
         "automations": automations_json(rt),
         "discoverable": rt.discoverable().iter().map(|(id, name)| json!({

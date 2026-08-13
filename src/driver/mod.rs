@@ -5,8 +5,8 @@
 //!   ours, so writing a driver needs no access to this repository. Re-exported here because
 //!   core is on the other side of the same contract.
 //! - [`declarative`] — a driver that is a `commands.toml` and no code at all.
-//! - [`dummy`] — a driver per proxy contract, so a house can be laid out and its rules watched
-//!   firing before any hardware exists. Dev mode only.
+//! - [`dummy`] — a contract-generated simulator for every proxy, persistent copies of configured
+//!   devices, and the behavior behind isolated whole-house Testing Mode.
 //! - [`lint`] — whether a driver declared itself *sensibly*, as opposed to validly. Checked at
 //!   install, because a light that forgot to say it dims produces a missing slider three layers
 //!   away from the cause, and the installer is the only person who can fix it.
@@ -17,8 +17,8 @@
 //! A Python runtime plugs in behind the same [`DriverModule`] trait, so core has one dispatch
 //! path rather than several.
 
-pub mod catalog;
 pub mod adapter;
+pub mod catalog;
 pub mod declarative;
 pub mod dummy;
 pub mod lint;

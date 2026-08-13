@@ -154,7 +154,7 @@ function ActionRow({ device, action, settings = {}, onRan, onRemoved }: {
         <span className="grow" />
         <button className={"act " + (action.danger ? "danger" : "primary")}
                 disabled={busy} onClick={run}>
-          {busy ? "Sending…" : "Send"}
+          {busy ? "Sending…" : action.arg.length ? "Send" : action.label}
         </button>
       </div>
     </div>

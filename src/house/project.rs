@@ -14,6 +14,7 @@ use crate::driver::DeviceId;
 use crate::driver::manifest::{ControlKind, Direction, LocalId, Manifest};
 use crate::floorplan::Floorplan;
 use crate::world::WorldModel;
+use driver_sdk::proxy::Resolved;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -29,6 +30,10 @@ pub struct Device {
     /// Which driver runs this device. Shared with every other device using the same driver.
     pub driver_id: String,
     pub name: String,
+    /// Contract-accurate stand-in for a configured device. Kept on the device so a dummy copy
+    /// survives restart even when the original hardware or its driver later disappears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<SimulationDevice>,
     #[serde(default)]
     pub properties: BTreeMap<String, Value>,
     /// The bridge this device lives behind, if any. Its properties are inherited.
@@ -46,6 +51,35 @@ pub struct Device {
     /// and spoken to; the group is an addition, never a replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<DeviceId>,
+    /// Installer-authored meaning for this physical item.
+    ///
+    /// A driver name says what something is electrically; this says what people call it and
+    /// what role it has in the room.  It belongs to the device rather than one binding because
+    /// a multi-proxy item (for example a presence sensor with temperature) is still one thing
+    /// somebody points at in the house.
+    #[serde(default)]
+    pub context: ItemContext,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimulationDevice {
+    pub source_driver: String,
+    pub contracts: BTreeMap<LocalId, Resolved>,
+}
+
+/// Authored knowledge about one installed item, injected beside all of its bindings in AI
+/// context.  Kept deliberately parallel to [`RoomContext`]: aliases resolve speech, prose helps
+/// interpretation, and facts carry compact structured details such as a fixture's purpose.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemContext {
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub facts: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +132,42 @@ pub struct RoomContext {
     pub facts: BTreeMap<String, Value>,
 }
 
+/// The small amount of authored context that belongs to the house rather than any one room.
+///
+/// Kept in the project archive so a replacement controller learns the home's identity and clock
+/// along with its rooms. Location remains the existing [`Position`] field for archive
+/// compatibility; this is the prose and time-zone half of the same settings screen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HouseSettings {
+    #[serde(default = "default_house_name")]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Human-readable installation address. Coordinates remain authoritative for calculations;
+    /// this is retained so an installer can see what produced them and look it up again.
+    #[serde(default)]
+    pub address: String,
+    /// IANA time-zone name, such as `America/Los_Angeles`. Empty means the controller's
+    /// configured/default zone, which preserves projects made before this setting existed.
+    #[serde(default)]
+    pub timezone: String,
+}
+
+fn default_house_name() -> String {
+    "Home".into()
+}
+
+impl Default for HouseSettings {
+    fn default() -> Self {
+        Self {
+            name: default_house_name(),
+            description: String::new(),
+            address: String::new(),
+            timezone: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Room {
     pub id: RoomId,
@@ -146,6 +216,9 @@ pub struct Room {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Project {
+    /// Identity, global AI context and the wall clock selected for this installation.
+    #[serde(default)]
+    pub settings: HouseSettings,
     #[serde(default)]
     pub devices: Vec<Device>,
     #[serde(default)]
@@ -298,8 +371,10 @@ impl Project {
             id: device,
             driver_id: manifest.driver.id.clone(),
             name: device_name.clone(),
+            simulation: None,
             parent: None,
             group: None,
+            context: ItemContext::default(),
             properties: manifest
                 .property
                 .iter()
@@ -346,8 +421,10 @@ impl Project {
             id: device,
             driver_id: driver_id.to_string(),
             name: name.to_string(),
+            simulation: None,
             parent: Some(parent),
             group: None,
+            context: ItemContext::default(),
             properties: BTreeMap::new(),
         });
         let binding = self.next();
@@ -359,6 +436,48 @@ impl Project {
             name: name.to_string(),
         });
         (device, binding)
+    }
+
+    /// Install a contract-accurate dummy copy. Unlike a normal install, its bindings came from
+    /// one configured device rather than a driver's static manifest (adapter nodes in
+    /// particular are only known after discovery), so the resolved contracts travel with it.
+    pub(crate) fn install_simulation(
+        &mut self,
+        name: &str,
+        source_driver: &str,
+        bindings: &[(LocalId, String, String, Resolved)],
+    ) -> (DeviceId, Vec<BindingId>) {
+        let device = self.next();
+        let contracts = bindings
+            .iter()
+            .map(|(local, _, _, contract)| (*local, contract.clone()))
+            .collect();
+        self.devices.push(Device {
+            id: device,
+            driver_id: crate::driver::dummy::DEVICE_DRIVER.into(),
+            name: name.to_string(),
+            simulation: Some(SimulationDevice {
+                source_driver: source_driver.to_string(),
+                contracts,
+            }),
+            properties: BTreeMap::new(),
+            parent: None,
+            group: None,
+            context: ItemContext::default(),
+        });
+        let mut added = Vec::new();
+        for (local, proxy_type, binding_name, _) in bindings {
+            let id = self.next();
+            self.bindings.push(Binding {
+                id,
+                device,
+                local: *local,
+                proxy_type: proxy_type.clone(),
+                name: binding_name.clone(),
+            });
+            added.push(id);
+        }
+        (device, added)
     }
 
     /// Wire a driver's control connection to a provider binding. Checks that the provider is

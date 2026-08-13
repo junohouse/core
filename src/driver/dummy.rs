@@ -2,26 +2,25 @@
 //!
 //! There is no hardware in a container. Without something to stand in for it, the configurator
 //! has an empty Items list, no room has anything in it, and no rule can be built or watched
-//! firing. So in dev mode core synthesises a driver for every contract it holds: a Dummy Light
-//! dims, a Dummy Lock locks, a Dummy Motion Sensor trips when you tell it to — enough to lay
-//! out a whole house and run its automations before a single bulb exists.
+//! firing. Core synthesises a driver for every contract it holds: a Dummy Light dims, a Dummy
+//! Lock locks, a Dummy Motion Sensor trips when you tell it to — enough to lay out a whole house
+//! and run its automations before a single bulb exists.
 //!
 //! Nothing here is generated from a table of device classes. A dummy's behaviour is read off
 //! the contract itself — `set_level{level}` is answered with `level_changed{level}` because
 //! those are the only two things in the `light` contract that speak of a level — so a proxy
 //! written tomorrow gets a working dummy the day it lands, with no edit here.
 //!
-//! Dev mode is off unless [`dev_mode`] says otherwise. The container turns it on; a real
-//! controller in a house must never offer these, because a Dummy Lock that reports itself
-//! locked is worse than no lock at all.
+//! These devices are labelled as dummy at every API and UI boundary. Whole-house Testing Mode
+//! can temporarily apply the same behavior to configured hardware while physical I/O is stopped.
 
 use crate::driver::manifest::{DriverMeta, Manifest, ProxyDecl, Runtime as RuntimeKind};
 use crate::driver::{Args, DriverModule, HostCall, Instance};
+use driver_sdk::LocalId;
 use driver_sdk::proxy::ProxyRegistry;
 use driver_sdk::proxy::schema::{Param, Proxy, ValueType};
-use driver_sdk::LocalId;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether this controller is in dev mode.
 ///
@@ -35,6 +34,11 @@ pub fn dev_mode() -> bool {
 /// The origin every dummy carries, so the configurator can label them and `/dev/set` can
 /// refuse anything else.
 pub const ORIGIN: &str = "dummy";
+
+/// Internal driver used by persistent contract-accurate copies. Its manifest gets the device
+/// through the normal project/restore lifecycle; each copied device carries its own resolved
+/// contracts, so this driver's placeholder proxy is never used for routing.
+pub const DEVICE_DRIVER: &str = "dummy.device";
 
 /// The sensors a house is actually full of: `(kind, name, unit, auto-clear seconds)`.
 ///
@@ -86,6 +90,23 @@ const OUTCOMES: &[(&str, &str, &str)] = &[
 /// the same door as bytes off a socket would.
 pub const SET: &str = "dummy.set";
 
+/// Restore-only module for persistent copies. Commands never reach this module — Runtime sends
+/// them through the per-device resolved contract — and a no-op bind avoids inventing a sensor
+/// report for an arbitrary copied light, television or multi-proxy device.
+pub(crate) struct DeviceCopy;
+
+impl DriverModule for DeviceCopy {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: LocalId,
+        _cmd: &str,
+        _args: &Args,
+    ) -> Vec<HostCall> {
+        Vec::new()
+    }
+}
+
 // -----------------------------------------------------------------------------------------
 // The manifests
 // -----------------------------------------------------------------------------------------
@@ -107,6 +128,22 @@ pub fn manifests(registry: &ProxyRegistry) -> Vec<Manifest> {
             ("has_battery".to_string(), json!(true)),
         ]);
         out.push(manifest(&format!("sensor.{kind}"), name, "sensor", caps));
+    }
+    out
+}
+
+/// Every virtual device, available on a real controller under the configurator's Dummy group.
+/// The internal placeholder is only used to restore persistent copies and is hidden from the
+/// add-device catalogue.
+pub fn simulator_manifests(registry: &ProxyRegistry) -> Vec<Manifest> {
+    let mut out = manifests(registry);
+    if registry.get("sensor").is_some() {
+        out.push(manifest(
+            "device",
+            "Device copy (dummy)",
+            "sensor",
+            BTreeMap::new(),
+        ));
     }
     out
 }
@@ -176,6 +213,9 @@ pub struct Dummy {
     name: String,
     contract: Proxy,
     proxy: LocalId,
+    /// A real device's capabilities can narrow the base proxy. Testing Mode and persistent
+    /// copies retain that exact notification set so a simulation cannot claim extra hardware.
+    allowed_notifications: Option<BTreeSet<String>>,
 }
 
 impl Dummy {
@@ -184,7 +224,28 @@ impl Dummy {
             name,
             contract,
             proxy,
+            allowed_notifications: None,
         }
+    }
+
+    pub fn resolved(
+        name: String,
+        contract: Proxy,
+        proxy: LocalId,
+        resolved: &driver_sdk::proxy::Resolved,
+    ) -> Self {
+        Dummy {
+            name,
+            contract,
+            proxy,
+            allowed_notifications: Some(resolved.notifications.iter().cloned().collect()),
+        }
+    }
+
+    fn can_emit(&self, name: &str) -> bool {
+        self.allowed_notifications
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(name))
     }
 
     /// The notification a device would send having done what it was just told.
@@ -196,6 +257,7 @@ impl Dummy {
         self.contract
             .notifications
             .iter()
+            .filter(|(name, _)| self.can_emit(name))
             .filter_map(|(name, sig)| {
                 let mut out = Args::new();
                 for (param, spec) in &sig.params {
@@ -232,7 +294,7 @@ impl Dummy {
             .contract
             .notifications
             .iter()
-            .find(|(_, sig)| sig.params.contains_key(param))?;
+            .find(|(name, sig)| self.can_emit(name) && sig.params.contains_key(param))?;
 
         let mut args = Args::new();
         args.insert(param.to_string(), coerce(value, &spec.params[param]));
@@ -257,6 +319,9 @@ impl Dummy {
     /// Required parameters are filled from the contract's own bounds, exactly as `report` does, so
     /// what comes out crosses the same validation gate a real driver's would.
     fn fire(&self, name: &str, given: &Args) -> Option<HostCall> {
+        if !self.can_emit(name) {
+            return None;
+        }
         let spec = self.contract.notifications.get(name)?;
         let mut args = Args::new();
         for (param, param_spec) in &spec.params {
@@ -516,6 +581,29 @@ mod tests {
             assert!(errs.is_empty(), "{}: {}", m.driver.id, errs.join("; "));
             m.resolve_all(&registry).expect("resolves");
         }
+    }
+
+    #[test]
+    fn ordinary_projects_offer_every_contract_as_a_simulator() {
+        let registry = registry();
+        let ids: Vec<String> = simulator_manifests(&registry)
+            .into_iter()
+            .map(|manifest| manifest.driver.id)
+            .collect();
+
+        for proxy in registry.iter() {
+            assert!(
+                ids.contains(&format!("dummy.{}", proxy.name)),
+                "{} is missing from {ids:?}",
+                proxy.name,
+            );
+        }
+        assert!(ids.contains(&"dummy.sensor.motion".to_string()), "{ids:?}");
+        assert!(
+            ids.contains(&"dummy.sensor.occupancy".to_string()),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&DEVICE_DRIVER.to_string()), "{ids:?}");
     }
 
     /// The point of reading behaviour off the contract: a command with arguments finds its own

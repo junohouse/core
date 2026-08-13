@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
-import { api, type Automation, type AutomationAudit, type Project, type Regret, type Unreviewed } from "../../api";
+import { useEffect, useRef, useState } from "react";
+import { api, type Automation, type AutomationAudit, type Project, type Regret, type Suggestion, type Unreviewed } from "../../api";
 import { emptyDoc, fromServer, type Doc } from "../../lib/doc";
 import { RuleEditor } from "./RuleEditor";
-import { AwaitingReview, Noticing, type Noticed } from "./Suggestions";
+import { AwaitingReview, InitialAiSetup, Noticing, type Noticed } from "./Suggestions";
 import { TriggerPicker } from "./TriggerPicker";
+import { animateAutomation } from "../../lib/simulation";
 
 /** Every rule in the house: what is running, what the house has noticed, and the editor for
  *  one of them. The rule being edited is a `Doc` — the same document the assistant writes and
@@ -14,6 +15,7 @@ export function AutomationsPage({ project, refresh }: {
   project: Project; refresh: () => void;
 }) {
   const [doc, setDoc] = useState<Doc | null>(null);
+  const [editingSuggestion, setEditingSuggestion] = useState<Suggestion | null>(null);
   /** A new rule starts by finding the thing that sets it off; everything else follows. */
   const [picking, setPicking] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -21,7 +23,23 @@ export function AutomationsPage({ project, refresh }: {
   const [waiting, setWaiting] = useState<Unreviewed[]>([]);
   const [regrets, setRegrets] = useState<Regret[]>([]);
   const [audit, setAudit] = useState<AutomationAudit[]>([]);
+  const editor = useRef<HTMLDivElement>(null);
   const auditKey = project.automations.map((a) => `${a.id}:${a.enabled}:${a.runs}:${a.last_run ?? ""}`).join("|");
+  const editorKey = doc ? editingSuggestion ? `suggestion-${editingSuggestion.id}` : doc.id ?? "new" : null;
+  const automations = [...project.automations].sort((a, b) =>
+    automationPriority(a) - automationPriority(b));
+  const initialSuggestions = noticed?.suggestions.filter((s) => s.kind === "initial_setup") ?? [];
+  const learnedSuggestions = noticed
+    ? { ...noticed, suggestions: noticed.suggestions.filter((s) => s.kind !== "initial_setup") }
+    : null;
+
+  // Rule cards can sit several screens down. Opening their editor inserts it at the top of the
+  // pane, so explicitly take the viewport there instead of making Edit appear to do nothing.
+  useEffect(() => {
+    if (editorKey === null) return;
+    const frame = requestAnimationFrame(() => editor.current?.scrollIntoView({ block: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [editorKey]);
 
   // What the house has noticed, and which existing rules keep being undone. Fetched here
   // rather than folded into `/project`, because mining reads a month of history and the
@@ -53,7 +71,30 @@ export function AutomationsPage({ project, refresh }: {
     if (r.error) setErr(r.error); else refresh();
   }
 
-  function close() { setDoc(null); setPicking(false); setErr(null); }
+  async function animate(a: Automation) {
+    setErr(null);
+    try {
+      const result = await api.verifyAutomation(a.doc);
+      if (result.error || !result.verification) setErr(result.error ?? "No simulation was returned.");
+      else animateAutomation(a.doc, result.verification.spatial);
+    } catch (error) { setErr(String(error)); }
+  }
+
+  function reloadReview() {
+    api.suggestions().then((r) => setNoticed(r.error ? null : r)).catch(() => {});
+    api.automationAudit(12).then((r) => setAudit(r.entries ?? [])).catch(() => {});
+    refresh();
+  }
+
+  function close() {
+    setDoc(null); setEditingSuggestion(null); setPicking(false); setErr(null);
+  }
+
+  function editSuggestion(suggestion: Suggestion) {
+    setErr(null);
+    setEditingSuggestion(suggestion);
+    setDoc(fromServer({ ...suggestion.doc, id: undefined }));
+  }
 
   if (picking) {
     return (
@@ -80,28 +121,48 @@ export function AutomationsPage({ project, refresh }: {
       {err && <p className="err" style={{ marginTop: 10 }}>{err}</p>}
 
       {doc && (
-        <RuleEditor project={project} doc={doc} setDoc={setDoc}
-                onAddTrigger={() => setPicking(true)}
-                onSaved={() => { close(); refresh(); }} onError={setErr} />
+        <div ref={editor}>
+          {editingSuggestion && (
+            <div className="card staged-edit-note">
+              <strong>Editing a suggestion</strong>
+              <p>Saving updates the review item only. It will not run until you approve it.</p>
+            </div>
+          )}
+          <RuleEditor project={project} doc={doc} setDoc={setDoc}
+                  onAddTrigger={() => setPicking(true)}
+                  saveDocument={editingSuggestion
+                    ? (next) => api.reviseSuggestion(
+                        editingSuggestion.id, next, "Edited manually by the installer.")
+                    : undefined}
+                  saveLabel={editingSuggestion ? "Save revision" : undefined}
+                  onSaved={() => {
+                    const staged = editingSuggestion !== null;
+                    close();
+                    if (staged) reloadReview(); else refresh();
+                  }} onError={setErr} />
+        </div>
+      )}
+
+      {!doc && noticed && (
+        <InitialAiSetup suggestions={initialSuggestions}
+                        started={Boolean(noticed.initial_setup_started)}
+                        onEdit={editSuggestion}
+                        onChanged={reloadReview} onError={setErr} />
       )}
 
       {!doc && waiting.length > 0 && <AwaitingReview routines={waiting} />}
 
       {!doc && (
-        <Noticing noticed={noticed}
-                  onEdit={(d) => { setErr(null); setDoc(fromServer(d)); }}
-                  onChanged={() => {
-                    api.suggestions().then((r) => setNoticed(r.error ? null : r)).catch(() => {});
-                    api.automationAudit(12).then((r) => setAudit(r.entries ?? [])).catch(() => {});
-                    refresh();
-                  }}
+        <Noticing noticed={learnedSuggestions}
+                  onEdit={editSuggestion}
+                  onChanged={reloadReview}
                   onError={setErr} />
       )}
 
       {!doc && audit.length > 0 && <AutomationTrail entries={audit} />}
 
-      <div style={{ marginTop: 18 }}>
-        {project.automations.length === 0 && !doc ? (
+      {!doc && <div style={{ marginTop: 18 }}>
+        {automations.length === 0 ? (
           <div className="card">
             <p className="empty">No rules yet.</p>
             <p style={{ marginTop: 8 }}>
@@ -109,7 +170,7 @@ export function AutomationsPage({ project, refresh }: {
               <em>"when the bedroom sensor sees motion, turn on the bedside lamp"</em>
             </p>
           </div>
-        ) : project.automations.map((a) => (
+        ) : automations.map((a) => (
           <div className="card" key={a.id}>
             <h3>
               {a.name}
@@ -119,7 +180,10 @@ export function AutomationsPage({ project, refresh }: {
                 <button className="act" onClick={() => toggle(a)}>
                   {a.enabled ? "Disable" : "Enable"}
                 </button>
-                <button className="act" onClick={() => { setErr(null); setDoc(fromServer(a.doc)); }}>Edit</button>
+                <button className="act" onClick={() => void animate(a)}>Animate</button>
+                <button className="act" onClick={() => {
+                  setErr(null); setEditingSuggestion(null); setDoc(fromServer(a.doc));
+                }}>Edit</button>
                 <button className="act danger" onClick={() => remove(a)}>Delete</button>
               </span>
             </h3>
@@ -137,9 +201,18 @@ export function AutomationsPage({ project, refresh }: {
             ))}
           </div>
         ))}
-      </div>
+      </div>}
     </>
   );
+}
+
+/** Assistant-authored rules are the ones being actively reviewed and edited. Imported Hue rules
+ * remain visible, but below local UI/other rules instead of occupying the entire first screen. */
+function automationPriority(automation: Automation) {
+  const author = automation.created_by.toLowerCase();
+  if (author === "ai") return 0;
+  if (author.includes("hue")) return 2;
+  return 1;
 }
 
 /** The human-scale record of how a rule got here. Raw state history is deliberately elsewhere;
