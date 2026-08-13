@@ -7,7 +7,7 @@
 //! and the `1` left behind belongs to everything.
 
 use driver_sdk::proxy::ProxyRegistry;
-use junod::api::ai::{ResolveError, resolve_device};
+use junod::api::ai::{ResolveError, resolve_device, resolve_room, resolve_room_exactly};
 use junod::house::automation::{Action, DraftAutomation, Trigger};
 use junod::runtime::Runtime;
 use serde_json::json;
@@ -25,6 +25,31 @@ fn add(rt: &mut Runtime, room: u32, name: &str) -> u32 {
         rt.project.assign(room, *b);
     }
     bindings[0]
+}
+
+#[test]
+fn room_titles_and_aliases_are_house_vocabulary_but_import_keys_are_not() {
+    let mut rt = rt();
+    let bedroom = rt.project.add_room("guest_room", "Bedroom");
+    let guest_bedroom = rt.project.add_room("bedroom", "Guest Bedroom");
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|room| room.id == bedroom)
+        .unwrap()
+        .aliases = vec!["Guest Room".into()];
+
+    assert_eq!(resolve_room(&rt.project, "Bedroom"), Ok(bedroom));
+    assert_eq!(resolve_room_exactly(&rt.project, "Bedroom"), Ok(bedroom));
+    assert_eq!(
+        resolve_room(&rt.project, "Guest Bedroom"),
+        Ok(guest_bedroom)
+    );
+    assert_eq!(resolve_room(&rt.project, "Guest Room"), Ok(bedroom));
+    assert!(matches!(
+        resolve_room(&rt.project, "guest_room"),
+        Err(ResolveError::NotFound(_))
+    ));
 }
 
 /// A name given in full is that device, even when a room is called the first half of it.

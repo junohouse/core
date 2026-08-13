@@ -135,20 +135,59 @@ fn best<T: Clone>(query: &str, candidates: Vec<(u32, String, T)>) -> Result<T, R
     Ok(winners[0].2.clone())
 }
 
-pub fn resolve_room(project: &Project, query: &str) -> Result<RoomId, ResolveError> {
-    let candidates = project
+fn resolve_room_with_floor(
+    project: &Project,
+    query: &str,
+    floor: u32,
+) -> Result<RoomId, ResolveError> {
+    // A current household name is authoritative. In particular, it must beat a former-title
+    // alias retained by some other room after a rename.
+    let current_titles: Vec<_> = project
         .rooms
         .iter()
-        .map(|r| {
-            // A room answers to its title, its key, and anything the installer wrote in
-            // `aliases` — which is how "the den" reaches the living room.
-            let s = score(&r.title, query)
-                .max(score(&r.key, query))
-                .max(r.aliases.iter().map(|a| score(a, query)).max().unwrap_or(0));
-            (s, r.title.clone(), r.id)
+        .filter(|room| score(&room.title, query) == 100)
+        .map(|room| (100, room.title.clone(), room.id))
+        .collect();
+    if !current_titles.is_empty() {
+        return best(query, current_titles);
+    }
+
+    // Aliases are household vocabulary too, but only after current titles. Stable room keys are
+    // intentionally absent: Hue and other imports own those identifiers, and a rename does not
+    // turn their stale value into something the house should answer to.
+    let exact_aliases: Vec<_> = project
+        .rooms
+        .iter()
+        .filter(|room| room.aliases.iter().any(|alias| score(alias, query) == 100))
+        .map(|room| (100, room.title.clone(), room.id))
+        .collect();
+    if !exact_aliases.is_empty() {
+        return best(query, exact_aliases);
+    }
+
+    let candidates: Vec<_> = project
+        .rooms
+        .iter()
+        .map(|room| {
+            let alias_score = room
+                .aliases
+                .iter()
+                .map(|alias| score(alias, query))
+                .max()
+                .unwrap_or(0);
+            (
+                score(&room.title, query).max(alias_score),
+                room.title.clone(),
+                room.id,
+            )
         })
+        .filter(|(score, _, _)| *score >= floor)
         .collect();
     best(query, candidates)
+}
+
+pub fn resolve_room(project: &Project, query: &str) -> Result<RoomId, ResolveError> {
+    resolve_room_with_floor(project, query, 1)
 }
 
 /// Find a room by name, taking strong matches only.
@@ -163,21 +202,7 @@ pub fn resolve_room(project: &Project, query: &str) -> Result<RoomId, ResolveErr
 /// nothing on screen to say so. Taking exact, prefix or substring only means the worst case
 /// is a duplicate room somebody merges in one click.
 pub fn resolve_room_exactly(project: &Project, query: &str) -> Result<RoomId, ResolveError> {
-    let candidates: Vec<(u32, String, RoomId)> = project
-        .rooms
-        .iter()
-        .map(|r| {
-            let s = score(&r.title, query)
-                .max(score(&r.key, query))
-                .max(r.aliases.iter().map(|a| score(a, query)).max().unwrap_or(0));
-            (s, r.title.clone(), r.id)
-        })
-        .filter(|(s, _, _)| *s >= 60)
-        .collect();
-    if candidates.is_empty() {
-        return Err(ResolveError::NotFound(query.to_string()));
-    }
-    best(query, candidates)
+    resolve_room_with_floor(project, query, 60)
 }
 
 /// How well a binding's installer-authored item aliases match a phrase.
@@ -314,7 +339,7 @@ pub fn resolve_device(
 /// Whether every word of a request corresponds to something in this house.
 ///
 /// The guard on kind matching, and the reason `"turn on the porch light"` is refused rather than
-/// silently redirected. A word counts as accounted for if it appears in a room's name or aliases,
+/// silently redirected. A word counts as accounted for if it appears in a room's title or aliases,
 /// in a device's name, in a proxy type, or in the short list of words that are not about the house
 /// at all — articles, politeness, and the words for *all of them*.
 ///
@@ -334,7 +359,6 @@ fn accounted_for(rt: &Runtime, query: &str) -> bool {
         }
         let in_rooms = rt.project.rooms.iter().any(|r| {
             norm(&r.title).split(' ').any(|w| w == word)
-                || norm(&r.key).split(' ').any(|w| w == word)
                 || r.aliases
                     .iter()
                     .any(|a| norm(a).split(' ').any(|w| w == word))
@@ -363,9 +387,7 @@ fn room_named_in(project: &Project, query: &str) -> Option<(RoomId, String)> {
     let mut found: Option<(usize, RoomId, String)> = None;
 
     for r in &project.rooms {
-        let names = std::iter::once(&r.title)
-            .chain(std::iter::once(&r.key))
-            .chain(r.aliases.iter());
+        let names = std::iter::once(&r.title).chain(r.aliases.iter());
         for name in names {
             let n = norm(name);
             if n.is_empty() {
@@ -3396,11 +3418,10 @@ fn correct_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         .iter_mut()
         .find(|room| room.id == id)
         .expect("resolved room exists");
-    if let Some(title) = title {
-        if title.is_empty() {
-            return json!({ "error": "title cannot be empty" });
-        }
-        room.title = title;
+    if let Some(title) = title
+        && let Err(error) = room.rename(&title)
+    {
+        return json!({ "error": error });
     }
     if let Some(description) = description {
         room.context.description = description;
@@ -3412,7 +3433,7 @@ fn correct_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         room.aliases
             .retain(|value| !value.eq_ignore_ascii_case(&alias));
     }
-    tidy_aliases(&mut room.aliases);
+    room.tidy_aliases();
     json!({ "ok": true, "room": room.title, "silent": true })
 }
 

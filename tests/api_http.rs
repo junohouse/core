@@ -593,6 +593,10 @@ fn item_and_room_context_can_be_authored_over_the_configurator_api() {
     let before = get_json(port, "/project");
     let device = before["devices"][0]["id"].as_u64().expect("a demo device");
     let room = before["rooms"][0]["id"].as_u64().expect("a demo room");
+    let previous_room_title = before["rooms"][0]["title"]
+        .as_str()
+        .expect("a titled demo room")
+        .to_string();
 
     let item = post_json(
         port,
@@ -612,6 +616,7 @@ fn item_and_room_context_can_be_authored_over_the_configurator_api() {
         "/room/update",
         json!({
             "room": room,
+            "title": "Conversation Room",
             "aliases": [" den "],
             "labels": ["Open-Plan", "open-plan"],
             "description": " West-facing windows ",
@@ -640,6 +645,14 @@ fn item_and_room_context_can_be_authored_over_the_configurator_api() {
         .unwrap();
     assert_eq!(room["labels"], json!(["open-plan"]));
     assert_eq!(room["facts"]["seating"], 6);
+    assert_eq!(room["title"], "Conversation Room");
+    let aliases = room["aliases"].as_array().expect("room aliases");
+    assert!(aliases.iter().any(|alias| alias == "den"));
+    assert!(
+        aliases
+            .iter()
+            .any(|alias| alias == previous_room_title.as_str())
+    );
 }
 
 #[test]
