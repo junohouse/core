@@ -205,6 +205,7 @@ fn normalise_mac(mac: &str) -> String {
 pub fn vendor_of(mac: &str) -> &'static str {
     const OUI: &[(&str, &str)] = &[
         ("00:0f:d9", "Control4"),
+        ("00:0f:ff", "Control4"),
         ("00:1c:2a", "Control4"),
         ("00:26:73", "Control4"),
         ("94:ce:2c", "Control4"),
@@ -298,6 +299,12 @@ pub fn vendor_of(mac: &str) -> &'static str {
         ("00:04:f2", "Polycom"),
         ("00:0b:82", "Grandstream"),
         ("00:e0:4c", "Realtek"),
+        // Foxconn build a great many of the ISP-supplied routers a Juno controller finds itself
+        // sitting behind, so this one turns up more than any brand name on the list.
+        ("d4:6a:91", "Hon Hai/Foxconn"),
+        ("00:1f:33", "Netgear"),
+        ("2c:30:33", "Netgear"),
+        ("00:26:5a", "D-Link"),
         ("00:1f:e2", "Wattbox/SnapAV"),
     ];
     let prefix = mac.get(..8).unwrap_or_default();

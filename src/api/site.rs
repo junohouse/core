@@ -351,14 +351,17 @@ fn bind(identity: &Identity, code: &str) -> Result<Value, String> {
         return Err("a bind code is required — generate one in the portal".into());
     }
     let link = std::env::var("JUNO_LINK").unwrap_or_default();
-    let host = link
-        .trim()
-        .trim_start_matches("wss://")
-        .trim_start_matches("ws://")
-        .split('/')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let link = link.trim();
+    // The scheme follows the link's own. `wss://` means the cloud is behind TLS and so is this
+    // call; `ws://` is a local one without it. Hard-coding `https` here worked in production and
+    // made the whole flow untestable against a service on loopback, which is where it is
+    // developed.
+    let (scheme, rest) = match link {
+        _ if link.starts_with("wss://") => ("https", &link[6..]),
+        _ if link.starts_with("ws://") => ("http", &link[5..]),
+        _ => return Err("this controller has no cloud configured — set JUNO_LINK".into()),
+    };
+    let host = rest.split('/').next().unwrap_or_default().to_string();
     if host.is_empty() {
         return Err("this controller has no cloud configured — set JUNO_LINK".into());
     }
@@ -373,7 +376,7 @@ fn bind(identity: &Identity, code: &str) -> Result<Value, String> {
     .to_string();
 
     let response = crate::transport::Http::request(
-        &crate::driver::host::HttpRequest::new("POST", format!("https://{host}/site/bind"))
+        &crate::driver::host::HttpRequest::new("POST", format!("{scheme}://{host}/site/bind"))
             .json(body),
     )?;
     if response.status != 200 {
