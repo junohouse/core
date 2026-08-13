@@ -1,9 +1,0 @@
-# `sysmon` is a private repo, and cargo's built-in git client cannot read one here: it looks for
-# a credential helper and finds none, because the credential on this machine belongs to `gh` and
-# is handed out by the git CLI. `driver-sdk` is public, which is why this was not needed before.
-#
-# Fetching with the CLI means cargo shells out to `git`, which picks up whatever authentication
-# the developer already has — `gh auth`, a keychain helper, an SSH agent. CI is unaffected: its
-# checkout is already authenticated the same way.
-[net]
-git-fetch-with-cli = true
