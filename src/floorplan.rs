@@ -856,7 +856,10 @@ impl Floorplan {
     /// between them: two staircases are not two connections, they are one fact twice.
     pub fn flights_between(&self) -> Vec<(&str, &str)> {
         fn flights(storey: &Storey, going: Going) -> impl Iterator<Item = &Item> {
-            storey.items.iter().filter(move |i| i.kind == ItemKind::Stairs && i.going == going)
+            storey
+                .items
+                .iter()
+                .filter(move |i| i.kind == ItemKind::Stairs && i.going == going)
         }
         let mut out = Vec::new();
         for lower in &self.storeys {
@@ -1121,8 +1124,11 @@ impl Floorplan {
         // above" and "the floor higher up" different answers to one question, and neither storey
         // looks wrong on its own. Only the floors that state one are compared: a house that has
         // measured half its floors is an ordinary half-finished survey, not a contradiction.
-        let mut stack: Vec<(i32, f64)> =
-            self.storeys.iter().filter_map(|s| s.elevation.map(|e| (s.level, e))).collect();
+        let mut stack: Vec<(i32, f64)> = self
+            .storeys
+            .iter()
+            .filter_map(|s| s.elevation.map(|e| (s.level, e)))
+            .collect();
         stack.sort_by_key(|(level, _)| *level);
         if stack.windows(2).any(|pair| pair[1].1 <= pair[0].1) {
             problems.push("the storeys' elevations do not climb with their levels".into());
@@ -1184,14 +1190,38 @@ impl Floorplan {
                 .map(|s| s.ceiling_height)
                 .filter(|h| *h != 0.0)
                 .unwrap_or(CEILING_MAX);
-            span(&format!("{at} height"), on.at.height, 0.0, ceiling, &mut problems);
-            span(&format!("{at} heading"), on.at.heading_deg, 0.0, 360.0, &mut problems);
+            span(
+                &format!("{at} height"),
+                on.at.height,
+                0.0,
+                ceiling,
+                &mut problems,
+            );
+            span(
+                &format!("{at} heading"),
+                on.at.heading_deg,
+                0.0,
+                360.0,
+                &mut problems,
+            );
             if let Some(coverage) = &on.at.coverage {
                 // MAX_PLAN rather than a bound of its own: the widest canvas is 60 m, so a range
                 // past it is "everywhere" written twice, and a range of 4,000 is a unit mistake
                 // — someone's millimetres — which is exactly what this file exists to catch.
-                span(&format!("{at} coverage range"), coverage.range, 0.0, MAX_PLAN, &mut problems);
-                span(&format!("{at} coverage beam"), coverage.beam_deg, 1.0, 360.0, &mut problems);
+                span(
+                    &format!("{at} coverage range"),
+                    coverage.range,
+                    0.0,
+                    MAX_PLAN,
+                    &mut problems,
+                );
+                span(
+                    &format!("{at} coverage beam"),
+                    coverage.beam_deg,
+                    1.0,
+                    360.0,
+                    &mut problems,
+                );
             }
         }
 
@@ -1710,12 +1740,37 @@ mod tests {
     /// keeps the drawing recoverable.
     #[test]
     fn an_underlay_scaled_into_nothing_is_refused() {
-        let with = |u: Underlay| Floorplan { underlay: Some(u), ..Default::default() };
-        let ok = Underlay { x: 0.0, y: 0.0, w: 10.0, h: 7.0, turn: 0, fade: 0.35 };
+        let with = |u: Underlay| Floorplan {
+            underlay: Some(u),
+            ..Default::default()
+        };
+        let ok = Underlay {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 7.0,
+            turn: 0,
+            fade: 0.35,
+        };
         assert!(with(ok).check().is_empty());
-        assert!(with(Underlay { w: 0.0, ..ok }).check().iter().any(|p| p.contains("underlay width")));
-        assert!(with(Underlay { fade: 0.01, ..ok }).check().iter().any(|p| p.contains("fade")));
-        assert!(with(Underlay { turn: 4, ..ok }).check().iter().any(|p| p.contains("four quarters")));
+        assert!(
+            with(Underlay { w: 0.0, ..ok })
+                .check()
+                .iter()
+                .any(|p| p.contains("underlay width"))
+        );
+        assert!(
+            with(Underlay { fade: 0.01, ..ok })
+                .check()
+                .iter()
+                .any(|p| p.contains("fade"))
+        );
+        assert!(
+            with(Underlay { turn: 4, ..ok })
+                .check()
+                .iter()
+                .any(|p| p.contains("four quarters"))
+        );
         // Zero fade is "whatever the drawing uses", not a hidden picture.
         assert!(with(Underlay { fade: 0.0, ..ok }).check().is_empty());
     }
@@ -1738,7 +1793,10 @@ mod tests {
         });
         let plan: Floorplan = serde_json::from_value(json.clone()).unwrap();
         assert!(plan.check().is_empty(), "{:?}", plan.check());
-        assert_eq!(plan.placement.devices[&11].at.coverage, None, "nobody has modelled that one");
+        assert_eq!(
+            plan.placement.devices[&11].at.coverage, None,
+            "nobody has modelled that one"
+        );
         assert_eq!(plan.placement.devices[&12].at.coverage.unwrap().range, 6.0);
         assert_eq!(serde_json::to_value(&plan).unwrap(), json);
     }
@@ -1750,23 +1808,72 @@ mod tests {
     fn a_pose_out_of_its_room_is_refused() {
         let posed = |at: Pose| {
             let mut plan = Floorplan {
-                storeys: vec![Storey { ceiling_height: 2.4, ..Default::default() }],
+                storeys: vec![Storey {
+                    ceiling_height: 2.4,
+                    ..Default::default()
+                }],
                 ..Default::default()
             };
-            plan.placement.devices.insert(9, On { storey: "0".into(), at });
+            plan.placement.devices.insert(
+                9,
+                On {
+                    storey: "0".into(),
+                    at,
+                },
+            );
             plan.check()
         };
-        let ok = Pose { x: 1.0, y: 1.0, height: 2.3, heading_deg: 0.0, coverage: None };
+        let ok = Pose {
+            x: 1.0,
+            y: 1.0,
+            height: 2.3,
+            heading_deg: 0.0,
+            coverage: None,
+        };
         assert!(posed(ok).is_empty());
-        assert!(posed(Pose { height: 2.9, ..ok }).iter().any(|p| p.contains("height")));
-        assert!(posed(Pose { heading_deg: 400.0, ..ok }).iter().any(|p| p.contains("heading")));
+        assert!(
+            posed(Pose { height: 2.9, ..ok })
+                .iter()
+                .any(|p| p.contains("height"))
+        );
+        assert!(
+            posed(Pose {
+                heading_deg: 400.0,
+                ..ok
+            })
+            .iter()
+            .any(|p| p.contains("heading"))
+        );
 
-        let seeing = |c: Coverage| posed(Pose { coverage: Some(c), ..ok });
-        let sees = Coverage { kind: CoverageKind::Cone, range: 6.0, beam_deg: 90.0 };
+        let seeing = |c: Coverage| {
+            posed(Pose {
+                coverage: Some(c),
+                ..ok
+            })
+        };
+        let sees = Coverage {
+            kind: CoverageKind::Cone,
+            range: 6.0,
+            beam_deg: 90.0,
+        };
         assert!(seeing(sees).is_empty());
         // Millimetres, which is the unit mistake this bound exists to catch.
-        assert!(seeing(Coverage { range: 6000.0, ..sees }).iter().any(|p| p.contains("range")));
-        assert!(seeing(Coverage { beam_deg: 0.0, ..sees }).iter().any(|p| p.contains("beam")));
+        assert!(
+            seeing(Coverage {
+                range: 6000.0,
+                ..sees
+            })
+            .iter()
+            .any(|p| p.contains("range"))
+        );
+        assert!(
+            seeing(Coverage {
+                beam_deg: 0.0,
+                ..sees
+            })
+            .iter()
+            .any(|p| p.contains("beam"))
+        );
     }
 
     /// A ceiling height and an elevation are both optional and both bounded, and the elevations
@@ -1777,7 +1884,11 @@ mod tests {
         let stack = |lower: Option<f64>, upper: Option<f64>, ceiling: f64| {
             Floorplan {
                 storeys: vec![
-                    Storey { elevation: lower, ceiling_height: ceiling, ..Default::default() },
+                    Storey {
+                        elevation: lower,
+                        ceiling_height: ceiling,
+                        ..Default::default()
+                    },
                     Storey {
                         id: "1".into(),
                         name: "First".into(),
@@ -1793,36 +1904,46 @@ mod tests {
         assert!(stack(Some(0.0), Some(2.8), 2.4).is_empty());
         // Half a survey is an ordinary half-finished survey, not a contradiction.
         assert!(stack(Some(0.0), None, 0.0).is_empty());
-        assert!(stack(Some(0.0), Some(-2.8), 0.0).iter().any(|p| p.contains("climb")));
-        assert!(stack(None, None, 0.9).iter().any(|p| p.contains("ceiling height")));
+        assert!(
+            stack(Some(0.0), Some(-2.8), 0.0)
+                .iter()
+                .any(|p| p.contains("climb"))
+        );
+        assert!(
+            stack(None, None, 0.9)
+                .iter()
+                .any(|p| p.contains("ceiling height"))
+        );
     }
 
     /// The whole reason furniture is on the plan is that somebody can ask where the sofa is, and
     /// an [`ItemKind`] on its own could not say which box was the sofa.
     #[test]
     fn furniture_without_a_name_is_refused() {
-        let sofa = |name: &str| Floorplan {
-            storeys: vec![Storey {
-                items: vec![Item {
-                    id: "f1".into(),
-                    kind: ItemKind::Furniture,
-                    name: name.into(),
-                    x: 1.0,
-                    y: 1.0,
-                    w: 2.2,
-                    h: 0.9,
-                    turn: 1,
-                    steps: 0,
-                    going: Going::Up,
-                    stair: StairShape::Straight,
-                    handed: Handed::Right,
-                    landing: 0.0,
+        let sofa = |name: &str| {
+            Floorplan {
+                storeys: vec![Storey {
+                    items: vec![Item {
+                        id: "f1".into(),
+                        kind: ItemKind::Furniture,
+                        name: name.into(),
+                        x: 1.0,
+                        y: 1.0,
+                        w: 2.2,
+                        h: 0.9,
+                        turn: 1,
+                        steps: 0,
+                        going: Going::Up,
+                        stair: StairShape::Straight,
+                        handed: Handed::Right,
+                        landing: 0.0,
+                    }],
+                    ..Default::default()
                 }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        }
-        .check();
+            }
+            .check()
+        };
         assert!(sofa("Sofa").is_empty(), "{:?}", sofa("Sofa"));
         assert!(sofa(" ").iter().any(|p| p.contains("needs a name")));
     }
@@ -1848,7 +1969,10 @@ mod tests {
         };
         let house = |up: Vec<Item>, down: Vec<Item>| Floorplan {
             storeys: vec![
-                Storey { items: up, ..Default::default() },
+                Storey {
+                    items: up,
+                    ..Default::default()
+                },
                 Storey {
                     id: "1".into(),
                     name: "First".into(),
@@ -1860,15 +1984,25 @@ mod tests {
             ..Default::default()
         };
 
-        let joined = house(vec![flight("s1", Going::Up, 1.0)], vec![flight("s2", Going::Down, 1.0)]);
+        let joined = house(
+            vec![flight("s1", Going::Up, 1.0)],
+            vec![flight("s2", Going::Down, 1.0)],
+        );
         assert!(joined.check().is_empty(), "{:?}", joined.check());
         assert_eq!(joined.flights_between(), vec![("0", "1")]);
 
         // A stairwell drawn on the ground floor and nowhere else says nothing about upstairs.
         // Silence, rather than a link nobody drew.
-        assert!(house(vec![flight("s1", Going::Up, 1.0)], vec![]).flights_between().is_empty());
+        assert!(
+            house(vec![flight("s1", Going::Up, 1.0)], vec![])
+                .flights_between()
+                .is_empty()
+        );
         // And two flights that miss each other are two flights, not a staircase.
-        let apart = house(vec![flight("s1", Going::Up, 1.0)], vec![flight("s2", Going::Down, 6.0)]);
+        let apart = house(
+            vec![flight("s1", Going::Up, 1.0)],
+            vec![flight("s2", Going::Down, 6.0)],
+        );
         assert!(apart.flights_between().is_empty());
     }
 
@@ -1914,15 +2048,34 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            plan.placement.devices.insert(7, On { storey: "0".into(), at });
+            plan.placement.devices.insert(
+                7,
+                On {
+                    storey: "0".into(),
+                    at,
+                },
+            );
             assert!(plan.check().is_empty(), "{:?}", plan.check());
             let on = plan.placement.devices[&7].clone();
-            plan.covered_rooms(&on).into_iter().map(str::to_string).collect::<Vec<_>>()
+            plan.covered_rooms(&on)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
         };
 
         // Standing in the middle room, reaching well into both its neighbours.
-        let sees = Coverage { kind: CoverageKind::Omni, range: 6.0, beam_deg: 100.0 };
-        let middle = Pose { x: 6.0, y: 2.0, height: 2.4, heading_deg: 0.0, coverage: Some(sees) };
+        let sees = Coverage {
+            kind: CoverageKind::Omni,
+            range: 6.0,
+            beam_deg: 100.0,
+        };
+        let middle = Pose {
+            x: 6.0,
+            y: 2.0,
+            height: 2.4,
+            heading_deg: 0.0,
+            coverage: Some(sees),
+        };
         assert_eq!(terrace(vec![], middle), vec!["b"], "a wall is a wall");
         assert_eq!(
             terrace(vec![gap("o1", OpeningKind::Door, 4.0)], middle),
@@ -1936,10 +2089,25 @@ mod tests {
         );
 
         // Nobody has said what it can see, which is not the same as it seeing nothing.
-        assert!(terrace(vec![], Pose { coverage: None, ..middle }).is_empty());
+        assert!(
+            terrace(
+                vec![],
+                Pose {
+                    coverage: None,
+                    ..middle
+                }
+            )
+            .is_empty()
+        );
         // In one space with both neighbours, and short of the far one anyway.
-        let both = vec![gap("o1", OpeningKind::Archway, 4.0), gap("o2", OpeningKind::Archway, 8.0)];
-        let near = Pose { coverage: Some(Coverage { range: 3.0, ..sees }), ..middle };
+        let both = vec![
+            gap("o1", OpeningKind::Archway, 4.0),
+            gap("o2", OpeningKind::Archway, 8.0),
+        ];
+        let near = Pose {
+            coverage: Some(Coverage { range: 3.0, ..sees }),
+            ..middle
+        };
         assert_eq!(terrace(both, near), vec!["b"], "range still bounds it");
     }
 
@@ -1951,13 +2119,20 @@ mod tests {
             y: 0.0,
             height: 2.0,
             heading_deg: 0.0,
-            coverage: Some(Coverage { kind: CoverageKind::Cone, range: 5.0, beam_deg: 90.0 }),
+            coverage: Some(Coverage {
+                kind: CoverageKind::Cone,
+                range: 5.0,
+                beam_deg: 90.0,
+            }),
         };
         let sees = at.coverage.expect("posed");
         assert!(covers(&at, &sees, 3.0, 0.0));
         assert!(!covers(&at, &sees, -3.0, 0.0));
         // Just past north, and the fold either side of the circle still reaches back over it.
-        let round = Pose { heading_deg: 350.0, ..at };
+        let round = Pose {
+            heading_deg: 350.0,
+            ..at
+        };
         assert!(covers(&round, &sees, 3.0, 0.5));
     }
 

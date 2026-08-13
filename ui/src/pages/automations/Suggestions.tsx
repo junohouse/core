@@ -32,10 +32,11 @@ export function InitialAiSetup({ suggestions, started, onEdit, onChanged, onErro
     try {
       const result = await api.initialAiSetup();
       setLast(result);
+      // Core may have staged a verified subset even if the model failed to finish another
+      // candidate. Always reload the authoritative queue before surfacing that diagnostic.
+      onChanged();
       if (result.error) {
         onError([result.error, result.detail].filter(Boolean).join(" — "));
-      } else {
-        onChanged();
       }
     } catch (error) {
       onError(String(error));
@@ -122,9 +123,10 @@ export function InitialAiSetup({ suggestions, started, onEdit, onChanged, onErro
       {suggestions.map((suggestion) => (
         <div className="card initial-ai-proposal" key={suggestion.id}>
           <h3>
-            <span>{suggestion.summary}</span>
+            <span>{String(suggestion.doc.name || suggestion.summary)}</span>
             <span className="tag on">simulated</span>
           </h3>
+          {suggestion.doc.name && <p className="initial-ai-rule-summary">{suggestion.summary}</p>}
           <p>{suggestion.evidence}</p>
           {suggestion.review_notes && (
             <p className="initial-ai-verification">{suggestion.review_notes}</p>

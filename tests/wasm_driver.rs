@@ -62,7 +62,10 @@ fn load(wasm: &[u8], name: &str) -> anyhow::Result<WasmDriver> {
 #[test]
 fn a_request_crosses_into_the_module_and_an_answer_comes_back() {
     let driver = load(
-        &fixture(r#"{"calls":[{"call":"log","level":"warn","msg":"hello"}]}"#, ""),
+        &fixture(
+            r#"{"calls":[{"call":"log","level":"warn","msg":"hello"}]}"#,
+            "",
+        ),
         "happy",
     )
     .expect("fixture loads");
@@ -84,7 +87,10 @@ fn a_request_crosses_into_the_module_and_an_answer_comes_back() {
 #[test]
 fn a_trap_is_one_warning_and_the_driver_still_works_afterwards() {
     let driver = load(
-        &fixture(r#"{"calls":[{"call":"log","level":"warn","msg":"fine"}]}"#, "(unreachable)"),
+        &fixture(
+            r#"{"calls":[{"call":"log","level":"warn","msg":"fine"}]}"#,
+            "(unreachable)",
+        ),
         "trap",
     )
     .expect("fixture loads");
@@ -142,9 +148,13 @@ fn the_abi_version_is_checked_before_anything_is_called() {
   (func (export "juno_call") (param i32) (param i32) (param i32) (result i32) (i32.const 0))
 )"#;
     let err = load(&wat::parse_str(wat).unwrap(), "abi")
-        .err().expect("a driver at ABI 99 must not load");
+        .err()
+        .expect("a driver at ABI 99 must not load");
     let err = format!("{err:#}");
-    assert!(err.contains("99"), "the error should name the version it found: {err}");
+    assert!(
+        err.contains("99"),
+        "the error should name the version it found: {err}"
+    );
 }
 
 /// A module that is not a Juno driver fails with the name of what was missing, not with
@@ -153,7 +163,8 @@ fn the_abi_version_is_checked_before_anything_is_called() {
 fn a_module_that_is_not_a_driver_says_which_export_is_missing() {
     let wat = r#"(module (memory (export "memory") 1))"#;
     let err = load(&wat::parse_str(wat).unwrap(), "notadriver")
-        .err().expect("an empty module is not a driver");
+        .err()
+        .expect("an empty module is not a driver");
     let err = format!("{err:#}");
     assert!(
         err.contains("juno_abi_version"),

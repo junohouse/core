@@ -196,5 +196,8 @@ fn proxy_contract_examples_deserialize_as_proxies() {
         }
     }
     assert!(failures.is_empty(), "\n  {}", failures.join("\n  "));
-    assert!(checked > 0, "no proxy contract examples were found — has the filter gone stale?");
+    assert!(
+        checked > 0,
+        "no proxy contract examples were found — has the filter gone stale?"
+    );
 }

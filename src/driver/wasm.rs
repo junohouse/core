@@ -189,7 +189,11 @@ fn linker() -> &'static Linker<Host> {
             )
             .expect("environ_sizes_get");
         linker
-            .func_wrap(wasi, "environ_get", |_: Caller<'_, Host>, _: u32, _: u32| -> u32 { 0 })
+            .func_wrap(
+                wasi,
+                "environ_get",
+                |_: Caller<'_, Host>, _: u32, _: u32| -> u32 { 0 },
+            )
             .expect("environ_get");
 
         // Whatever the driver was about to say as it died. Kept on the host so the trap can be
@@ -311,19 +315,32 @@ impl Live {
         let alloc: TypedFunc<u32, u32> = instance
             .get_typed_func(&mut store, "juno_alloc")
             .ctx("no juno_alloc: driver built with an SDK older than wasm support")?;
-        let free: TypedFunc<(u32, u32), ()> =
-            instance.get_typed_func(&mut store, "juno_free").ctx("no juno_free")?;
-        let call: TypedFunc<(u32, u32, u32), u32> =
-            instance.get_typed_func(&mut store, "juno_call").ctx("no juno_call")?;
+        let free: TypedFunc<(u32, u32), ()> = instance
+            .get_typed_func(&mut store, "juno_free")
+            .ctx("no juno_free")?;
+        let call: TypedFunc<(u32, u32, u32), u32> = instance
+            .get_typed_func(&mut store, "juno_call")
+            .ctx("no juno_call")?;
 
-        let found = abi.call(&mut store, ()).ctx("reading the driver's ABI version")?;
+        let found = abi
+            .call(&mut store, ())
+            .ctx("reading the driver's ABI version")?;
         if found != ABI_VERSION {
             bail!("built against driver ABI {found}, this core speaks {ABI_VERSION}");
         }
 
-        let out_cell = alloc.call(&mut store, 4).ctx("allocating the out-parameter")?;
+        let out_cell = alloc
+            .call(&mut store, 4)
+            .ctx("allocating the out-parameter")?;
 
-        Ok(Live { store, memory, alloc, free, call, out_cell })
+        Ok(Live {
+            store,
+            memory,
+            alloc,
+            free,
+            call,
+            out_cell,
+        })
     }
 }
 
@@ -353,11 +370,13 @@ impl WasmDriver {
 
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
         if let Some(hit) = loaded.lock().expect("driver cache").get(&digest) {
-            return Ok(WasmDriver { inner: Arc::clone(hit), driver_id: String::new() });
+            return Ok(WasmDriver {
+                inner: Arc::clone(hit),
+                driver_id: String::new(),
+            });
         }
 
-        let module = compile(bytes, &digest, dir)
-            .with_context(|| format!("compiling {name}"))?;
+        let module = compile(bytes, &digest, dir).with_context(|| format!("compiling {name}"))?;
         let live = Live::new(&module).with_context(|| format!("loading {name}"))?;
         let inner = Arc::new(Cached {
             module,
@@ -369,7 +388,10 @@ impl WasmDriver {
             .lock()
             .expect("driver cache")
             .insert(digest, Arc::clone(&inner));
-        Ok(WasmDriver { inner, driver_id: String::new() })
+        Ok(WasmDriver {
+            inner,
+            driver_id: String::new(),
+        })
     }
 
     /// Same code, told which driver it is answering as.
@@ -413,7 +435,14 @@ impl WasmDriver {
         let len = u32::try_from(payload.len()).context("request too large for a wasm driver")?;
 
         let mut live = self.inner.live.lock().expect("driver instance");
-        let Live { store, memory, alloc, free, call, out_cell } = &mut *live;
+        let Live {
+            store,
+            memory,
+            alloc,
+            free,
+            call,
+            out_cell,
+        } = &mut *live;
 
         // Every call gets the full deadline; the ticker moves underneath us regardless.
         store.set_epoch_deadline(deadline_ticks());
@@ -451,7 +480,9 @@ impl WasmDriver {
         match response.step {
             Some(step) => (step, response.state.unwrap_or(Value::Null)),
             None => (
-                SetupStep::Failed { reason: "this driver has no setup flow".into() },
+                SetupStep::Failed {
+                    reason: "this driver has no setup flow".into(),
+                },
                 Value::Null,
             ),
         }
@@ -460,7 +491,10 @@ impl WasmDriver {
     /// A driver that misbehaves produces a warning, not a panic. One bad package must not take
     /// the rest of the house with it.
     fn failed(msg: String) -> Response {
-        Response { calls: vec![HostCall::warn(msg)], ..Default::default() }
+        Response {
+            calls: vec![HostCall::warn(msg)],
+            ..Default::default()
+        }
     }
 }
 
@@ -501,7 +535,13 @@ fn compile(bytes: &[u8], digest: &str, dir: &Path) -> Result<Module> {
 }
 
 impl DriverModule for WasmDriver {
-    fn on_command(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+    fn on_command(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
         let response = self.dispatch(&Request::OnCommand {
             driver_id: self.driver_id.clone(),
             proxy,
@@ -513,7 +553,13 @@ impl DriverModule for WasmDriver {
         response.calls
     }
 
-    fn on_event(&self, inst: &mut Instance, control: LocalId, note: &str, args: &Args) -> Vec<HostCall> {
+    fn on_event(
+        &self,
+        inst: &mut Instance,
+        control: LocalId,
+        note: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
         let response = self.dispatch(&Request::OnEvent {
             driver_id: self.driver_id.clone(),
             control,

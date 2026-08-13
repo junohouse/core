@@ -150,7 +150,7 @@ fn a_month_of_switching_the_hall_light_becomes_two_rules() {
     let summary = junod::api::ai::describe(&hall.rt, &off.draft);
     assert_eq!(
         summary,
-        "When Hall Sensor has reported no detected for 10 minutes and Hall Light's on is true, \
+        "When Hall Sensor has detected no one for 10 minutes and Hall Light is on, \
          Hall Light off",
         "the observed gap was 8m40s, rounded to the ten minutes a person would have chosen"
     );
@@ -596,9 +596,58 @@ fn the_on_rule_does_not_fight_somebody_who_dimmed_the_light() {
         .expect("the on rule");
     let summary = junod::api::ai::describe(&hall.rt, &on.draft);
     assert!(
-        summary.contains("on is false"),
+        summary.contains("is off"),
         "it should only act on a light that is off: {summary}"
     );
+}
+
+#[test]
+fn occupancy_on_and_vacancy_off_are_complementary_not_conflicting() {
+    let mut hall = Hall::build(0);
+    let vacancy: junod::house::automation::Automation = serde_json::from_value(json!({
+        "name": "Hall vacant",
+        "trigger": [{ "kind": "state", "binding": hall.sensor,
+            "key": "detected", "to": false }],
+        "action": [{ "kind": "device", "binding": hall.lamp, "command": "off" }],
+    }))
+    .unwrap();
+    hall.rt.add_automation(vacancy).unwrap();
+
+    let occupied: junod::house::automation::Automation = serde_json::from_value(json!({
+        "name": "Hall occupied",
+        "trigger": [{ "kind": "state", "binding": hall.sensor,
+            "key": "detected", "to": true }],
+        "action": [{ "kind": "device", "binding": hall.lamp, "command": "on" }],
+    }))
+    .unwrap();
+    assert!(
+        insight::conflicts(&hall.rt, &occupied).is_empty(),
+        "opposite sensor states are the intended on/off pair"
+    );
+}
+
+#[test]
+fn the_same_trigger_cannot_assign_two_different_light_levels() {
+    let mut hall = Hall::build(0);
+    let at_twenty: junod::house::automation::Automation = serde_json::from_value(json!({
+        "name": "Hall low",
+        "trigger": [{ "kind": "state", "binding": hall.sensor,
+            "key": "detected", "to": true }],
+        "action": [{ "kind": "device", "binding": hall.lamp,
+            "command": "set_level", "args": { "level": 20 } }],
+    }))
+    .unwrap();
+    hall.rt.add_automation(at_twenty).unwrap();
+
+    let at_eighty: junod::house::automation::Automation = serde_json::from_value(json!({
+        "name": "Hall bright",
+        "trigger": [{ "kind": "state", "binding": hall.sensor,
+            "key": "detected", "to": true }],
+        "action": [{ "kind": "device", "binding": hall.lamp,
+            "command": "set_level", "args": { "level": 80 } }],
+    }))
+    .unwrap();
+    assert_eq!(insight::conflicts(&hall.rt, &at_eighty), vec!["Hall low"]);
 }
 
 #[test]

@@ -586,6 +586,7 @@ impl Runtime {
         if enabled == self.testing_mode() {
             return;
         }
+        let mut rebind_physical_devices = false;
         self.outbox.clear();
         self.inbox.lock().clear();
         self.simulation_instances.clear();
@@ -637,6 +638,32 @@ impl Runtime {
                 }
             }
             self.record_log(None, "info", "testing mode disabled — real state restored");
+            // Entering Testing Mode closes every held physical connection. Stream-owning
+            // drivers (Hue in particular) only ask Core to open that connection from
+            // `on_bind`; an empty replacement `Io` has no dropped-stream descriptor it can
+            // reconnect from. Re-run the ordinary startup hook now so the request is queued
+            // and the API's post-route settle opens it against the fresh transport.
+            rebind_physical_devices = true;
+        }
+        if rebind_physical_devices {
+            // One unavailable child must not prevent later bridges from reconnecting. This is
+            // deliberately per-device rather than `bind_all`, whose fail-fast result is useful
+            // during startup diagnostics but is the wrong bargain for recovering a live house.
+            let devices = self
+                .project
+                .devices
+                .iter()
+                .map(|device| device.id)
+                .collect::<Vec<_>>();
+            for device in devices {
+                if let Err(error) = self.bind_device(device) {
+                    self.record_log(
+                        Some(device),
+                        "warn",
+                        format!("device did not restart after testing mode: {error}"),
+                    );
+                }
+            }
         }
         self.touched();
     }
@@ -2306,6 +2333,16 @@ impl Runtime {
         {
             return Some(contract);
         }
+        // Dynamic adapter children carry their last resolved contract in the project.  This is
+        // deliberately ahead of the in-memory cache: it survives a restart on a different LAN,
+        // where the coordinator cannot re-present its inventory before Testing Mode is enabled.
+        if let Some(contract) = self
+            .project
+            .device(binding_record.device)
+            .and_then(|device| device.dynamic_contracts.get(&binding_record.local))
+        {
+            return Some(contract);
+        }
         // An adapter node first: its contract was resolved against what that one device said it
         // could do, and the manifest it would otherwise fall through to describes a coordinator.
         if let Some(resolved) = self.node_contracts.get(&binding) {
@@ -2319,6 +2356,111 @@ impl Runtime {
         let b = binding_record;
         let driver_id = &self.project.device(b.device)?.driver_id;
         self.drivers.get(driver_id)?.contracts.get(&b.local)
+    }
+
+    /// Restore adapter-child contracts before a coordinator has had a chance to inventory.
+    ///
+    /// New projects persist the exact resolved contract in `Device::dynamic_contracts`. Older
+    /// projects do not have that field, so migrate them from the binding kind and durable state.
+    /// This inference is intentionally conservative: it restores only capabilities proven by a
+    /// value the device already reported. The next live inventory replaces it with the adapter's
+    /// exact answer and persists that answer for subsequent restarts.
+    pub(crate) fn restore_dynamic_node_contracts(&mut self) {
+        let candidates = self
+            .project
+            .devices
+            .iter()
+            .filter(|device| {
+                device.parent.is_some()
+                    && device
+                        .properties
+                        .get(Self::NODE_PROPERTY)
+                        .and_then(Value::as_str)
+                        .is_some()
+            })
+            .filter_map(|device| {
+                let binding = self.project.bindings_of(device.id).next()?;
+                Some((
+                    device.id,
+                    binding.id,
+                    binding.local,
+                    binding.proxy_type.clone(),
+                    binding.name.clone(),
+                    device.dynamic_contracts.get(&binding.local).cloned(),
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        for (device, binding, local, kind, name, saved) in candidates {
+            let resolved = match saved {
+                Some(contract) => contract,
+                None => {
+                    let Some(proxy) = self.proxies.get(&kind) else {
+                        continue;
+                    };
+                    let state = self.state.get(&binding);
+                    let mut capabilities = Args::new();
+                    match kind.as_str() {
+                        "sensor" => {
+                            let boolean =
+                                state.is_some_and(|values| values.contains_key("detected"));
+                            capabilities.insert("is_boolean".into(), Value::Bool(boolean));
+                            capabilities.insert(
+                                "has_battery".into(),
+                                Value::Bool(
+                                    state.is_some_and(|values| values.contains_key("battery")),
+                                ),
+                            );
+                            if boolean {
+                                capabilities.insert("auto_clear_seconds".into(), Value::from(0));
+                                let lower = name.to_ascii_lowercase();
+                                let sensor_kind = if lower.contains("motion") {
+                                    "motion"
+                                } else if lower.contains("door") {
+                                    "door"
+                                } else if lower.contains("window") {
+                                    "window"
+                                } else {
+                                    "occupancy"
+                                };
+                                capabilities.insert("kind".into(), Value::from(sensor_kind));
+                            }
+                        }
+                        "light" => {
+                            capabilities.insert(
+                                "dimmer".into(),
+                                Value::Bool(state.is_some_and(|values| {
+                                    values.contains_key("level")
+                                        || values.contains_key("brightness")
+                                })),
+                            );
+                            capabilities.insert(
+                                "supports_cct".into(),
+                                Value::Bool(state.is_some_and(|values| {
+                                    values.contains_key("kelvin") || values.contains_key("mirek")
+                                })),
+                            );
+                            capabilities.insert(
+                                "supports_color".into(),
+                                Value::Bool(state.is_some_and(|values| {
+                                    (values.contains_key("hue") && values.contains_key("sat"))
+                                        || (values.contains_key("x") && values.contains_key("y"))
+                                })),
+                            );
+                        }
+                        _ => {}
+                    }
+                    let Ok(contract) = proxy.resolve(&capabilities) else {
+                        continue;
+                    };
+                    contract
+                }
+            };
+            if let Some(record) = self.project.device_mut(device) {
+                record.dynamic_contracts.insert(local, resolved.clone());
+            }
+            self.node_contracts.insert(binding, resolved);
+        }
     }
 
     // -- groups ----------------------------------------------------------------------------
@@ -2685,6 +2827,9 @@ impl Runtime {
         let (device, binding) = self
             .project
             .install_node(driver_id, &node.name, &node.kind, coord);
+        if let Some(record) = self.project.device_mut(device) {
+            record.dynamic_contracts.insert(1, resolved.clone());
+        }
         self.node_contracts.insert(binding, resolved);
         self.instances.insert(device, Instance::new(device));
         self.set_property(device, Self::NODE_PROPERTY, Value::from(node.node.clone()));
@@ -2937,70 +3082,74 @@ impl Runtime {
         let nodes = allowed;
 
         {
-                // The routing table first, so a command for an already-adopted node works
-                // before anybody looks at the offers.
-                let known: Vec<(u32, String, Option<DeviceId>)> = nodes
+            // The routing table first, so a command for an already-adopted node works
+            // before anybody looks at the offers.
+            let known: Vec<(u32, String, Option<DeviceId>)> = nodes
+                .iter()
+                .map(|n| (coord, n.node.clone(), self.device_of_node(coord, &n.node)))
+                .collect();
+            self.adapters.reconcile(coord, &nodes, &|c, node| {
+                known
                     .iter()
-                    .map(|n| (coord, n.node.clone(), self.device_of_node(coord, &n.node)))
-                    .collect();
-                self.adapters.reconcile(coord, &nodes, &|c, node| {
-                    known
-                        .iter()
-                        .find(|(kc, kn, _)| *kc == c && kn == node)
-                        .and_then(|(_, _, d)| *d)
-                });
+                    .find(|(kc, kn, _)| *kc == c && kn == node)
+                    .and_then(|(_, _, d)| *d)
+            });
 
-                // Refresh what an already-adopted node says it can be configured to do.
-                //
-                // Recorded at adopt time too, but not only there: a node adopted before its
-                // adapter reported settings has none, and a firmware update or a converters
-                // release can add a knob to a device somebody adopted a year ago. An inventory
-                // is the adapter's current answer, so taking it here means the actions offered
-                // for a device track the device rather than the day it was added.
-                for (_, node_id, device) in &known {
-                    let (Some(device), Some(node)) =
-                        (*device, nodes.iter().find(|n| &n.node == node_id))
-                    else {
-                        continue;
-                    };
-                    self.set_property(
-                        device,
-                        Self::SETTINGS_PROPERTY,
-                        Value::from(node.settings.clone()),
-                    );
-                    let binding = self.project.bindings_of(device).next().map(|b| b.id);
-                    if let Some(binding) = binding {
-                        // An adapter's inventory is its current answer about the far side.
-                        // Keep the resolved contract in step too: converters gain device
-                        // capabilities over time, and a node paired before that must not stay
-                        // permanently generic just because it was already adopted.
-                        if let Some(proxy) = self.proxies.get(&node.kind)
-                            && let Ok(resolved) = proxy.resolve(&node.capabilities)
-                        {
-                            self.node_contracts.insert(binding, resolved);
+            // Refresh what an already-adopted node says it can be configured to do.
+            //
+            // Recorded at adopt time too, but not only there: a node adopted before its
+            // adapter reported settings has none, and a firmware update or a converters
+            // release can add a knob to a device somebody adopted a year ago. An inventory
+            // is the adapter's current answer, so taking it here means the actions offered
+            // for a device track the device rather than the day it was added.
+            for (_, node_id, device) in &known {
+                let (Some(device), Some(node)) =
+                    (*device, nodes.iter().find(|n| &n.node == node_id))
+                else {
+                    continue;
+                };
+                self.set_property(
+                    device,
+                    Self::SETTINGS_PROPERTY,
+                    Value::from(node.settings.clone()),
+                );
+                let binding = self.project.bindings_of(device).next().map(|b| b.id);
+                if let Some(binding) = binding {
+                    // An adapter's inventory is its current answer about the far side.
+                    // Keep the resolved contract in step too: converters gain device
+                    // capabilities over time, and a node paired before that must not stay
+                    // permanently generic just because it was already adopted.
+                    if let Some(proxy) = self.proxies.get(&node.kind)
+                        && let Ok(resolved) = proxy.resolve(&node.capabilities)
+                    {
+                        let local = self
+                            .project
+                            .binding(binding)
+                            .map(|record| record.local)
+                            .unwrap_or(1);
+                        if let Some(record) = self.project.device_mut(device) {
+                            record.dynamic_contracts.insert(local, resolved.clone());
                         }
-                        events.extend(self.force_state(
-                            binding,
-                            "online",
-                            Value::Bool(node.online),
-                        ));
+                        self.node_contracts.insert(binding, resolved);
                     }
+                    events.extend(self.force_state(binding, "online", Value::Bool(node.online)));
                 }
-                // Rewritten rather than merged: a node that has left the mesh stops being
-                // offered, which a merge would never notice.
-                let offers: Vec<(u32, crate::driver::Node)> = nodes
-                    .into_iter()
-                    .filter(|n| self.device_of_node(coord, &n.node).is_none())
-                    .map(|n| (coord, n))
-                    .collect();
-                let entry = self.pending.entry(driver_id).or_default();
-                entry.retain(|(c, _)| *c != coord);
-                entry.extend(offers);
-                // Inventories carry the driver's live answer about nodes that are not adopted
-                // yet as well as reachability and capabilities of those that are. There may be
-                // no state key to journal for a newly discovered sensor, but the configurator
-                // must still redraw the instant the Zigbee access point streams it in.
-                self.touched();
+            }
+            // Rewritten rather than merged: a node that has left the mesh stops being
+            // offered, which a merge would never notice.
+            let offers: Vec<(u32, crate::driver::Node)> = nodes
+                .into_iter()
+                .filter(|n| self.device_of_node(coord, &n.node).is_none())
+                .map(|n| (coord, n))
+                .collect();
+            let entry = self.pending.entry(driver_id).or_default();
+            entry.retain(|(c, _)| *c != coord);
+            entry.extend(offers);
+            // Inventories carry the driver's live answer about nodes that are not adopted
+            // yet as well as reachability and capabilities of those that are. There may be
+            // no state key to journal for a newly discovered sensor, but the configurator
+            // must still redraw the instant the Zigbee access point streams it in.
+            self.touched();
         }
     }
 
@@ -3385,12 +3534,20 @@ impl Runtime {
                     events.push(e);
                 }
                 HostCall::Publish { topic, payload } => {
-                    let e = Event::Mqtt { device, topic, payload: Some(payload) };
+                    let e = Event::Mqtt {
+                        device,
+                        topic,
+                        payload: Some(payload),
+                    };
                     self.outbox.push(e.clone());
                     events.push(e);
                 }
                 HostCall::Subscribe { topic } => {
-                    let e = Event::Mqtt { device, topic, payload: None };
+                    let e = Event::Mqtt {
+                        device,
+                        topic,
+                        payload: None,
+                    };
                     self.outbox.push(e.clone());
                     events.push(e);
                 }

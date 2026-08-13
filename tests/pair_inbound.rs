@@ -66,7 +66,12 @@ impl DriverModule for Pairer {
             return (SetupStep::done(vec![candidate]), Value::Null);
         }
         if let Some(error) = input.get("error").and_then(Value::as_str) {
-            return (SetupStep::Failed { reason: error.into() }, Value::Null);
+            return (
+                SetupStep::Failed {
+                    reason: error.into(),
+                },
+                Value::Null,
+            );
         }
 
         (
@@ -147,7 +152,10 @@ fn a_device_that_dials_us_completes_the_flow() {
         SetupStep::Done { devices, .. } => {
             assert_eq!(devices.len(), 1);
             assert_eq!(
-                devices[0].properties.get("greeting").and_then(Value::as_str),
+                devices[0]
+                    .properties
+                    .get("greeting")
+                    .and_then(Value::as_str),
                 Some("panel here\n"),
                 "what the device said should come back as `received`"
             );

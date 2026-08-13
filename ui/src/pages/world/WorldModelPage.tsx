@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, Download, Eye, EyeOff, GripVertical, MapPin, Pause, Play, RotateCcw, Save, Trash2, Undo2, Upload, X } from "lucide-react";
+import { ChevronLeft, Compass, Download, Eye, EyeOff, GripVertical, MapPin, Pause, Play, RotateCcw, Save, Trash2, Undo2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { ContextFields } from "../design/properties/ContextFields";
 import { api, type Binding, type DevicePose, type Project, type WorldAnnotation, type WorldBackground,
@@ -26,6 +26,14 @@ type WorldDisplayMode = "live" | "edit";
 
 const GRID = 0.25;
 const WORLD_BINDING_MIME = "application/x-juno-world-binding";
+const COMPASS_POINTS = [
+  ["N", 0], ["NE", 45], ["E", 90], ["SE", 135],
+  ["S", 180], ["SW", 225], ["W", 270], ["NW", 315],
+] as const;
+const normalizeBearing = (value: number) => ((value % 360) + 360) % 360;
+const compassPoint = (bearing: number) => COMPASS_POINTS[
+  Math.round(normalizeBearing(bearing) / 45) % COMPASS_POINTS.length
+][0];
 const uid = (kind: string) => `${kind}-${Math.random().toString(36).slice(2, 8)}`;
 const snap = (n: number) => Math.round(n / GRID) * GRID;
 const norm = (a: WorldPoint, b: WorldPoint) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y),
@@ -61,6 +69,7 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     window.localStorage.getItem("juno.world.display") === "edit" ? "edit" : "live");
   const [simulationStep, setSimulationStep] = useState(0);
   const [simulationPlaying, setSimulationPlaying] = useState(false);
+  const [powerBusy, setPowerBusy] = useState<"on" | "off" | null>(null);
   const [undoCount, setUndoCount] = useState(0);
   const file = useRef<HTMLInputElement>(null);
   const worldRef = useRef<WorldModel | null>(null);
@@ -156,7 +165,11 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
 
   const floor = world?.floors.find((f) => f.id === floorId) ?? null;
   const planView = floor ? floorView(floor) : null;
-  const allBindings = useMemo(() => project.devices.flatMap((device) => device.bindings), [project]);
+  // A group is a command target, not another fixture. Its physical location and light reach are
+  // the union of its member lights, so offering the group here would draw the same hardware twice.
+  const allBindings = useMemo(() => project.devices
+    .filter((device) => !device.is_group)
+    .flatMap((device) => device.bindings), [project]);
   const bindings = useMemo(() => allBindings.filter((binding) => isSpatial(binding)), [allBindings]);
   const contactBindings = useMemo(() => allBindings.filter((binding) => isContact(binding)), [allBindings]);
   const changeFloor = (change: (current: WorldFloor) => WorldFloor, keepHistory = true) => update((current) => ({
@@ -755,8 +768,24 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
   const selectedEntourage = selection?.kind === "entourage" ? floor?.entourage.find((item) => item.id === selection.id) : undefined;
   const selectedDevice = selection?.kind === "binding" ? project.devices.find((device) =>
     device.bindings.some((binding) => binding.id === selection.id)) : undefined;
+  const selectedBinding = selection?.kind === "binding" ? bindings.find((binding) => binding.id === selection.id) : undefined;
   const selectedRoom = selectedSpace?.room_id === undefined ? undefined
     : project.rooms.find((room) => room.id === selectedSpace.room_id);
+
+  const setLightPower = async (binding: Binding, command: "on" | "off") => {
+    setPowerBusy(command);
+    try {
+      const result = await api.call("device_command", {
+        device: String(binding.id), command, args: {},
+      });
+      if (result.error) toast.error(String(result.error));
+      else await refresh();
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setPowerBusy(null);
+    }
+  };
 
   return <div className="world-page">
     <aside className="world-floors">
@@ -852,6 +881,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
             onDragStart={(event, index) => beginSpaceCornerDrag(event, selectedSpace.id, index)} />}
           {displayMode === "edit" && start && preview && <Preview tool={tool} start={start} end={preview} />}
           </g>
+          <CompassRose width={planView?.width ?? floor.width} depth={planView?.depth ?? floor.depth}
+            planTopBearing={world.north_bearing_deg ?? 0} />
         </svg>
         <p className="world-hint">{displayMode === "live"
           ? "Live house · warm fixtures are lights · cyan fixtures are sensors · light spread follows current brightness and stops at walls."
@@ -893,16 +924,20 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       {selectedEntourage && <EntourageProperties item={selectedEntourage} onMove={() => setMoving({ kind: "entourage", id: selectedEntourage.id })} onChange={(patch) => changeFloor((f) => ({ ...f, entourage: f.entourage.map((candidate) => candidate.id === selectedEntourage.id ? { ...candidate, ...patch } : candidate) }))} />}
       {selection?.kind === "background" && floor?.background && <BackgroundProperties item={floor.background} onMove={() => setMoving({ kind: "background" })} onChange={(patch) => changeFloor((f) => ({ ...f, background: f.background ? { ...f.background, ...patch } : f.background }))} />}
       {selectedPose && selection?.kind === "binding" && (displayMode === "live"
-        ? <LiveDevicePanel binding={bindings.find((b) => b.id === selection.id)} pose={selectedPose} />
-        : <PoseProperties binding={bindings.find((b) => b.id === selection.id)} device={selectedDevice}
+        ? <LiveDevicePanel binding={selectedBinding} pose={selectedPose} powerBusy={powerBusy}
+            onPower={(command) => selectedBinding && void setLightPower(selectedBinding, command)} />
+        : <PoseProperties binding={selectedBinding} device={selectedDevice}
             floor={floor} floors={world.floors} pose={selectedPose}
             onChange={(patch) => changePose(selection.id, patch)} onMove={() => setPlacing(selection.id)}
+            powerBusy={powerBusy} onPower={(command) => selectedBinding && void setLightPower(selectedBinding, command)}
             onSaveContext={selectedDevice ? (patch) => saveDeviceContext(selectedDevice.id, patch) : undefined} />)}
       {simulation?.simulation && <AutomationAnimationPane preview={simulation} step={simulationStep}
         playing={simulationPlaying} onStep={setSimulationStep} onPlaying={setSimulationPlaying}
         onClose={() => { setSimulationPlaying(false); onCloseSimulation?.(); }} />}
       {!simulation?.simulation && !selection && floor && displayMode === "live" && <LiveHousePanel bindings={bindings} world={world} floor={floor} />}
-      {!selection && floor && displayMode === "edit" && <><FloorProperties floor={floor} onChange={(patch) => changeFloor((candidate) => ({ ...candidate, ...patch }))} />
+      {!selection && floor && displayMode === "edit" && <><HouseOrientation bearing={world.north_bearing_deg ?? 0}
+        onChange={(north_bearing_deg) => update((current) => ({ ...current, north_bearing_deg }))} />
+        <FloorProperties floor={floor} onChange={(patch) => changeFloor((candidate) => ({ ...candidate, ...patch }))} />
         <DevicePalette bindings={bindings} rooms={project.rooms} world={world} floor={floor}
           onPlace={(id) => { setPlacing(id); setTool("select"); }} onDragEnd={() => setDeviceDropActive(false)} /></>}
     </aside>
@@ -957,6 +992,23 @@ function DevicePalette({ bindings, rooms, world, floor, onPlace, onDragEnd }: { 
 const NumberInput = ({ value, onChange, step = .05 }: { value: number; onChange: (value: number) => void; step?: number }) =>
   <input type="number" step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} />;
 
+function HouseOrientation({ bearing, onChange }: { bearing: number; onChange: (bearing: number) => void }) {
+  const normalized = normalizeBearing(bearing);
+  const exact = COMPASS_POINTS.find(([, value]) => Math.abs(value - normalized) < .001)?.[0] ?? "custom";
+  return <div className="world-form world-orientation-form"><h3><Compass size={15} /> House orientation</h3>
+    <label>Top of plan faces<select value={exact} onChange={(event) => {
+      const point = COMPASS_POINTS.find(([name]) => name === event.target.value);
+      if (point) onChange(point[1]);
+    }}>{COMPASS_POINTS.map(([name, value]) => <option key={name} value={name}>{name} · {value}°</option>)}
+      {exact === "custom" && <option value="custom">Custom · {normalized.toFixed(1)}°</option>}
+    </select></label>
+    <label>Bearing clockwise from north<NumberInput value={Number(normalized.toFixed(2))} step={1}
+      onChange={(value) => Number.isFinite(value) && onChange(normalizeBearing(value))} /></label>
+    <p className="world-orientation-reading"><span className="world-key north" />Plan top: <strong>{compassPoint(normalized)}</strong> · {normalized.toFixed(1)}°</p>
+    <p className="hint">Sets true compass direction for the whole house. It does not move walls or disturb the alignment between floors.</p>
+  </div>;
+}
+
 function FloorProperties({ floor, onChange }: { floor: WorldFloor; onChange: (patch: Partial<WorldFloor>) => void }) {
   return <div className="world-form world-floor-form"><h3>Floor alignment</h3>
     <label>Name<input value={floor.name} onChange={(e) => onChange({ name: e.target.value })} /></label>
@@ -966,6 +1018,29 @@ function FloorProperties({ floor, onChange }: { floor: WorldFloor; onChange: (pa
     <label>House offset Y (m)<NumberInput value={floor.origin?.y ?? 0} onChange={(y) => onChange({ origin: { ...(floor.origin ?? { x: 0, y: 0 }), y } })} /></label>
     <p className="hint">Rotation and offsets align independently scanned floors without rewriting their walls. Pair the stair landings, then use “Align stair centres”.</p>
   </div>;
+}
+
+function CompassRose({ width, depth, planTopBearing }: { width: number; depth: number; planTopBearing: number }) {
+  const bearing = normalizeBearing(planTopBearing);
+  const size = Math.max(.42, Math.min(.78, Math.min(width, depth) * .072));
+  const cx = width - size * 1.15;
+  const cy = size * 1.15;
+  const radius = size * .72;
+  const radians = bearing * Math.PI / 180;
+  const labelX = cx - Math.sin(radians) * radius;
+  const labelY = cy - Math.cos(radians) * radius;
+  return <g className="world-compass" role="img"
+    aria-label={`North; top of plan faces ${compassPoint(bearing)}, ${bearing.toFixed(1)} degrees`}>
+    <title>North · plan top faces {compassPoint(bearing)} ({bearing.toFixed(1)}°)</title>
+    <circle className="world-compass-ring" cx={cx} cy={cy} r={size * .62} />
+    <path className="world-compass-axis" d={`M ${cx-size*.42} ${cy} H ${cx+size*.42} M ${cx} ${cy-size*.42} V ${cy+size*.42}`} />
+    <g transform={`rotate(${-bearing} ${cx} ${cy})`}>
+      <path className="world-compass-north" d={`M ${cx} ${cy-size*.55} L ${cx-size*.14} ${cy+size*.18} L ${cx} ${cy+size*.08} L ${cx+size*.14} ${cy+size*.18} Z`} />
+      <path className="world-compass-south" d={`M ${cx} ${cy+size*.52} L ${cx-size*.09} ${cy+size*.14} L ${cx+size*.09} ${cy+size*.14} Z`} />
+    </g>
+    <text className="world-compass-n" x={labelX} y={labelY} dy=".04em">N</text>
+    <text className="world-compass-bearing" x={cx} y={cy + size * .84}>{compassPoint(bearing)} · {bearing.toFixed(0)}° top</text>
+  </g>;
 }
 
 function SpaceProperties({ space, rooms, room, editing, onChange, onMove, onEdit, onSaveContext }: { space: WorldSpace; rooms: Project["rooms"]; room?: Project["rooms"][number]; editing: boolean; onChange: (patch: Partial<WorldSpace>) => void; onMove: () => void; onEdit: () => void; onSaveContext?: (patch: Record<string, unknown>) => Promise<void> | void }) {
@@ -1022,10 +1097,11 @@ function BackgroundProperties({ item, onChange, onMove }: { item: WorldBackgroun
   const point = (axis: "x" | "y", value: number) => onChange({ position: { ...item.position, [axis]: value } });
   return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>X (m)<NumberInput value={item.position.x} onChange={(v) => point("x", v)} /></label><label>Y (m)<NumberInput value={item.position.y} onChange={(v) => point("y", v)} /></label><label>Scale<NumberInput value={item.scale} step={.1} onChange={(v) => onChange({ scale: v })} /></label><label>Opacity<NumberInput value={item.opacity} step={.1} onChange={(v) => onChange({ opacity: v })} /></label><label>Heading (degrees)<NumberInput value={item.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label><input type="checkbox" checked={item.locked} onChange={(e) => onChange({ locked: e.target.checked })} /> Locked</label><p className="hint">The image stays embedded in the portable world model.</p></div>;
 }
-function PoseProperties({ binding, device, floor, floors, pose, onChange, onMove, onSaveContext }: {
+function PoseProperties({ binding, device, floor, floors, pose, onChange, onMove, powerBusy, onPower, onSaveContext }: {
   binding?: Binding; device?: Project["devices"][number]; floor: WorldFloor | null;
   floors: WorldFloor[]; pose: DevicePose; onChange: (patch: Partial<DevicePose>) => void;
-  onMove: () => void; onSaveContext?: (patch: Record<string, unknown>) => Promise<void> | void;
+  onMove: () => void; powerBusy: "on" | "off" | null; onPower: (command: "on" | "off") => void;
+  onSaveContext?: (patch: Record<string, unknown>) => Promise<void> | void;
 }) {
   const coverage = pose.coverage;
   const additional = pose.additional_floor_ids ?? [];
@@ -1039,6 +1115,7 @@ function PoseProperties({ binding, device, floor, floors, pose, onChange, onMove
     additional_floor_ids: enabled ? [...new Set([...additional, id])] : additional.filter((candidate) => candidate !== id),
   });
   return <><div className="world-form"><h3>{binding?.name ?? "Placed device"}</h3>
+    {spatialDeviceKind(binding) === "light" && <LightPowerControls binding={binding} busy={powerBusy} onPower={onPower} />}
     <button className="act" onClick={onMove}>Move on plan</button>
     {floors.length > 1 && <fieldset className="world-floor-membership"><legend>Visible / affects floors</legend>
       {floors.map((candidate) => <label key={candidate.id}><input type="checkbox"
@@ -1297,11 +1374,24 @@ function LiveHousePanel({ bindings, world, floor }: { bindings: Binding[]; world
   </div>;
 }
 
-function LiveDevicePanel({ binding, pose }: { binding?: Binding; pose: DevicePose }) {
+function LightPowerControls({ binding, busy, onPower }: {
+  binding?: Binding; busy: "on" | "off" | null; onPower: (command: "on" | "off") => void;
+}) {
+  const commands = new Set(binding?.commands.map((command) => command.name) ?? []);
+  return <div className="world-power-controls" aria-label="Light power">
+    <button className="act primary" disabled={!commands.has("on") || busy !== null} onClick={() => onPower("on")}>{busy === "on" ? "Turning on…" : "On"}</button>
+    <button className="act" disabled={!commands.has("off") || busy !== null} onClick={() => onPower("off")}>{busy === "off" ? "Turning off…" : "Off"}</button>
+  </div>;
+}
+
+function LiveDevicePanel({ binding, pose, powerBusy, onPower }: {
+  binding?: Binding; pose: DevicePose; powerBusy: "on" | "off" | null; onPower: (command: "on" | "off") => void;
+}) {
   const kind = spatialDeviceKind(binding);
   return <div className="world-live-panel">
     <h3>{binding?.name ?? "Placed device"}</h3>
     <p className="world-live-summary"><span className={`world-key ${kind}`} />{binding?.state ?? "No state reported"}</p>
+    {kind === "light" && <LightPowerControls binding={binding} busy={powerBusy} onPower={onPower} />}
     {kind === "light" && <p className="hint">{Math.round(lightLevel(binding))}% output · {effectiveLightPose(pose, lightLevel(binding)).coverage.range.toFixed(1)}m current reach · {pose.coverage.range.toFixed(1)}m at full brightness</p>}
     {kind === "sensor" && <p className="hint">{sensorActive(binding) ? "Active now" : "Clear now"} · {pose.coverage.range.toFixed(1)}m configured detection reach</p>}
     <dl className="world-live-values">{Object.entries(binding?.values ?? {}).map(([key, value]) => <div key={key}><dt>{pretty(key)}</dt><dd>{String(value)}</dd></div>)}</dl>

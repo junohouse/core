@@ -176,7 +176,10 @@ impl Tls {
         let connection =
             rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
                 .map_err(|e| format!("TLS setup failed: {e}"))?;
-        Ok(Tls { connection: connection.into(), socket })
+        Ok(Tls {
+            connection: connection.into(),
+            socket,
+        })
     }
 
     /// TLS with a client certificate presented during the handshake — what a Caséta LEAP
@@ -195,7 +198,10 @@ impl Tls {
         let connection =
             rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
                 .map_err(|e| format!("TLS setup failed: {e}"))?;
-        Ok(Tls { connection: connection.into(), socket })
+        Ok(Tls {
+            connection: connection.into(),
+            socket,
+        })
     }
 
     /// The other side of the handshake: a device dialled *us*.
@@ -216,7 +222,10 @@ impl Tls {
             .map_err(|e| format!("that certificate cannot be presented: {e}"))?;
         let connection = rustls::ServerConnection::new(std::sync::Arc::new(config))
             .map_err(|e| format!("TLS setup failed: {e}"))?;
-        Ok(Tls { connection: connection.into(), socket })
+        Ok(Tls {
+            connection: connection.into(),
+            socket,
+        })
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {

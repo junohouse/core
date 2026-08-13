@@ -63,6 +63,24 @@ fn every_advertised_tool_is_reachable() {
     }
 }
 
+/// The hosted Pydantic harness may call reads while reasoning, but mutations must be returned in
+/// its one complete output plan. Core, not Python, owns that distinction.
+#[test]
+fn every_advertised_tool_declares_its_harness_mode_from_core() {
+    for listed in ai::tools().as_array().expect("tools() is an array") {
+        let name = listed["function"]["name"].as_str().expect("tool name");
+        assert_eq!(
+            listed["x-juno-mode"],
+            if ai::is_reading_tool(name) {
+                "read"
+            } else {
+                "write"
+            },
+            "wrong Pydantic harness mode for {name}",
+        );
+    }
+}
+
 #[test]
 fn an_unknown_tool_is_refused_not_ignored() {
     let mut rt = runtime();
@@ -78,30 +96,77 @@ fn an_unknown_tool_is_refused_not_ignored() {
 }
 
 #[test]
+fn trusted_room_controls_use_stable_id_after_the_display_name_changes() {
+    let mut rt = house();
+    let room = rt.project.add_room("guest_bedroom", "Guest Bedroom");
+    let binding = rt.project.bindings[0].id;
+    rt.project.assign(room, binding);
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "room_command".into(),
+            arguments: serde_json::json!({
+                "room": "bedroom",
+                "room_id": room,
+                "command": "all_lights_on",
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert_eq!(
+        out["ok"], true,
+        "the stale display name must not override room_id: {out}"
+    );
+    assert_ne!(
+        rt.state_of(binding).and_then(|state| state.get("on")),
+        Some(&Value::Bool(false))
+    );
+}
+
+#[test]
 fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
     let mut rt = house();
-    let light = rt.project.bindings.iter().find(|binding| binding.name == "Hall Light")
-        .map(|binding| binding.id).unwrap();
+    let light = rt
+        .project
+        .bindings
+        .iter()
+        .find(|binding| binding.name == "Hall Light")
+        .map(|binding| binding.id)
+        .unwrap();
     let before = rt.state_of(light).cloned();
-    let created = ai::execute(&mut rt, &ai::ToolCall {
-        name: "save_scene".into(),
-        arguments: serde_json::json!({
-            "name": "Evening", "rooms": [],
-            "lights": [{ "device": "Hall Light", "level": 35 }],
-        }),
-    }, &ai::Ctx::room_only(None));
+    let created = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({
+                "name": "Evening", "rooms": [],
+                "lights": [{ "device": "Hall Light", "level": 35 }],
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
     assert_eq!(created["ok"], true, "{created}");
     assert_eq!(rt.project.scenes[0].steps[0].args["level"], 35);
-    assert_eq!(rt.state_of(light).cloned(), before, "composition is preview-only");
+    assert_eq!(
+        rt.state_of(light).cloned(),
+        before,
+        "composition is preview-only"
+    );
 
     let id = rt.project.scenes[0].id;
-    let edited = ai::execute(&mut rt, &ai::ToolCall {
-        name: "save_scene".into(),
-        arguments: serde_json::json!({
-            "scene": id.to_string(), "name": "Late Evening",
-            "lights": [{ "device": light.to_string(), "level": 18 }],
-        }),
-    }, &ai::Ctx::room_only(None));
+    let edited = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({
+                "scene": id.to_string(), "name": "Late Evening",
+                "lights": [{ "device": light.to_string(), "level": 18 }],
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
     assert_eq!(edited["ok"], true, "{edited}");
     assert_eq!(rt.project.scenes.len(), 1);
     assert_eq!(rt.project.scenes[0].id, id);
@@ -196,7 +261,7 @@ fn a_command_with_no_device_is_refused() {
 
 #[test]
 fn ai_can_target_every_light_in_a_room_with_one_automation_action() {
-    use junod::house::automation::Action;
+    use junod::house::automation::{Action, Condition};
 
     let mut rt = house();
     let hall = rt.project.add_room("hall", "Hall");
@@ -227,6 +292,179 @@ fn ai_can_target_every_light_in_a_room_with_one_automation_action() {
         Action::Room { room, command, .. }
             if *room == hall && command == "all_lights_off"
     ));
+    let first = out["automation"].as_u64().unwrap() as u32;
+    assert!(rt.remove_automation(first));
+
+    let on = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "create_automation".into(),
+            arguments: serde_json::json!({
+                "name": "Hall night path",
+                "when_time": "23:00",
+                "only_between": ["23:00", "06:00"],
+                "then": [{
+                    "target_room": "Hall",
+                    "command": "all_lights_on",
+                    "args": {"level": 20}
+                }]
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(on["ok"], true, "{on}");
+    let guarded = rt
+        .automation(on["automation"].as_u64().unwrap() as u32)
+        .expect("the automatic rule was saved");
+    assert!(guarded.conditions.iter().any(|condition| matches!(
+        condition,
+        Condition::RoomLightsOff { room } if *room == hall
+    )));
+
+    let vacancy: junod::house::automation::DraftAutomation =
+        serde_json::from_value(serde_json::json!({
+            "name": "Hall vacancy",
+            "when_time": "23:30",
+            "only_if_levels": [20, 40],
+            "then": [{"target_room": "Hall", "command": "all_lights_off"}]
+        }))
+        .expect("friendly off guard parses");
+    let compiled = vacancy.compile(&rt, None).expect("off guard compiles");
+    assert!(compiled.conditions.iter().any(|condition| matches!(
+        condition,
+        Condition::Any { of }
+            if of.contains(&Condition::RoomLightsAt { room: hall, level: 20 })
+                && of.contains(&Condition::RoomLightsAt { room: hall, level: 40 })
+    )));
+}
+
+#[test]
+fn updating_an_automation_keeps_clock_and_solar_windows_together() {
+    use junod::house::automation::Condition;
+
+    let mut rt = house();
+    rt.project.position = Some(junod::house::project::Position {
+        latitude: 37.7749,
+        longitude: -122.4194,
+    });
+    let hall = rt.project.add_room("hall", "Hall");
+    let lamp = rt.project.bindings[0].id;
+    rt.project.assign(hall, lamp);
+    let created = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "create_automation".into(),
+            arguments: serde_json::json!({
+                "name": "Hall late-night path",
+                "when_time": "23:00",
+                "then": [{
+                    "target_room": "Hall",
+                    "command": "all_lights_on",
+                    "args": {"level": 20}
+                }]
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(created["ok"], true, "{created}");
+
+    let changed = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "update_automation".into(),
+            arguments: serde_json::json!({
+                "automation": created["automation"].to_string(),
+                "only_between": ["23:00", "06:00"],
+                "only_between_sun": ["sunset", "sunrise"]
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(changed["ok"], true, "{changed}");
+    let rule = rt
+        .automation(created["automation"].as_u64().unwrap() as u32)
+        .unwrap();
+    assert!(
+        rule.conditions
+            .iter()
+            .any(|condition| matches!(condition, Condition::TimeRange { .. })),
+        "the clock window was lost: {rule:?}"
+    );
+    assert!(
+        rule.conditions
+            .iter()
+            .any(|condition| matches!(condition, Condition::SunRange { .. })),
+        "the solar window was lost: {rule:?}"
+    );
+}
+
+#[test]
+fn disconnected_adapter_sensor_still_compiles_a_detected_trigger() {
+    use junod::driver::manifest::Manifest;
+    use junod::house::automation::Trigger;
+
+    const ADAPTER_PARENT: &str = r#"
+[driver]
+id = "test.adapter_parent"
+name = "Adapter parent"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+"#;
+
+    let mut rt = house();
+    rt.load_driver(
+        Manifest::parse(ADAPTER_PARENT).unwrap(),
+        std::sync::Arc::new(common::Lamp),
+    )
+    .unwrap();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let lamp = rt.project.bindings[0].id;
+    rt.project.assign(kitchen, lamp);
+    let coordinator = rt.add_device("test.adapter_parent", "Coordinator").unwrap();
+    let (sensor_device, sensor) = rt.project.install_node(
+        "test.adapter_parent",
+        "Zigbee occupancy sensor",
+        "sensor",
+        coordinator,
+    );
+    rt.set_property(
+        sensor_device,
+        Runtime::NODE_PROPERTY,
+        serde_json::json!("0x00124b"),
+    );
+    rt.project.assign(kitchen, sensor);
+
+    // This reproduces a restored node before its unavailable coordinator has re-presented its
+    // per-node contract: contract_of(sensor) falls through to the parent's bridge declaration.
+    assert_eq!(rt.contract_of(sensor).unwrap().proxy_type, "bridge");
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "create_automation".into(),
+            arguments: serde_json::json!({
+                "name": "Kitchen occupancy on",
+                "when_device": "Zigbee occupancy sensor",
+                "when_room": "Kitchen",
+                "when_key": "detected",
+                "when_becomes": true,
+                "then": [{ "device": "Hall Light", "command": "on" }]
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(out["ok"], true, "{out}");
+    assert!(matches!(
+        rt.automation(out["automation"].as_u64().unwrap() as u32)
+            .unwrap()
+            .triggers[0],
+        Trigger::State { binding, ref key, to: Some(Value::Bool(true)), .. }
+            if binding == sensor && key == "detected"
+    ));
 }
 
 #[test]
@@ -235,9 +473,53 @@ fn automation_tools_advertise_groups_and_explicit_room_targets() {
         let tool = ai::tool(tool_name).expect("tool exists");
         let schema = (tool.schema)();
         let action = &schema["properties"]["then"]["items"];
-        assert!(action["properties"].get("target_room").is_some(), "{schema}");
-        assert_eq!(action["required"], serde_json::json!(["command"]));
+        if tool_name == "create_automation" {
+            assert!(
+                action["oneOf"].as_array().is_some_and(|branches| branches
+                    .iter()
+                    .any(|branch| branch["properties"].get("target_room").is_some())),
+                "{schema}"
+            );
+        } else {
+            assert!(
+                action["properties"].get("target_room").is_some(),
+                "{schema}"
+            );
+        }
+        assert!(
+            schema["properties"].get("only_between_sun").is_some(),
+            "{tool_name} must expose solar windows: {schema}"
+        );
     }
+}
+
+#[test]
+fn verification_advertises_exact_rule_variants_and_accepts_the_friendly_draft() {
+    let schema = (ai::tool("verify_automation").unwrap().schema)();
+    let serialized = schema.to_string();
+    assert!(serialized.contains("\"const\":\"device\""), "{schema}");
+    assert!(serialized.contains("\"const\":\"room\""), "{schema}");
+    assert!(serialized.contains("\"target_room\""), "{schema}");
+    assert!(!serialized.contains("device_command"), "{schema}");
+
+    let mut rt = house();
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "verify_automation".into(),
+            arguments: serde_json::json!({
+                "automation": {
+                    "name": "Night hall light",
+                    "when_time": "23:00",
+                    "then": [{"device": "Hall Light", "command": "on"}]
+                }
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert!(out.get("verification").is_some(), "{out}");
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["verification"]["ok"], true, "{out}");
 }
 
 /// The command tester is a diagnostic surface, so a green `ok` and a derived state are not a
@@ -327,6 +609,8 @@ fn a_suggestion_the_model_invented_cannot_be_accepted() {
                 room: None,
                 surface: junod::runtime::Surface::Ui,
                 store: Some(&store),
+                person: None,
+                evidence: None,
             },
         );
         assert!(ai::failed(&out), "`{name}` accepted a made-up id: {out}");
@@ -437,6 +721,20 @@ fn both_tiers_infer_only_low_risk_comfort_from_environmental_cues() {
             prompt.contains("Do not touch another room from a social cue"),
             "{prompt}"
         );
+    }
+}
+
+#[test]
+fn both_tiers_reason_from_immediate_goals_without_requiring_device_words() {
+    let rt = house();
+    let local = junod::api::ai::system_prompt(&rt, None, None);
+    let upstairs = junod::api::ai::house_prompt(&rt, None, None);
+    for prompt in [&local, &upstairs] {
+        assert!(prompt.contains("GOAL-ORIENTED ACTIVITY"), "{prompt}");
+        assert!(prompt.contains("I gotta pee"), "{prompt}");
+        assert!(prompt.contains("practical end goal"), "{prompt}");
+        assert!(prompt.contains("necessary transit rooms"), "{prompt}");
+        assert!(prompt.contains("distinct from a social cue"), "{prompt}");
     }
 }
 
@@ -676,7 +974,11 @@ fn the_room_card_carries_what_is_in_the_room_and_how_far_its_devices_reach() {
                 y: 1.5,
                 height: 2.4,
                 heading_deg: 0.0,
-                coverage: Some(Coverage { kind: CoverageKind::Omni, range: 6.0, beam_deg: 100.0 }),
+                coverage: Some(Coverage {
+                    kind: CoverageKind::Omni,
+                    range: 6.0,
+                    beam_deg: 100.0,
+                }),
             },
         },
     );
@@ -687,7 +989,10 @@ fn the_room_card_carries_what_is_in_the_room_and_how_far_its_devices_reach() {
     );
 
     let card = ai::room_digest(&rt, kitchen);
-    assert!(card.contains(" In it: Sofa, stairs up to First.\n"), "{card}");
+    assert!(
+        card.contains(" In it: Sofa, stairs up to First.\n"),
+        "{card}"
+    );
     // Its own room is left out — "Kitchen: reaches Kitchen" is the card telling itself something.
     assert!(card.contains(" — reaches Dining — "), "{card}");
     assert!(!card.contains("reaches Kitchen"), "{card}");
@@ -734,6 +1039,8 @@ fn a_command_reaches_history_as_the_surface_it_arrived_on() {
             room: None,
             surface: Surface::Panel,
             store: None,
+            person: None,
+            evidence: None,
         },
     );
     assert!(!ai::failed(&out), "the lamp should have come on: {out}");
@@ -759,6 +1066,8 @@ fn a_command_reaches_history_as_the_surface_it_arrived_on() {
             room: None,
             surface: Surface::Voice,
             store: None,
+            person: None,
+            evidence: None,
         },
     );
     let wrote = causes(&mut rt);
@@ -932,4 +1241,100 @@ fn a_device_that_cannot_browse_says_what_it_can_do() {
         out["available"].is_array(),
         "and is told what it can do: {out}"
     );
+}
+
+#[test]
+fn active_memory_enters_the_prompt_but_audit_conversation_does_not() {
+    use junod::house::working_memory::*;
+    let mut rt = runtime();
+    rt.project
+        .upsert_memory(
+            MemoryWrite {
+                id: None,
+                scope: MemoryScope::Household,
+                person: None,
+                subject: MemorySubject::House,
+                kind: MemoryKind::Preference,
+                key: "lighting.night_level".into(),
+                value: serde_json::json!(20),
+                summary: "Use 20 percent lighting at night".into(),
+                applies_to: vec![],
+                source: MemorySource::Explicit,
+            },
+            Some(MemoryEvidence {
+                at: 1,
+                surface: "ui".into(),
+                person: None,
+                room: None,
+                session_id: None,
+                messages: vec![EvidenceMessage {
+                    role: EvidenceRole::User,
+                    content: "private audit sentence that must not enter a prompt".into(),
+                }],
+            }),
+            1,
+        )
+        .unwrap();
+
+    let prompt = ai::house_prompt_for(&rt, None, None, None);
+    assert!(prompt.contains("Use 20 percent lighting at night"));
+    assert!(prompt.contains("memory:"));
+    assert!(!prompt.contains("private audit sentence"));
+}
+
+#[test]
+fn learned_intent_memory_is_routing_data_not_model_prompt_knowledge() {
+    use junod::house::working_memory::*;
+    let mut rt = runtime();
+    rt.project
+        .upsert_memory(
+            MemoryWrite {
+                id: None,
+                scope: MemoryScope::Household,
+                person: None,
+                subject: MemorySubject::House,
+                kind: MemoryKind::Preference,
+                key: "intent.deadbeef".into(),
+                value: serde_json::json!({
+                    "version": 1,
+                    "utterance": "private learned phrase",
+                    "normalized": "private learned phrase",
+                    "calls": [{"name": "room_command", "arguments": {
+                        "room": "Kitchen", "command": "all_lights_on"
+                    }}]
+                }),
+                summary: "Interpret a private learned phrase as a direct plan".into(),
+                applies_to: vec![],
+                source: MemorySource::Inferred,
+            },
+            None,
+            1,
+        )
+        .unwrap();
+
+    let prompt = ai::house_prompt_for(&rt, None, None, None);
+    assert!(!prompt.contains("private learned phrase"));
+    assert!(!prompt.contains("intent.deadbeef"));
+}
+
+#[test]
+fn a_canonical_device_correction_does_not_create_redundant_memory() {
+    let mut rt = house();
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "correct_device".into(),
+            arguments: serde_json::json!({ "device": "Hall Light", "add_alias": "Reading light" }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(out["ok"], true, "{out}");
+    assert!(rt.project.devices.iter().any(|device| {
+        device
+            .context
+            .aliases
+            .iter()
+            .any(|alias| alias == "Reading light")
+    }));
+    assert!(rt.project.memories.is_empty());
 }

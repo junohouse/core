@@ -251,6 +251,29 @@ pub fn describe() -> String {
     }
 }
 
+/// The current local wall clock, including date and timezone, for whole-house reasoning.
+///
+/// The timezone name alone is not time context. The hosted prompt used to say “The clock here:
+/// America/Los_Angeles”, leaving the model to guess the hour despite asking it to choose a night
+/// level. Keep this out of the cache-stable local prompt, but make the accuracy tier's volatile
+/// house card tell the truth down to the minute.
+pub fn describe_now() -> String {
+    describe_at(jiff::Timestamp::now().as_second())
+}
+
+fn describe_at(unix: i64) -> String {
+    let local = civil_at(unix);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} {}",
+        local.year(),
+        local.month(),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        describe(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

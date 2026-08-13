@@ -512,8 +512,8 @@ export function check(): string {
   const project: Project = {
     house: { name: "Home", description: "", address: "", timezone: "UTC", timezone_configured: false,
       position: null, local_time: "00:00", sunrise: null, sunset: null, testing_mode: false,
-      counts: { rooms: 2, devices: 4, automations: 0, scenes: 0 } },
-    testing_mode: false,
+      counts: { rooms: 2, devices: 4, automations: 0, scenes: 0, memories: 0 } },
+    testing_mode: false, memory_count: 0,
     rooms: [
       { id: 2, key: "kitchen", title: "Kitchen", floor: "", aliases: [], description: "",
         labels: [], notes: [], learned: [], facts: {}, bindings: [10, 11] },

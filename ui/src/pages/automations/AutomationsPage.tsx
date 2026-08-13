@@ -219,10 +219,13 @@ function automationPriority(automation: Automation) {
  * this stays small enough to use while deciding whether a proposal or a live rule is trustworthy. */
 function AutomationTrail({ entries }: { entries: AutomationAudit[] }) {
   return (
-    <div className="card" style={{ marginTop: 18 }}>
-      <h3>Automation activity <span className="tag">logged</span></h3>
-      <p>Proposal, verification, review, activation, and each real run are kept here.</p>
-      <div style={{ marginTop: 10 }}>
+    <details className="card automation-trail">
+      <summary>
+        <span className="automation-trail-title">Automation activity <span className="tag">logged</span></span>
+        <span className="automation-trail-count">{entries.length} {entries.length === 1 ? "entry" : "entries"}</span>
+      </summary>
+      <div className="automation-trail-body">
+        <p>Proposal, verification, review, activation, and each real run are kept here.</p>
         {entries.map((entry) => (
           <p key={entry.id} style={{ fontSize: 12, marginTop: 7 }}>
             <strong>{entry.name || (entry.suggestion ? `Suggestion ${entry.suggestion}` : "Automation")}</strong>
@@ -236,7 +239,7 @@ function AutomationTrail({ entries }: { entries: AutomationAudit[] }) {
           </p>
         ))}
       </div>
-    </div>
+    </details>
   );
 }
 

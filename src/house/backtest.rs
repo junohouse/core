@@ -290,6 +290,45 @@ fn held_at(
             // the house had never reported is a condition nothing satisfied.
             None => false,
         },
+        Condition::RoomLightsOff { room } => {
+            let leaves = rt.room_light_leaves(*room);
+            if leaves.is_empty() {
+                false
+            } else {
+                let mut all_off = true;
+                for binding in leaves {
+                    let on = store.value_at(binding, "on", at, since)?;
+                    let level = store.value_at(binding, "level", at, since)?;
+                    all_off &= match on {
+                        Some(Value::Bool(false)) => true,
+                        Some(Value::Bool(true)) => false,
+                        _ => level
+                            .and_then(|value| value.as_u64())
+                            .is_some_and(|value| value == 0),
+                    };
+                }
+                all_off
+            }
+        }
+        Condition::RoomLightsAt { room, level } => {
+            let leaves = rt.room_light_leaves(*room);
+            if leaves.is_empty() {
+                false
+            } else {
+                let mut all_at_level = true;
+                for binding in leaves {
+                    let on = store.value_at(binding, "on", at, since)? == Some(Value::Bool(true));
+                    let dims = rt
+                        .contract_of(binding)
+                        .is_some_and(|contract| contract.supports("set_level"));
+                    let level_matches = !dims
+                        || store.value_at(binding, "level", at, since)?
+                            == Some(Value::from(*level));
+                    all_at_level &= on && level_matches;
+                }
+                all_at_level
+            }
+        }
         Condition::TimeRange { after, before } => {
             let minute = clock::minute_of_day(at);
             let parse = |s: &str| {
@@ -427,6 +466,8 @@ fn self_affecting(draft: &Automation) -> bool {
 fn condition_bindings(c: &Condition) -> Vec<BindingId> {
     match c {
         Condition::State { binding, .. } => vec![*binding],
+        Condition::RoomLightsOff { .. } => Vec::new(),
+        Condition::RoomLightsAt { .. } => Vec::new(),
         Condition::All { of } | Condition::Any { of } => {
             of.iter().flat_map(condition_bindings).collect()
         }

@@ -255,7 +255,13 @@ impl Io {
         };
         let keepalive = transport.is_some_and(|t| t.keepalive);
         let binary = transport.is_some_and(|t| t.binary);
-        Ok(Some(LineSpec { host, port, secure, keepalive, binary }))
+        Ok(Some(LineSpec {
+            host,
+            port,
+            secure,
+            keepalive,
+            binary,
+        }))
     }
 
     /// Send on a held connection and hear whatever comes straight back.
@@ -279,8 +285,8 @@ impl Io {
             return Ok(Vec::new());
         }
 
-        let keepalive = spec.as_ref().is_some_and(|s| s.keepalive)
-            || self.reopen.contains_key(&device);
+        let keepalive =
+            spec.as_ref().is_some_and(|s| s.keepalive) || self.reopen.contains_key(&device);
         if let Some(spec) = spec {
             if spec.binary {
                 self.binary.insert(device);
@@ -694,9 +700,11 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     control,
                     data,
                 } if *control == 0 => writes.push((*device, data)),
-                Event::Mqtt { device, topic, payload } => {
-                    says.push((*device, topic.as_str(), payload.as_deref()))
-                }
+                Event::Mqtt {
+                    device,
+                    topic,
+                    payload,
+                } => says.push((*device, topic.as_str(), payload.as_deref())),
                 _ => {}
             }
         }
@@ -865,7 +873,11 @@ fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         // holds one on behalf of things behind it re-aims what it learns with `HostCall::ForNode`,
         // which is a decision only it can make — the topic says nothing core can route on.
         let issued = Issued::new(
-            Command::Report { device, note: "mqtt".into(), args },
+            Command::Report {
+                device,
+                note: "mqtt".into(),
+                args,
+            },
             Cause::Device,
             at,
         );
@@ -914,6 +926,11 @@ fn also_behind(rt: &Runtime, device: DeviceId, note: &str) -> Vec<DeviceId> {
 /// This is the difference between one unreachable device delaying its own room and delaying
 /// the whole house: with N devices offline the old serial loop spent N × the connect timeout,
 /// and did it holding the runtime.
+///
+/// Hue writes are the deliberate exception. A room command can represent thirty bulbs, and
+/// launching all thirty CLIP requests together makes the bridge answer 429 to an arbitrary
+/// subset. Writes to one Hue bridge are paced in one worker and a throttled request is retried;
+/// unrelated devices and separate bridges remain parallel.
 fn fetch_all(
     requests: &[(DeviceId, &crate::driver::host::HttpRequest)],
 ) -> Vec<(DeviceId, Result<HttpResponse, String>, String, String)> {
@@ -921,34 +938,85 @@ fn fetch_all(
     // thread, a spawn and a join.
     if requests.len() == 1 {
         let (device, request) = requests[0];
-        return vec![(
-            device,
-            Http::request(request),
-            request.url.clone(),
-            request.method.clone(),
-        )];
+        return vec![fetch_one(device, request)];
     }
 
     std::thread::scope(|scope| {
-        let running: Vec<_> = requests
-            .iter()
-            .map(|(device, request)| {
-                let device = *device;
-                scope.spawn(move || {
-                    (
-                        device,
-                        Http::request(request),
-                        request.url.clone(),
-                        request.method.clone(),
-                    )
-                })
-            })
+        let mut hue: BTreeMap<String, Vec<(DeviceId, &crate::driver::host::HttpRequest)>> =
+            BTreeMap::new();
+        let mut ordinary = Vec::new();
+        for (device, request) in requests {
+            if let Some(bridge) = hue_write_bridge(request) {
+                hue.entry(bridge).or_default().push((*device, *request));
+            } else {
+                ordinary.push((*device, *request));
+            }
+        }
+
+        let mut running: Vec<_> = ordinary
+            .into_iter()
+            .map(|(device, request)| scope.spawn(move || vec![fetch_one(device, request)]))
             .collect();
+        running.extend(hue.into_values().map(|batch| {
+            scope.spawn(move || {
+                let count = batch.len();
+                batch
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (device, request))| {
+                        let answer = fetch_one(device, request);
+                        if index + 1 < count {
+                            std::thread::sleep(Duration::from_millis(110));
+                        }
+                        answer
+                    })
+                    .collect()
+            })
+        }));
         running
             .into_iter()
             .filter_map(|handle| handle.join().ok())
+            .flatten()
             .collect()
     })
+}
+
+/// One physical Hue bridge is one write budget. The application-key header identifies CLIP
+/// without teaching the transport any device ids, and the URL prefix separates two bridges.
+fn hue_write_bridge(request: &crate::driver::host::HttpRequest) -> Option<String> {
+    if !matches!(request.method.as_str(), "PUT" | "POST")
+        || !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("hue-application-key"))
+    {
+        return None;
+    }
+    request
+        .url
+        .split_once("/clip/v2/")
+        .map(|(bridge, _)| bridge.to_string())
+}
+
+fn fetch_one(
+    device: DeviceId,
+    request: &crate::driver::host::HttpRequest,
+) -> (DeviceId, Result<HttpResponse, String>, String, String) {
+    let hue_write = hue_write_bridge(request).is_some();
+    let mut answer = Http::request(request);
+    if hue_write {
+        // A bridge may already be serving its own app or another controller. Retry only the
+        // explicit throttle response; network faults and every other status retain their normal
+        // one-attempt semantics. The final answer is what reaches the driver and logs.
+        for delay in [120, 250, 500] {
+            if !matches!(&answer, Ok(response) if response.status == 429) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+            answer = Http::request(request);
+        }
+    }
+    (device, answer, request.url.clone(), request.method.clone())
 }
 
 /// Hear whatever the open connections have pushed, and feed it in.
@@ -1470,9 +1538,27 @@ fn summarise(args: &crate::driver::Args) -> String {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+    use crate::driver::host::HttpRequest;
     use crate::house::project::{Binding, Device, ItemContext};
     use driver_sdk::proxy::ProxyRegistry;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn hue_writes_share_one_bridge_budget_but_reads_and_other_devices_do_not() {
+        let write = HttpRequest::new("PUT", "https://192.168.1.20/clip/v2/resource/light/one")
+            .header("hue-application-key", "secret");
+        assert_eq!(
+            hue_write_bridge(&write).as_deref(),
+            Some("https://192.168.1.20")
+        );
+
+        let read = HttpRequest::new("GET", "https://192.168.1.20/clip/v2/resource/light")
+            .header("hue-application-key", "secret");
+        assert_eq!(hue_write_bridge(&read), None);
+
+        let ordinary = HttpRequest::new("PUT", "https://192.168.1.30/api/light/one");
+        assert_eq!(hue_write_bridge(&ordinary), None);
+    }
 
     #[test]
     fn hue_clip_event_envelope_falls_back_to_its_resources() {
@@ -1527,6 +1613,7 @@ mod stream_tests {
             driver_id: "signify.hue.bridge".into(),
             name: "Hue Bridge".into(),
             simulation: None,
+            dynamic_contracts: BTreeMap::new(),
             properties: BTreeMap::new(),
             parent: None,
             group: None,
@@ -1537,6 +1624,7 @@ mod stream_tests {
             driver_id: "signify.hue.bulb".into(),
             name: "Kitchen lamp".into(),
             simulation: None,
+            dynamic_contracts: BTreeMap::new(),
             properties: BTreeMap::from([("Light id".into(), json!("light-1"))]),
             parent: Some(1),
             group: None,

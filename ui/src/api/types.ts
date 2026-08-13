@@ -215,7 +215,7 @@ export type DevicePose = {
   height: number; heading_deg: number; coverage: WorldCoverage;
 };
 export type WorldModel = {
-  version: number; floors: WorldFloor[]; placements: Record<string, DevicePose>;
+  version: number; north_bearing_deg: number; floors: WorldFloor[]; placements: Record<string, DevicePose>;
   entourage_defs: WorldEntourageDef[];
 };
 export type LogEntry = {
@@ -452,6 +452,7 @@ export type Project = {
   house: HouseSettings;
   /** Physical adapters are stopped and every configured binding is simulated temporarily. */
   testing_mode: boolean;
+  memory_count: number;
   rooms: Room[];
   scenes: Scene[];
   devices: Device[];
@@ -475,7 +476,32 @@ export type HouseSettings = {
   sunrise: string | null;
   sunset: string | null;
   testing_mode: boolean;
-  counts: { rooms: number; devices: number; automations: number; scenes: number };
+  counts: { rooms: number; devices: number; automations: number; scenes: number; memories: number };
+};
+
+export type MemorySubject =
+  | { kind: "house" }
+  | { kind: "room"; id: number }
+  | { kind: "device"; id: number }
+  | { kind: "scene"; id: number }
+  | { kind: "person"; id: string };
+
+export type MemoryApplicability = {
+  tool: string; command?: string; field?: string; dayparts?: string[];
+  time_range?: [string, string];
+};
+
+export type MemoryEvidence = {
+  at: number; surface: string; person?: string; room?: string; session_id?: string;
+  messages: { role: "user" | "assistant"; content: string }[];
+};
+
+export type WorkingMemory = {
+  id: number; scope: "household" | "person"; person?: string;
+  subject: MemorySubject; kind: "fact" | "preference"; key: string; value: unknown;
+  summary: string; applies_to: MemoryApplicability[];
+  source: "explicit" | "inferred" | "manual"; created_at: number; updated_at: number;
+  evidence: MemoryEvidence[];
 };
 
 export type AddressMatch = {

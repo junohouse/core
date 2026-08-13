@@ -111,8 +111,15 @@ fn a_title_goes_to_the_player_that_can_deep_link() {
         .expect("the room launches it");
 
     let seen = h.seen.lock().clone();
-    assert_eq!(seen.len(), 1, "exactly one box should have been asked: {seen:?}");
-    assert_eq!(seen[0].0, "deep", "the plain player was bound first and must be skipped");
+    assert_eq!(
+        seen.len(),
+        1,
+        "exactly one box should have been asked: {seen:?}"
+    );
+    assert_eq!(
+        seen[0].0, "deep",
+        "the plain player was bound first and must be skipped"
+    );
     assert_eq!(seen[0].1, "launch_app");
     assert_eq!(seen[0].2.get("content_id"), Some(&json!("80234304")));
     assert_eq!(
@@ -178,7 +185,11 @@ fn a_title_falls_back_to_a_player_that_cannot_deep_link() {
         .expect("still launches the app");
 
     let seen = seen.lock().clone();
-    assert_eq!(seen.len(), 1, "the only player should still have been asked");
+    assert_eq!(
+        seen.len(),
+        1,
+        "the only player should still have been asked"
+    );
     assert_eq!(seen[0].0, "plain");
     // Passed on regardless: a driver that cannot use it ignores it, and one that can is the
     // only thing that knows whether it worked.

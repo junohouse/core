@@ -50,7 +50,9 @@ struct Listener {
 impl DriverModule for Listener {
     fn on_bind(&self, _inst: &mut Instance) -> Vec<HostCall> {
         vec![
-            HostCall::Subscribe { topic: "PanelEvent".into() },
+            HostCall::Subscribe {
+                topic: "PanelEvent".into(),
+            },
             HostCall::Publish {
                 topic: "mastermeid".into(),
                 payload: r#"{"eventName":"pairing_request"}"#.into(),
@@ -65,8 +67,14 @@ impl DriverModule for Listener {
     fn on_event(&self, _i: &mut Instance, control: u32, note: &str, args: &Args) -> Vec<HostCall> {
         if control == 0 && note == "mqtt" {
             self.heard.lock().push((
-                args.get("topic").and_then(Value::as_str).unwrap_or_default().into(),
-                args.get("data").and_then(Value::as_str).unwrap_or_default().into(),
+                args.get("topic")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                args.get("data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
             ));
         }
         Vec::new()
@@ -133,8 +141,8 @@ fn broker() -> (u16, Arc<Mutex<Vec<(u8, Vec<u8>)>>>, Arc<AtomicUsize>) {
                         8 => {
                             let id = &recorded.lock().last().unwrap().1[..2].to_vec();
                             let _ = socket.write_all(&[9 << 4, 3, id[0], id[1], 0]);
-                            let _ = socket
-                                .write_all(&publish("PanelEvent", r#"{"event":"ARMING"}"#));
+                            let _ =
+                                socket.write_all(&publish("PanelEvent", r#"{"event":"ARMING"}"#));
                         }
                         _ => {}
                     }
@@ -149,7 +157,8 @@ fn setup(port: u16, heard: Arc<Mutex<Vec<(String, String)>>>) -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
     let manifest = Manifest::parse(&MANIFEST.replace("port = 0", &format!("port = {port}")))
         .expect("manifest parses");
-    rt.load_driver(manifest, Arc::new(Listener { heard })).expect("loads");
+    rt.load_driver(manifest, Arc::new(Listener { heard }))
+        .expect("loads");
     let device = rt.add_device("test.mqtt", "Panel").expect("adds");
     rt.set_property(device, "Address", json!("127.0.0.1"));
     rt.set_property(device, "Client id", json!("juno-test"));
@@ -187,13 +196,23 @@ fn a_driver_subscribes_publishes_and_hears_what_arrives() {
 
     let packets = seen.lock().clone();
     let kinds: Vec<u8> = packets.iter().map(|(k, _)| *k).collect();
-    assert!(kinds.contains(&1), "the broker should have seen a CONNECT: {kinds:?}");
+    assert!(
+        kinds.contains(&1),
+        "the broker should have seen a CONNECT: {kinds:?}"
+    );
     assert!(kinds.contains(&8), "and a SUBSCRIBE: {kinds:?}");
-    assert!(kinds.contains(&3), "and the driver's own publish: {kinds:?}");
+    assert!(
+        kinds.contains(&3),
+        "and the driver's own publish: {kinds:?}"
+    );
 
     // The client id is a property because a broker disconnects whoever already holds the one you
     // claim — a driver emulating a particular device has to be able to say which.
-    let connect = packets.iter().find(|(k, _)| *k == 1).map(|(_, b)| b.clone()).unwrap();
+    let connect = packets
+        .iter()
+        .find(|(k, _)| *k == 1)
+        .map(|(_, b)| b.clone())
+        .unwrap();
     assert!(
         String::from_utf8_lossy(&connect).contains("juno-test"),
         "the CONNECT should carry the client id from the device's properties"
@@ -226,5 +245,8 @@ fn a_dropped_connection_is_redialled_and_re_subscribed() {
         "and the subscription replayed, or the house goes silent with nothing reporting a fault"
     );
     let subscribes = seen.lock().iter().filter(|(k, _)| *k == 8).count();
-    assert!(subscribes >= 2, "the topics should be asked for again, saw {subscribes}");
+    assert!(
+        subscribes >= 2,
+        "the topics should be asked for again, saw {subscribes}"
+    );
 }

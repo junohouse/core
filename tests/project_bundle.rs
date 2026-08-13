@@ -9,6 +9,10 @@ use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::house::bundle::{Bundle, FORMAT, ImportError};
+use junod::house::working_memory::{
+    EvidenceMessage, EvidenceRole, MemoryEvidence, MemoryKind, MemoryScope, MemorySource,
+    MemorySubject, MemoryWrite,
+};
 use junod::runtime::Runtime;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -104,6 +108,52 @@ fn the_credentials_a_driver_was_issued_survive_the_round_trip() {
             .properties
             .get("Bridge address"),
         Some(&json!("10.0.0.27"))
+    );
+}
+
+#[test]
+fn memories_and_audit_evidence_travel_with_the_project_bundle() {
+    let (mut source, _) = house();
+    source
+        .project
+        .upsert_memory(
+            MemoryWrite {
+                id: None,
+                scope: MemoryScope::Household,
+                person: None,
+                subject: MemorySubject::House,
+                kind: MemoryKind::Fact,
+                key: "morning_route".into(),
+                value: json!("bathroom"),
+                summary: "Morning path ends at the bathroom".into(),
+                applies_to: Vec::new(),
+                source: MemorySource::Inferred,
+            },
+            Some(MemoryEvidence {
+                at: 15,
+                surface: "voice".into(),
+                person: None,
+                room: Some("Foyer".into()),
+                session_id: Some("bundle-memory".into()),
+                messages: vec![EvidenceMessage {
+                    role: EvidenceRole::User,
+                    content: "When I say that, I mean the bathroom".into(),
+                }],
+            }),
+            15,
+        )
+        .unwrap();
+
+    let bytes = serde_json::to_vec(&source.export()).unwrap();
+    let mut restored = fresh_controller();
+    restored.import(Bundle::parse(&bytes).unwrap()).unwrap();
+
+    assert_eq!(restored.project.memories.len(), 1);
+    assert_eq!(restored.project.memories[0].value, json!("bathroom"));
+    assert_eq!(restored.project.memories[0].evidence.len(), 1);
+    assert_eq!(
+        restored.project.memories[0].evidence[0].messages[0].content,
+        "When I say that, I mean the bathroom"
     );
 }
 

@@ -34,6 +34,15 @@ pub struct Device {
     /// survives restart even when the original hardware or its driver later disappears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulation: Option<SimulationDevice>,
+    /// Resolved contracts reported for dynamic adapter children.
+    ///
+    /// An adapter manifest describes its coordinator, not every Zigbee/Z-Wave node behind it.
+    /// The node's contract used to live only in `Runtime::node_contracts`, so restarting while
+    /// the radio was unavailable made a sensor fall through to the coordinator's `bridge`
+    /// contract.  Persist the adapter's last good answer with the project so Testing Mode,
+    /// automations and exports remain contract-accurate without a live bridge.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dynamic_contracts: BTreeMap<LocalId, Resolved>,
     #[serde(default)]
     pub properties: BTreeMap<String, Value>,
     /// The bridge this device lives behind, if any. Its properties are inherited.
@@ -237,19 +246,16 @@ pub struct Project {
     /// lived here loads with an empty canvas rather than failing — see [`crate::floorplan`].
     #[serde(default)]
     pub floorplan: Floorplan,
-    /// The physical model the floorplan absorbed, read for one more release and no longer
-    /// written.
-    ///
-    /// There were two drawings of one house and now there is one. This field is still read so
-    /// that a controller upgrading does not lose what it holds — [`crate::world_migration::fold`]
-    /// is the only thing that looks at it, and it runs where a project arrives. Once folded it
-    /// is cleared, and the guard below is what then keeps it out of the document.
-    ///
-    /// It is still written in the one case the fold refuses: a project that has both a world
-    /// model and a floorplan somebody has drawn, where folding would draw the house twice.
-    /// Dropping it there to keep the rule tidy would lose a house.
-    #[serde(default, skip_serializing_if = "crate::world_migration::nothing_in_it")]
+    /// The editable physical model used for floor-aware automation previews, resident lighting
+    /// visualization, and spatial assistant context. It remains separate from the legacy
+    /// floorplan document: converting free geometry to the floorplan's reduced shape vocabulary
+    /// loses walls, rotations, stair links, and fixture coverage.
+    #[serde(default)]
     pub world: WorldModel,
+    /// Durable facts and preferences learned from household corrections. Conversation excerpts
+    /// remain attached as audit evidence and are never mixed into ordinary prompt history.
+    #[serde(default)]
+    pub memories: Vec<crate::house::working_memory::WorkingMemory>,
     /// Where the house is, for the rules that are really about daylight.
     ///
     /// One position for the whole project rather than one per room: a house does not span a
@@ -362,6 +368,10 @@ impl Project {
         self.next()
     }
 
+    pub(crate) fn next_memory_id(&mut self) -> crate::house::working_memory::MemoryId {
+        self.next()
+    }
+
     /// Install a driver as a new device, creating one binding per declared proxy.
     pub fn install(&mut self, manifest: &Manifest, name: Option<&str>) -> DeviceId {
         let device = self.next();
@@ -372,6 +382,7 @@ impl Project {
             driver_id: manifest.driver.id.clone(),
             name: device_name.clone(),
             simulation: None,
+            dynamic_contracts: BTreeMap::new(),
             parent: None,
             group: None,
             context: ItemContext::default(),
@@ -422,6 +433,7 @@ impl Project {
             driver_id: driver_id.to_string(),
             name: name.to_string(),
             simulation: None,
+            dynamic_contracts: BTreeMap::new(),
             parent: Some(parent),
             group: None,
             context: ItemContext::default(),
@@ -460,6 +472,7 @@ impl Project {
                 source_driver: source_driver.to_string(),
                 contracts,
             }),
+            dynamic_contracts: BTreeMap::new(),
             properties: BTreeMap::new(),
             parent: None,
             group: None,
@@ -551,6 +564,10 @@ impl Project {
         self.devices.iter().find(|d| d.id == id)
     }
 
+    pub(crate) fn device_mut(&mut self, id: DeviceId) -> Option<&mut Device> {
+        self.devices.iter_mut().find(|device| device.id == id)
+    }
+
     /// Everything living behind a bridge.
     pub fn children_of(&self, parent: DeviceId) -> impl Iterator<Item = &Device> {
         self.devices
@@ -576,6 +593,18 @@ impl Project {
 
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {
         self.bindings.iter().find(|b| b.id == id)
+    }
+
+    /// Whether this binding is a logical control surface rather than a physical fixture.
+    ///
+    /// A light group belongs in rooms, scenes, automations and command resolution, but it has no
+    /// location of its own: its physical extent is exactly the placements of its member lights.
+    /// Keeping this distinction beside the binding lookup gives every world-model boundary the
+    /// same answer instead of relying on individual screens to recognise one driver id.
+    pub fn is_group_binding(&self, id: BindingId) -> bool {
+        self.binding(id)
+            .and_then(|binding| self.device(binding.device))
+            .is_some_and(|device| device.driver_id == crate::group::DRIVER_ID)
     }
 
     pub fn room(&self, id: RoomId) -> Option<&Room> {

@@ -229,10 +229,12 @@ impl Project {
         if self.scenes.iter().any(|scene| {
             scene.id != id
                 && scene.key == key
-                && (scene.rooms == rooms
-                    || scene.rooms.iter().any(|room| rooms.contains(room)))
+                && (scene.rooms == rooms || scene.rooms.iter().any(|room| rooms.contains(room)))
         }) {
-            return Err(format!("another `{}` scene already covers one of those rooms", title.trim()));
+            return Err(format!(
+                "another `{}` scene already covers one of those rooms",
+                title.trim()
+            ));
         }
         let Some(scene) = self.scenes.iter_mut().find(|scene| scene.id == id) else {
             return Err(format!("no scene {id}"));
@@ -253,22 +255,34 @@ impl Project {
     pub fn scene_deployment(&self, scene: &Scene) -> SceneDeploymentPlan {
         let mut groups: BTreeMap<DeviceId, SceneDeploymentTarget> = BTreeMap::new();
         for step in &scene.steps {
-            let Some(binding) = self.binding(step.binding) else { continue };
-            let Some(device) = self.device(binding.device) else { continue };
+            let Some(binding) = self.binding(step.binding) else {
+                continue;
+            };
+            let Some(device) = self.device(binding.device) else {
+                continue;
+            };
             let controller = self.scene_controller(device.id);
-            let Some(root) = self.device(controller) else { continue };
+            let Some(root) = self.device(controller) else {
+                continue;
+            };
             let driver_id = root
                 .simulation
                 .as_ref()
                 .map(|simulation| simulation.source_driver.clone())
                 .unwrap_or_else(|| root.driver_id.clone());
-            let target = groups.entry(controller).or_insert_with(|| SceneDeploymentTarget {
-                controller,
-                controller_name: root.name.clone(),
-                driver_id,
-                strategy: if controller == device.id { "device_commands" } else { "bridge_scene" },
-                steps: Vec::new(),
-            });
+            let target = groups
+                .entry(controller)
+                .or_insert_with(|| SceneDeploymentTarget {
+                    controller,
+                    controller_name: root.name.clone(),
+                    driver_id,
+                    strategy: if controller == device.id {
+                        "device_commands"
+                    } else {
+                        "bridge_scene"
+                    },
+                    steps: Vec::new(),
+                });
             target.steps.push(TranslatedSceneStep {
                 binding: binding.id,
                 device: device.id,

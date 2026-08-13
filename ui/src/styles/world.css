@@ -116,7 +116,12 @@
 .world-light-fixture .fixture-halo { fill:none; stroke:#f3c96966; stroke-width:.025; vector-effect:non-scaling-stroke; }
 .world-light-fixture.on .fixture-body { fill:var(--fixture-color); fill-opacity:calc(.25 + var(--fixture-level) * .65); stroke:#fff0b5; filter:drop-shadow(0 0 .07px var(--fixture-color)); }
 .world-light-fixture.on .fixture-mark { stroke:#574713; }
-.world-light-fixture.off { opacity:.72; }
+.world-light-fixture.off { opacity:1; }
+.world-light-fixture.off .fixture-body { fill:#536176; stroke:#ffe08a; stroke-width:.065; filter:drop-shadow(0 0 .035px #d7e3f477); }
+.world-light-fixture.off .fixture-mark,
+.world-light-fixture.off .fixture-stand { stroke:#ffe08a; stroke-width:.05; }
+.world-light-fixture.off .fixture-ray { stroke:#efd486e6; stroke-width:.04; }
+.world-light-fixture.off .fixture-halo { stroke:#b9c8dd88; stroke-width:.04; }
 .world-device-mark.selected .world-light-fixture .fixture-body { stroke:#fff; stroke-width:.075; }
 .world-sensor-fixture .sensor-body { fill:#203238; stroke:#48d9c5; stroke-width:.045; vector-effect:non-scaling-stroke; }
 .world-sensor-fixture .sensor-lens { fill:#48d9c5; stroke:none; }
@@ -132,6 +137,14 @@
 .world-simulation-footprint { fill:#48d9c51c; stroke:#8ff1e4; stroke-width:.04; stroke-dasharray:.1 .06; pointer-events:none; animation:world-footprint 1.3s ease-in-out infinite alternate; }
 @keyframes world-footprint { from { opacity:.5; } to { opacity:1; } }
 .world-preview { fill:#6ea8ff1a; stroke:#6ea8ff; stroke-width:.05; stroke-dasharray:.12 .08; pointer-events:none; }
+.world-compass { pointer-events:none; }
+.world-compass-ring { fill:#111820e6; stroke:#8e9caf; stroke-width:.035; vector-effect:non-scaling-stroke; }
+.world-compass-axis { fill:none; stroke:#8290a355; stroke-width:.025; vector-effect:non-scaling-stroke; }
+.world-compass-north { fill:#ffcf66; stroke:#fff0bd; stroke-width:.025; vector-effect:non-scaling-stroke; filter:drop-shadow(0 0 .025px #ffc95b88); }
+.world-compass-south { fill:#657287; stroke:#aeb9ca; stroke-width:.02; vector-effect:non-scaling-stroke; }
+.world-compass-n, .world-compass-bearing { fill:#f8fafc; text-anchor:middle; dominant-baseline:middle; paint-order:stroke; stroke:#111820; stroke-width:.035px; font-weight:700; }
+.world-compass-n { font-size:.18px; }
+.world-compass-bearing { fill:#b8c2d2; font-size:.115px; font-weight:600; letter-spacing:.008px; }
 .world-hint { flex:none; margin:0; padding:7px 12px; border-top:1px solid var(--line); color:var(--dim); font-size:11px; background:var(--bar); }
 .world-blank { flex:1; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:6px; color:var(--dim); text-align:center; }
 .world-blank h2 { color:var(--text); font-size:17px; margin:7px 0 0; }.world-blank p { margin:0 0 10px; }
@@ -139,6 +152,11 @@
 .world-space-actions { display:grid; gap:6px; margin-bottom:12px; }
 .world-space-actions .act { margin:0; }
 .world-floor-form { border-bottom:1px solid var(--line); }
+.world-orientation-form { border-bottom:1px solid var(--line); }
+.world-orientation-form h3 { display:flex; align-items:center; gap:6px; }
+.world-orientation-reading { display:flex; align-items:center; gap:6px; margin:2px 0 10px; color:var(--dim); font-size:11px; }
+.world-orientation-reading strong { color:var(--text); }
+.world-key.north { background:#ffcf66; box-shadow:0 0 7px #ffc95b77; }
 .world-link-actions { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
 .world-link-actions .act { margin-bottom:8px; padding-inline:5px; }
 .world-back { display:flex; align-items:center; gap:2px; padding-left:3px; }
@@ -173,6 +191,8 @@
 .world-key.sensor { background:#48d9c5; box-shadow:0 0 7px #48d9c566; }
 .world-key.other { background:#9aa6b8; }
 .world-live-panel > .hint { margin:13px 0; color:var(--dim); font-size:11px; line-height:1.45; }
+.world-power-controls { display:grid; grid-template-columns:1fr 1fr; gap:7px; margin:10px 0 12px; }
+.world-power-controls .act, .world-form .world-power-controls .act { margin:0; justify-content:center; }
 .world-live-list { margin:13px -12px 0; border-top:1px solid var(--line); }
 .world-live-list > div { display:grid; grid-template-columns:10px 1fr; column-gap:7px; padding:8px 12px; border-bottom:1px solid #ffffff08; align-items:center; }
 .world-live-list b { font-size:11.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

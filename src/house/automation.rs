@@ -178,6 +178,15 @@ pub enum Condition {
         #[serde(alias = "equals")]
         value: Value,
     },
+    /// Every logical light in a room must currently be off. This is deliberately a room-level
+    /// condition rather than a generated list of device conditions: bridge groups can own
+    /// their children, imports can change that ownership, and an automation must keep honoring
+    /// a manual level after either happens.
+    RoomLightsOff { room: RoomId },
+    /// Every dimmable light in a room must still be at this level and every binary lighting
+    /// load must still be on. Vacancy rules use it as an ownership check: a different current
+    /// level is a newer manual/automation choice and automatic off must yield.
+    RoomLightsAt { room: RoomId, level: u8 },
     /// Between two times of day, `HH:MM`. Wraps midnight, because "after 10pm" usually means
     /// "until morning".
     TimeRange { after: String, before: String },
@@ -345,7 +354,10 @@ fn in_minute_range(now: u32, after: u32, before: u32) -> bool {
 fn mentions_sun(c: &Condition) -> bool {
     match c {
         Condition::SunRange { .. } => true,
-        Condition::State { .. } | Condition::TimeRange { .. } => false,
+        Condition::State { .. }
+        | Condition::RoomLightsOff { .. }
+        | Condition::RoomLightsAt { .. }
+        | Condition::TimeRange { .. } => false,
         Condition::All { of } | Condition::Any { of } => of.iter().any(mentions_sun),
         Condition::Not { of } => mentions_sun(of),
     }
@@ -586,6 +598,7 @@ impl Runtime {
                 );
                 break;
             }
+            validate_condition_rooms(self, c, &mut problems);
         }
 
         for action in &a.actions {
@@ -693,6 +706,11 @@ impl Runtime {
                 .state_of(*binding)
                 .and_then(|s| s.get(key))
                 .is_some_and(|v| op.holds(v, value)),
+            // Unknown state blocks the automation. Failing closed here is the important half
+            // of the promise: a disconnected lamp must never be mistaken for an invitation to
+            // overwrite a level somebody may have chosen at its switch.
+            Condition::RoomLightsOff { room } => self.room_lights_are_off(*room),
+            Condition::RoomLightsAt { room, level } => self.room_lights_are_at(*room, *level),
             Condition::TimeRange { after, before } => in_range(minutes_now(), after, before),
             Condition::SunRange {
                 after,
@@ -725,7 +743,10 @@ impl Runtime {
     /// simulator uses the same evaluator as the live engine, so its animation cannot disagree
     /// with whether the rule would currently pass its gate.
     pub fn automation_conditions_hold(&self, automation: &Automation) -> bool {
-        automation.conditions.iter().all(|condition| self.holds(condition))
+        automation
+            .conditions
+            .iter()
+            .all(|condition| self.holds(condition))
     }
 
     /// Run every automation triggered by `events`, and by anything those automations cause.
@@ -1171,11 +1192,43 @@ pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
 fn mentions_condition(c: &Condition, bindings: &[BindingId]) -> bool {
     match c {
         Condition::State { binding, .. } => bindings.contains(binding),
-        Condition::TimeRange { .. } | Condition::SunRange { .. } => false,
+        Condition::RoomLightsOff { .. }
+        | Condition::RoomLightsAt { .. }
+        | Condition::TimeRange { .. }
+        | Condition::SunRange { .. } => false,
         Condition::All { of } | Condition::Any { of } => {
             of.iter().any(|x| mentions_condition(x, bindings))
         }
         Condition::Not { of } => mentions_condition(of, bindings),
+    }
+}
+
+/// Validate room references at every nesting level. A condition that silently never passes is
+/// harder to diagnose than a rejected draft, especially when it exists solely to protect a
+/// person's manual lighting choice.
+fn validate_condition_rooms(rt: &Runtime, condition: &Condition, problems: &mut Vec<String>) {
+    match condition {
+        Condition::RoomLightsOff { room } | Condition::RoomLightsAt { room, .. } => {
+            if rt.project.room(*room).is_none() {
+                problems.push(format!("condition refers to unknown room {room}"));
+            } else if rt.room_light_roots(*room).is_empty() {
+                let name = rt
+                    .project
+                    .room(*room)
+                    .map(|known| known.title.clone())
+                    .unwrap_or_else(|| room.to_string());
+                problems.push(format!(
+                    "{name} has no lights to test before changing their level"
+                ));
+            }
+        }
+        Condition::All { of } | Condition::Any { of } => {
+            for nested in of {
+                validate_condition_rooms(rt, nested, problems);
+            }
+        }
+        Condition::Not { of } => validate_condition_rooms(rt, of, problems),
+        Condition::State { .. } | Condition::TimeRange { .. } | Condition::SunRange { .. } => {}
     }
 }
 
@@ -1237,6 +1290,10 @@ pub struct DraftAutomation {
     /// `["sunset", "sunrise"]` — only while it is dark, all year, without editing.
     #[serde(default)]
     pub only_between_sun: Option<(SunEvent, SunEvent)>,
+    /// Levels an automatic off action is allowed to clear. If the current level differs, a
+    /// person or another rule took ownership after the corresponding arrival rule.
+    #[serde(default)]
+    pub only_if_levels: Vec<u8>,
     pub then: Vec<DraftAction>,
     /// Who wrote it — `ai` when the assistant did, `ui` when someone built it by hand.
     /// Shown in the editor so nobody has to wonder where a rule came from.
@@ -1396,9 +1453,16 @@ impl DraftAutomation {
                     // keypad would take `on`, pass every check, be reported back as created, and
                     // then sit there for good. Naming what it *does* send is what lets the model
                     // try again with `when_event` instead of the household finding out in a month.
+                    // State belongs to the binding's declared proxy type, even when a dynamic
+                    // adapter child's narrowed contract has not been re-inventoried yet. Falling
+                    // through `contract_of` used the coordinator manifest after a disconnected
+                    // restart, so an occupancy binding was told it had bridge events such as
+                    // `child_count_changed` and no `detected` state. The project binding is the
+                    // durable semantic identity; capabilities only narrow commands/events.
                     if let Some(states) = rt
-                        .contract_of(binding)
-                        .and_then(|c| rt.proxies.get(&c.proxy_type))
+                        .project
+                        .binding(binding)
+                        .and_then(|record| rt.proxies.get(&record.proxy_type))
                         .map(|p| p.state.keys().cloned().collect::<Vec<_>>())
                         && !states.iter().any(|s| *s == key)
                     {
@@ -1493,6 +1557,14 @@ impl DraftAutomation {
                 before_offset: 0,
             });
         }
+        protect_automatic_light_off_levels(rt, &actions, &self.only_if_levels, &mut conditions);
+
+        protect_automatic_light_levels(
+            rt,
+            std::slice::from_ref(&trigger),
+            &actions,
+            &mut conditions,
+        );
 
         Ok(Automation {
             id: 0,
@@ -1505,6 +1577,114 @@ impl DraftAutomation {
             runs: 0,
             last_run: None,
         })
+    }
+}
+
+/// Add fail-closed ownership guards to lighting actions that happen without a person pressing a
+/// button at that moment.
+///
+/// This is a compiler policy as well as prompt guidance. A model omitting one field must not turn
+/// into an occupancy rule flattening the level somebody selected manually. Keypad/event rules are
+/// exempt because applying the selected scene/level is the person's immediate action.
+pub(crate) fn protect_automatic_light_levels(
+    rt: &Runtime,
+    triggers: &[Trigger],
+    actions: &[Action],
+    conditions: &mut Vec<Condition>,
+) {
+    if triggers
+        .iter()
+        .all(|trigger| matches!(trigger, Trigger::Event { .. }))
+    {
+        return;
+    }
+
+    for action in actions {
+        let guard = match action {
+            Action::Room { room, command, .. } if command == "all_lights_on" => {
+                Some(Condition::RoomLightsOff { room: *room })
+            }
+            Action::Device {
+                binding, command, ..
+            } if matches!(command.as_str(), "on" | "set_level")
+                && rt.project.binding(*binding).is_some_and(|known| {
+                    matches!(known.proxy_type.as_str(), "light" | "switch")
+                }) =>
+            {
+                Some(Condition::State {
+                    binding: *binding,
+                    key: "on".into(),
+                    op: Cmp::Eq,
+                    value: Value::Bool(false),
+                })
+            }
+            _ => None,
+        };
+        if let Some(guard) = guard.filter(|guard| !conditions.contains(guard)) {
+            conditions.push(guard);
+        }
+    }
+}
+
+/// Add the other half of automatic ownership: an off action may clear only a level its paired
+/// on variant set. A person moving away from that value revokes ownership without another flag.
+pub(crate) fn protect_automatic_light_off_levels(
+    rt: &Runtime,
+    actions: &[Action],
+    levels: &[u8],
+    conditions: &mut Vec<Condition>,
+) {
+    if levels.is_empty() {
+        return;
+    }
+    for action in actions {
+        let guards: Vec<Condition> = match action {
+            Action::Room { room, command, .. } if command == "all_lights_off" => levels
+                .iter()
+                .map(|level| Condition::RoomLightsAt {
+                    room: *room,
+                    level: (*level).min(100),
+                })
+                .collect(),
+            Action::Device {
+                binding, command, ..
+            } if command == "off"
+                && rt.project.binding(*binding).is_some_and(|known| {
+                    matches!(known.proxy_type.as_str(), "light" | "switch")
+                }) =>
+            {
+                if rt
+                    .contract_of(*binding)
+                    .is_some_and(|contract| contract.supports("set_level"))
+                {
+                    levels
+                        .iter()
+                        .map(|level| Condition::State {
+                            binding: *binding,
+                            key: "level".into(),
+                            op: Cmp::Eq,
+                            value: Value::from((*level).min(100)),
+                        })
+                        .collect()
+                } else {
+                    vec![Condition::State {
+                        binding: *binding,
+                        key: "on".into(),
+                        op: Cmp::Eq,
+                        value: Value::Bool(true),
+                    }]
+                }
+            }
+            _ => Vec::new(),
+        };
+        let guard = match guards.len() {
+            0 => None,
+            1 => guards.into_iter().next(),
+            _ => Some(Condition::Any { of: guards }),
+        };
+        if let Some(guard) = guard.filter(|guard| !conditions.contains(guard)) {
+            conditions.push(guard);
+        }
     }
 }
 

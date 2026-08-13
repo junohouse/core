@@ -19,7 +19,8 @@ export default defineConfig({
        "/automations", "/simulate", "/dev", "/health", "/discover", "/catalog", "/setup",
        "/adapter", "/adapters", "/device", "/group", "/scene", "/position", "/suggestions",
        "/export", "/import", "/job", "/artwork", "/connections", "/floorplan",
-       "/house-settings", "/geocode"]
+       "/world-model", "/house-settings", "/testing-mode", "/geocode", "/events", "/logs",
+       "/memory", "/memories"]
         // JUNO_CORE points the dev UI at a controller somewhere else — another port while
         // one is already running, or a real box on the LAN.
         .map((p) => [p, {

@@ -75,6 +75,73 @@ fn start_demo() -> u16 {
     panic!("core never came up on {port}");
 }
 
+/// A house with one physical light and one logical group, both deliberately present in the
+/// stored world document. The API must expose and retain only the physical placement.
+fn start_world_group() -> (u16, u32, u32) {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("a free port")
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut runtime = junod::demo::house(ProxyRegistry::bundled().expect("bundled proxies load"))
+        .expect("demo house");
+    junod::group::load(&mut runtime).expect("group driver loads");
+    let member = runtime
+        .project
+        .devices
+        .iter()
+        .find(|device| {
+            runtime
+                .project
+                .bindings_of(device.id)
+                .any(|binding| binding.proxy_type == "light")
+        })
+        .expect("demo has a light")
+        .id;
+    let physical = runtime
+        .project
+        .bindings_of(member)
+        .find(|binding| binding.proxy_type == "light")
+        .unwrap()
+        .id;
+    let group = runtime
+        .add_device(junod::group::DRIVER_ID, "All lights")
+        .expect("group device installs");
+    runtime
+        .set_group(member, Some(group))
+        .expect("member joins group");
+    runtime.recompute_group_contract(group);
+    let logical = runtime.project.binding_of(group, 1).unwrap();
+    runtime.project.world = serde_json::from_value(world_with_placements(physical, logical))
+        .expect("world fixture parses");
+
+    let rt = Arc::new(Mutex::new(runtime));
+    std::thread::spawn(move || {
+        let _ = api::serve_with(rt, &format!("127.0.0.1:{port}"), None);
+    });
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return (port, physical, logical);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("core never came up on {port}");
+}
+
+fn world_with_placements(physical: u32, logical: u32) -> Value {
+    json!({
+        "version": 1,
+        "floors": [{
+            "id": "1f", "name": "Ground floor", "elevation": 0,
+            "width": 10, "depth": 10
+        }],
+        "placements": {
+            (physical.to_string()): { "floor_id": "1f", "x": 2, "y": 2 },
+            (logical.to_string()): { "floor_id": "1f", "x": 5, "y": 5 }
+        }
+    })
+}
+
 /// Core with the always-available, screen-controlled motion sensor already placed in a room.
 fn start_simulator() -> (u16, u32) {
     let port = TcpListener::bind("127.0.0.1:0")
@@ -141,6 +208,306 @@ fn post_json(port: u16, path: &str, body: Value) -> Value {
     let (status, text) = request(port, "POST", path, Some(&body.to_string()));
     assert_eq!(status, 200, "POST {path} answered {status}: {text}");
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("POST {path} sent non-JSON: {e}\n{text}"))
+}
+
+#[test]
+fn durable_memory_is_managed_matched_prompted_and_forgotten_over_http() {
+    let port = start_demo();
+    let saved = post_json(
+        port,
+        "/memory",
+        json!({
+            "scope": "household", "subject": {"kind": "house"},
+            "kind": "preference", "key": "lighting.night_level", "value": 20,
+            "summary": "Use 20 percent lighting at night", "source": "explicit",
+            "applies_to": [{"tool": "room_command", "command": "all_lights_on", "field": "level", "dayparts": ["night"]}]
+        }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    let id = saved["memory"].as_u64().unwrap();
+
+    let list = get_json(port, "/memories");
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["memories"][0]["source"], "manual");
+    assert_eq!(
+        list["memories"][0]["evidence"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        get_json(
+            port,
+            "/memories?scope=household&subject=house&kind=preference&source=manual"
+        )["count"],
+        1
+    );
+    assert_eq!(get_json(port, "/memories?subject=room:999")["count"], 0);
+
+    let matched = post_json(
+        port,
+        "/memories/match",
+        json!({
+            "room": "Kitchen", "daypart": "night",
+            "calls": [{"name": "room_command", "arguments": {"room": "Kitchen", "command": "all_lights_on"}}]
+        }),
+    );
+    assert_eq!(matched["matched"], true, "{matched}");
+    let daytime = post_json(
+        port,
+        "/memories/match",
+        json!({
+            "room": "Kitchen", "daypart": "day",
+            "calls": [{"name": "room_command", "arguments": {"room": "Kitchen", "command": "all_lights_on"}}]
+        }),
+    );
+    assert_eq!(daytime["matched"], false, "{daytime}");
+
+    let prompt = post_json(
+        port,
+        "/prompt",
+        json!({"scope": "house", "room": "Kitchen"}),
+    );
+    assert!(
+        prompt["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Use 20 percent lighting at night")
+    );
+    assert!(
+        !prompt["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Manual memory edit:")
+    );
+
+    assert_eq!(
+        post_json(port, "/memory/forget", json!({"memory": id}))["ok"],
+        true
+    );
+    assert_eq!(get_json(port, "/memories")["count"], 0);
+}
+
+fn local_clock(minute: u32) -> String {
+    let minute = minute % (24 * 60);
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+#[test]
+fn personal_clock_rules_gate_cached_scene_actions_and_can_be_revised() {
+    let port = start_demo();
+    let scene = post_json(
+        port,
+        "/scene/capture",
+        json!({"title": "Quiet Evening", "room": "Kitchen"}),
+    );
+    assert_eq!(scene["ok"], true, "{scene}");
+    let scene_id = scene["scene"].as_u64().unwrap();
+    let now = junod::house::clock::minute_of_day(junod::house::automation::unix_now());
+    let active = [local_clock(now + 24 * 60 - 5), local_clock(now + 5)];
+    let inactive = [local_clock(now + 60), local_clock(now + 120)];
+
+    let saved = post_json(
+        port,
+        "/memory",
+        json!({
+            "scope": "person", "person": "Sam",
+            "subject": {"kind": "scene", "id": scene_id},
+            "kind": "preference", "key": "scene.preferred_after_9", "value": true,
+            "summary": "Sam prefers Quiet Evening in this clock window",
+            "applies_to": [{
+                "tool": "room_command", "command": "activate_scene",
+                "time_range": active
+            }]
+        }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    let memory_id = saved["memory"].as_u64().unwrap();
+    let action = json!({
+        "room": "Kitchen", "person": "Sam",
+        "calls": [{"name": "room_command", "arguments": {
+            "room": "Kitchen", "command": "activate_scene",
+            "args": {"name": "Quiet Evening"}
+        }}]
+    });
+    assert_eq!(
+        post_json(port, "/memories/match", action.clone())["matched"],
+        true
+    );
+
+    let another_person = {
+        let mut value = action.clone();
+        value["person"] = json!("Alex");
+        value
+    };
+    assert_eq!(
+        post_json(port, "/memories/match", another_person)["matched"],
+        false
+    );
+
+    // The agent revises the same semantic record rather than adding another cache rule. Its new
+    // applicability immediately changes the pre-replay decision made by /memories/match.
+    let revised = post_json(
+        port,
+        "/memory",
+        json!({
+            "id": memory_id, "scope": "person", "person": "Sam",
+            "subject": {"kind": "scene", "id": scene_id},
+            "kind": "preference", "key": "scene.preferred_after_9", "value": true,
+            "summary": "Sam prefers Quiet Evening in a different clock window",
+            "applies_to": [{
+                "tool": "room_command", "command": "activate_scene",
+                "time_range": inactive
+            }]
+        }),
+    );
+    assert_eq!(revised["memory"], memory_id, "{revised}");
+    assert_eq!(get_json(port, "/memories")["count"], 1);
+    assert_eq!(post_json(port, "/memories/match", action)["matched"], false);
+}
+
+#[test]
+fn conversations_survive_api_restart_until_explicitly_forgotten() {
+    let store = Arc::new(Mutex::new(Store::memory().expect("conversation store")));
+    let first = start_with(Some(Arc::clone(&store)));
+    let saved = post_json(
+        first,
+        "/conversation/turn",
+        json!({
+            "conversation": "installer-chat",
+            "said": "Create a kitchen night rule",
+            "reply": "Done.",
+            "room": "Kitchen",
+            "tool_calls": [{
+                "name": "create_automation",
+                "arguments": {"name": "Kitchen Night"},
+                "result": {"ok": true, "automation": 41}
+            }]
+        }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    // A new API/runtime process over the same Core store sees the prior exchange and identity.
+    let restarted = start_with(Some(Arc::clone(&store)));
+    let context = post_json(
+        restarted,
+        "/conversation/context",
+        json!({
+            "conversation": "installer-chat",
+            "said": "make that wait ten minutes",
+            "budget_chars": 4000
+        }),
+    );
+    assert_eq!(context["stored_turns"], 1, "{context}");
+    assert_eq!(
+        context["messages"][0]["content"],
+        "Create a kitchen night rule"
+    );
+    assert_eq!(context["references"][0]["kind"], "automation");
+    assert_eq!(context["references"][0]["object_id"], "41");
+
+    assert_eq!(
+        post_json(
+            restarted,
+            "/conversation/forget",
+            json!({"conversation": "installer-chat"}),
+        )["removed"],
+        true
+    );
+    assert_eq!(
+        post_json(
+            restarted,
+            "/conversation/context",
+            json!({"conversation": "installer-chat"}),
+        )["stored_turns"],
+        0
+    );
+}
+
+#[test]
+fn learned_intent_records_do_not_match_unrelated_commands_as_general_preferences() {
+    let port = start_demo();
+    let saved = post_json(
+        port,
+        "/memory",
+        json!({
+            "scope": "household", "subject": {"kind": "house"},
+            "kind": "preference", "key": "intent.1234",
+            "value": {
+                "version": 1, "utterance": "movie time", "normalized": "movie time",
+                "calls": [{"name": "room_command", "arguments": {
+                    "room": "Kitchen", "command": "all_lights_off"
+                }}]
+            },
+            "summary": "Interpret movie time as a direct plan", "source": "inferred",
+            "applies_to": [{"tool": "room_command", "command": "all_lights_off"}]
+        }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let matched = post_json(
+        port,
+        "/memories/match",
+        json!({
+            "room": "Kitchen", "daypart": "evening",
+            "calls": [{"name": "room_command", "arguments": {
+                "room": "Kitchen", "command": "all_lights_off"
+            }}]
+        }),
+    );
+    assert_eq!(matched["matched"], false, "{matched}");
+}
+
+#[test]
+fn a_distinct_preference_may_accompany_a_canonical_edit() {
+    let store = Arc::new(Mutex::new(Store::memory().expect("memory store")));
+    let port = start_with(Some(store));
+    let answer = post_json(
+        port,
+        "/calls",
+        json!({"calls": [
+            {"name": "correct_house", "arguments": {"description": "A warm modern home"}},
+            {"name": "upsert_memory", "arguments": {
+                "kind": "preference", "key": "lighting.night_level", "value": 20,
+                "summary": "Use 20 percent lighting at night",
+                "applies_to": [{"tool": "room_command", "command": "all_lights_on", "field": "level", "dayparts": ["night"]}]
+            }}
+        ]}),
+    );
+    assert_eq!(answer["results"][0]["result"]["ok"], true, "{answer}");
+    assert_eq!(answer["results"][1]["result"]["ok"], true, "{answer}");
+    assert_eq!(get_json(port, "/memories")["count"], 1);
+}
+
+#[test]
+fn light_groups_are_control_targets_but_never_world_model_fixtures() {
+    let (port, physical, logical) = start_world_group();
+
+    let exposed = get_json(port, "/world-model");
+    assert!(
+        exposed["placements"].get(&physical.to_string()).is_some(),
+        "the member light remains placed"
+    );
+    assert!(
+        exposed["placements"].get(&logical.to_string()).is_none(),
+        "a stale logical group placement is hidden at the read boundary"
+    );
+
+    let (status, text) = request(
+        port,
+        "PUT",
+        "/world-model",
+        Some(&world_with_placements(physical, logical).to_string()),
+    );
+    assert_eq!(status, 200, "PUT answered {status}: {text}");
+    let saved: Value = serde_json::from_str(&text).expect("save reply is JSON");
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["unplaced"], json!([logical]));
+
+    let after = get_json(port, "/world-model");
+    assert!(after["placements"].get(&physical.to_string()).is_some());
+    assert!(after["placements"].get(&logical.to_string()).is_none());
 }
 
 #[test]
@@ -544,11 +911,14 @@ fn initial_ai_setup_is_verified_and_waits_for_an_installer_before_activation() {
     let accepted = post_json(port, "/suggestions/accept", json!({"suggestion": id}));
     assert_eq!(accepted["ok"], true, "{accepted}");
     let live = get_json(port, "/automations");
-    assert!(live["automations"].as_array().is_some_and(|rules| {
-        rules.iter().any(|rule| {
-            rule["name"] == "Hall motion light" && rule["created_by"] == "ai"
-        })
-    }), "installer approval should activate the AI-authored rule: {live}");
+    assert!(
+        live["automations"].as_array().is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule["name"] == "Hall motion light" && rule["created_by"] == "ai")
+        }),
+        "installer approval should activate the AI-authored rule: {live}"
+    );
 }
 
 #[test]
@@ -602,11 +972,14 @@ fn revising_a_setup_suggestion_stays_staged_until_the_revised_rule_is_approved()
     let accepted = post_json(port, "/suggestions/accept", json!({"suggestion": id}));
     assert_eq!(accepted["ok"], true, "{accepted}");
     let live = get_json(port, "/automations");
-    assert!(live["automations"].as_array().is_some_and(|rules| {
-        rules.iter().any(|rule| {
-            rule["name"] == "Gentle hall arrival" && rule["created_by"] == "ui"
-        })
-    }), "approval should activate the revised document: {live}");
+    assert!(
+        live["automations"].as_array().is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule["name"] == "Gentle hall arrival" && rule["created_by"] == "ui")
+        }),
+        "approval should activate the revised document: {live}"
+    );
 }
 
 #[test]

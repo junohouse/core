@@ -6,6 +6,7 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::Args;
+use junod::house::automation::Automation;
 use junod::runtime::Runtime;
 use serde_json::json;
 
@@ -69,6 +70,13 @@ fn level(rt: &Runtime, device: u32) -> serde_json::Value {
         .unwrap_or(json!(null))
 }
 
+fn is_on(rt: &Runtime, device: u32) -> bool {
+    rt.state_of(light_binding(rt, device))
+        .and_then(|s| s.get("on"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// The point of the whole thing: one command, every member moves.
 #[test]
 fn a_command_on_the_group_reaches_every_member() {
@@ -94,6 +102,113 @@ fn a_command_on_the_group_reaches_every_member() {
     }
 }
 
+/// A room contains both the logical group binding and the physical member bindings. Bulk
+/// lighting must choose one route to each load; commanding both creates duplicate bridge calls
+/// whose reports can arrive out of order and leave the UI or a bulb in the wrong state.
+#[test]
+fn room_on_and_off_address_each_group_once_and_keep_ungrouped_lights() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let one = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let two = add(&mut rt, kitchen, "juno.virtual.light", "Can 2");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    let loose = add(&mut rt, kitchen, "juno.virtual.light", "Sink");
+    for member in [one, two] {
+        rt.set_group(member, Some(group)).expect("joins the group");
+    }
+    rt.recompute_group_contract(group);
+
+    let on = rt
+        .room_command(kitchen, "all_lights_on", &Args::new())
+        .expect("room turns on");
+    assert_eq!(on.steps, ["Island Cans: on", "Sink: on"]);
+    assert!(
+        [one, two, loose]
+            .into_iter()
+            .all(|device| is_on(&rt, device)),
+        "every physical light must be on"
+    );
+
+    let off = rt
+        .room_command(kitchen, "all_lights_off", &Args::new())
+        .expect("room turns off");
+    assert_eq!(off.steps, ["Island Cans: off", "Sink: off"]);
+    assert!(
+        [one, two, loose]
+            .into_iter()
+            .all(|device| !is_on(&rt, device)),
+        "every physical light must be off"
+    );
+}
+
+/// Automatic ambience/occupancy levels must yield to a level already chosen through a switch,
+/// even when the room is represented by one logical bridge group plus an ungrouped light.
+#[test]
+fn room_lights_off_condition_protects_a_manual_group_level() {
+    let mut rt = rt();
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let one = add(&mut rt, kitchen, "juno.virtual.light", "Can 1");
+    let two = add(&mut rt, kitchen, "juno.virtual.light", "Can 2");
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    let loose = add(&mut rt, kitchen, "juno.virtual.light", "Sink");
+    for member in [one, two] {
+        rt.set_group(member, Some(group)).expect("joins the group");
+    }
+    rt.recompute_group_contract(group);
+
+    let guarded: Automation = serde_json::from_value(json!({
+        "name": "Only claim a dark room",
+        "trigger": [{ "kind": "time", "at": "23:00" }],
+        "condition": [{ "kind": "room_lights_off", "room": kitchen }],
+        "action": [{
+            "kind": "room", "room": kitchen, "command": "all_lights_on",
+            "args": { "level": 20 }
+        }]
+    }))
+    .expect("the first-class room condition parses");
+
+    assert!(
+        !rt.automation_conditions_hold(&guarded),
+        "unreported state must fail closed"
+    );
+    // The dummy starts physically off but has not reported yet. Exercise a real on→off cycle so
+    // the fail-closed guard has authoritative state for every member.
+    rt.room_command(kitchen, "all_lights_on", &Args::new())
+        .expect("the room reports on");
+    rt.room_command(kitchen, "all_lights_off", &Args::new())
+        .expect("the room starts dark");
+    assert!(rt.automation_conditions_hold(&guarded));
+
+    let owned: Automation = serde_json::from_value(json!({
+        "name": "Only clear our level",
+        "trigger": [{ "kind": "time", "at": "23:30" }],
+        "condition": [{ "kind": "room_lights_at", "room": kitchen, "level": 20 }],
+        "action": [{ "kind": "room", "room": kitchen, "command": "all_lights_off" }]
+    }))
+    .expect("the ownership condition parses");
+    rt.room_command(
+        kitchen,
+        "all_lights_on",
+        &Args::from([("level".into(), json!(20))]),
+    )
+    .expect("the automation level is applied");
+    assert!(rt.automation_conditions_hold(&owned));
+
+    let mut manual = Args::new();
+    manual.insert("level".into(), json!(42));
+    rt.command(light_binding(&rt, group), "set_level", &manual)
+        .expect("a person chooses a group level");
+    assert!(is_on(&rt, one) && is_on(&rt, two) && is_on(&rt, loose));
+    assert!(
+        !rt.automation_conditions_hold(&guarded),
+        "one manually lit group must block the room-wide automatic level"
+    );
+    assert!(
+        !rt.automation_conditions_hold(&owned),
+        "a manual level change must revoke the vacancy rule's ownership"
+    );
+}
+
 #[test]
 fn ai_device_directory_identifies_a_group_and_its_members() {
     let mut rt = rt();
@@ -116,7 +231,11 @@ fn ai_device_directory_identifies_a_group_and_its_members() {
     );
     let listed = out["devices"]
         .as_array()
-        .and_then(|devices| devices.iter().find(|device| device["name"] == "Island Cans"))
+        .and_then(|devices| {
+            devices
+                .iter()
+                .find(|device| device["name"] == "Island Cans")
+        })
         .expect("group is visible to AI");
     assert_eq!(listed["is_group"], true, "{listed}");
     assert_eq!(listed["member_names"], json!(["Can 1", "Can 2"]));

@@ -4,6 +4,7 @@ import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
 import { CommandControl, label, primary } from "../../../components/widgets";
 import { ColourField, kelvinRange, type Colour } from "../../../components/fields";
+import { deviceCommandArguments } from "../../../lib/commands";
 
 /** Controls are generated from the proxy contract, never written per device class.
  *
@@ -36,9 +37,7 @@ export function Controls({
     setBusy(command);
     try {
       const r = await api.call("device_command", {
-        device: binding.name,
-        command,
-        args,
+        ...deviceCommandArguments(binding, command, args),
       });
       // Core reports a driver that only warned as a failure — surface it rather than
       // flashing success at someone whose light did not move.

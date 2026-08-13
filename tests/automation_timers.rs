@@ -380,7 +380,7 @@ fn a_waiting_rule_reads_as_a_sentence_too() {
     let summary = junod::api::ai::describe(&hall.rt, off);
     assert_eq!(
         summary,
-        "When Hall Sensor has reported no detected for 10 minutes, Hall Light off"
+        "When Hall Sensor has detected no one for 10 minutes, Hall Light off"
     );
 }
 
@@ -402,7 +402,7 @@ fn a_conditioned_rule_says_so() {
     let summary = junod::api::ai::describe(&hall.rt, hall.rt.automation(id).unwrap());
     assert_eq!(
         summary,
-        "When Hall Sensor reports detected and it is dark, Hall Light on"
+        "When Hall Sensor detects someone and it is dark, Hall Light on"
     );
 }
 

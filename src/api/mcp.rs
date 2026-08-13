@@ -179,6 +179,8 @@ impl ServerHandler for House {
                         // named once here so the two cannot drift.
                         surface: crate::runtime::Surface::Voice,
                         store: held.as_deref(),
+                        person: None,
+                        evidence: None,
                     },
                 );
 

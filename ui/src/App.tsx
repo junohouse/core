@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast, Toaster } from "sonner";
 import { api, type Project, type SpatialPreview } from "./api";
-import { heldPreview } from "./lib/scene";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
@@ -9,23 +8,23 @@ import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
 import { LogsPage } from "./pages/logs/LogsPage";
 import { CommandTesterPage } from "./pages/commands/CommandTesterPage";
-import { FloorplanPage } from "./pages/plan/FloorplanPage";
 import { HouseSettingsPage } from "./pages/settings/HouseSettingsPage";
 import { WorldModelPage } from "./pages/world/WorldModelPage";
+import { MemoryPage } from "./pages/memory/MemoryPage";
 import logo from "./juno-logo.svg";
 import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simulation";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "world" | "plan" | "automations" | "commands" | "logs" | "settings";
+type View = "design" | "world" | "automations" | "commands" | "memory" | "logs" | "settings";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "world", label: "World Model" },
-  { id: "plan", label: "Floorplan" },
   { id: "automations", label: "Automations" },
   { id: "commands", label: "Command Tester" },
+  { id: "memory", label: "Memory" },
   { id: "logs", label: "Logs" },
   { id: "settings", label: "House Settings" },
 ];
@@ -122,7 +121,7 @@ export default function App() {
         </div>
       )}
 
-      {/* System Design and the Floorplan fill `.work` themselves — it is
+      {/* System Design and the World Model fill `.work` themselves — it is
           `flex:1; min-height:0; overflow:hidden` and both are a full-height layout with their own
           panels. Automations is a document, so it gets the scrolling `.pane` the two states
           above use. */}
@@ -135,34 +134,23 @@ export default function App() {
                 setWorldSimulation(null);
                 setView(simulationReturnView);
               }} />
-          : view === "plan"
-          ? <FloorplanPage project={project} />
           : view === "automations"
             ? <div className="pane"><AutomationsPage project={project} refresh={refresh} /></div>
             : view === "commands"
             ? <CommandTesterPage project={project} refresh={refresh} />
+            : view === "memory"
+            ? <MemoryPage project={project} refresh={refresh} />
             : view === "logs"
             ? <LogsPage project={project} />
             : <HouseSettingsPage project={project} refresh={refresh} />}
       </div>
 
       <footer className="status">
-        {/* The lighting layer's **Try it** moves the real house, and its **Put it back** is on a
-            page that is not mounted from anywhere else in this app. The snapshot survives the tab
-            change — it is held in `lib/scene.ts`, not in the page — but a house left showing a
-            preview while somebody wires up a driver two tabs away has to say so somewhere that is
-            always on screen. Read on every render, which the two-second poll makes plentiful;
-            module state does not notify and does not need to for a line that appears within one
-            poll of the button being pressed. */}
-        {heldPreview() && view !== "plan" && (
-          <button className="status-warn" onClick={() => setView("plan")}>
-            The lights are showing a preview — put it back
-          </button>
-        )}
         <span>{project.rooms.length} rooms</span>
         <span>{project.devices.length} devices</span>
         <span>{project.drivers.length} drivers</span>
         <span>{project.automations.length} automations</span>
+        <span>{project.memory_count ?? 0} memories</span>
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
       <PackageDropZone refresh={refresh} />

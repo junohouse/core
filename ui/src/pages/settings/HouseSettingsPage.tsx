@@ -195,7 +195,7 @@ export function HouseSettingsPage({ project, refresh }: {
       </SettingsCard>
 
       <SettingsCard className="backup" icon={<DatabaseBackup size={17} />} title="Project backup"
-        detail="Download the portable Core archive, including rooms, drivers, scenes, and this world model.">
+        detail="Includes live credentials, persistent memories, and their linked audit excerpts. Store it like the controller itself.">
         <div className="settings-metrics four">
           <Metric label="Rooms" value={String(details.counts.rooms)} />
           <Metric label="Devices" value={String(details.counts.devices)} />

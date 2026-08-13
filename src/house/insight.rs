@@ -824,7 +824,11 @@ pub fn stage_initial_setup(
     if !verification.conflicts.is_empty() {
         return Err(format!(
             "would fight enabled rule{} {}",
-            if verification.conflicts.len() == 1 { "" } else { "s" },
+            if verification.conflicts.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
             verification.conflicts.join(", ")
         ));
     }
@@ -845,7 +849,10 @@ pub fn stage_initial_setup(
     let warning_note = if verification.warnings.is_empty() {
         "Core verified its device contracts and world-model simulation.".to_string()
     } else {
-        format!("Core verified it with advisory notes: {}", verification.warnings.join(" · "))
+        format!(
+            "Core verified it with advisory notes: {}",
+            verification.warnings.join(" · ")
+        )
     };
     let spoken = format!("Would you like me to add {}?", draft.name);
     let doc = serde_json::to_string(&Stored {
@@ -967,7 +974,11 @@ pub fn revise_suggestion(
     if !verification.conflicts.is_empty() {
         return Err(format!(
             "would fight enabled rule{} {}",
-            if verification.conflicts.len() == 1 { "" } else { "s" },
+            if verification.conflicts.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
             verification.conflicts.join(", ")
         ));
     }
@@ -1888,7 +1899,12 @@ pub fn preview(rt: &Runtime, doc: &Value) -> Value {
         .map(|id| id as BindingId)
         .collect();
     let mut targets: BTreeSet<BindingId> = BTreeSet::new();
-    for action in doc.get("action").and_then(Value::as_array).into_iter().flatten() {
+    for action in doc
+        .get("action")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         match action.get("kind").and_then(Value::as_str) {
             Some("device") => {
                 if let Some(id) = action.get("binding").and_then(Value::as_u64) {
@@ -1909,7 +1925,14 @@ pub fn preview(rt: &Runtime, doc: &Value) -> Value {
     }
 
     let mut findings = Vec::new();
-    let observed = reached(rt, triggers, is_sensor, "a trigger", "detection", &mut findings);
+    let observed = reached(
+        rt,
+        triggers,
+        is_sensor,
+        "a trigger",
+        "detection",
+        &mut findings,
+    );
     let lit = reached(rt, targets, is_light, "controlled", "light", &mut findings);
 
     let missed: Vec<_> = observed.difference(&lit).cloned().collect();
@@ -1944,7 +1967,9 @@ fn reached(
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for id in bindings {
-        let Some(binding) = rt.project.binding(id) else { continue };
+        let Some(binding) = rt.project.binding(id) else {
+            continue;
+        };
         if !wanted(&binding.proxy_type) {
             continue;
         }
@@ -2011,12 +2036,14 @@ pub fn verify(rt: &Runtime, store: Option<&Store>, draft: &Automation, now: i64)
         .map(|name| format!("would fight the enabled rule `{name}`"))
         .collect::<Vec<_>>();
     let spatial = serde_json::to_value(draft)
-        .map(|doc| rt.project.world.preview_automation(
-            &rt.project,
-            rt.all_state(),
-            &doc,
-            Some(rt.automation_conditions_hold(draft)),
-        ))
+        .map(|doc| {
+            rt.project.world.preview_automation(
+                &rt.project,
+                rt.all_state(),
+                &doc,
+                Some(rt.automation_conditions_hold(draft)),
+            )
+        })
         .unwrap_or_else(|_| json!({ "findings": [] }));
     if let Some(findings) = spatial.get("findings").and_then(Value::as_array) {
         warnings.extend(findings.iter().filter_map(|f| {
@@ -2070,35 +2097,118 @@ pub fn verify(rt: &Runtime, store: Option<&Store>, draft: &Automation, now: i64)
     }
 }
 
-/// Enabled rules that use the same state transition and command the same device in opposite
-/// directions. This is intentionally narrow: it catches the real "hall sensor turns the same
-/// lamp on and off" conflict without calling complementary schedules contradictory.
+/// Enabled rules that use the same trigger and command an overlapping physical load
+/// incompatibly. Groups and room actions expand to their member bindings, so a rule addressing
+/// `Kitchen lights` cannot silently fight another one addressing a bulb inside that group.
+/// Trigger values are part of the identity: occupancy=true/on and occupancy=false/off are a
+/// complementary pair, not a conflict.
 pub fn conflicts(rt: &Runtime, draft: &Automation) -> Vec<String> {
-    let trigger_of = |a: &Automation| -> Option<(u32, String)> {
-        a.triggers.iter().find_map(|t| match t {
-            Trigger::State { binding, key, .. } | Trigger::StateFor { binding, key, .. } => {
-                Some((*binding, key.clone()))
-            }
-            Trigger::Event { .. } | Trigger::Time { .. } | Trigger::Sun { .. } => None,
-        })
+    use std::collections::BTreeSet;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Outcome {
+        Off,
+        On,
+        Level(u8),
+        Brighter,
+        Dimmer,
+    }
+
+    let triggers_of = |automation: &Automation| -> BTreeSet<String> {
+        automation
+            .triggers
+            .iter()
+            .filter_map(|trigger| serde_json::to_string(trigger).ok())
+            .collect()
     };
-    let opposite = |a: &str, b: &str| matches!((a, b), ("on", "off") | ("off", "on"));
-    let Some(mine) = trigger_of(draft) else {
+    let mine = triggers_of(draft);
+    if mine.is_empty() {
         return Vec::new();
+    }
+
+    let expand_binding = |binding: u32| -> BTreeSet<u32> {
+        let Some(record) = rt.project.binding(binding) else {
+            return BTreeSet::new();
+        };
+        if !rt.is_group(record.device) {
+            return BTreeSet::from([binding]);
+        }
+        rt.members_of(record.device)
+            .into_iter()
+            .flat_map(|device| rt.project.bindings_of(device).map(|member| member.id))
+            .collect()
     };
+    let outcome = |command: &str, args: &crate::driver::Args| -> Option<Outcome> {
+        match command {
+            "off" | "all_lights_off" => Some(Outcome::Off),
+            "on" | "all_lights_on" => Some(Outcome::On),
+            "set_level" => args
+                .get("level")
+                .and_then(Value::as_u64)
+                .map(|level| match level {
+                    0 => Outcome::Off,
+                    value => Outcome::Level(value.min(100) as u8),
+                }),
+            "dim_up" => Some(Outcome::Brighter),
+            "dim_down" => Some(Outcome::Dimmer),
+            _ => None,
+        }
+    };
+    let effects = |automation: &Automation| -> Vec<(BTreeSet<u32>, Outcome)> {
+        automation
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Device {
+                    binding,
+                    command,
+                    args,
+                } => outcome(command, args).map(|value| (expand_binding(*binding), value)),
+                Action::Room {
+                    room,
+                    command,
+                    args,
+                } => {
+                    let value = outcome(command, args)?;
+                    let targets = rt
+                        .project
+                        .room(*room)
+                        .map(|record| {
+                            record
+                                .bindings
+                                .iter()
+                                .flat_map(|binding| expand_binding(*binding))
+                                .collect::<BTreeSet<_>>()
+                        })
+                        .unwrap_or_default();
+                    Some((targets, value))
+                }
+            })
+            .collect()
+    };
+    let incompatible = |left: &Outcome, right: &Outcome| match (left, right) {
+        (Outcome::Off, Outcome::Off) | (Outcome::On, Outcome::On) => false,
+        (Outcome::Level(a), Outcome::Level(b)) => a != b,
+        (Outcome::Brighter, Outcome::Brighter) | (Outcome::Dimmer, Outcome::Dimmer) => false,
+        // `on` preserves a fixture's last level, so pairing it with an explicit set_level is
+        // deterministic; the level action is the final desired state rather than a fight.
+        (Outcome::On, Outcome::Level(_)) | (Outcome::Level(_), Outcome::On) => false,
+        _ => true,
+    };
+    let mine_effects = effects(draft);
 
     rt.automations()
         .iter()
-        .filter(|existing| existing.enabled && trigger_of(existing).as_ref() == Some(&mine))
+        .filter(|existing| existing.enabled && !triggers_of(existing).is_disjoint(&mine))
         .filter(|existing| {
-            draft.actions.iter().any(|new| match new {
-                Action::Device {
-                    binding, command, ..
-                } => existing.actions.iter().any(|old| {
-                    matches!(old, Action::Device { binding: other, command: old_command, .. }
-                        if other == binding && opposite(command, old_command))
-                }),
-                Action::Room { .. } => false,
+            let existing_effects = effects(existing);
+            mine_effects.iter().any(|(mine_targets, mine_outcome)| {
+                existing_effects
+                    .iter()
+                    .any(|(other_targets, other_outcome)| {
+                        !mine_targets.is_disjoint(other_targets)
+                            && incompatible(mine_outcome, other_outcome)
+                    })
             })
         })
         .map(|a| a.name.clone())

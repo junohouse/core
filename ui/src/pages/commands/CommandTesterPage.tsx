@@ -21,6 +21,36 @@ type SavedTester = {
   entries: Entry[];
 };
 
+// App tabs unmount their page component, but they do not terminate the browser process or the
+// request. Keep the promise at module scope so returning to Command Tester reattaches to the live
+// turn instead of rewriting it as “Interrupted” while Core is actually creating the rule.
+const activeRequests = new Map<string, Promise<AiTurn>>();
+
+function persistFinishedEntry(id: string, update: Partial<Entry>) {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw) as Partial<SavedTester>;
+    if (!Array.isArray(saved.entries)) return;
+    saved.entries = saved.entries.map((entry) => entry?.id === id ? { ...entry, ...update } : entry);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+  } catch {
+    // The visible component still receives the result; storage is only continuity.
+  }
+}
+
+function trackRequest(id: string, request: Promise<AiTurn>) {
+  activeRequests.set(id, request);
+  void request.then(
+    (turn) => persistFinishedEntry(id, { state: "done", turn, error: undefined }),
+    (error) => persistFinishedEntry(id, {
+      state: "error",
+      error: error instanceof Error ? error.message : String(error),
+    }),
+  ).finally(() => activeRequests.delete(id));
+  return request;
+}
+
 function restoreTester(): SavedTester {
   const empty = { source: "", said: "", sessionId: "", entries: [] };
   try {
@@ -31,8 +61,9 @@ function restoreTester(): SavedTester {
     let entries = Array.isArray(value.entries) ? value.entries.filter((entry): entry is Entry =>
       Boolean(entry) && typeof entry.id === "string" && typeof entry.said === "string"
       && typeof entry.source === "string" && ["working", "done", "error"].includes(entry.state))
-      .map((entry) => entry.state === "working"
-        ? { ...entry, state: "error" as const, error: "Interrupted before completion." }
+      .map((entry) => entry.state === "working" && !activeRequests.has(entry.id)
+        ? { ...entry, state: "error" as const,
+            error: "Result unavailable after page reload. Check Automations before retrying." }
         : entry) : [];
     // v1 appended entries (oldest first). v2 prepends them, so reverse exactly once while
     // migrating rather than making an existing conversation look randomly ordered.
@@ -59,7 +90,9 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
   const [source, setSource] = useState(restored.source || project.rooms[0]?.title || "");
   const [said, setSaid] = useState(restored.said);
   const [entries, setEntries] = useState<Entry[]>(restored.entries);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(
+    restored.entries.some((entry) => entry.state === "working" && activeRequests.has(entry.id)),
+  );
   const sessionId = useRef(restored.sessionId || crypto.randomUUID());
 
   // The tester is a conversation, not a transient form. Keep its transcript, draft, selected
@@ -80,6 +113,36 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
     if (!project.rooms.some((room) => room.title === source)) setSource(project.rooms[0]?.title ?? "");
   }, [project.rooms, source]);
 
+  // Reattach when the user clicks to another configurator tab and comes back during a hosted
+  // turn. The request owns the work; the page merely renders its eventual receipt.
+  useEffect(() => {
+    const pending = entries.filter((entry) => entry.state === "working")
+      .map((entry) => ({ entry, request: activeRequests.get(entry.id) }))
+      .filter((item): item is { entry: Entry; request: Promise<AiTurn> } => Boolean(item.request));
+    if (pending.length === 0) return;
+    setBusy(true);
+    let mounted = true;
+    for (const { entry, request } of pending) {
+      void request.then((turn) => {
+        if (!mounted) return;
+        setEntries((current) => current.map((candidate) => candidate.id === entry.id
+          ? { ...candidate, state: "done", turn, error: undefined }
+          : candidate));
+      }, (error) => {
+        if (!mounted) return;
+        setEntries((current) => current.map((candidate) => candidate.id === entry.id
+          ? { ...candidate, state: "error",
+              error: error instanceof Error ? error.message : String(error) }
+          : candidate));
+      }).finally(() => {
+        if (mounted) setBusy(false);
+      });
+    }
+    return () => { mounted = false; };
+    // Only the entries restored for this mount need reattachment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   async function submit() {
     const command = said.trim();
     if (!command || !source || busy) return;
@@ -88,7 +151,7 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
     setSaid("");
     setEntries((current) => [{ id, said: command, source, state: "working" }, ...current]);
     try {
-      const turn = await api.askAi(command, source, sessionId.current);
+      const turn = await trackRequest(id, api.askAi(command, source, sessionId.current));
       setEntries((current) => current.map((entry) => entry.id === id
         ? { ...entry, state: "done", turn }
         : entry));
@@ -105,13 +168,20 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
     }
   }
 
+  function clearConversation() {
+    const previous = sessionId.current;
+    sessionId.current = crypto.randomUUID();
+    setEntries([]);
+    void api.forgetAiConversation(previous);
+  }
+
   return <div className="commands-page pane">
     <header className="commands-head">
       <div>
         <h1>Command tester</h1>
         <p className="lede">Any device, room, floor-plan, or automation command. Results stay silent unless there is something to say.</p>
       </div>
-      {entries.length > 0 && <button className="act quiet" onClick={() => setEntries([])}>Clear</button>}
+      {entries.length > 0 && <button className="act quiet" onClick={clearConversation}>Clear</button>}
     </header>
 
     <form className="command-compose" onSubmit={(event) => { event.preventDefault(); void submit(); }}>

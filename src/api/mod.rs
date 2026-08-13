@@ -27,6 +27,8 @@
 //!        &scope=house           the whole-house prompt, for the frontier tier
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"...", "said":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
+//!   POST /conversation/context  durable, relevance-bounded prompt history and live references
+//!   POST /conversation/turn     append one exchange; /forget deliberately removes the thread
 //!   POST /mcp                   Model Context Protocol, via the `rmcp` SDK
 //!
 //!   -- what the house has worked out, and the gate in front of it --
@@ -73,6 +75,240 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+fn is_learning_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "upsert_memory" | "forget_memory" | "correct_house" | "correct_room" | "correct_device"
+    )
+}
+
+fn conversation_evidence(
+    req: &Value,
+    rt: &Runtime,
+    room: Option<crate::house::project::RoomId>,
+) -> Option<crate::house::working_memory::MemoryEvidence> {
+    use crate::house::working_memory::{EvidenceMessage, EvidenceRole, MemoryEvidence};
+    let conversation = req.get("conversation");
+    let mut messages: Vec<EvidenceMessage> = conversation
+        .and_then(|value| value.get("messages"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| {
+            if message.get("role").and_then(Value::as_str)? != "user" {
+                return None;
+            }
+            let content = message.get("content").and_then(Value::as_str)?.to_string();
+            Some(EvidenceMessage {
+                role: EvidenceRole::User,
+                content,
+            })
+        })
+        .collect();
+    if let Some(said) = req
+        .get("said")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let repeated = messages
+            .last()
+            .is_some_and(|last| last.role == EvidenceRole::User && last.content.trim() == said);
+        if !repeated {
+            messages.push(EvidenceMessage {
+                role: EvidenceRole::User,
+                content: said.to_string(),
+            });
+        }
+    }
+    if messages.is_empty() {
+        return None;
+    }
+    Some(MemoryEvidence {
+        at: crate::house::automation::unix_now(),
+        surface: surface_of(req).tag().to_string(),
+        person: req
+            .get("person")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string),
+        room: room
+            .and_then(|id| rt.project.room(id))
+            .map(|room| room.key.clone()),
+        session_id: conversation
+            .and_then(|value| value.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        messages,
+    })
+}
+
+fn memory_subject_matches(
+    rt: &Runtime,
+    subject: &crate::house::working_memory::MemorySubject,
+    room: Option<crate::house::project::RoomId>,
+    person: Option<&str>,
+    calls: &[Value],
+) -> bool {
+    use crate::house::working_memory::MemorySubject;
+    match subject {
+        MemorySubject::House => true,
+        MemorySubject::Person(owner) => person.is_some_and(|p| owner.eq_ignore_ascii_case(p)),
+        MemorySubject::Room(id) => {
+            room == Some(*id)
+                || calls.iter().any(|call| {
+                    call.get("arguments")
+                        .and_then(|a| a.get("room"))
+                        .and_then(Value::as_str)
+                        .and_then(|name| ai::resolve_room(&rt.project, name).ok())
+                        == Some(*id)
+                })
+        }
+        MemorySubject::Device(id) => calls.iter().any(|call| {
+            let arguments = call.get("arguments").unwrap_or(&Value::Null);
+            let scope = arguments
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|name| ai::resolve_room(&rt.project, name).ok())
+                .or(room);
+            arguments
+                .get("device")
+                .and_then(Value::as_str)
+                .and_then(|name| ai::resolve_device(rt, name, scope).ok())
+                .and_then(|binding| rt.project.binding(binding))
+                .is_some_and(|binding| binding.device == *id)
+        }),
+        MemorySubject::Scene(id) => calls.iter().any(|call| {
+            let arguments = call.get("arguments");
+            let direct = arguments.and_then(|a| a.get("scene"));
+            let room_activation = (call.get("name").and_then(Value::as_str)
+                == Some("room_command")
+                && arguments
+                    .and_then(|a| a.get("command"))
+                    .and_then(Value::as_str)
+                    == Some("activate_scene"))
+            .then(|| {
+                arguments
+                    .and_then(|a| a.get("args"))
+                    .and_then(|a| a.get("name"))
+            })
+            .flatten();
+            direct.or(room_activation).is_some_and(|value| {
+                value.as_u64() == Some(*id as u64)
+                    || value.as_str().is_some_and(|name| {
+                        rt.project.scene(*id).is_some_and(|scene| {
+                            scene.title.eq_ignore_ascii_case(name)
+                                || scene.key.eq_ignore_ascii_case(name)
+                        })
+                    })
+            })
+        }),
+    }
+}
+
+fn clock_minutes(value: &str) -> Option<u32> {
+    let (hour, minute) = value.split_once(':')?;
+    let hour = hour.parse::<u32>().ok()?;
+    let minute = minute.parse::<u32>().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+fn local_time_in_range(range: &[String], now: u32) -> bool {
+    let [start, end] = range else {
+        return range.is_empty();
+    };
+    let (Some(start), Some(end)) = (clock_minutes(start), clock_minutes(end)) else {
+        return false;
+    };
+    if start < end {
+        now >= start && now < end
+    } else {
+        now >= start || now < end
+    }
+}
+
+fn memory_applies(
+    call: &Value,
+    applies: &crate::house::working_memory::MemoryApplicability,
+    daypart: Option<&str>,
+) -> bool {
+    if !applies.dayparts.is_empty()
+        && !daypart.is_some_and(|part| applies.dayparts.iter().any(|v| v == part))
+    {
+        return false;
+    }
+    if !applies.time_range.is_empty() {
+        let now = crate::house::clock::minute_of_day(crate::house::automation::unix_now());
+        if !local_time_in_range(&applies.time_range, now) {
+            return false;
+        }
+    }
+    if !applies.tool.is_empty()
+        && call.get("name").and_then(Value::as_str) != Some(applies.tool.as_str())
+    {
+        return false;
+    }
+    if let Some(command) = &applies.command {
+        if call
+            .get("arguments")
+            .and_then(|a| a.get("command"))
+            .and_then(Value::as_str)
+            != Some(command.as_str())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod memory_routing_tests {
+    use super::*;
+    use crate::house::working_memory::{MemoryApplicability, MemorySubject};
+    use driver_sdk::proxy::ProxyRegistry;
+
+    #[test]
+    fn a_wrapped_clock_window_only_applies_during_its_local_minutes() {
+        let range = vec!["21:00".to_string(), "05:00".to_string()];
+        assert!(local_time_in_range(&range, 22 * 60));
+        assert!(local_time_in_range(&range, 4 * 60 + 59));
+        assert!(!local_time_in_range(&range, 5 * 60));
+        assert!(!local_time_in_range(&range, 12 * 60));
+        assert!(!local_time_in_range(&["bad".into(), "05:00".into()], 0));
+    }
+
+    #[test]
+    fn a_scene_memory_recognises_the_room_command_used_by_cached_intents() {
+        let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies"));
+        let scene = rt
+            .project
+            .put_scene("Quiet Evening", Vec::new(), Vec::new());
+        let calls = vec![json!({
+            "name": "room_command",
+            "arguments": {
+                "room": "Living Room", "command": "activate_scene",
+                "args": {"name": "Quiet Evening"}
+            }
+        })];
+        assert!(memory_subject_matches(
+            &rt,
+            &MemorySubject::Scene(scene),
+            None,
+            Some("Sam"),
+            &calls,
+        ));
+        let applies = MemoryApplicability {
+            tool: "room_command".into(),
+            command: Some("activate_scene".into()),
+            field: None,
+            dayparts: Vec::new(),
+            time_range: Vec::new(),
+        };
+        assert!(memory_applies(&calls[0], &applies, None));
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct WrittenScene {
     /// Present when an editor is modifying one exact scene. Capture-style callers omit it and
@@ -118,10 +354,12 @@ fn scene_preview(rt: &Runtime, scene: &crate::house::scene::Scene) -> Value {
     let actions: Vec<Value> = scene
         .steps
         .iter()
-        .map(|step| json!({
-            "kind": "device", "binding": step.binding,
-            "command": step.command, "args": step.args,
-        }))
+        .map(|step| {
+            json!({
+                "kind": "device", "binding": step.binding,
+                "command": step.command, "args": step.args,
+            })
+        })
         .collect();
     rt.project.world.preview_automation(
         &rt.project,
@@ -317,6 +555,7 @@ async fn json_route(
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.into_owned())
         };
+        let was_testing = app.rt.lock().testing_mode();
         let answer = route(
             &app.rt,
             &app.survey,
@@ -327,15 +566,29 @@ async fn json_route(
             &param,
             &body,
         );
-        if method == "POST" && path == "/testing-mode" {
+        let is_testing = app.rt.lock().testing_mode();
+        if was_testing != is_testing {
             // Drop every held TCP/WebSocket/SSE session immediately. Runtime has already
-            // stopped adapters and cleared queued output; replacing Io closes the remaining
-            // bridge sockets so Testing Mode is physically isolated as well as logically so.
+            // stopped adapters and cleared queued output. Replacing Io closes the remaining
+            // bridge sockets when entering; when leaving, `set_testing_mode` has queued each
+            // driver's startup hook, and `settle` opens those streams on this fresh transport.
+            // Detect the transition rather than one route name because House Settings can
+            // change Testing Mode through `/house-settings` as well.
             *app.io.lock() = crate::transport::Io::new();
         }
-        // Only a non-GET can have changed anything, so a screen polling costs nothing.
-        // Address lookup is a POST to keep a private address out of URLs, but it is read-only.
-        let changed = method != "GET" && path != "/geocode/address";
+        // Most POSTs mutate the house. These are query/operational-store POSTs: they use a body to
+        // keep private text out of URLs or write their own SQLite document, and must not bump the
+        // house revision or rewrite the project merely because somebody continued a chat.
+        let non_project_post = matches!(
+            path.as_str(),
+            "/geocode/address"
+                | "/prompt"
+                | "/memories/match"
+                | "/conversation/context"
+                | "/conversation/turn"
+                | "/conversation/forget"
+        );
+        let changed = method != "GET" && !non_project_post;
         settle(&app.rt, &app.io, app.store.as_ref(), changed);
         answer
     })
@@ -443,7 +696,10 @@ async fn underlay_route(
             )
                 .into_response(),
         ),
-        None => json_body(404, json!({ "error": "nothing is being traced over" }).to_string()),
+        None => json_body(
+            404,
+            json!({ "error": "nothing is being traced over" }).to_string(),
+        ),
     }
 }
 
@@ -965,6 +1221,191 @@ fn route(
             json!({ "entries": rt.lock().recent_logs(limit) })
         }
 
+        // Explicit management surface for durable assistant memory. Ordinary project/snapshot
+        // responses expose only a count; audit conversation stays behind this deliberate read.
+        ("GET", "/memories") => {
+            let rt = rt.lock();
+            let scope = param("scope").map(|v| v.to_lowercase());
+            let person = param("person");
+            let kind = param("kind").map(|v| v.to_lowercase());
+            let source = param("source").map(|v| v.to_lowercase());
+            let subject_kind = param("subject_kind").map(|v| v.to_lowercase());
+            let subject = param("subject").map(|v| v.to_lowercase());
+            let mut memories: Vec<_> = rt
+                .project
+                .memories
+                .iter()
+                .filter(|memory| {
+                    let scope_ok = scope.as_deref().is_none_or(|wanted| {
+                        serde_json::to_value(memory.scope)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .as_deref()
+                            == Some(wanted)
+                    });
+                    let person_ok = person.as_deref().is_none_or(|wanted| {
+                        memory
+                            .person
+                            .as_deref()
+                            .is_some_and(|owner| owner.eq_ignore_ascii_case(wanted))
+                    });
+                    let kind_ok = kind.as_deref().is_none_or(|wanted| {
+                        serde_json::to_value(memory.kind)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .as_deref()
+                            == Some(wanted)
+                    });
+                    let source_ok = source.as_deref().is_none_or(|wanted| {
+                        serde_json::to_value(memory.source)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .as_deref()
+                            == Some(wanted)
+                    });
+                    let subject_ok = subject_kind.as_deref().is_none_or(|wanted| {
+                        serde_json::to_value(&memory.subject)
+                            .ok()
+                            .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_string))
+                            .as_deref()
+                            == Some(wanted)
+                    });
+                    let exact_subject_ok =
+                        subject
+                            .as_deref()
+                            .is_none_or(|wanted| match &memory.subject {
+                                crate::house::working_memory::MemorySubject::House => {
+                                    wanted == "house"
+                                }
+                                crate::house::working_memory::MemorySubject::Room(id) => {
+                                    wanted == format!("room:{id}")
+                                }
+                                crate::house::working_memory::MemorySubject::Device(id) => {
+                                    wanted == format!("device:{id}")
+                                }
+                                crate::house::working_memory::MemorySubject::Scene(id) => {
+                                    wanted == format!("scene:{id}")
+                                }
+                                crate::house::working_memory::MemorySubject::Person(name) => {
+                                    wanted == format!("person:{}", name.to_lowercase())
+                                }
+                            });
+                    scope_ok && person_ok && kind_ok && source_ok && subject_ok && exact_subject_ok
+                })
+                .cloned()
+                .collect();
+            memories.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            json!({ "memories": memories, "count": memories.len() })
+        }
+
+        ("POST", "/memory") => {
+            let Ok(mut write) =
+                serde_json::from_slice::<crate::house::working_memory::MemoryWrite>(body)
+            else {
+                return json!({ "error": "body must be a memory document" });
+            };
+            // The management interfaces are the only callers of this endpoint. AI writes travel
+            // through the tool gate, where explicit/inferred provenance is retained.
+            write.source = crate::house::working_memory::MemorySource::Manual;
+            let now = crate::house::automation::unix_now();
+            let evidence = crate::house::working_memory::MemoryEvidence {
+                at: now,
+                surface: "ui".into(),
+                person: write.person.clone(),
+                room: None,
+                session_id: None,
+                messages: vec![crate::house::working_memory::EvidenceMessage {
+                    role: crate::house::working_memory::EvidenceRole::User,
+                    content: format!("Manual memory edit: {}", write.summary),
+                }],
+            };
+            let mut rt = rt.lock();
+            let before = rt.project.clone();
+            match rt.project.upsert_memory(write, Some(evidence), now) {
+                Ok(id) => {
+                    if let Some(store) = store
+                        && let Err(error) = store.lock().save_project(&rt.project)
+                    {
+                        rt.project = before;
+                        return json!({ "error": format!("could not save memory: {error}") });
+                    }
+                    json!({ "ok": true, "memory": id })
+                }
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
+        ("POST", "/memory/forget") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req
+                .get("memory")
+                .or_else(|| req.get("id"))
+                .and_then(Value::as_u64)
+            else {
+                return json!({ "error": "memory is required" });
+            };
+            let mut rt = rt.lock();
+            let before = rt.project.clone();
+            if !rt.project.forget_memory(id as u32) {
+                return json!({ "error": format!("no memory {id}") });
+            }
+            if let Some(store) = store
+                && let Err(error) = store.lock().save_project(&rt.project)
+            {
+                rt.project = before;
+                return json!({ "error": format!("could not forget memory: {error}") });
+            }
+            json!({ "ok": true })
+        }
+
+        ("POST", "/memories/match") => {
+            use crate::house::working_memory::MemoryKind;
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let calls = req
+                .get("calls")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let person = req.get("person").and_then(Value::as_str);
+            let daypart = req.get("daypart").and_then(Value::as_str);
+            let rt = rt.lock();
+            let room = req
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|name| ai::resolve_room(&rt.project, name).ok());
+            let matches: Vec<_> = rt
+                .project
+                .active_memories(person)
+                .into_iter()
+                .filter(|memory| {
+                    // Learned utterance plans have their own exact phrase/room/daypart matcher in
+                    // the AI router. They are not general preferences for every command sharing
+                    // the same Core action shape.
+                    !memory.key.starts_with("intent.")
+                        && memory.kind == MemoryKind::Preference
+                        && memory_subject_matches(&rt, &memory.subject, room, person, &calls)
+                        && (memory.applies_to.is_empty()
+                            || memory.applies_to.iter().any(|applies| {
+                                calls
+                                    .iter()
+                                    .any(|call| memory_applies(call, applies, daypart))
+                            }))
+                })
+                .map(|memory| {
+                    json!({
+                        "id": memory.id, "key": memory.key, "summary": memory.summary,
+                        "scope": memory.scope, "subject": memory.subject,
+                        "updated_at": memory.updated_at,
+                    })
+                })
+                .collect();
+            json!({ "matched": !matches.is_empty(), "memories": matches })
+        }
+
         // What is going on that could not be answered inside a request.
         ("GET", "/jobs") => json!({ "jobs": jobs.list() }),
         ("GET", "/job") => match param("id").and_then(|id| jobs.get(&id)) {
@@ -1029,6 +1470,141 @@ fn route(
             json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
         }
 
+        ("POST", "/prompt") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let rt = rt.lock();
+            let room = req
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|name| ai::resolve_room(&rt.project, name).ok());
+            let daypart = req
+                .get("daypart")
+                .and_then(Value::as_str)
+                .and_then(ai::Daypart::named);
+            let person = req.get("person").and_then(Value::as_str);
+            let whole_house = req.get("scope").and_then(Value::as_str) == Some("house");
+            let prompt = if whole_house {
+                ai::house_prompt_for(&rt, room, daypart, person)
+            } else {
+                ai::system_prompt_for(&rt, room, daypart, person)
+            };
+            json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
+        }
+
+        // Full conversations have an explicit lifecycle, not a clock-based expiry. The model sees
+        // a relevance/recency projection whose size is bounded by its prompt budget.
+        ("POST", "/conversation/context") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(raw_id) = req.get("conversation").and_then(Value::as_str) else {
+                return json!({ "error": "conversation is required" });
+            };
+            let id = match crate::house::conversation::clean_id(raw_id) {
+                Ok(id) => id,
+                Err(error) => return json!({ "error": error }),
+            };
+            let Some(store) = store else {
+                return json!({ "error": "conversation storage is unavailable" });
+            };
+            let query = req.get("said").and_then(Value::as_str).unwrap_or_default();
+            let budget = req
+                .get("budget_chars")
+                .and_then(Value::as_u64)
+                .unwrap_or(12_000) as usize;
+            match store.lock().conversation(&id) {
+                Ok(Some(conversation)) => {
+                    let turns = conversation.prompt_turns(query, budget);
+                    let messages = turns
+                        .iter()
+                        .flat_map(|turn| {
+                            let mut messages = vec![json!({
+                                "role": "user", "content": turn.said,
+                                "at": turn.at, "room": turn.room, "person": turn.person,
+                            })];
+                            if !turn.reply.is_empty() {
+                                messages.push(json!({
+                                    "role": "assistant", "content": turn.reply, "at": turn.at,
+                                }));
+                            }
+                            messages
+                        })
+                        .collect::<Vec<_>>();
+                    json!({
+                        "ok": true,
+                        "conversation": id,
+                        "messages": messages,
+                        "references": conversation.prompt_references(),
+                        "stored_turns": conversation.turns.len(),
+                        "prompt_turns": turns.len(),
+                        "updated_at": conversation.updated_at,
+                    })
+                }
+                Ok(None) => json!({
+                    "ok": true, "conversation": id, "messages": [], "references": [],
+                    "stored_turns": 0, "prompt_turns": 0,
+                }),
+                Err(error) => json!({ "error": format!("could not read conversation: {error}") }),
+            }
+        }
+
+        ("POST", "/conversation/turn") => {
+            let Ok(mut write) =
+                serde_json::from_slice::<crate::house::conversation::ConversationWrite>(body)
+            else {
+                return json!({ "error": "body must be a conversation turn" });
+            };
+            let id = match crate::house::conversation::clean_id(&write.conversation) {
+                Ok(id) => id,
+                Err(error) => return json!({ "error": error }),
+            };
+            write.conversation = id.clone();
+            let Some(store) = store else {
+                return json!({ "error": "conversation storage is unavailable" });
+            };
+            let store = store.lock();
+            let now = crate::house::automation::unix_now();
+            let mut conversation = match store.conversation(&id) {
+                Ok(Some(conversation)) => conversation,
+                Ok(None) => crate::house::conversation::Conversation::new(id.clone(), now),
+                Err(error) => {
+                    return json!({ "error": format!("could not read conversation: {error}") });
+                }
+            };
+            if let Err(error) = conversation.remember(write, now) {
+                return json!({ "error": error });
+            }
+            match store.save_conversation(&conversation) {
+                Ok(()) => json!({
+                    "ok": true, "conversation": id, "turns": conversation.turns.len(),
+                    "references": conversation.prompt_references().len(),
+                }),
+                Err(error) => json!({ "error": format!("could not save conversation: {error}") }),
+            }
+        }
+
+        ("POST", "/conversation/forget") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(raw_id) = req.get("conversation").and_then(Value::as_str) else {
+                return json!({ "error": "conversation is required" });
+            };
+            let id = match crate::house::conversation::clean_id(raw_id) {
+                Ok(id) => id,
+                Err(error) => return json!({ "error": error }),
+            };
+            let Some(store) = store else {
+                return json!({ "error": "conversation storage is unavailable" });
+            };
+            match store.lock().forget_conversation(&id) {
+                Ok(removed) => json!({ "ok": true, "removed": removed }),
+                Err(error) => json!({ "error": format!("could not forget conversation: {error}") }),
+            }
+        }
+
         ("POST", "/call") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -1049,15 +1625,33 @@ fn route(
             // tool either has history available or does not, and finding out halfway through
             // would leave half an answer.
             let held = store.map(|s| s.lock());
-            let result = ai::execute(
+            let person = req
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let evidence = conversation_evidence(&req, &rt, room);
+            let project_before = is_learning_tool(name).then(|| rt.project.clone());
+            let mut result = ai::execute(
                 &mut rt,
                 &call,
                 &ai::Ctx {
                     room,
                     surface: surface_of(&req),
                     store: held.as_deref(),
+                    person,
+                    evidence,
                 },
             );
+            if is_learning_tool(name)
+                && result.get("ok").and_then(Value::as_bool) == Some(true)
+                && let Some(store) = held.as_deref()
+                && let Err(error) = store.save_project(&rt.project)
+            {
+                if let Some(before) = project_before {
+                    rt.project = before;
+                }
+                result = json!({ "error": format!("could not save correction: {error}") });
+            }
             record_intent(held.as_deref(), &call, &result, room, &req);
             result
         }
@@ -1080,7 +1674,6 @@ fn route(
             if calls.is_empty() {
                 return json!({ "error": "calls must be a non-empty array" });
             }
-
             let mut rt = rt.lock();
             let room = req
                 .get("room")
@@ -1088,7 +1681,18 @@ fn route(
                 .and_then(|r| ai::resolve_room(&rt.project, r).ok());
 
             let held = store.map(|s| s.lock());
-            let results: Vec<Value> = calls
+            let person = req
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let evidence = conversation_evidence(&req, &rt, room);
+            let has_learning = calls.iter().any(|call| {
+                call.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_learning_tool)
+            });
+            let project_before = has_learning.then(|| rt.project.clone());
+            let mut results: Vec<Value> = calls
                 .iter()
                 .map(|c| {
                     let Some(name) = c.get("name").and_then(Value::as_str) else {
@@ -1105,6 +1709,8 @@ fn route(
                             room,
                             surface: surface_of(&req),
                             store: held.as_deref(),
+                            person: person.clone(),
+                            evidence: evidence.clone(),
                         },
                     );
                     record_intent(held.as_deref(), &call, &result, room, &req);
@@ -1114,6 +1720,35 @@ fn route(
                     json!({ "name": name, "result": result })
                 })
                 .collect();
+            let learned = results.iter().any(|entry| {
+                entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_learning_tool)
+                    && entry
+                        .get("result")
+                        .and_then(|result| result.get("ok"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            });
+            if learned
+                && let Some(store) = held.as_deref()
+                && let Err(error) = store.save_project(&rt.project)
+            {
+                if let Some(before) = project_before {
+                    rt.project = before;
+                }
+                for entry in &mut results {
+                    if entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_learning_tool)
+                    {
+                        entry["result"] =
+                            json!({ "error": format!("could not save correction: {error}") });
+                    }
+                }
+            }
             json!({ "results": results })
         }
 
@@ -1175,10 +1810,13 @@ fn route(
             let mut rejected = Vec::new();
             for (index, candidate) in candidates.iter().enumerate() {
                 let Some(doc) = candidate.get("automation") else {
-                    rejected.push(json!({ "index": index, "error": "missing automation document" }));
+                    rejected
+                        .push(json!({ "index": index, "error": "missing automation document" }));
                     continue;
                 };
-                let draft = match serde_json::from_value::<crate::house::automation::Automation>(doc.clone()) {
+                let draft = match serde_json::from_value::<crate::house::automation::Automation>(
+                    doc.clone(),
+                ) {
                     Ok(draft) => draft,
                     Err(error) => {
                         rejected.push(json!({ "index": index, "error": format!("could not read rule: {error}") }));
@@ -1189,7 +1827,8 @@ fn route(
                 match crate::house::insight::stage_initial_setup(&rt, &store, draft, why, now) {
                     Ok((suggestion, verification)) => {
                         let mut item = suggestion_json(&rt, &suggestion);
-                        item["verification"] = serde_json::to_value(verification).unwrap_or(Value::Null);
+                        item["verification"] =
+                            serde_json::to_value(verification).unwrap_or(Value::Null);
                         staged.push(item);
                     }
                     Err(error) => rejected.push(json!({
@@ -1329,9 +1968,10 @@ fn route(
                 return json!({ "error": "body must be JSON" });
             };
             let rt = rt.lock();
-            let conditions_hold = serde_json::from_value::<crate::house::automation::Automation>(doc.clone())
-                .ok()
-                .map(|rule| rt.automation_conditions_hold(&rule));
+            let conditions_hold =
+                serde_json::from_value::<crate::house::automation::Automation>(doc.clone())
+                    .ok()
+                    .map(|rule| rt.automation_conditions_hold(&rule));
             let preview = rt.project.world.preview_automation(
                 &rt.project,
                 rt.all_state(),
@@ -1401,9 +2041,11 @@ fn route(
                 Err(e) => return json!({ "error": e.to_string() }),
             };
             let initial_setup_started = store.suggestions().unwrap_or_default().iter().any(|row| {
-                serde_json::from_str::<Value>(&row.doc).ok()
+                serde_json::from_str::<Value>(&row.doc)
+                    .ok()
                     .and_then(|doc| doc.get("kind").and_then(Value::as_str).map(str::to_owned))
-                    .as_deref() == Some("initial_setup")
+                    .as_deref()
+                    == Some("initial_setup")
             });
             let (events, oldest) = store.history_span().unwrap_or((0, None));
             json!({
@@ -2708,23 +3350,28 @@ fn route(
                 Err(e) => json!({ "error": format!("{e:#}") }),
             },
         },
-        // The floorplan is the model now, and these four routes are the way out of the old one,
-        // not a second one to keep drawing in. Anything arriving here is folded onto the plan on
-        // the way in. The read stays because the fold refuses in exactly one case — a project
-        // that already has a plan drawn — and the refusal report sends the installer here to copy
-        // across by hand what the fold would otherwise have drawn over the top of.
+        // The editable spatial document used by the configurator, resident visualization,
+        // automation simulation and AI context. It is not coerced into the legacy floorplan:
+        // that representation cannot preserve arbitrary boundaries, floor rotation, linked
+        // connectors or light coverage.
         ("GET", "/world-model") => {
             let rt = rt.lock();
-            serde_json::to_value(&rt.project.world)
-                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+            let mut model = rt.project.world.clone();
+            model
+                .placements
+                .retain(|binding, _| !rt.project.is_group_binding(*binding));
+            serde_json::to_value(model).unwrap_or_else(|e| json!({ "error": e.to_string() }))
         }
 
         // The document is already portable JSON; this explicit alias lets a configurator offer
         // export without teaching it whether the controller chose a file or a database.
         ("GET", "/world-model/export") => {
             let rt = rt.lock();
-            serde_json::to_value(&rt.project.world)
-                .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+            let mut model = rt.project.world.clone();
+            model
+                .placements
+                .retain(|binding, _| !rt.project.is_group_binding(*binding));
+            serde_json::to_value(model).unwrap_or_else(|e| json!({ "error": e.to_string() }))
         }
 
         ("PUT", "/world-model") => {
@@ -2741,6 +3388,7 @@ fn route(
                 .project
                 .bindings
                 .iter()
+                .filter(|binding| !rt.project.is_group_binding(binding.id))
                 .map(|binding| binding.id)
                 .collect();
             let contacts: std::collections::BTreeSet<u32> = rt
@@ -2790,6 +3438,26 @@ fn route(
                 return json!({ "error": "the imported model is not drawable", "problems": problems });
             }
             let mut rt = rt.lock();
+            let placeable: std::collections::BTreeSet<u32> = rt
+                .project
+                .bindings
+                .iter()
+                .filter(|binding| !rt.project.is_group_binding(binding.id))
+                .map(|binding| binding.id)
+                .collect();
+            let ignored_groups = model
+                .placements
+                .keys()
+                .filter(|binding| !placeable.contains(binding))
+                .count();
+            model
+                .placements
+                .retain(|binding, _| placeable.contains(binding));
+            if ignored_groups > 0 {
+                report.push(format!(
+                    "Ignored {ignored_groups} logical or unknown device placement(s); light groups use their member lights' placements."
+                ));
+            }
             let contacts: std::collections::BTreeSet<u32> = rt
                 .project
                 .bindings
@@ -2815,9 +3483,6 @@ fn route(
                 report.push(format!("Ignored {unattached} contact attachment(s) that are not contact inputs in this project."));
             }
             rt.project.world = model;
-            // Same reason as the `PUT` above: a scan that landed nowhere any behaviour reads is a
-            // capture somebody waited twenty minutes for and cannot use.
-            report.extend(crate::world_migration::fold(&mut rt.project));
             json!({ "ok": true, "report": report })
         }
 
@@ -3069,8 +3734,9 @@ fn route(
             let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id as u32) else {
                 return json!({ "error": format!("no room {id}") });
             };
+            let previous_title = room.title.clone();
             if let Some(v) = req.get("title").and_then(Value::as_str) {
-                room.title = v.to_string();
+                room.title = v.trim().to_string();
             }
             if let Some(v) = req.get("floor").and_then(Value::as_str) {
                 room.floor = v.to_string();
@@ -3092,6 +3758,22 @@ fn route(
                     .map(str::to_string)
                     .collect();
             }
+            // Bridge imports and old clients may keep referring to the name they originally
+            // supplied. A rename changes the display title, not the room's identity, so retain
+            // the former title as a speech/API alias automatically.
+            if !previous_title.trim().is_empty()
+                && !previous_title.eq_ignore_ascii_case(&room.title)
+                && !room
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(&previous_title))
+            {
+                room.aliases.push(previous_title);
+            }
+            room.aliases
+                .retain(|alias| !alias.eq_ignore_ascii_case(&room.title));
+            room.aliases.sort_by_key(|alias| alias.to_lowercase());
+            room.aliases.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             if let Some(v) = req.get("labels").and_then(Value::as_array) {
                 // Lower-cased and de-duplicated: a label is a key, and `Open-Plan` and
                 // `open-plan` being two of them is the whole failure mode of free-form tags.
@@ -3286,7 +3968,10 @@ fn route(
                 return json!({ "error": error });
             }
             let id = match req.id {
-                Some(id) => match rt.project.update_scene(id, &req.title, req.rooms, req.steps) {
+                Some(id) => match rt
+                    .project
+                    .update_scene(id, &req.title, req.rooms, req.steps)
+                {
                     Ok(id) => id,
                     Err(error) => return json!({ "error": error }),
                 },
@@ -3302,10 +3987,17 @@ fn route(
         // native Hue/Lutron scene.
         ("GET", "/scenes") => {
             let rt = rt.lock();
-            let scenes: Vec<Value> = rt.project.scenes.iter().map(|scene| json!({
-                "scene": scene,
-                "deployment": rt.project.scene_deployment(scene),
-            })).collect();
+            let scenes: Vec<Value> = rt
+                .project
+                .scenes
+                .iter()
+                .map(|scene| {
+                    json!({
+                        "scene": scene,
+                        "deployment": rt.project.scene_deployment(scene),
+                    })
+                })
+                .collect();
             json!({ "scenes": scenes, "storage": "core", "bridge_writes": false })
         }
 
@@ -4260,7 +4952,10 @@ fn mentioned_bindings(a: &crate::house::automation::Automation) -> Vec<u32> {
                 }
             }
             Condition::Not { of } => from_condition(of, out),
-            Condition::TimeRange { .. } | Condition::SunRange { .. } => {}
+            Condition::RoomLightsOff { .. }
+            | Condition::RoomLightsAt { .. }
+            | Condition::TimeRange { .. }
+            | Condition::SunRange { .. } => {}
         }
     }
 
@@ -4314,6 +5009,7 @@ fn house_settings_json(rt: &Runtime) -> Value {
             "devices": rt.project.devices.len(),
             "automations": rt.automations().len(),
             "scenes": rt.project.scenes.len(),
+            "memories": rt.project.memories.len(),
         },
     })
 }
@@ -4553,7 +5249,13 @@ fn snapshot(rt: &Runtime) -> Value {
                     }))
                 })
                 .collect();
-            json!({ "id": r.id, "title": r.title, "devices": devices })
+            json!({
+                "id": r.id,
+                "key": r.key,
+                "title": r.title,
+                "aliases": r.aliases,
+                "devices": devices,
+            })
         })
         .collect();
 
@@ -4563,6 +5265,7 @@ fn snapshot(rt: &Runtime) -> Value {
         "device_count": rt.project.devices.len(),
         "automations": automations_json(rt),
         "testing_mode": rt.testing_mode(),
+        "memory_count": rt.project.memories.len(),
     })
 }
 
@@ -4735,6 +5438,7 @@ fn project_json(rt: &Runtime) -> Value {
     json!({
         "house": house_settings_json(rt),
         "testing_mode": rt.testing_mode(),
+        "memory_count": rt.project.memories.len(),
         "rooms": rooms,
         // Flat, with `room` as an id, the same way a room carries its bindings as ids. The
         // client joins them; nesting would mean sending a house-wide scene nowhere or everywhere.

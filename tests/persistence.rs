@@ -10,7 +10,12 @@ use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::host::HttpRequest;
 use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
+use junod::house::project::Project;
 use junod::house::store::Store;
+use junod::house::working_memory::{
+    EvidenceMessage, EvidenceRole, MemoryEvidence, MemoryKind, MemoryScope, MemorySource,
+    MemorySubject, MemoryWrite,
+};
 use junod::runtime::Event;
 use junod::runtime::Runtime;
 use serde_json::json;
@@ -218,6 +223,39 @@ fn a_device_with_no_parent_is_unaffected() {
 }
 
 #[test]
+fn the_editable_world_model_survives_a_restart_without_being_folded_away() {
+    let store = Store::memory().unwrap();
+    let mut before = controller();
+    before.project.world = serde_json::from_value(json!({
+        "version": 1,
+        "floors": [{
+            "id": "ground", "name": "Ground", "elevation": 0.0,
+            "origin": { "x": 1.5, "y": 2.0 }, "heading_deg": 90.0,
+            "width": 9.0, "depth": 12.0, "ceiling_height": 2.6,
+            "spaces": [{
+                "id": "hall", "name": "Hall",
+                "points": [
+                    { "x": 0.0, "y": 0.0 }, { "x": 3.0, "y": 0.0 },
+                    { "x": 2.8, "y": 4.0 }, { "x": 0.0, "y": 4.0 }
+                ]
+            }],
+            "boundaries": [], "connectors": [], "furniture": []
+        }],
+        "placements": {}
+    }))
+    .unwrap();
+    before.save(&store).unwrap();
+
+    let mut after = controller();
+    let problems = after.restore(&store).unwrap();
+
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(after.project.world, before.project.world);
+    assert_eq!(after.project.world.floors[0].heading_deg, 90.0);
+    assert_eq!(after.project.world.floors[0].spaces[0].points.len(), 4);
+}
+
+#[test]
 fn what_a_driver_was_issued_at_pairing_survives_a_restart() {
     // Scratch is the other half of the credentials — a Caséta certificate, a HomeKit
     // long-term key. Losing it means a factory reset of the accessory, not a re-run wizard.
@@ -298,6 +336,59 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn working_memory_and_its_evidence_survive_a_restart() {
+    let dir = Scratch::new("working-memory");
+    let mut project = Project::default();
+    project
+        .upsert_memory(
+            MemoryWrite {
+                id: None,
+                scope: MemoryScope::Household,
+                person: None,
+                subject: MemorySubject::House,
+                kind: MemoryKind::Preference,
+                key: "night brightness".into(),
+                value: json!(20),
+                summary: "Use 20% lighting at night".into(),
+                applies_to: Vec::new(),
+                source: MemorySource::Explicit,
+            },
+            Some(MemoryEvidence {
+                at: 10,
+                surface: "voice".into(),
+                person: None,
+                room: Some("Foyer".into()),
+                session_id: Some("session-1".into()),
+                messages: vec![EvidenceMessage {
+                    role: EvidenceRole::User,
+                    content: "That's too bright at nighttime".into(),
+                }],
+            }),
+            10,
+        )
+        .unwrap();
+
+    Store::open(dir.path())
+        .unwrap()
+        .save_project(&project)
+        .unwrap();
+    drop(project);
+
+    let restored = Store::open(dir.path())
+        .unwrap()
+        .load_project()
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.memories.len(), 1);
+    assert_eq!(restored.memories[0].value, json!(20));
+    assert_eq!(restored.memories[0].evidence.len(), 1);
+    assert_eq!(
+        restored.memories[0].evidence[0].messages[0].content,
+        "That's too bright at nighttime"
+    );
 }
 
 /// Driver-owned configuration: a Zigbee network key, a Z-Wave node cache. Core does not

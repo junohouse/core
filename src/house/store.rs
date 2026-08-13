@@ -260,6 +260,13 @@ impl Store {
              -- ponytail: normalise it when someone needs to query devices in SQL.
              CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY CHECK (id = 1),
                                                  doc TEXT NOT NULL);
+             -- Live assistant conversations. Operational continuity rather than house truth:
+             -- kept outside the project document, durable across process restarts, and removed
+             -- only when a client deliberately clears the conversation.
+             CREATE TABLE IF NOT EXISTS conversations (
+                 id TEXT PRIMARY KEY,
+                 doc TEXT NOT NULL,
+                 updated INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS automations (id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS drivers (
                  driver_id TEXT PRIMARY KEY,
@@ -627,6 +634,42 @@ impl Store {
         }
     }
 
+    pub fn conversation(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::house::conversation::Conversation>> {
+        let doc: Option<String> = self
+            .config
+            .query_row(
+                "SELECT doc FROM conversations WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        doc.map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn save_conversation(
+        &self,
+        conversation: &crate::house::conversation::Conversation,
+    ) -> Result<()> {
+        let doc = serde_json::to_string(conversation)?;
+        self.config.execute(
+            "INSERT INTO conversations (id, doc, updated) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET doc = excluded.doc, updated = excluded.updated",
+            params![conversation.id, doc, conversation.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_conversation(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .config
+            .execute("DELETE FROM conversations WHERE id = ?1", params![id])?
+            > 0)
+    }
+
     /// What these bytes actually are, or `None` for anything this will not serve back.
     ///
     /// **The whole trust boundary is this function.** The controller has no auth and answers every
@@ -704,7 +747,8 @@ impl Store {
     }
 
     pub fn clear_underlay(&self) -> Result<()> {
-        self.config.execute("DELETE FROM underlay WHERE id = 1", [])?;
+        self.config
+            .execute("DELETE FROM underlay WHERE id = 1", [])?;
         Ok(())
     }
 
@@ -2163,14 +2207,6 @@ impl Runtime {
         }
         self.project = project;
 
-        // A world model in what just arrived is folded into the floorplan here rather than in
-        // `Deserialize`, because this is the one funnel a restore and an import both come
-        // through — a `#[serde(from)]` on `Project` would have to list every field of it, and a
-        // field added later and forgotten there would be dropped from every document silently.
-        // Whatever the fold cannot represent is named in the report, which is what the caller
-        // already shows an installer.
-        problems.extend(crate::world_migration::fold(&mut self.project));
-
         // Instances are created from the restored project, not from `add_device`.
         for device in self
             .project
@@ -2193,6 +2229,7 @@ impl Runtime {
         }
 
         self.set_state(state);
+        self.restore_dynamic_node_contracts();
 
         // Adopting replaces; it does not merge. An import that left the previous house's rules
         // in place would leave them pointing at binding ids that now mean different devices.

@@ -67,7 +67,9 @@ impl DriverModule for Panel {
                     node: "partition-0".into(),
                     name: "Downstairs".into(),
                     kind: "security_partition".into(),
-                    capabilities: [("has_away".to_string(), json!(true))].into_iter().collect(),
+                    capabilities: [("has_away".to_string(), json!(true))]
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 },
                 // Not in [children]. A firmware that starts calling something a lock must not be
@@ -82,7 +84,13 @@ impl DriverModule for Panel {
         }]
     }
 
-    fn on_command(&self, _inst: &mut Instance, _proxy: u32, _cmd: &str, _args: &Args) -> Vec<HostCall> {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: u32,
+        _cmd: &str,
+        _args: &Args,
+    ) -> Vec<HostCall> {
         vec![HostCall::warn("the panel itself takes no commands")]
     }
 
@@ -101,14 +109,19 @@ impl DriverModule for Panel {
             .insert("last".into(), json!(format!("{node}/{kind}/{cmd}")));
         vec![
             // What the panel would write on its one socket.
-            HostCall::Tx { control: 0, data: format!("{cmd} {node}\n").into_bytes() },
+            HostCall::Tx {
+                control: 0,
+                data: format!("{cmd} {node}\n").into_bytes(),
+            },
             // And the state it believes results, aimed at the node rather than at itself.
             HostCall::ForNode {
                 node: node.to_string(),
                 calls: vec![HostCall::Notify {
                     proxy: 1,
                     name: "status_changed".into(),
-                    args: [("status".to_string(), json!("armed_away"))].into_iter().collect(),
+                    args: [("status".to_string(), json!("armed_away"))]
+                        .into_iter()
+                        .collect(),
                 }],
             },
         ]
@@ -122,7 +135,12 @@ fn setup() -> (Runtime, u32) {
         .expect("loads");
     let room = rt.project.add_room("hall", "Hall");
     let panel = rt.add_device("test.panel", "Panel").expect("adds");
-    for b in rt.project.bindings_of(panel).map(|b| b.id).collect::<Vec<_>>() {
+    for b in rt
+        .project
+        .bindings_of(panel)
+        .map(|b| b.id)
+        .collect::<Vec<_>>()
+    {
         rt.project.assign(room, b);
     }
     rt.bind_device(panel).expect("binds");
@@ -142,7 +160,11 @@ fn a_driver_offers_what_it_found_and_only_what_it_may() {
     );
 
     // Offered, not adopted. A driver listing something is not consent to add it.
-    assert_eq!(rt.project.devices.len(), 1, "offers must not become devices");
+    assert_eq!(
+        rt.project.devices.len(),
+        1,
+        "offers must not become devices"
+    );
 }
 
 #[test]
@@ -160,7 +182,9 @@ fn a_node_command_reaches_the_parent_and_its_reply_reaches_the_node() {
         .expect("adopts");
     let binding = rt.project.bindings_of(device).next().unwrap().id;
 
-    let events = rt.command(binding, "arm_away", &Args::new()).expect("commands");
+    let events = rt
+        .command(binding, "arm_away", &Args::new())
+        .expect("commands");
 
     // The driver saw the parent's instance, and knew which node it was for.
     assert_eq!(
@@ -171,7 +195,9 @@ fn a_node_command_reaches_the_parent_and_its_reply_reaches_the_node() {
 
     // The write went out on the panel's own transport, not the node's — the node has none.
     assert!(
-        events.iter().any(|e| matches!(e, junod::runtime::Event::Tx { device, .. } if *device == panel)),
+        events
+            .iter()
+            .any(|e| matches!(e, junod::runtime::Event::Tx { device, .. } if *device == panel)),
         "bytes for a node must leave by the parent's connection"
     );
 

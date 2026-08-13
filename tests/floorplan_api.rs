@@ -410,7 +410,13 @@ fn an_underlay_is_sniffed_stored_and_travels_with_an_export() {
     // `Content-Type` fix away from serving it.
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
     let refused = raw_json(&request_raw(port, "POST", "/floorplan/underlay", svg));
-    assert!(refused["error"].as_str().unwrap().contains("not a PNG or a JPEG"), "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a PNG or a JPEG"),
+        "{refused}"
+    );
     assert!(
         request(port, "GET", "/floorplan/underlay", None)["error"].is_string(),
         "the refused SVG was stored anyway",
@@ -422,14 +428,31 @@ fn an_underlay_is_sniffed_stored_and_travels_with_an_export() {
     let mut dressed = b"\x89PNG\r\n\x1a\n".to_vec();
     dressed.extend_from_slice(br#"<svg onload="alert(1)"></svg>"#);
     let refused = raw_json(&request_raw(port, "POST", "/floorplan/underlay", &dressed));
-    assert!(refused["error"].as_str().unwrap().contains("not a PNG or a JPEG"), "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a PNG or a JPEG"),
+        "{refused}"
+    );
     assert!(
         request(port, "GET", "/floorplan/underlay", None)["error"].is_string(),
         "an SVG wearing the PNG signature was stored anyway",
     );
     // And a JPEG's SOI followed by a stuffed byte, which is never a marker.
-    let refused = raw_json(&request_raw(port, "POST", "/floorplan/underlay", b"\xFF\xD8\xFF\x00junk"));
-    assert!(refused["error"].as_str().unwrap().contains("not a PNG or a JPEG"), "{refused}");
+    let refused = raw_json(&request_raw(
+        port,
+        "POST",
+        "/floorplan/underlay",
+        b"\xFF\xD8\xFF\x00junk",
+    ));
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a PNG or a JPEG"),
+        "{refused}"
+    );
 
     // Nine megabytes. `MAX_BODY` is 128 MB and global, so the cap is the route's own.
     let huge = {
@@ -460,7 +483,11 @@ fn an_underlay_is_sniffed_stored_and_travels_with_an_export() {
         request(port, "PUT", "/floorplan", Some(&drawn.to_string()))["ok"],
         json!(true),
     );
-    assert_eq!(request(port, "GET", "/floorplan", None), drawn, "where it sits round-trips");
+    assert_eq!(
+        request(port, "GET", "/floorplan", None),
+        drawn,
+        "where it sits round-trips"
+    );
 
     // And the backup carries it. A plan pointing at a calibrated rectangle of nothing is a restore
     // that silently lost half of what somebody was in the middle of doing.
@@ -475,22 +502,37 @@ fn an_underlay_is_sniffed_stored_and_travels_with_an_export() {
             .expect("the archive carries the scan")
             .read_to_end(&mut carried)
             .expect("readable");
-        zip.by_name("project.json").expect("and the project").read_to_end(&mut project).unwrap();
+        zip.by_name("project.json")
+            .expect("and the project")
+            .read_to_end(&mut project)
+            .unwrap();
     }
     assert_eq!(carried, A_PNG);
 
-    assert_eq!(raw_json(&request_raw(port, "DELETE", "/floorplan/underlay", b""))["ok"], json!(true));
+    assert_eq!(
+        raw_json(&request_raw(port, "DELETE", "/floorplan/underlay", b""))["ok"],
+        json!(true)
+    );
     assert!(request(port, "GET", "/floorplan/underlay", None)["error"].is_string());
 
     // And back in. Carrying the picture out is only half a backup: a plan pointing at a calibrated
     // rectangle of nothing is a restore that lost what somebody was in the middle of doing.
-    assert_eq!(raw_json(&request_raw(port, "POST", "/import", &archive))["ok"], json!(true));
-    assert_eq!(split_body(&request_bytes(port, "GET", "/floorplan/underlay", None)), A_PNG);
+    assert_eq!(
+        raw_json(&request_raw(port, "POST", "/import", &archive))["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        split_body(&request_bytes(port, "GET", "/floorplan/underlay", None)),
+        A_PNG
+    );
 
     // A bare `project.json` — every export before archives existed was one — cannot carry a
     // picture, so restoring one leaves this controller showing a different house. Keeping the last
     // one's scan would put a drafting aid for a building nobody is looking at under the new walls.
-    assert_eq!(raw_json(&request_raw(port, "POST", "/import", &project))["ok"], json!(true));
+    assert_eq!(
+        raw_json(&request_raw(port, "POST", "/import", &project))["ok"],
+        json!(true)
+    );
     assert!(
         request(port, "GET", "/floorplan/underlay", None)["error"].is_string(),
         "importing a house with no scan left the last one's behind",
@@ -509,7 +551,8 @@ fn archive_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut out);
     for (name, bytes) in files {
-        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
         zip.write_all(bytes).unwrap();
     }
     zip.finish().unwrap();
@@ -534,7 +577,10 @@ fn a_refused_import_leaves_the_scan_where_it_was() {
     let store = Arc::new(Mutex::new(Store::open(&dir).expect("a store")));
     let port = start(demo_house(), Some(Arc::clone(&store)));
 
-    assert_eq!(raw_json(&request_raw(port, "POST", "/floorplan/underlay", A_PNG))["ok"], json!(true));
+    assert_eq!(
+        raw_json(&request_raw(port, "POST", "/floorplan/underlay", A_PNG))["ok"],
+        json!(true)
+    );
     let project = {
         let raw = request_bytes(port, "GET", "/export", None);
         let mut zip =
@@ -546,7 +592,13 @@ fn a_refused_import_leaves_the_scan_where_it_was() {
 
     // A bare document that is not a document. Nothing is imported, so nothing is thrown away.
     let broken = raw_json(&request_raw(port, "POST", "/import", b"{ not json at all"));
-    assert!(broken["error"].as_str().unwrap().contains("not a Juno project file"), "{broken}");
+    assert!(
+        broken["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a Juno project file"),
+        "{broken}"
+    );
     assert_eq!(
         split_body(&request_bytes(port, "GET", "/floorplan/underlay", None)),
         A_PNG,
@@ -557,7 +609,13 @@ fn a_refused_import_leaves_the_scan_where_it_was() {
     // with did not.
     let orphan = archive_of(&[("underlay.png", A_JPEG)]);
     let no_project = raw_json(&request_raw(port, "POST", "/import", &orphan));
-    assert!(no_project["error"].as_str().unwrap().contains("no project.json"), "{no_project}");
+    assert!(
+        no_project["error"]
+            .as_str()
+            .unwrap()
+            .contains("no project.json"),
+        "{no_project}"
+    );
     assert_eq!(
         split_body(&request_bytes(port, "GET", "/floorplan/underlay", None)),
         A_PNG,
@@ -573,8 +631,15 @@ fn a_refused_import_leaves_the_scan_where_it_was() {
         v
     };
     let packed = archive_of(&[("project.json", &project), ("underlay.png", &bomb)]);
-    assert!(packed.len() < 64 * 1024, "the fixture is meant to be tiny: {}", packed.len());
-    assert_eq!(raw_json(&request_raw(port, "POST", "/import", &packed))["ok"], json!(true));
+    assert!(
+        packed.len() < 64 * 1024,
+        "the fixture is meant to be tiny: {}",
+        packed.len()
+    );
+    assert_eq!(
+        raw_json(&request_raw(port, "POST", "/import", &packed))["ok"],
+        json!(true)
+    );
     assert!(
         request(port, "GET", "/floorplan/underlay", None)["error"].is_string(),
         "nine megabytes went into config.db through the archive door",
@@ -591,7 +656,12 @@ fn a_plan_with_nothing_to_trace_grows_no_underlay_key() {
     let rt = demo_house();
     let (living, kitchen) = rooms_of(&rt);
     let port = start(rt, None);
-    request(port, "PUT", "/floorplan", Some(&a_plan(living, kitchen).to_string()));
+    request(
+        port,
+        "PUT",
+        "/floorplan",
+        Some(&a_plan(living, kitchen).to_string()),
+    );
     let back = request(port, "GET", "/floorplan", None);
     assert!(back.get("underlay").is_none(), "{back}");
 }

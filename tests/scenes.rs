@@ -549,18 +549,32 @@ fn a_scene_can_be_written_rather_than_captured() {
 fn a_written_scene_can_be_renamed_and_edited_by_id() {
     let (rt, lounge, lamp, _) = house();
     let port = start(rt);
-    let first = post_scene(port, json!({
-        "title": "Reading", "rooms": [lounge],
-        "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 35 } }],
-    }));
+    let first = post_scene(
+        port,
+        json!({
+            "title": "Reading", "rooms": [lounge],
+            "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 35 } }],
+        }),
+    );
     let id = first["scene"].as_u64().expect("the saved scene id");
-    let edited = post_scene(port, json!({
-        "id": id, "title": "Late Reading", "rooms": [lounge],
-        "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 18 } }],
-    }));
-    assert_eq!(edited["scene"], json!(id), "the stable id is preserved: {edited}");
+    let edited = post_scene(
+        port,
+        json!({
+            "id": id, "title": "Late Reading", "rooms": [lounge],
+            "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 18 } }],
+        }),
+    );
+    assert_eq!(
+        edited["scene"],
+        json!(id),
+        "the stable id is preserved: {edited}"
+    );
     let scenes = saved_scenes(port);
-    assert_eq!(scenes.len(), 1, "rename did not leave an old copy: {scenes:?}");
+    assert_eq!(
+        scenes.len(),
+        1,
+        "rename did not leave an old copy: {scenes:?}"
+    );
     assert_eq!(scenes[0]["title"], "Late Reading");
     assert_eq!(scenes[0]["steps"][0]["args"]["level"], 18);
 }
@@ -573,23 +587,38 @@ fn scene_preview_and_deployment_plan_do_not_activate_it() {
     let (rt, lounge, lamp, _) = house();
     let before = level(&rt, lamp);
     let port = start(rt);
-    let saved = post_scene(port, json!({
-        "title": "Preview", "rooms": [lounge],
-        "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 27 } }],
-    }));
+    let saved = post_scene(
+        port,
+        json!({
+            "title": "Preview", "rooms": [lounge],
+            "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 27 } }],
+        }),
+    );
     let id = saved["scene"].as_u64().unwrap();
-    let preview = request(port, "POST", "/scene/preview", Some(&json!({"scene": id}).to_string()));
+    let preview = request(
+        port,
+        "POST",
+        "/scene/preview",
+        Some(&json!({"scene": id}).to_string()),
+    );
     assert_eq!(preview["ok"], true, "{preview}");
     assert_eq!(preview["bridge_writes"], false);
     assert_eq!(preview["deployment"]["write_mode"], "plan_only");
-    assert_eq!(preview["deployment"]["targets"][0]["strategy"], "device_commands");
+    assert_eq!(
+        preview["deployment"]["targets"][0]["strategy"],
+        "device_commands"
+    );
     assert_eq!(preview["preview"]["ok"], true);
     // The HTTP server owns the runtime now, so its project feed is the observable proof no
     // command was sent: the live binding state remains where it began.
     let project = request(port, "GET", "/project", None);
-    let state = project["devices"].as_array().unwrap().iter()
+    let state = project["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
         .flat_map(|device| device["bindings"].as_array().into_iter().flatten())
-        .find(|binding| binding["id"] == lamp).unwrap();
+        .find(|binding| binding["id"] == lamp)
+        .unwrap();
     let current = state["values"]["level"].as_u64().unwrap_or(0);
     assert_eq!(current, before);
 }

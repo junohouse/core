@@ -246,13 +246,16 @@ mod tests {
         for byte in wire {
             buffer.push(byte);
             loop {
-                let Some(total) = packet_len(&buffer) else { break };
+                let Some(total) = packet_len(&buffer) else {
+                    break;
+                };
                 if buffer.len() < total {
                     break;
                 }
                 let frame: Vec<u8> = buffer.drain(..total).collect();
                 let mut cursor = Cursor::new(&frame[..]);
-                let Ok(VariablePacket::PublishPacket(publish)) = VariablePacket::decode(&mut cursor)
+                let Ok(VariablePacket::PublishPacket(publish)) =
+                    VariablePacket::decode(&mut cursor)
                 else {
                     continue;
                 };
@@ -266,7 +269,10 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("PanelEvent".to_string(), r#"{"event":"ARMING"}"#.to_string()),
+                (
+                    "PanelEvent".to_string(),
+                    r#"{"event":"ARMING"}"#.to_string()
+                ),
                 ("iq2meid".to_string(), "{}".to_string()),
             ]
         );

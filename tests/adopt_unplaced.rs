@@ -6,9 +6,15 @@
 //! room happened to be first in the list, and a wrong room is worse than no room — it looks
 //! settled, so nobody goes back and fixes it.
 
+mod common;
+
 use driver_sdk::host::Candidate;
 use driver_sdk::proxy::ProxyRegistry;
+use junod::driver::manifest::Manifest;
 use junod::runtime::Runtime;
+use junod::world::DevicePose;
+use serde_json::json;
+use std::sync::Arc;
 
 fn rt_with_virtual_drivers() -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
@@ -247,4 +253,168 @@ fn an_unplaced_device_can_be_filed_afterwards() {
             "binding {id} did not end up in the hall",
         );
     }
+}
+
+fn hue_like_child_manifest(id: &str, color: bool) -> Manifest {
+    let color = if color { ", supports_color = true" } else { "" };
+    Manifest::parse(&format!(
+        r#"
+[driver]
+id = "{id}"
+name = "Hue-like test light"
+version = "1.0.0"
+runtime = "native"
+parent = "dummy.bridge"
+
+[[proxy]]
+id = 1
+type = "light"
+capabilities = {{ dimmer = true{color} }}
+
+[[property]]
+name = "Light id"
+type = "string"
+"#
+    ))
+    .expect("test manifest parses")
+}
+
+/// Re-running a bridge's recognition must narrow the configured driver's contract in place.
+/// Binding ids are the references used by rooms, world placement, rules and scenes, while the
+/// device carries installer-authored context; replacing either object would quietly erase work.
+#[test]
+fn an_existing_bridge_child_is_reclassified_without_replacing_project_state() {
+    let mut rt = rt_with_virtual_drivers();
+    rt.load_dummies();
+    rt.load_driver(
+        hue_like_child_manifest("test.hue.color", true),
+        Arc::new(common::Lamp),
+    )
+    .expect("old color driver loads");
+    rt.load_driver(
+        hue_like_child_manifest("test.hue.white", false),
+        Arc::new(common::Lamp),
+    )
+    .expect("new white driver loads");
+
+    let bridge = rt
+        .adopt_under(
+            &Candidate {
+                label: "Bridge".into(),
+                kind: "bridge".into(),
+                driver_id: "dummy.bridge".into(),
+                ..Default::default()
+            },
+            "dummy.bridge",
+            None,
+            None,
+            None,
+        )
+        .expect("bridge adopts")
+        .device;
+    let room = rt.project.add_room("study", "Study");
+    let original = rt
+        .adopt_under(
+            &Candidate {
+                label: "Reading lamp".into(),
+                kind: "light".into(),
+                driver_id: "test.hue.color".into(),
+                properties: [("Light id".into(), json!("stable-resource-id"))]
+                    .into_iter()
+                    .collect(),
+                verified: "reported color at first pairing".into(),
+                ..Default::default()
+            },
+            "test.hue.color",
+            Some(room),
+            None,
+            Some(bridge),
+        )
+        .expect("child adopts");
+    let binding = rt
+        .project
+        .bindings_of(original.device)
+        .next()
+        .expect("light binding")
+        .id;
+    let configured = rt
+        .project
+        .devices
+        .iter_mut()
+        .find(|device| device.id == original.device)
+        .unwrap();
+    configured.name = "Desk reading lamp".into();
+    configured.context.description = "Warm task light beside the desk".into();
+    configured.context.aliases = vec!["reading light".into()];
+    configured.context.notes = vec!["Do not rename from Hue".into()];
+    rt.project.world.placements.insert(
+        binding,
+        DevicePose {
+            floor_id: "1f".into(),
+            additional_floor_ids: Vec::new(),
+            x: 1.25,
+            y: 3.5,
+            mount: Default::default(),
+            height: 0.8,
+            heading_deg: 45.0,
+            coverage: Default::default(),
+        },
+    );
+    assert!(rt.contract_of(binding).unwrap().supports("set_color"));
+
+    let before_count = rt.project.devices.len();
+    let mut expected = serde_json::to_value(&rt.project).unwrap();
+    let expected_device = expected["devices"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|device| device["id"] == json!(original.device))
+        .unwrap();
+    expected_device["driver_id"] = json!("test.hue.white");
+
+    let refreshed = rt
+        .adopt_under(
+            &Candidate {
+                // Neither a vendor-side rename nor vendor-side room filing may overwrite the
+                // installer's authored project during recognition.
+                label: "Hue white lamp 7".into(),
+                room: "Vendor Room".into(),
+                kind: "light".into(),
+                driver_id: "test.hue.white".into(),
+                properties: [
+                    ("Bridge address".into(), json!("192.0.2.1")),
+                    ("Application key".into(), json!("inherited-not-identity")),
+                    ("Light id".into(), json!("stable-resource-id")),
+                ]
+                .into_iter()
+                .collect(),
+                verified: "dimmable white".into(),
+            },
+            "test.hue.white",
+            None,
+            None,
+            Some(bridge),
+        )
+        .expect("existing child reconciles");
+
+    assert_eq!(refreshed.device, original.device, "device id is stable");
+    assert_eq!(
+        rt.project.devices.len(),
+        before_count,
+        "no duplicate was made"
+    );
+    assert_eq!(
+        rt.project.bindings_of(original.device).next().unwrap().id,
+        binding,
+        "binding id is stable"
+    );
+    assert!(
+        !rt.contract_of(binding).unwrap().supports("set_color"),
+        "the white-only contract replaces the stale color contract"
+    );
+    assert_eq!(
+        serde_json::to_value(&rt.project).unwrap(),
+        expected,
+        "only the driver's capability classification changes in project data"
+    );
 }

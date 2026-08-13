@@ -1,21 +1,14 @@
-//! The physical world model: floors, barriers, placed devices — on its way out.
+//! The physical world model: floors, barriers, placed devices, and the deterministic geometry
+//! an automation needs to explain its real-world effect.
 //!
-//! This was the second drawing of the house. [`crate::floorplan`] is the one that stays, and
-//! everything that *asked this a question* has moved there: coverage and pose live on a
-//! placement, the automation preview is [`crate::house::insight::preview`], and what an
-//! assistant is told about the layout is the room card in [`crate::api::ai`]. The geometry that
-//! used to be at the bottom of this file went with them, so there is one answer to "what can
-//! that sensor see" rather than two that can drift.
-//!
-//! What is left is the shape of the old document and the two things that still read one: the
-//! validator, and the scanner-capture importer. They exist so a controller holding a world model
-//! can still be *read* — see [`crate::world_migration`], which folds one into the plan — and they
-//! go when the last one has been folded.
+//! This deliberately is not a CAD system. It records the facts that change automation behaviour
+//! — where a sensor can see, where a light reaches, and what a wall, opening, or stairwell lets
+//! through — in metres and from one source of truth.
 
 use crate::driver::Args;
 use crate::house::project::{BindingId, Project};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WORLD_VERSION: u32 = 1;
@@ -422,6 +415,11 @@ impl DevicePose {
 pub struct WorldModel {
     #[serde(default = "world_version")]
     pub version: u32,
+    /// Geographic bearing of the top edge of the plan, clockwise from true north. This belongs
+    /// to the house rather than a floor: floor headings align independently scanned storeys
+    /// inside the same house frame, while this value tells that frame which way it faces.
+    #[serde(default)]
+    pub north_bearing_deg: f64,
     #[serde(default)]
     pub floors: Vec<Floor>,
     /// Keyed by binding id: a lamp and an occupancy sensor on the same device can stand in
@@ -442,6 +440,7 @@ impl Default for WorldModel {
     fn default() -> Self {
         WorldModel {
             version: WORLD_VERSION,
+            north_bearing_deg: 0.0,
             floors: Vec::new(),
             placements: BTreeMap::new(),
             entourage_defs: Vec::new(),
@@ -475,7 +474,14 @@ impl WorldModel {
         }
         let primary = self.floor(&pose.floor_id)?;
         let target = self.floor(floor_id)?;
-        let point = point_between_floors(Point { x: pose.x, y: pose.y }, primary, target);
+        let point = point_between_floors(
+            Point {
+                x: pose.x,
+                y: pose.y,
+            },
+            primary,
+            target,
+        );
         let mut local = pose.clone();
         local.floor_id = floor_id.to_string();
         local.additional_floor_ids.clear();
@@ -492,6 +498,15 @@ impl WorldModel {
                 "world model version {} is unsupported",
                 self.version
             ));
+        }
+        finite(
+            "house orientation",
+            "plan-top bearing",
+            self.north_bearing_deg,
+            &mut out,
+        );
+        if self.north_bearing_deg.is_finite() && !(0.0..360.0).contains(&self.north_bearing_deg) {
+            out.push("house orientation: plan-top bearing is outside 0–359.999°".into());
         }
         let mut ids = BTreeSet::new();
         for floor in &self.floors {
@@ -855,7 +870,10 @@ impl WorldModel {
                     continue;
                 };
                 point_in_floor(
-                    &Point { x: extra_pose.x, y: extra_pose.y },
+                    &Point {
+                        x: extra_pose.x,
+                        y: extra_pose.y,
+                    },
                     extra_floor,
                     &format!("{at} on `{extra_id}`"),
                     &mut out,
@@ -890,6 +908,15 @@ impl WorldModel {
         json!({
             "schema": "juno.spatial_scene_graph.v1",
             "version": self.version,
+            "house_orientation": {
+                "plan_top_bearing_deg": self.north_bearing_deg,
+                "plan_top_compass": compass_direction(self.north_bearing_deg),
+                "positive_x_bearing_deg": normalized_bearing(self.north_bearing_deg + 90.0),
+                "positive_x_compass": compass_direction(self.north_bearing_deg + 90.0),
+                "positive_y_bearing_deg": normalized_bearing(self.north_bearing_deg + 180.0),
+                "positive_y_compass": compass_direction(self.north_bearing_deg + 180.0),
+                "note": "Bearings are clockwise from true north; plan +y points toward the bottom of the drawing."
+            },
             "floors": self.floors.iter().map(|f| json!({
                 "id": f.id, "name": f.name, "elevation_m": f.elevation,
                 "origin_m": f.origin, "plan_rotation_deg": f.heading_deg,
@@ -900,8 +927,10 @@ impl WorldModel {
                     "contains_furniture": f.furniture.iter().filter(|item|
                         point_in_polygon(Point { x: item.x, y: item.y }, &s.points))
                         .map(|item| item.id.clone()).collect::<Vec<_>>(),
-                    "contains_devices": self.placements.iter().filter(|(_, pose)| self.pose_on_floor(pose, &f.id)
-                        .is_some_and(|local| point_in_polygon(Point { x: local.x, y: local.y }, &s.points)))
+                    "contains_devices": self.placements.iter().filter(|(binding, pose)|
+                        !project.is_group_binding(**binding)
+                        && self.pose_on_floor(pose, &f.id)
+                            .is_some_and(|local| point_in_polygon(Point { x: local.x, y: local.y }, &s.points)))
                         .map(|(id, _)| *id).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
                 "open_boundaries": f.boundaries.iter().filter(|b| b.kind == BoundaryKind::Open)
@@ -948,7 +977,9 @@ impl WorldModel {
                     "diameter_m": item.diameter, "height_m": item.height,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
-            "placed_devices": self.placements.iter().filter_map(|(id, pose)| project.binding(*id)
+            "placed_devices": self.placements.iter()
+                .filter(|(id, _)| !project.is_group_binding(**id))
+                .filter_map(|(id, pose)| project.binding(*id)
                 .map(|b| {
                     let floor = self.floor(&pose.floor_id);
                     let level = light_level(states.get(id));
@@ -1034,11 +1065,27 @@ impl WorldModel {
                 .unwrap_or_default();
             if is_sensor(&binding.proxy_type) {
                 if pose.is_none() {
-                    add_finding(&mut findings, &mut finding_messages, "warning", Some(id),
-                        format!("{} is a trigger but has no world-model placement.", binding_path(project, id)));
+                    add_finding(
+                        &mut findings,
+                        &mut finding_messages,
+                        "warning",
+                        Some(id),
+                        format!(
+                            "{} is a trigger but has no world-model placement.",
+                            binding_path(project, id)
+                        ),
+                    );
                 } else if spaces.is_empty() {
-                    add_finding(&mut findings, &mut finding_messages, "warning", Some(id),
-                        format!("{} has no configured detection coverage.", binding_path(project, id)));
+                    add_finding(
+                        &mut findings,
+                        &mut finding_messages,
+                        "warning",
+                        Some(id),
+                        format!(
+                            "{} has no configured detection coverage.",
+                            binding_path(project, id)
+                        ),
+                    );
                 }
                 observed.extend(spaces.iter().cloned());
             }
@@ -1080,14 +1127,21 @@ impl WorldModel {
             .filter(|binding| is_light(&binding.proxy_type))
             .map(|binding| (binding.id, light_level(states.get(&binding.id))))
             .collect();
-        let action_status = if conditions_hold == Some(false) { "blocked" } else { "would_run" };
+        let action_status = if conditions_hold == Some(false) {
+            "blocked"
+        } else {
+            "would_run"
+        };
         for action in doc
             .get("action")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            let command = action.get("command").and_then(Value::as_str).unwrap_or_default();
+            let command = action
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let args = action.get("args").cloned().unwrap_or_else(|| json!({}));
             let group_target = action
                 .get("kind")
@@ -1113,30 +1167,56 @@ impl WorldModel {
                 };
                 let pose = self.placements.get(&id);
                 let before = projected.get(&id).copied();
-                let after = before.map(|level| projected_light_level(&effective_command, &effective_args, level));
+                let after = before
+                    .map(|level| projected_light_level(&effective_command, &effective_args, level));
                 if let Some(after) = after {
                     projected.insert(id, after);
                 }
-                let effective_pose = pose.zip(after).map(|(pose, level)| scaled_light_pose(pose, level));
+                let effective_pose = pose
+                    .zip(after)
+                    .map(|(pose, level)| scaled_light_pose(pose, level));
                 let spaces = effective_pose
                     .as_ref()
                     .map(|pose| self.covered_spaces(pose))
                     .unwrap_or_default();
                 if is_light(&binding.proxy_type) {
                     if pose.is_none() {
-                        add_finding(&mut findings, &mut finding_messages, "warning", Some(id),
-                            format!("{} is controlled but has no world-model placement.", binding_path(project, id)));
+                        add_finding(
+                            &mut findings,
+                            &mut finding_messages,
+                            "warning",
+                            Some(id),
+                            format!(
+                                "{} is controlled but has no world-model placement.",
+                                binding_path(project, id)
+                            ),
+                        );
                     } else if after.is_some_and(|level| level > 0.0) && spaces.is_empty() {
                         let level = after.unwrap_or_default();
-                        let effective_range = effective_pose.as_ref()
-                            .map(|pose| pose.coverage.range).unwrap_or_default();
+                        let effective_range = effective_pose
+                            .as_ref()
+                            .map(|pose| pose.coverage.range)
+                            .unwrap_or_default();
                         let message = if pose.is_some_and(|pose| pose.coverage.range <= 0.0) {
-                            format!("{} has no configured light coverage.", binding_path(project, id))
+                            format!(
+                                "{} has no configured light coverage.",
+                                binding_path(project, id)
+                            )
                         } else {
-                            format!("{} at {:.0}% has {:.1} m modeled reach but does not reach a named room.",
-                                binding_path(project, id), level, effective_range)
+                            format!(
+                                "{} at {:.0}% has {:.1} m modeled reach but does not reach a named room.",
+                                binding_path(project, id),
+                                level,
+                                effective_range
+                            )
                         };
-                        add_finding(&mut findings, &mut finding_messages, "warning", Some(id), message);
+                        add_finding(
+                            &mut findings,
+                            &mut finding_messages,
+                            "warning",
+                            Some(id),
+                            message,
+                        );
                     }
                     if after.is_some_and(|level| level > 0.0) {
                         lit.extend(spaces.iter().cloned());
@@ -1210,17 +1290,33 @@ impl WorldModel {
 
     fn pose_location(&self, pose: &DevicePose) -> Option<(String, Option<String>)> {
         let floor = self.floor(&pose.floor_id)?;
-        Some((floor.id.clone(), space_at(floor, Point { x: pose.x, y: pose.y })
-            .map(|space| space.name.clone())))
+        Some((
+            floor.id.clone(),
+            space_at(
+                floor,
+                Point {
+                    x: pose.x,
+                    y: pose.y,
+                },
+            )
+            .map(|space| space.name.clone()),
+        ))
     }
 
     fn space_names(&self, pose: Option<&DevicePose>, ids: &BTreeSet<String>) -> Vec<String> {
         if pose.is_none() {
             return Vec::new();
         }
-        ids.iter().map(|id| self.floors.iter().flat_map(|floor| floor.spaces.iter())
-            .find(|space| space.id == *id)
-            .map(|space| space.name.clone()).unwrap_or_else(|| id.clone())).collect()
+        ids.iter()
+            .map(|id| {
+                self.floors
+                    .iter()
+                    .flat_map(|floor| floor.spaces.iter())
+                    .find(|space| space.id == *id)
+                    .map(|space| space.name.clone())
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect()
     }
 
     fn covered_spaces(&self, pose: &DevicePose) -> BTreeSet<String> {
@@ -1267,6 +1363,12 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
         .ok_or_else(|| "expected a world model or a capture with floors".to_string())?;
     let mut report = Vec::new();
     let mut out = WorldModel::default();
+    out.north_bearing_deg = ["northBearingDeg", "north_bearing_deg", "northBearing"]
+        .into_iter()
+        .find_map(|key| number(&value, key))
+        .filter(|bearing| bearing.is_finite())
+        .map(normalized_bearing)
+        .unwrap_or_default();
     out.entourage_defs = value
         .get("customEntourage")
         .and_then(Value::as_array)
@@ -2045,7 +2147,10 @@ fn capture_furniture_size(value: &Value) -> (f64, f64) {
 }
 
 fn action_effects(project: &Project, action: &Value) -> Vec<(BindingId, String, Value)> {
-    let original_command = action.get("command").and_then(Value::as_str).unwrap_or_default();
+    let original_command = action
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let original_args = action.get("args").cloned().unwrap_or_else(|| json!({}));
     match action.get("kind").and_then(Value::as_str) {
         Some("device") => action
@@ -2066,24 +2171,47 @@ fn action_effects(project: &Project, action: &Value) -> Vec<(BindingId, String, 
                 return project
                     .scenes
                     .iter()
-                    .find(|scene| scene.title.eq_ignore_ascii_case(name) || scene.key.eq_ignore_ascii_case(name))
-                    .map(|scene| scene.steps.iter().flat_map(|step| {
-                        let args = serde_json::to_value(&step.args).unwrap_or_else(|_| json!({}));
-                        binding_effects(project, step.binding, &step.command, &args)
-                    }).collect())
+                    .find(|scene| {
+                        scene.title.eq_ignore_ascii_case(name)
+                            || scene.key.eq_ignore_ascii_case(name)
+                    })
+                    .map(|scene| {
+                        scene
+                            .steps
+                            .iter()
+                            .flat_map(|step| {
+                                let args =
+                                    serde_json::to_value(&step.args).unwrap_or_else(|_| json!({}));
+                                binding_effects(project, step.binding, &step.command, &args)
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
             }
-            if !matches!(original_command, "all_lights_on" | "all_lights_off" | "dim_up" | "dim_down") {
+            if !matches!(
+                original_command,
+                "all_lights_on" | "all_lights_off" | "dim_up" | "dim_down"
+            ) {
                 return Vec::new();
             }
             let mut effects: Vec<_> = project
                 .rooms
                 .iter()
                 .find(|candidate| candidate.id == room as u32)
-                .map(|room| room.bindings.iter().copied().filter(|id|
-                    project.binding(*id).is_some_and(|binding| is_light(&binding.proxy_type)))
-                    .flat_map(|id| binding_effects(project, id, original_command, &original_args))
-                    .collect())
+                .map(|room| {
+                    room.bindings
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            project
+                                .binding(*id)
+                                .is_some_and(|binding| is_light(&binding.proxy_type))
+                        })
+                        .flat_map(|id| {
+                            binding_effects(project, id, original_command, &original_args)
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
             // A room can contain both a group and its members. Runtime reaches each physical
             // light once; the preview must not double-apply a relative dim command.
@@ -2114,7 +2242,7 @@ fn binding_effects(
 fn group_member_bindings(project: &Project, group_binding: BindingId) -> Option<Vec<BindingId>> {
     let binding = project.binding(group_binding)?;
     let group = project.device(binding.device)?;
-    if group.driver_id != crate::group::DRIVER_ID {
+    if !project.is_group_binding(group_binding) {
         return None;
     }
     Some(
@@ -2133,35 +2261,96 @@ fn projected_light_level(command: &str, args: &Value, before: f64) -> f64 {
     let number = |name: &str| args.get(name).and_then(Value::as_f64);
     match command {
         "off" | "all_lights_off" => 0.0,
-        "on" => if before > 0.0 { before } else { 100.0 },
+        "on" => {
+            if before > 0.0 {
+                before
+            } else {
+                100.0
+            }
+        }
         "all_lights_on" => number("level").unwrap_or(100.0).clamp(0.0, 100.0),
         "set_level" => number("level").unwrap_or(before).clamp(0.0, 100.0),
         "dim_up" => (before + number("step").unwrap_or(20.0)).clamp(1.0, 100.0),
         "dim_down" => (before - number("step").unwrap_or(20.0)).clamp(1.0, 100.0),
-        "toggle" => if before > 0.0 { 0.0 } else { 100.0 },
+        "toggle" => {
+            if before > 0.0 {
+                0.0
+            } else {
+                100.0
+            }
+        }
         _ => before,
     }
 }
 
 fn trigger_summary(trigger: &Value, name: Option<&str>) -> String {
     let source = name.unwrap_or("Schedule");
-    match trigger.get("kind").and_then(Value::as_str).unwrap_or_default() {
-        "state" => format!("{source} reports {} = {}", trigger.get("key").and_then(Value::as_str).unwrap_or("state"), trigger.get("to").map(Value::to_string).unwrap_or_else(|| "a new value".into())),
-        "state_for" => format!("{source} holds {} for {} seconds", trigger.get("key").and_then(Value::as_str).unwrap_or("state"), trigger.get("for_seconds").and_then(Value::as_u64).unwrap_or(0)),
-        "event" => format!("{source} emits {}", trigger.get("name").and_then(Value::as_str).unwrap_or("an event")),
-        "time" => format!("Clock reaches {}", trigger.get("at").and_then(Value::as_str).unwrap_or("the scheduled time")),
-        "sun" => format!("{} occurs", trigger.get("event").and_then(Value::as_str).unwrap_or("solar event")),
+    match trigger
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "state" => format!(
+            "{source} reports {} = {}",
+            trigger
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("state"),
+            trigger
+                .get("to")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "a new value".into())
+        ),
+        "state_for" => format!(
+            "{source} holds {} for {} seconds",
+            trigger
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("state"),
+            trigger
+                .get("for_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ),
+        "event" => format!(
+            "{source} emits {}",
+            trigger
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("an event")
+        ),
+        "time" => format!(
+            "Clock reaches {}",
+            trigger
+                .get("at")
+                .and_then(Value::as_str)
+                .unwrap_or("the scheduled time")
+        ),
+        "sun" => format!(
+            "{} occurs",
+            trigger
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or("solar event")
+        ),
         _ => format!("{source} triggers the automation"),
     }
 }
 
 fn action_summary(project: &Project, action: &Value, target: Option<&str>) -> String {
-    let command = action.get("command").and_then(Value::as_str).unwrap_or("act").replace('_', " ");
+    let command = action
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("act")
+        .replace('_', " ");
     if let Some(target) = target {
         return format!("{target}: {command}");
     }
-    let room = action.get("room").and_then(Value::as_u64).and_then(|id|
-        project.rooms.iter().find(|room| room.id == id as u32)).map(|room| room.title.as_str());
+    let room = action
+        .get("room")
+        .and_then(Value::as_u64)
+        .and_then(|id| project.rooms.iter().find(|room| room.id == id as u32))
+        .map(|room| room.title.as_str());
     format!("{}: {command}", room.unwrap_or("House"))
 }
 
@@ -2262,6 +2451,14 @@ fn space_at(floor: &Floor, point: Point) -> Option<&Space> {
 fn label<'a>(id: &'a str, name: &'a str) -> &'a str {
     if name.is_empty() { id } else { name }
 }
+fn normalized_bearing(value: f64) -> f64 {
+    value.rem_euclid(360.0)
+}
+fn compass_direction(bearing: f64) -> &'static str {
+    const POINTS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let index = ((normalized_bearing(bearing) + 22.5) / 45.0).floor() as usize % POINTS.len();
+    POINTS[index]
+}
 fn finite(at: &str, name: &str, value: f64, out: &mut Vec<String>) {
     if !value.is_finite() {
         out.push(format!("{at}: {name} is not a number"));
@@ -2359,7 +2556,10 @@ fn reaches_space(floor: &Floor, pose: &DevicePose, space: &Space) -> bool {
     let Some(middle) = centroid(&space.points) else {
         return false;
     };
-    let source = Point { x: pose.x, y: pose.y };
+    let source = Point {
+        x: pose.x,
+        y: pose.y,
+    };
     let mut candidates = vec![middle];
     for (a, b) in space
         .points
@@ -2373,8 +2573,7 @@ fn reaches_space(floor: &Floor, pose: &DevicePose, space: &Space) -> bool {
         if length_sq <= f64::EPSILON {
             continue;
         }
-        let along = (((source.x - a.x) * dx + (source.y - a.y) * dy) / length_sq)
-            .clamp(0.0, 1.0);
+        let along = (((source.x - a.x) * dx + (source.y - a.y) * dy) / length_sq).clamp(0.0, 1.0);
         let edge = Point {
             x: a.x + along * dx,
             y: a.y + along * dy,
@@ -2468,6 +2667,26 @@ mod tests {
     }
 
     #[test]
+    fn house_orientation_is_backward_compatible_and_explicit_in_ai_context() {
+        let old: WorldModel = serde_json::from_value(json!({ "version": 1 })).unwrap();
+        assert_eq!(old.north_bearing_deg, 0.0, "old plans default to north-up");
+
+        let world = WorldModel {
+            north_bearing_deg: 90.0,
+            ..Default::default()
+        };
+        assert!(world.check().is_empty(), "{:?}", world.check());
+        let context = world.context(&Project::default());
+        assert_eq!(context["house_orientation"]["plan_top_compass"], "E");
+        assert_eq!(context["house_orientation"]["positive_x_compass"], "S");
+        assert_eq!(context["house_orientation"]["positive_y_compass"], "W");
+        assert_eq!(
+            serde_json::to_value(world).unwrap()["north_bearing_deg"],
+            90.0
+        );
+    }
+
+    #[test]
     fn door_contact_attachment_is_optional_and_round_trips() {
         let old: Opening = serde_json::from_value(json!({
             "id": "front", "kind": "door", "at": 1.0, "width": 0.9,
@@ -2558,11 +2777,23 @@ mod tests {
     fn simulation_projects_dimmers_and_inverse_square_light_reach() {
         assert_eq!(projected_light_level("dim_down", &json!({}), 70.0), 50.0);
         assert_eq!(projected_light_level("dim_up", &json!({}), 95.0), 100.0);
-        assert_eq!(projected_light_level("set_level", &json!({ "level": 25 }), 80.0), 25.0);
+        assert_eq!(
+            projected_light_level("set_level", &json!({ "level": 25 }), 80.0),
+            25.0
+        );
         let pose = DevicePose {
-            floor_id: "g".into(), additional_floor_ids: Vec::new(), x: 2.0, y: 2.0, mount: MountKind::Ceiling,
-            height: 2.4, heading_deg: 0.0,
-            coverage: Coverage { kind: CoverageKind::Omni, range: 6.0, beam_deg: 360.0 },
+            floor_id: "g".into(),
+            additional_floor_ids: Vec::new(),
+            x: 2.0,
+            y: 2.0,
+            mount: MountKind::Ceiling,
+            height: 2.4,
+            heading_deg: 0.0,
+            coverage: Coverage {
+                kind: CoverageKind::Omni,
+                range: 6.0,
+                beam_deg: 360.0,
+            },
         };
         assert!((scaled_light_pose(&pose, 25.0).coverage.range - 3.0).abs() < 0.0001);
     }
@@ -2573,7 +2804,8 @@ mod tests {
 
         let mut project = Project::default();
         let group_manifest = Manifest::parse(crate::group::MANIFEST).unwrap();
-        let light_manifest = Manifest::parse(r#"
+        let light_manifest = Manifest::parse(
+            r#"
 [driver]
 id = "test.preview_light"
 name = "Preview light"
@@ -2584,14 +2816,20 @@ runtime = "native"
 id = 1
 type = "light"
 capabilities = { dimmer = true }
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         let group_device = project.install(&group_manifest, Some("Stairwell"));
         let group_binding = project.binding_of(group_device, 1).unwrap();
         let mut members = Vec::new();
         for name in ["Foyer 1", "Foyer 2", "Foyer 3"] {
             let device = project.install(&light_manifest, Some(name));
-            project.devices.iter_mut().find(|candidate| candidate.id == device).unwrap().group =
-                Some(group_device);
+            project
+                .devices
+                .iter_mut()
+                .find(|candidate| candidate.id == device)
+                .unwrap()
+                .group = Some(group_device);
             members.push(project.binding_of(device, 1).unwrap());
         }
         let room = project.add_room("foyer", "Foyer");
@@ -2608,30 +2846,53 @@ capabilities = { dimmer = true }
                 "points": [{"x":0.0,"y":0.0},{"x":5.0,"y":0.0},
                     {"x":5.0,"y":5.0},{"x":0.0,"y":5.0}]
             }]
-        })).unwrap();
-        let mut world = WorldModel { floors: vec![floor], ..Default::default() };
+        }))
+        .unwrap();
+        let mut world = WorldModel {
+            floors: vec![floor],
+            ..Default::default()
+        };
         let positions = [
             Point { x: 0.5, y: 0.5 },
             Point { x: 5.0, y: 1.0 },
             Point { x: 5.0, y: 4.0 },
         ];
         for (member, position) in members.iter().zip(positions) {
-            world.placements.insert(*member, DevicePose {
-                floor_id: "ground".into(), additional_floor_ids: Vec::new(),
-                x: position.x, y: position.y, mount: MountKind::Ceiling,
-                height: 2.4, heading_deg: 0.0,
-                // At 15% this cannot reach the room centroid, but it still illuminates the
-                // named room it physically sits inside.
-                coverage: Coverage { kind: CoverageKind::Omni, range: 1.0, beam_deg: 360.0 },
-            });
+            world.placements.insert(
+                *member,
+                DevicePose {
+                    floor_id: "ground".into(),
+                    additional_floor_ids: Vec::new(),
+                    x: position.x,
+                    y: position.y,
+                    mount: MountKind::Ceiling,
+                    height: 2.4,
+                    heading_deg: 0.0,
+                    // At 15% this cannot reach the room centroid, but it still illuminates the
+                    // named room it physically sits inside.
+                    coverage: Coverage {
+                        kind: CoverageKind::Omni,
+                        range: 1.0,
+                        beam_deg: 360.0,
+                    },
+                },
+            );
         }
-        let states = members.iter().map(|member| (*member, Args::new())).collect();
-        let preview = world.preview_automation(&project, &states, &json!({
-            "name": "Path lights", "trigger": [{"kind":"time","at":"22:30"}],
-            "condition": [],
-            "action": [{"kind":"device","binding":group_binding,
-                "command":"set_level","args":{"level":15}}]
-        }), None);
+        let states = members
+            .iter()
+            .map(|member| (*member, Args::new()))
+            .collect();
+        let preview = world.preview_automation(
+            &project,
+            &states,
+            &json!({
+                "name": "Path lights", "trigger": [{"kind":"time","at":"22:30"}],
+                "condition": [],
+                "action": [{"kind":"device","binding":group_binding,
+                    "command":"set_level","args":{"level":15}}]
+            }),
+            None,
+        );
 
         assert_eq!(preview["findings"], json!([]), "{preview}");
         assert_eq!(preview["illuminated_spaces"], json!(["foyer-space"]));
@@ -2642,6 +2903,21 @@ capabilities = { dimmer = true }
         assert_eq!(action["summary"], "Foyer › Stairwell: set level");
         assert_eq!(action["effects"].as_array().unwrap().len(), 3);
         assert!(world.placements.get(&group_binding).is_none());
+
+        // Even a stale/imported group pose must not turn into a second fixture in the AI's
+        // physical briefing. The three members above are the complete physical representation.
+        world
+            .placements
+            .insert(group_binding, world.placements[&members[0]].clone());
+        let context = world.context_with_state(&project, &states);
+        assert!(
+            context["placed_devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|placed| placed["binding"] != group_binding),
+            "logical groups are never physical AI context: {context}"
+        );
     }
 
     #[test]
@@ -2650,7 +2926,8 @@ capabilities = { dimmer = true }
             serde_json::from_value(json!({
                 "id": id, "name": id, "elevation": 0.0, "origin": origin,
                 "heading_deg": heading_deg, "width": 12.0, "depth": 12.0,
-            })).unwrap()
+            }))
+            .unwrap()
         };
         let world = WorldModel {
             floors: vec![
@@ -2660,8 +2937,13 @@ capabilities = { dimmer = true }
             ..Default::default()
         };
         let pose = DevicePose {
-            floor_id: "upper".into(), additional_floor_ids: vec!["ground".into()],
-            x: 1.75, y: 2.5, mount: MountKind::Wall, height: 2.2, heading_deg: 0.0,
+            floor_id: "upper".into(),
+            additional_floor_ids: vec!["ground".into()],
+            x: 1.75,
+            y: 2.5,
+            mount: MountKind::Wall,
+            height: 2.2,
+            heading_deg: 0.0,
             coverage: Coverage::default(),
         };
         let ground = world.pose_on_floor(&pose, "ground").unwrap();
@@ -2672,8 +2954,12 @@ capabilities = { dimmer = true }
 
     #[test]
     fn scene_graph_containment_uses_room_polygons() {
-        let room = vec![Point { x: 1.0, y: 1.0 }, Point { x: 4.0, y: 1.0 },
-            Point { x: 4.0, y: 3.0 }, Point { x: 1.0, y: 3.0 }];
+        let room = vec![
+            Point { x: 1.0, y: 1.0 },
+            Point { x: 4.0, y: 1.0 },
+            Point { x: 4.0, y: 3.0 },
+            Point { x: 1.0, y: 3.0 },
+        ];
         assert!(point_in_polygon(Point { x: 2.0, y: 2.0 }, &room));
         assert!(!point_in_polygon(Point { x: 5.0, y: 2.0 }, &room));
     }

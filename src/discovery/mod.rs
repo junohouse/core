@@ -387,7 +387,16 @@ fn drive(
                     say(&note);
                 }
                 let mut next = Args::new();
-                match exchange(&mut lines, id, open, accept, &send, &send_bytes, read_ms, close) {
+                match exchange(
+                    &mut lines,
+                    id,
+                    open,
+                    accept,
+                    &send,
+                    &send_bytes,
+                    read_ms,
+                    close,
+                ) {
                     Ok((id, heard, peer)) => {
                         next.insert("session".into(), json!(id));
                         // One key or the other, never both: which one is there tells the driver
@@ -524,9 +533,7 @@ fn exchange(
         None => {
             let line = match (open, accept) {
                 (Some(c), _) => match (c.tls, c.client_cert.as_deref(), c.client_key.as_deref()) {
-                    (true, Some(cert), Some(key)) => {
-                        Line::connect_tls(&c.host, c.port, cert, key)?
-                    }
+                    (true, Some(cert), Some(key)) => Line::connect_tls(&c.host, c.port, cert, key)?,
                     (true, _, _) => Line::connect_secure(&c.host, c.port)?,
                     (false, _, _) => Line::connect(&c.host, c.port)?,
                 },
@@ -669,12 +676,18 @@ impl Drop for Advert {
 
 /// A throwaway certificate to present on an inbound pairing connection.
 fn self_signed(name: &str) -> Result<(String, String), String> {
-    let name = if name.trim().is_empty() { "juno" } else { name.trim() };
+    let name = if name.trim().is_empty() {
+        "juno"
+    } else {
+        name.trim()
+    };
     let key = rcgen::KeyPair::generate().map_err(|e| format!("generating a key: {e}"))?;
     let mut params = rcgen::CertificateParams::new(vec![name.to_string()])
         .map_err(|e| format!("building a certificate: {e}"))?;
     params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(rcgen::DnType::CommonName, name);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
     let cert = params
         .self_signed(&key)
         .map_err(|e| format!("signing it: {e}"))?;
@@ -719,6 +732,19 @@ impl Runtime {
         };
         if !self.driver_loaded(driver_id) {
             return Err(format!("no driver `{driver_id}` is installed"));
+        }
+
+        // Browsing an already-configured bridge is also the capability refresh path.  A bridge's
+        // stable child id (Hue's `Light id`, for example) identifies the physical resource; its
+        // display name, room and reported feature set may all legitimately change.  Re-adding a
+        // resource here used to make a duplicate device, which left the original binding ids — and
+        // therefore its room, placement, context, rules and scenes — stranded on the stale driver.
+        //
+        // Reconcile before allocating anything.  This is deliberately limited to an explicitly
+        // selected parent and to properties declared by the child manifest, so an address or key
+        // copied from the bridge can never make every child look like the same device.
+        if let Some(adopted) = self.reconcile_child_candidate(candidate, driver_id, parent)? {
+            return Ok(adopted);
         }
 
         let name = call_it.unwrap_or(&candidate.label).to_string();
@@ -830,6 +856,167 @@ impl Runtime {
             verified: candidate.verified.clone(),
             room: placed,
         })
+    }
+
+    /// Reclassify a resource already living behind `parent`, without replacing its project
+    /// identity.  Returns `None` when this is genuinely a new child.
+    fn reconcile_child_candidate(
+        &mut self,
+        candidate: &Candidate,
+        driver_id: &str,
+        parent: Option<DeviceId>,
+    ) -> Result<Option<Adopted>, String> {
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let Some(target) = self.manifest_of_driver(driver_id) else {
+            return Ok(None);
+        };
+        let Some(expected_parent_driver) = target.needs_parent() else {
+            return Ok(None);
+        };
+        let actual_parent_driver = self
+            .project
+            .device(parent)
+            .map(|device| device.driver_id.as_str())
+            .ok_or_else(|| format!("no device {parent}"))?;
+        if actual_parent_driver != expected_parent_driver {
+            return Err(format!(
+                "device {parent} is not a `{expected_parent_driver}`"
+            ));
+        }
+
+        // Only properties owned by the child manifest are identity evidence.  Hue setup carries
+        // the bridge address and key while browsing, but neither appears in a bulb manifest;
+        // `Light id` does.  Requiring at least one such value prevents a property-less child from
+        // ever being guessed by position or label.
+        let identity: Vec<(String, Value)> = target
+            .property
+            .iter()
+            .filter_map(|property| {
+                candidate
+                    .properties
+                    .get(&property.name)
+                    .filter(|value| !value.is_null())
+                    .map(|value| (property.name.clone(), value.clone()))
+            })
+            .collect();
+        if identity.is_empty() {
+            return Ok(None);
+        }
+
+        let matches: Vec<DeviceId> = self
+            .project
+            .children_of(parent)
+            .filter(|device| {
+                identity
+                    .iter()
+                    .all(|(key, value)| device.properties.get(key) == Some(value))
+            })
+            .map(|device| device.id)
+            .collect();
+        let device = match matches.as_slice() {
+            [] => return Ok(None),
+            [device] => *device,
+            _ => {
+                let keys = identity
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "more than one configured child of device {parent} has the same {keys}"
+                ));
+            }
+        };
+
+        // Keeping binding ids is what preserves every reference outside the device.  It is safe
+        // only when the replacement manifest describes the same proxy slots.  Capability flags
+        // may narrow or widen; a proxy appearing, disappearing or changing kind requires an
+        // installer-visible migration rather than a silent guess.
+        let mut existing_shape: Vec<_> = self
+            .project
+            .bindings_of(device)
+            .map(|binding| (binding.local, binding.proxy_type.clone()))
+            .collect();
+        let mut target_shape: Vec<_> = target
+            .proxy
+            .iter()
+            .map(|proxy| (proxy.id, proxy.ty.clone()))
+            .collect();
+        existing_shape.sort();
+        target_shape.sort();
+        if existing_shape != target_shape {
+            return Err(format!(
+                "`{driver_id}` cannot safely replace the configured driver for {}: its proxy shape changed",
+                self.project
+                    .device(device)
+                    .map(|device| device.name.as_str())
+                    .unwrap_or("this device")
+            ));
+        }
+
+        let changed = self
+            .project
+            .device(device)
+            .is_some_and(|configured| configured.driver_id != driver_id);
+        if changed
+            && let Some(configured) = self
+                .project
+                .devices
+                .iter_mut()
+                .find(|configured| configured.id == device)
+        {
+            configured.driver_id = driver_id.to_string();
+        }
+        for (key, value) in identity {
+            if let Some(configured) = self
+                .project
+                .devices
+                .iter_mut()
+                .find(|configured| configured.id == device)
+            {
+                configured.properties.insert(key, value);
+            }
+        }
+        self.refresh_properties(device);
+
+        let binding_ids: Vec<_> = self.project.bindings_of(device).map(|b| b.id).collect();
+        let room = self.project.rooms.iter().find_map(|room| {
+            binding_ids
+                .iter()
+                .any(|binding| room.bindings.contains(binding))
+                .then(|| room.title.clone())
+        });
+        let group = self.project.device(device).and_then(|device| device.group);
+        let name = self
+            .project
+            .device(device)
+            .map(|device| device.name.clone())
+            .unwrap_or_else(|| candidate.label.clone());
+        let bindings = self
+            .project
+            .bindings_of(device)
+            .map(|binding| binding.name.clone())
+            .collect();
+
+        // Refreshing is useful even when the classification did not change: a browse/reconcile
+        // pass is also an explicit request to ask the bridge for the resource's present state.
+        let _ = self.bind_device(device);
+        if let Some(group) = group {
+            self.recompute_group_contract(group);
+        }
+        if changed {
+            self.touched();
+        }
+
+        Ok(Some(Adopted {
+            device,
+            name,
+            bindings,
+            verified: candidate.verified.clone(),
+            room,
+        }))
     }
 
     /// Turn the rules a driver found on the far side into rules this house has, disabled.

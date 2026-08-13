@@ -29,6 +29,13 @@ pub struct Outcome {
     pub fired: Vec<crate::house::automation::Fired>,
 }
 
+#[derive(Clone, Copy)]
+enum LightSetting {
+    Off,
+    On,
+    Level(u8),
+}
+
 impl Runtime {
     /// Current room state: `on`, `video_source`, `audio_source`, `volume`, `mute`.
     pub fn room_state(&self, room: RoomId) -> Args {
@@ -71,13 +78,15 @@ impl Runtime {
             "all_lights_off" => Ok(self.lights_off(room)),
             "launch_app" => self.launch_app(room, args),
             "all_lights_on" => {
-                // Default to full. "Dimly" is the caller's word, not this engine's guess.
-                let level = args
+                // No level means the ordinary `on` signal. A dimmer owns the level it comes
+                // back at; substituting 100% here destroys that remembered setting. An explicit
+                // percentage remains an intentional `set_level` command.
+                let setting = args
                     .get("level")
                     .and_then(Value::as_u64)
                     .map(|l| l.min(100) as u8)
-                    .unwrap_or(100);
-                Ok(self.lights(room, Some(level)))
+                    .map_or(LightSetting::On, LightSetting::Level);
+                Ok(self.lights(room, setting))
             }
             "dim_up" | "dim_down" => {
                 // A step, not a destination. Ten is the size of a notch on most keypads, and it
@@ -411,7 +420,7 @@ impl Runtime {
     }
 
     fn lights_off(&mut self, room: RoomId) -> Outcome {
-        self.lights(room, None)
+        self.lights(room, LightSetting::Off)
     }
 
     /// Put a room into a scene.
@@ -438,7 +447,11 @@ impl Runtime {
         ("activate_scene", "Scene", &["name"]),
         ("watch", "Watch", &["source"]),
         ("listen", "Listen", &["source"]),
-        ("launch_app", "Channel", &["app", "content_id", "content_kind"]),
+        (
+            "launch_app",
+            "Channel",
+            &["app", "content_id", "content_kind"],
+        ),
         ("set_volume", "Set volume", &["percent"]),
         ("volume_up", "Volume up", &[]),
         ("volume_down", "Volume down", &[]),
@@ -576,7 +589,10 @@ impl Runtime {
         let Some(on) = plan.placement.devices.get(&binding) else {
             return Vec::new();
         };
-        plan.covered_rooms(on).into_iter().map(|id| self.drawn_name(id)).collect()
+        plan.covered_rooms(on)
+            .into_iter()
+            .map(|id| self.drawn_name(id))
+            .collect()
     }
 
     /// What to call a drawn shape out loud: the core room it is linked to, the name somebody
@@ -705,6 +721,13 @@ impl Runtime {
             if !matches!(binding.proxy_type.as_str(), "light" | "switch") {
                 continue;
             }
+            // A group has a derived average level and fans its command out to its members.
+            // Nudging that average first and then nudging the members would both flatten the
+            // room and address every grouped light twice. Relative changes belong to the
+            // physical lights; the group state follows them automatically.
+            if self.is_group(binding.device) {
+                continue;
+            }
             // A switch has no level to step. Skipped rather than turned on or off, because
             // "brighter" said about something with two positions means nothing.
             if !self.contract_of(b).is_some_and(|c| c.supports("set_level")) {
@@ -735,6 +758,112 @@ impl Runtime {
         outcome
     }
 
+    /// Logical lighting roots in a room: every group once, plus physical loads that no group
+    /// in this room owns. Sending both a group command and commands to its children races the
+    /// same bridge loads and is the reason a bulk On/Off could occasionally leave one behind.
+    ///
+    /// If a member's group is absent from this room, keep the member addressable here. That
+    /// protects imperfect imports and cross-room configurations instead of silently skipping a
+    /// real light merely because its owner was assigned elsewhere.
+    pub(crate) fn room_light_roots(&self, room: RoomId) -> Vec<BindingId> {
+        let bindings = self
+            .project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default();
+
+        bindings
+            .iter()
+            .copied()
+            .filter(|binding_id| {
+                let Some(binding) = self.project.binding(*binding_id) else {
+                    return false;
+                };
+                if !matches!(binding.proxy_type.as_str(), "light" | "switch") {
+                    return false;
+                }
+
+                self.group_binding_of(*binding_id)
+                    .is_none_or(|group| !bindings.contains(&group))
+            })
+            .collect()
+    }
+
+    /// Physical state leaves behind the room's logical lighting controls. Commands go to roots,
+    /// but an ownership guard reads leaves: bridge/group state can lag the member reports whose
+    /// actual levels the person sees.
+    pub(crate) fn room_light_leaves(&self, room: RoomId) -> Vec<BindingId> {
+        let mut leaves = Vec::new();
+        for root in self.room_light_roots(room) {
+            let Some(binding) = self.project.binding(root) else {
+                continue;
+            };
+            if self.is_group(binding.device) {
+                let members = self.member_bindings_of(root);
+                // An empty/unresolved group remains as an unknown state and therefore blocks the
+                // condition instead of making an empty room look safely dark.
+                if members.is_empty() {
+                    leaves.push(root);
+                } else {
+                    leaves.extend(members);
+                }
+            } else {
+                leaves.push(root);
+            }
+        }
+        leaves.sort_unstable();
+        leaves.dedup();
+        leaves
+    }
+
+    /// Whether the room is safe for an automatic lighting level to take ownership.
+    ///
+    /// A known non-zero `level` or `on: true` means somebody (or another rule) already chose
+    /// the room's state. Missing state also returns false: connection loss is not evidence that
+    /// the lights are off. Group roots are used so a native bridge group and its children do not
+    /// disagree merely because their reports arrived a few milliseconds apart.
+    pub(crate) fn room_lights_are_off(&self, room: RoomId) -> bool {
+        let leaves = self.room_light_leaves(room);
+        !leaves.is_empty()
+            && leaves.into_iter().all(|binding| {
+                let Some(state) = self.state_of(binding) else {
+                    return false;
+                };
+                match state.get("on").and_then(Value::as_bool) {
+                    Some(false) => true,
+                    Some(true) => false,
+                    None => state
+                        .get("level")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|level| level == 0),
+                }
+            })
+    }
+
+    /// Whether an automatic lighting policy still owns the room at one exact level.
+    /// Dimmable loads must match; binary switches only need to remain on because they cannot
+    /// encode a percentage. Missing state fails closed, just like the off guard.
+    pub(crate) fn room_lights_are_at(&self, room: RoomId, expected: u8) -> bool {
+        let leaves = self.room_light_leaves(room);
+        !leaves.is_empty()
+            && leaves.into_iter().all(|binding| {
+                let Some(state) = self.state_of(binding) else {
+                    return false;
+                };
+                if state.get("on").and_then(Value::as_bool) != Some(true) {
+                    return false;
+                }
+                if self
+                    .contract_of(binding)
+                    .is_some_and(|contract| contract.supports("set_level"))
+                {
+                    state.get("level").and_then(Value::as_u64) == Some(u64::from(expected))
+                } else {
+                    true
+                }
+            })
+    }
+
     /// Put something on in a room without knowing which box plays it.
     ///
     /// "Netflix in the bedroom" is a room-level thought, and making it a room-level command
@@ -750,7 +879,10 @@ impl Runtime {
             .and_then(Value::as_str)
             .ok_or("launch_app needs an app")?
             .to_string();
-        let content_id = args.get("content_id").and_then(Value::as_str).map(str::to_string);
+        let content_id = args
+            .get("content_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let content_kind = args
             .get("content_kind")
             .and_then(Value::as_str)
@@ -766,9 +898,7 @@ impl Runtime {
             me.project
                 .binding(b)
                 .is_some_and(|x| x.proxy_type == "media_player")
-                && me
-                    .contract_of(b)
-                    .is_some_and(|c| c.supports("launch_app"))
+                && me.contract_of(b).is_some_and(|c| c.supports("launch_app"))
         };
 
         // ponytail: first player that can do it. A room with two boxes needs the person to
@@ -852,21 +982,17 @@ impl Runtime {
         }
     }
 
-    /// Every light in a room, together. `level` of `None` is off; `Some(n)` is on at `n`
-    /// percent, or plain `on` for a light that does not dim.
+    /// Every light in a room, together. Plain On preserves a dimmer's remembered level; an
+    /// explicit percentage sets one; Off is dark.
     ///
     /// A room's lights are a thing people speak about as one — "light the kitchen", "lights
     /// out downstairs" — and without this the assistant has to learn the room's device names
     /// first and then issue one call per lamp, which is two round trips to do what the room
     /// already knows. It is also the difference between lighting a room and lighting
     /// whichever lamp happened to be listed first.
-    fn lights(&mut self, room: RoomId, level: Option<u8>) -> Outcome {
+    fn lights(&mut self, room: RoomId, setting: LightSetting) -> Outcome {
         let mut outcome = Outcome::default();
-        let bindings: Vec<BindingId> = self
-            .project
-            .room(room)
-            .map(|r| r.bindings.clone())
-            .unwrap_or_default();
+        let bindings = self.room_light_roots(room);
 
         for b in bindings {
             let Some(binding) = self.project.binding(b) else {
@@ -878,18 +1004,19 @@ impl Runtime {
             let name = binding.name.clone();
             let dims = self.contract_of(b).is_some_and(|c| c.supports("set_level"));
 
-            let (command, args, said) = match level {
-                None => ("off", Args::new(), "off".to_string()),
+            let (command, args, said) = match setting {
+                LightSetting::Off => ("off", Args::new(), "off".to_string()),
+                LightSetting::On => ("on", Args::new(), "on".to_string()),
                 // A switch has no level, and asking one for 30% is a refusal rather than a
                 // light coming on. On is the honest approximation.
-                Some(pct) if dims => (
+                LightSetting::Level(pct) if dims => (
                     "set_level",
                     [("level".to_string(), Value::from(pct))]
                         .into_iter()
                         .collect(),
                     format!("{pct}%"),
                 ),
-                Some(_) => ("on", Args::new(), "on".to_string()),
+                LightSetting::Level(_) => ("on", Args::new(), "on".to_string()),
             };
 
             match self.command(b, command, &args) {

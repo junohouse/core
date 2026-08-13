@@ -13,6 +13,7 @@ import type {
   AutomationVerification, LogEntry, Floorplan,
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel,
+  WorkingMemory,
 } from "./types";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -56,7 +57,35 @@ async function askAi(said: string, room: string, sessionId: string): Promise<AiT
   return body;
 }
 
-async function initialAiSetup(): Promise<InitialAutomationSetup> {
+async function forgetAiConversation(sessionId: string): Promise<void> {
+  try {
+    await fetch(`${aiBase()}/conversation/forget`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId }),
+    });
+  } catch {
+    // The local transcript is still cleared. Core remains authoritative and can remove an old
+    // conversation once the AI endpoint is reachable again.
+  }
+}
+
+let activeInitialSetup: Promise<InitialAutomationSetup> | null = null;
+
+function initialAiSetup(): Promise<InitialAutomationSetup> {
+  // The Automations page can be unmounted while a hosted whole-house analysis is still running.
+  // Keep one module-scoped request so returning to the tab cannot start a second analysis that
+  // races the first and reports a failure after the first already staged its review queue.
+  if (activeInitialSetup) return activeInitialSetup;
+  const request = runInitialAiSetup();
+  activeInitialSetup = request;
+  void request.finally(() => {
+    if (activeInitialSetup === request) activeInitialSetup = null;
+  });
+  return request;
+}
+
+async function runInitialAiSetup(): Promise<InitialAutomationSetup> {
   const path = `${aiBase()}/setup/automations`;
   let response: Response;
   try {
@@ -153,6 +182,14 @@ async function setupJob(path: string, body: unknown) {
 export const api = {
   project: () => json<Project>("/project"),
 
+  memories: () => json<{ memories: WorkingMemory[]; count: number }>("/memories"),
+
+  saveMemory: (memory: Omit<WorkingMemory, "created_at" | "updated_at" | "evidence">) =>
+    post<{ ok?: boolean; memory?: number; error?: string }>("/memory", memory),
+
+  forgetMemory: (memory: number) =>
+    post<{ ok?: boolean; error?: string }>("/memory/forget", { memory }),
+
   houseSettings: () => json<HouseSettings>("/house-settings"),
 
   saveHouseSettings: (patch: Partial<Pick<HouseSettings,
@@ -176,6 +213,7 @@ export const api = {
   /** Natural-language command entry point for the configurator.  This never bypasses Core's
    * tool validation; it only talks to the AI server's `POST /ask` front door. */
   askAi,
+  forgetAiConversation,
 
   /** Ask the accuracy tier to inspect and simulate the completed installation. Its only write
    * is a pending proposal queue; accepting one remains a separate installer action. */

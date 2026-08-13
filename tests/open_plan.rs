@@ -493,12 +493,19 @@ fn holding(kind: &str, name: &str, joins: Vec<Opening>, range: f64) -> (Runtime,
                 y: 2.0,
                 height: 2.4,
                 heading_deg: 0.0,
-                coverage: (range > 0.0)
-                    .then_some(Coverage { kind: CoverageKind::Omni, range, beam_deg: 100.0 }),
+                coverage: (range > 0.0).then_some(Coverage {
+                    kind: CoverageKind::Omni,
+                    range,
+                    beam_deg: 100.0,
+                }),
             },
         },
     );
-    assert!(rt.project.floorplan.check().is_empty(), "{:?}", rt.project.floorplan.check());
+    assert!(
+        rt.project.floorplan.check().is_empty(),
+        "{:?}",
+        rt.project.floorplan.check()
+    );
     (rt, binding)
 }
 
@@ -528,7 +535,10 @@ fn a_sensor_reports_every_room_its_coverage_reaches() {
     let preview = junod::house::insight::preview(&rt, &when(sensor));
 
     assert_eq!(preview["ok"], serde_json::json!(true));
-    assert_eq!(preview["observed_spaces"], serde_json::json!(["dining", "kitchen"]));
+    assert_eq!(
+        preview["observed_spaces"],
+        serde_json::json!(["dining", "kitchen"])
+    );
     assert_eq!(preview["illuminated_spaces"], serde_json::json!([]));
     assert!(messages(&preview).is_empty(), "{:?}", messages(&preview));
 
@@ -554,7 +564,10 @@ fn a_trigger_nobody_placed_and_a_sensor_nobody_gave_a_range_are_different_compla
 
     let (rt, sensor) = holding("sensor", "Dining Motion", vec![], 0.0);
     let preview = junod::house::insight::preview(&rt, &when(sensor));
-    assert_eq!(messages(&preview), vec!["Dining Motion has no configured detection coverage."]);
+    assert_eq!(
+        messages(&preview),
+        vec!["Dining Motion has no configured detection coverage."]
+    );
 }
 
 /// The finding that needs both halves of a rule: the sensor watches two rooms and the light lights
@@ -563,7 +576,9 @@ fn a_trigger_nobody_placed_and_a_sensor_nobody_gave_a_range_are_different_compla
 fn a_light_that_misses_a_room_the_sensor_watches_is_reported() {
     let open = vec![joining("a1", OpeningKind::Archway, 4.0)];
     let (mut rt, sensor) = holding("sensor", "Dining Motion", open, 6.0);
-    let (_, lamp) = rt.project.install_node("test.node", "Dining Lamp", "light", 0);
+    let (_, lamp) = rt
+        .project
+        .install_node("test.node", "Dining Lamp", "light", 0);
     rt.project.assign(id_of(&rt, "dining"), lamp);
     rt.project.floorplan.placement.devices.insert(
         lamp,
@@ -575,7 +590,11 @@ fn a_light_that_misses_a_room_the_sensor_watches_is_reported() {
                 height: 2.4,
                 heading_deg: 0.0,
                 // Short enough to stay in the room it hangs in.
-                coverage: Some(Coverage { kind: CoverageKind::Omni, range: 2.0, beam_deg: 100.0 }),
+                coverage: Some(Coverage {
+                    kind: CoverageKind::Omni,
+                    range: 2.0,
+                    beam_deg: 100.0,
+                }),
             },
         },
     );
@@ -590,7 +609,10 @@ fn a_light_that_misses_a_room_the_sensor_watches_is_reported() {
         messages(&preview),
         vec!["The controlled lights do not cover every space the triggering sensor observes."],
     );
-    assert_eq!(preview["findings"][0]["spaces"], serde_json::json!(["kitchen"]));
+    assert_eq!(
+        preview["findings"][0]["spaces"],
+        serde_json::json!(["kitchen"])
+    );
 
     // A room action is every light in the room, and a preview that did not expand it would report
     // nothing for a rule written the way people write them.
@@ -609,7 +631,9 @@ fn a_light_that_misses_a_room_the_sensor_watches_is_reported() {
 #[test]
 fn an_undrawn_house_says_so_rather_than_warning_about_every_device() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
-    let (_, sensor) = rt.project.install_node("test.node", "Dining Motion", "sensor", 0);
+    let (_, sensor) = rt
+        .project
+        .install_node("test.node", "Dining Motion", "sensor", 0);
     let preview = junod::house::insight::preview(&rt, &when(sensor));
     assert_eq!(preview["ok"], serde_json::json!(true));
     assert_eq!(preview["observed_spaces"], serde_json::json!([]));

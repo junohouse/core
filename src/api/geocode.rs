@@ -9,8 +9,7 @@ use crate::transport::Http;
 use serde::Serialize;
 use serde_json::Value;
 
-const ENDPOINT: &str =
-    "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress";
+const ENDPOINT: &str = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AddressMatch {
@@ -39,10 +38,7 @@ pub fn census(address: &str) -> Result<Vec<AddressMatch>, String> {
     let response = Http::request(&HttpRequest::new("GET", format!("{ENDPOINT}?{query}")))
         .map_err(|error| format!("Census geocoder unavailable: {error}"))?;
     if response.status != 200 {
-        return Err(format!(
-            "Census geocoder returned HTTP {}",
-            response.status
-        ));
+        return Err(format!("Census geocoder returned HTTP {}", response.status));
     }
     parse(&response.body)
 }

@@ -16,7 +16,9 @@
 //! ladder, in the loft. An export without them would look complete and be worthless in the one
 //! situation anybody exports for.
 //!
-//! So the file holds live credentials, and is exactly as sensitive as the controller itself.
+//! So the file holds live credentials, persistent assistant memories, and the short conversation
+//! excerpts attached to those memories as audit evidence. It is exactly as sensitive as the
+//! controller itself.
 //!
 //! # What is deliberately *not* in it
 //!
@@ -226,7 +228,11 @@ const MAX_PACKAGE: usize = 128 * 1024 * 1024;
 /// The traced-over scan, if the controller is holding one. Named by extension rather than by a
 /// manifest entry so that somebody who unzips a backup to see what is in it can open it.
 fn underlay_name(mime: &str) -> &'static str {
-    if mime == "image/jpeg" { "underlay.jpg" } else { "underlay.png" }
+    if mime == "image/jpeg" {
+        "underlay.jpg"
+    } else {
+        "underlay.png"
+    }
 }
 
 impl Runtime {
@@ -363,7 +369,9 @@ impl Runtime {
                     .map_err(|e| ImportError::Malformed(e.to_string()))?;
             }
             if bytes.len() > MAX_PACKAGE {
-                installed.push(format!("{name}: failed — larger than {MAX_PACKAGE} bytes unpacked"));
+                installed.push(format!(
+                    "{name}: failed — larger than {MAX_PACKAGE} bytes unpacked"
+                ));
                 continue;
             }
             // Written where the controller loads from, so a restore survives a restart rather

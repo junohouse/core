@@ -450,6 +450,41 @@ fn brighter_steps_each_light_from_where_it_already_is() {
     assert_eq!((level(&rt, dim), level(&rt, bright)), (15, 75));
 }
 
+/// Plain On is not another spelling of 100%.
+///
+/// The lamp remembers its own previous level. Only a caller that actually supplied a level may
+/// flatten that memory with `set_level`; the room's ordinary On button sends `on`.
+#[test]
+fn all_lights_on_preserves_the_difference_between_on_and_a_level() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies load"));
+    junod::demo::load(&mut rt).expect("virtual drivers load");
+    let room = rt.project.add_room("study", "Study");
+    let device = rt
+        .add_device("juno.virtual.light", "Desk Lamp")
+        .expect("a lamp");
+    let binding = rt
+        .project
+        .bindings_of(device)
+        .map(|binding| binding.id)
+        .next()
+        .unwrap();
+    rt.project.assign(room, binding);
+
+    let plain = rt
+        .room_command(room, "all_lights_on", &Args::new())
+        .expect("turns on");
+    assert_eq!(plain.steps, ["Desk Lamp: on"]);
+
+    let explicit = rt
+        .room_command(
+            room,
+            "all_lights_on",
+            &Args::from([("level".into(), json!(37))]),
+        )
+        .expect("sets the requested level");
+    assert_eq!(explicit.steps, ["Desk Lamp: 37%"]);
+}
+
 /// Down leaves a room dim, not dark.
 ///
 /// `all_lights_off` is a different button. A household that dimmed its way to black and could not

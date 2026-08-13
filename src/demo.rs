@@ -344,15 +344,33 @@ impl Virtual {
     /// Arming is deliberately not instant: a real panel counts an exit delay, and a demo where
     /// `arm_away` snaps straight to armed teaches a shape that no rule written against it will
     /// meet in a house. `instant` is the escape, exactly as it is on the contract.
-    fn partition(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+    fn partition(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
         let go = |status: &str| {
-            vec![HostCall::notify(proxy, "status_changed", pair("status", json!(status)))]
+            vec![HostCall::notify(
+                proxy,
+                "status_changed",
+                pair("status", json!(status)),
+            )]
         };
         match cmd {
             "arm_away" | "arm_stay" => {
-                let armed = if cmd == "arm_away" { "armed_away" } else { "armed_stay" };
+                let armed = if cmd == "arm_away" {
+                    "armed_away"
+                } else {
+                    "armed_stay"
+                };
                 Self::put(inst, proxy, "status", json!(armed));
-                if args.get("instant").and_then(Value::as_bool).unwrap_or(false) {
+                if args
+                    .get("instant")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     return go(armed);
                 }
                 // There is no clock here to finish the delay — `POST /simulate` moves it on,
@@ -507,8 +525,16 @@ impl Virtual {
             }
             "security_partition" => {
                 let status = Self::get(inst, proxy, "status");
-                let status = if status.is_null() { json!("disarmed") } else { status };
-                calls.push(HostCall::notify(proxy, "status_changed", pair("status", status)));
+                let status = if status.is_null() {
+                    json!("disarmed")
+                } else {
+                    status
+                };
+                calls.push(HostCall::notify(
+                    proxy,
+                    "status_changed",
+                    pair("status", status),
+                ));
                 calls.push(HostCall::notify(
                     proxy,
                     "code_required_changed",
