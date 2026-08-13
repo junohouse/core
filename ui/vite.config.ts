@@ -20,7 +20,11 @@ export default defineConfig({
        "/adapter", "/adapters", "/device", "/group", "/scene", "/position", "/suggestions",
        "/export", "/import", "/job", "/artwork", "/connections", "/floorplan",
        "/world-model", "/house-settings", "/testing-mode", "/geocode", "/events", "/logs",
-       "/memory", "/memories"]
+       "/memory", "/memories",
+       // The Network panel. `netmon` and `sysmon` answer through core, so these are ordinary
+       // controller paths — but a prefix missing from this list is a 404 in a panel that works
+       // perfectly in the container, which is exactly what the note above is about.
+       "/agents", "/inventory", "/system"]
         // JUNO_CORE points the dev UI at a controller somewhere else — another port while
         // one is already running, or a real box on the LAN.
         .map((p) => [p, {

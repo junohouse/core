@@ -14,6 +14,7 @@ import type {
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel,
   WorkingMemory,
+  Sighted, SystemStats, Agents,
 } from "./types";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
@@ -181,6 +182,31 @@ async function setupJob(path: string, body: unknown) {
 
 export const api = {
   project: () => json<Project>("/project"),
+
+  // -- the two optional services beside the controller --------------------------------------
+  //
+  // Core finds them over mDNS and forwards, so these are ordinary paths on the controller and
+  // this file never learns where a network monitor actually is. A missing one comes back as
+  // `{error}` rather than a failed request: it is an ordinary state, not a fault.
+
+  /** Which of them this controller can see, and at what address. */
+  agents: () => json<Agents>("/agents"),
+
+  /** What is on the network. */
+  inventory: () => json<{ inventory?: Sighted[]; ports?: number[]; error?: string }>("/inventory"),
+
+  /** Sweep now. Answers when it is done — tens of seconds. */
+  scanNetwork: () => post<{ ok?: boolean; found?: number; error?: string }>("/inventory/scan", {}),
+
+  /** A person's name for a device, and their notes. */
+  noteDevice: (ip: string, label: string, note: string) =>
+    post<{ ok?: boolean; error?: string }>("/inventory/note", { ip, label, note }),
+
+  forgetDevice: (ip: string) =>
+    post<{ ok?: boolean; error?: string }>("/inventory/forget", { ip }),
+
+  /** What the controller's own hardware is doing. */
+  system: () => json<{ stats?: SystemStats; error?: string }>("/system"),
 
   memories: () => json<{ memories: WorkingMemory[]; count: number }>("/memories"),
 

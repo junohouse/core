@@ -871,3 +871,39 @@ export type Floorplan = {
    *  than sending `null` — every byte-equality test on both sides depends on that. */
   underlay?: Underlay;
 };
+
+/** Something `netmon` found on the network. Not necessarily anything Juno drives — a managed
+ *  switch, a UPS, a NAS, a camera NVR and a router are none of them Juno devices and all of them
+ *  things somebody has to reach at two in the morning. */
+export type Sighted = {
+  ip: string;
+  mac: string;
+  /** Read off the MAC's OUI. Blank when the prefix is not one the scanner knows. */
+  vendor: string;
+  hostname: string;
+  ports: number[];
+  /** `https`, `http`, or blank when nothing web-shaped answered. */
+  scheme: string;
+  /** What a person called it, and what they wrote. Never touched by a scan. */
+  label: string;
+  note: string;
+  first_seen: number;
+  last_seen: number;
+};
+
+/** One reading of one machine, from `sysmon`. Every byte count is a byte count. */
+export type SystemStats = {
+  at: number;
+  host: { name: string; os: string; kernel: string; arch: string; uptime_s: number };
+  cpu_pct: number;
+  cpu_cores: number;
+  load: [number, number, number];
+  memory: { total: number; used: number; available: number; swap_total: number; swap_used: number };
+  disks: { mount: string; fs: string; total: number; available: number }[];
+  networks: { interface: string; rx_bytes: number; tx_bytes: number; rx_bps?: number; tx_bps?: number }[];
+  temperatures?: { label: string; celsius: number; max_celsius?: number }[];
+};
+
+/** Which optional services this controller can currently see, and where. `null` for one it
+ *  cannot find — which is an ordinary state, not an error: both are optional. */
+export type Agents = { system: string | null; network: string | null };

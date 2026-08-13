@@ -16,6 +16,7 @@ import "./styles/commands.css";
 import "./styles/plan.css";
 import "./styles/settings.css";
 import "./styles/memory.css";
+import "./styles/network.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

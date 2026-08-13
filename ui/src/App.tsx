@@ -11,13 +11,14 @@ import { CommandTesterPage } from "./pages/commands/CommandTesterPage";
 import { HouseSettingsPage } from "./pages/settings/HouseSettingsPage";
 import { WorldModelPage } from "./pages/world/WorldModelPage";
 import { MemoryPage } from "./pages/memory/MemoryPage";
+import { NetworkPage } from "./pages/network/NetworkPage";
 import logo from "./juno-logo.svg";
 import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simulation";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "world" | "automations" | "commands" | "memory" | "logs" | "settings";
+type View = "design" | "world" | "automations" | "commands" | "memory" | "network" | "logs" | "settings";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
@@ -25,6 +26,10 @@ const VIEWS: { id: View; label: string }[] = [
   { id: "automations", label: "Automations" },
   { id: "commands", label: "Command Tester" },
   { id: "memory", label: "Memory" },
+  // Not "Devices": these are the things Juno does *not* drive — a switch, a UPS, a router — and
+  // calling them devices next to a System Design tab full of actual devices is how somebody
+  // looks for their dimmer in here.
+  { id: "network", label: "Network" },
   { id: "logs", label: "Logs" },
   { id: "settings", label: "House Settings" },
 ];
@@ -140,6 +145,8 @@ export default function App() {
             ? <CommandTesterPage project={project} refresh={refresh} />
             : view === "memory"
             ? <MemoryPage project={project} refresh={refresh} />
+            : view === "network"
+            ? <NetworkPage />
             : view === "logs"
             ? <LogsPage project={project} />
             : <HouseSettingsPage project={project} refresh={refresh} />}

@@ -1,0 +1,94 @@
+/* The Network page: what is on this network, and what this box is doing.
+   Borrows `.logs-head`, `.pane`, `.act`, `.empty`, `.mono`, `.small` and `.dim` from the shared
+   sheets — the only things here are the stat cards and the device table. */
+
+.network-page { display: flex; flex-direction: column; gap: 1rem; }
+
+/* -- a service that is not running -- */
+.network-missing {
+  border: 1px dashed var(--line, #2a2f36);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+  max-width: 70ch;
+}
+.network-missing h3 { margin: 0 0 0.35rem; font-size: 0.95rem; }
+.network-missing p { margin: 0 0 0.4rem; opacity: 0.75; }
+.network-missing code { font-size: 0.85em; }
+
+.network-problem {
+  color: var(--bad, #e2685f);
+  margin: 0;
+  max-width: 70ch;
+}
+
+/* -- the controller's own hardware -- */
+.network-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: 0.6rem;
+}
+.network-stats .stat {
+  border: 1px solid var(--line, #2a2f36);
+  border-radius: 10px;
+  padding: 0.6rem 0.75rem;
+}
+.network-stats .stat.wide { grid-column: span 2; }
+.network-stats .stat.warn { border-color: var(--bad, #e2685f); }
+.network-stats .stat p { margin: 0.15rem 0 0; }
+.stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-weight: 600;
+  font-size: 0.9rem;
+  margin-bottom: 0.35rem;
+}
+/* The icon in a `.wide` head sits before the name rather than being pushed apart by the
+   space-between the meters need. */
+.stat.wide .stat-head { justify-content: flex-start; }
+.stat-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(127, 127, 127, 0.22);
+  overflow: hidden;
+}
+.stat-bar .fill { height: 100%; background: var(--accent, #5aa9e6); }
+.stat-bar .fill.hot { background: var(--bad, #e2685f); }
+
+/* -- everything on the network -- */
+.network-table { width: 100%; border-collapse: collapse; }
+.network-table th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 0.78rem;
+  opacity: 0.6;
+  padding: 0.4rem 0.5rem;
+  border-bottom: 1px solid var(--line, #2a2f36);
+}
+.network-table td {
+  padding: 0.5rem;
+  border-bottom: 1px solid var(--line, #2a2f36);
+  vertical-align: top;
+}
+.network-notes { max-width: 24rem; }
+.network-notes input, .network-notes textarea { width: 100%; margin-bottom: 0.3rem; }
+.network-notes textarea { min-height: 3.2rem; resize: vertical; }
+.network-note-actions { display: flex; gap: 0.35rem; }
+/* A button rather than a div: the whole cell is the edit affordance, and something you tab to
+   and press Enter on has to be a control. */
+.network-note-open {
+  background: none;
+  border: none;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  width: 100%;
+}
+.network-note-open:hover strong { text-decoration: underline; }
+.network-actions { display: flex; gap: 0.35rem; white-space: nowrap; }
+.network-actions .act { display: inline-flex; align-items: center; gap: 0.3rem; }
