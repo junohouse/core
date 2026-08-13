@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pause, Play } from "lucide-react";
-import type { HouseSnapshot, Project, WorldModel } from "../../api";
+import type { Binding, HouseSnapshot, Project, WorldModel } from "../../api";
 import { poseAppearsOnFloor, poseOnFloor } from "../../lib/world";
 import { snapshotChanges } from "./evaluate";
 import type { TestExchange } from "./model";
@@ -45,6 +45,7 @@ export function WorldDiff({ project, world, before, after, exchanges }: {
   [before, changes, frameIndex, timeline]);
   const changed = useMemo(() => new Set(changes.map((change) => change.id)), [changes]);
   const snapshot = frame.snapshot;
+  const bindings = useMemo(() => project.devices.flatMap((device) => device.bindings), [project.devices]);
 
   useEffect(() => {
     setFrameIndex(0);
@@ -53,12 +54,12 @@ export function WorldDiff({ project, world, before, after, exchanges }: {
 
   useEffect(() => {
     if (!world?.floors.length) return;
-    const focused = floorForChanges(world, focusChanges.map((change) => change.id));
+    const focused = floorForChanges(world, bindings, focusChanges.map((change) => change.id));
     if (focused) setFloorId(focused);
     else if (!world.floors.some((floor) => floor.id === floorId)) setFloorId(world.floors[0].id);
     // A manual floor selection remains until the animation advances to another state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [world, frameIndex, focusChanges]);
+  }, [world, bindings, frameIndex, focusChanges]);
 
   useEffect(() => {
     if (!playing || timeline.length <= 1) return;
@@ -76,8 +77,6 @@ export function WorldDiff({ project, world, before, after, exchanges }: {
   const devices = new Map(snapshot.rooms.flatMap((room) => room.devices.map((device) => [device.id, device])));
   const roomStates = new Map(snapshot.rooms.map((room) => [room.id,
     room.devices.some((device) => device.kind.includes("light") && device.active)]));
-  const bindings = project.devices.flatMap((device) => device.bindings);
-
   function selectFrame(index: number) {
     setPlaying(false);
     setFrameIndex(index);
@@ -129,6 +128,11 @@ export function WorldDiff({ project, world, before, after, exchanges }: {
           const saved = world?.placements[String(binding.id)];
           const pose = saved && world ? poseOnFloor(saved, world.floors, floor.id) : undefined;
           if (!pose) return [];
+          // Imported plans may not carry Core room ids. A current room title is still an
+          // authoritative link when it exactly names a drawn space; do not repeat that fixture
+          // on another storey merely because an old placement marked it as cross-floor.
+          const titledFloors = world ? floorsForCurrentRoom(world, binding.room) : [];
+          if (titledFloors.length > 0 && !titledFloors.includes(floor.id)) return [];
           const device = devices.get(binding.id);
           if (!device || (!binding.kind.includes("light") && !binding.kind.includes("sensor"))) return [];
           const isLight = binding.kind.includes("light");
@@ -151,10 +155,16 @@ export function WorldDiff({ project, world, before, after, exchanges }: {
   </section>;
 }
 
-function floorForChanges(world: WorldModel, bindings: number[]) {
+function floorForChanges(world: WorldModel, projectBindings: Binding[], changedBindings: number[]) {
   const score = new Map<string, number>();
-  for (const binding of bindings) {
-    const pose = world.placements[String(binding)];
+  for (const bindingId of changedBindings) {
+    const binding = projectBindings.find((candidate) => candidate.id === bindingId);
+    const titledFloors = floorsForCurrentRoom(world, binding?.room);
+    if (titledFloors.length > 0) {
+      for (const floorId of titledFloors) score.set(floorId, (score.get(floorId) ?? 0) + 4);
+      continue;
+    }
+    const pose = world.placements[String(bindingId)];
     if (!pose) continue;
     for (const floor of world.floors) {
       if (poseAppearsOnFloor(pose, floor.id)) {
@@ -167,4 +177,16 @@ function floorForChanges(world: WorldModel, bindings: number[]) {
     }
   }
   return [...score].sort((left, right) => right[1] - left[1])[0]?.[0];
+}
+
+function floorsForCurrentRoom(world: WorldModel, room: string | null | undefined) {
+  if (!room?.trim()) return [];
+  const title = normalTitle(room);
+  return world.floors
+    .filter((floor) => floor.spaces.some((space) => normalTitle(space.name) === title))
+    .map((floor) => floor.id);
+}
+
+function normalTitle(title: string) {
+  return title.toLocaleLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "");
 }
