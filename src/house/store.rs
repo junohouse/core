@@ -575,6 +575,21 @@ impl Store {
         Ok(())
     }
 
+    pub fn save_scheduled_actions(
+        &self,
+        scheduled: &[crate::house::automation::ScheduledActions],
+    ) -> Result<()> {
+        self.set_meta("scheduled_actions", &serde_json::to_string(scheduled)?)
+    }
+
+    pub fn load_scheduled_actions(
+        &self,
+    ) -> Result<Vec<crate::house::automation::ScheduledActions>> {
+        self.meta("scheduled_actions")?
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
     pub fn load_project(&self) -> Result<Option<Project>> {
         let doc: Option<String> = self
             .config
@@ -2017,6 +2032,7 @@ impl Runtime {
     pub fn save(&self, store: &Store) -> Result<()> {
         store.save_project(&self.project)?;
         store.save_automations(&self.durable_automations())?;
+        store.save_scheduled_actions(self.durable_scheduled_actions())?;
         store.save_state(self.durable_state())?;
         for device in self.project.devices.iter().map(|d| d.id) {
             if let Some(inst) = self.instance(device) {
@@ -2032,12 +2048,14 @@ impl Runtime {
         let Some(project) = store.load_project()? else {
             return Ok(Vec::new());
         };
-        Ok(self.replace_project(
+        let problems = self.replace_project(
             project,
             store.load_automations()?,
             store.load_state()?,
             store.load_scratch()?,
-        ))
+        );
+        self.restore_scheduled_actions(store.load_scheduled_actions()?);
+        Ok(problems)
     }
 
     /// Replace this controller's whole project, whatever it was read from.
@@ -2067,6 +2085,12 @@ impl Runtime {
                 ));
             }
         }
+        // A project import replaces the house rather than merging with it. Waiting commands
+        // contain room and binding ids from the old project, so carrying them across could act
+        // on an unrelated room whose new id happens to be the same. Startup restoration adds
+        // the queue back only after restoring its matching project.
+        self.scheduled_actions.clear();
+        self.next_scheduled_action = 0;
         self.project = project;
 
         // Instances are created from the restored project, not from `add_device`.

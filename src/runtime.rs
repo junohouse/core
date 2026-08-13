@@ -401,6 +401,10 @@ pub struct Runtime {
     /// Timers that are counting down: `StateFor` triggers that have been satisfied, and
     /// boolean sensors that never report their own clear. See [`Runtime::tick_timers`].
     pub(crate) timers: Vec<Pending>,
+    /// One-shot command groups waiting for a person-requested deadline. Unlike `timers`, these
+    /// are durable: the AI is not the clock, and a controller restart must not strand a lit path.
+    pub(crate) scheduled_actions: Vec<crate::house::automation::ScheduledActions>,
+    pub(crate) next_scheduled_action: u32,
     /// When a person last asked the house for something, in unix seconds.
     ///
     /// Read by [`Runtime::moment`] to keep the assistant from speaking over somebody who is
@@ -479,6 +483,8 @@ struct TestingSnapshot {
     browse: BTreeMap<BindingId, BrowseResults>,
     next_poll: BTreeMap<DeviceId, std::time::Instant>,
     timers: Vec<Pending>,
+    scheduled_actions: Vec<crate::house::automation::ScheduledActions>,
+    next_scheduled_action: u32,
     presence: BTreeMap<crate::house::project::RoomId, i64>,
     arrived: Option<i64>,
     empty_since: Option<i64>,
@@ -556,6 +562,8 @@ impl Runtime {
             revision_listener: None,
             cause: Cause::PERSON,
             timers: Vec::new(),
+            scheduled_actions: Vec::new(),
+            next_scheduled_action: 0,
             last_person_command: 0,
             presence: BTreeMap::new(),
             arrived: None,
@@ -598,6 +606,8 @@ impl Runtime {
                 browse: self.browse.clone(),
                 next_poll: std::mem::take(&mut self.next_poll),
                 timers: self.timers.clone(),
+                scheduled_actions: self.scheduled_actions.clone(),
+                next_scheduled_action: self.next_scheduled_action,
                 presence: self.presence.clone(),
                 arrived: self.arrived,
                 empty_since: self.empty_since,
@@ -624,6 +634,8 @@ impl Runtime {
             self.browse = snapshot.browse;
             self.next_poll = snapshot.next_poll;
             self.timers = snapshot.timers;
+            self.scheduled_actions = snapshot.scheduled_actions;
+            self.next_scheduled_action = snapshot.next_scheduled_action;
             self.presence = snapshot.presence;
             self.arrived = snapshot.arrived;
             self.empty_since = snapshot.empty_since;
@@ -690,6 +702,16 @@ impl Runtime {
             }
         }
         automations
+    }
+
+    /// Testing Mode may create and fire delayed actions while reviewing an AI scenario. Save the
+    /// real queue that was snapshotted on entry, never the simulated queue visible to that test.
+    pub(crate) fn durable_scheduled_actions(
+        &self,
+    ) -> &[crate::house::automation::ScheduledActions] {
+        self.testing
+            .as_ref()
+            .map_or(&self.scheduled_actions, |saved| &saved.scheduled_actions)
     }
 
     // -- who is about ------------------------------------------------------------------------

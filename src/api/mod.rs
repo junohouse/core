@@ -714,7 +714,7 @@ fn housekeeping_loop(
     let mut housekeeping = Housekeeping::default();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        {
+        let scheduled_changed = {
             // Deciding only: all of this is in-memory bookkeeping, so the lock is held for
             // microseconds. Anything that touches a network is below, with it released.
             let mut rt = rt.lock();
@@ -726,11 +726,15 @@ fn housekeeping_loop(
             // And one waiting for a room to stay empty has nothing to wait for but the room
             // staying empty.
             rt.tick_timers();
+            // A person-requested one-shot action has the same clock owner, but is durable and
+            // deliberately not represented as a standing automation.
+            let scheduled_changed = rt.tick_scheduled_actions();
             // Adapters: start what the project asks for, and turn whatever their reader
             // threads parked into ordinary state. Reader threads never take this lock, so
             // this is the only place their traffic lands.
             rt.tick_adapters();
-        }
+            scheduled_changed
+        };
         // The blocking half, with nothing held. A device that has been unplugged costs its
         // own timeout here and nobody else's.
         for problem in crate::transport::pump(&rt, &io) {
@@ -739,6 +743,13 @@ fn housekeeping_loop(
                 .record_log(None, "warn", format!("transport: {problem}"));
         }
         crate::transport::listen(&rt, &io);
+
+        if scheduled_changed && let Some(store) = store.as_ref() {
+            let scheduled = rt.lock().durable_scheduled_actions().to_vec();
+            if let Err(error) = store.lock().save_scheduled_actions(&scheduled) {
+                eprintln!("scheduled actions: could not save completed queue: {error:#}");
+            }
+        }
 
         // Locks released before touching the disk: writing history must never be the reason a
         // light takes a moment to come on.

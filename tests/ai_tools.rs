@@ -183,6 +183,115 @@ fn ai_can_switch_every_light_in_the_house_with_one_command() {
 }
 
 #[test]
+fn ai_can_light_a_bedtime_route_now_and_turn_only_the_path_off_later() {
+    let mut rt = house();
+    rt.add_device("test.lamp", "Hallway Light")
+        .expect("a hallway lamp");
+    rt.add_device("test.lamp", "Bedroom Light")
+        .expect("a bedroom lamp");
+    let kitchen = rt.project.add_room("kitchen-import-key", "Kitchen");
+    let hallway = rt.project.add_room("hall-import-key", "Hallway");
+    let bedroom = rt.project.add_room("bedroom-import-key", "Bedroom");
+    let bindings = rt
+        .project
+        .bindings
+        .iter()
+        .map(|binding| (binding.name.clone(), binding.id))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    rt.project.assign(kitchen, bindings["Hall Light"]);
+    rt.project.assign(hallway, bindings["Hallway Light"]);
+    rt.project.assign(bedroom, bindings["Bedroom Light"]);
+
+    for room in ["Kitchen", "Hallway", "Bedroom"] {
+        let on = ai::execute(
+            &mut rt,
+            &ai::ToolCall {
+                name: "room_command".into(),
+                arguments: serde_json::json!({
+                    "room": room, "command": "all_lights_on", "args": { "level": 20 },
+                }),
+            },
+            &ai::Ctx::room_only(None),
+        );
+        assert_eq!(on["ok"], true, "{on}");
+    }
+
+    let scheduled = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "schedule_actions".into(),
+            arguments: serde_json::json!({
+                "delay_seconds": 90,
+                "actions": [
+                    { "room": "Kitchen", "command": "all_lights_off" },
+                    { "room": "Hallway", "command": "all_lights_off" },
+                ],
+            }),
+        },
+        &ai::Ctx {
+            room: Some(kitchen),
+            surface: junod::runtime::Surface::Voice,
+            store: None,
+            person: None,
+            evidence: None,
+        },
+    );
+    assert_eq!(scheduled["ok"], true, "{scheduled}");
+    assert_eq!(scheduled["actions"].as_array().map(Vec::len), Some(2));
+    let due = scheduled["due"].as_i64().expect("deadline returned");
+    assert_eq!(rt.scheduled_actions().len(), 1);
+    assert!(!rt.tick_scheduled_actions_at(due - 1));
+    assert!(rt.tick_scheduled_actions_at(due));
+
+    for name in ["Hall Light", "Hallway Light"] {
+        assert_eq!(
+            rt.state_of(bindings[name])
+                .and_then(|state| state.get("on")),
+            Some(&Value::Bool(false)),
+            "{name} should turn off after the walking delay"
+        );
+    }
+    assert_eq!(
+        rt.state_of(bindings["Bedroom Light"])
+            .and_then(|state| state.get("on")),
+        Some(&Value::Bool(true)),
+        "the destination stays lit"
+    );
+    assert!(rt.scheduled_actions().is_empty());
+}
+
+#[test]
+fn delayed_actions_persist_and_testing_mode_discards_test_only_schedules() {
+    use junod::house::automation::Action;
+    use junod::house::store::Store;
+    use junod::runtime::Surface;
+
+    let mut rt = house();
+    let room = rt.project.add_room("kitchen", "Kitchen");
+    let binding = rt.project.bindings[0].id;
+    rt.project.assign(room, binding);
+    let action = Action::Room {
+        room,
+        command: "all_lights_off".into(),
+        args: Default::default(),
+    };
+    let real = rt
+        .schedule_actions(120, vec![action.clone()], Surface::Voice)
+        .expect("valid real schedule");
+    let store = Store::memory().expect("store opens");
+    rt.save(&store).expect("schedule saves");
+    assert_eq!(store.load_scheduled_actions().unwrap(), vec![real.clone()]);
+
+    rt.set_testing_mode(true);
+    rt.schedule_actions(30, vec![action], Surface::Ui)
+        .expect("valid simulated schedule");
+    rt.save(&store).expect("testing save keeps real queue");
+    assert_eq!(store.load_scheduled_actions().unwrap(), vec![real.clone()]);
+    rt.set_testing_mode(false);
+    assert_eq!(rt.scheduled_actions(), &[real]);
+}
+
+#[test]
 fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
     let mut rt = house();
     let light = rt
@@ -791,6 +900,8 @@ fn both_tiers_reason_from_immediate_goals_without_requiring_device_words() {
         assert!(prompt.contains("I gotta pee"), "{prompt}");
         assert!(prompt.contains("practical end goal"), "{prompt}");
         assert!(prompt.contains("necessary transit rooms"), "{prompt}");
+        assert!(prompt.contains("schedule_actions once"), "{prompt}");
+        assert!(prompt.contains("Keep the destination lit"), "{prompt}");
         assert!(prompt.contains("distinct from a social cue"), "{prompt}");
     }
 }

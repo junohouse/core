@@ -36,6 +36,7 @@
 use crate::driver::Args;
 use crate::driver::DeviceId;
 use crate::floorplan::{Going, ItemKind};
+use crate::house::automation::Action;
 use crate::house::command::{Command, Issued};
 use crate::house::project::{BindingId, Project, RoomId};
 use crate::runtime::{Cause, Runtime, Surface};
@@ -1342,6 +1343,22 @@ fn automation_input_schema() -> Value {
     json!({ "oneOf": [saved_automation_schema(), draft_automation_schema()] })
 }
 
+fn scheduled_action_schema() -> Value {
+    json!({ "oneOf": [
+        { "type": "object", "properties": {
+            "room": { "type": "string", "description": "Current room title or spoken alias" },
+            "command": { "type": "string" },
+            "args": { "type": "object" }
+        }, "required": ["room", "command"], "additionalProperties": false },
+        { "type": "object", "properties": {
+            "device": { "type": "string" },
+            "room": { "type": "string", "description": "Room for device disambiguation" },
+            "command": { "type": "string" },
+            "args": { "type": "object" }
+        }, "required": ["device", "command"], "additionalProperties": false }
+    ] })
+}
+
 /// Everything a tool is given besides its own arguments.
 ///
 /// A struct rather than a list of parameters because this grew once already: adding the store
@@ -1512,6 +1529,38 @@ pub const TOOLS: &[Tool] = &[
             }, "required": ["command"] })
         },
         run: house_command,
+    },
+    Tool {
+        name: "schedule_actions",
+        description: "Schedule one group of room/device actions to run once after a delay. Core \
+                      owns the clock, persists the plan, and executes it even if the AI disconnects. \
+                      For a journey, light the destination and route immediately, then schedule \
+                      only the source/transit lights to turn off after enough walking time. Never \
+                      schedule unlock/open/disarm.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "delay_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "actions": { "type": "array", "minItems": 1, "maxItems": 16,
+                    "items": scheduled_action_schema() }
+            }, "required": ["delay_seconds", "actions"] })
+        },
+        run: schedule_actions,
+    },
+    Tool {
+        name: "list_scheduled_actions",
+        description: "List one-shot actions still waiting for their deadline.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: list_scheduled_actions,
+    },
+    Tool {
+        name: "cancel_scheduled_action",
+        description: "Cancel one waiting one-shot action group by its scheduled id.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "scheduled": { "type": "integer" }
+            }, "required": ["scheduled"] })
+        },
+        run: cancel_scheduled_action,
     },
     Tool {
         name: "discover",
@@ -1821,6 +1870,7 @@ pub fn is_reading_tool(name: &str) -> bool {
             | "list_devices"
             | "list_suggestions"
             | "query_history"
+            | "list_scheduled_actions"
     )
 }
 
@@ -2845,6 +2895,116 @@ fn house_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             "rooms": completed,
             "unassigned": unassigned_completed,
         })
+    }
+}
+
+fn resolve_scheduled_action(rt: &Runtime, value: &Value, cx: &Ctx) -> Result<Action, String> {
+    let Some(command) = str_arg(value, "command") else {
+        return Err("every delayed action needs a command".into());
+    };
+    let args = nested_args(value);
+    if let Some(device) = str_arg(value, "device") {
+        let room = match str_arg(value, "room") {
+            Some(room) => Some(resolve_room(&rt.project, &room).map_err(|e| e.to_string())?),
+            None => cx.room,
+        };
+        let binding = resolve_device(rt, &device, room).map_err(|e| e.to_string())?;
+        Ok(Action::Device {
+            binding,
+            command,
+            args,
+        })
+    } else if let Some(room) = str_arg(value, "room") {
+        Ok(Action::Room {
+            room: resolve_room(&rt.project, &room).map_err(|e| e.to_string())?,
+            command,
+            args,
+        })
+    } else {
+        Err("every delayed action needs a room or device".into())
+    }
+}
+
+fn scheduled_action_result(rt: &Runtime, action: &Action) -> Value {
+    match action {
+        Action::Room {
+            room,
+            command,
+            args,
+        } => json!({
+            "room": rt.project.room(*room).map(|room| room.title.clone()).unwrap_or_else(|| room.to_string()),
+            "command": command,
+            "args": args,
+        }),
+        Action::Device {
+            binding,
+            command,
+            args,
+        } => json!({
+            "device": rt.project.binding(*binding).map(|binding| binding.name.clone()).unwrap_or_else(|| binding.to_string()),
+            "room": rt.project.room_of(*binding).and_then(|room| rt.project.room(room)).map(|room| room.title.clone()),
+            "command": command,
+            "args": args,
+        }),
+    }
+}
+
+fn schedule_actions(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(delay) = a.get("delay_seconds").and_then(Value::as_u64) else {
+        return json!({ "error": "delay_seconds is required" });
+    };
+    let Some(values) = a.get("actions").and_then(Value::as_array) else {
+        return json!({ "error": "actions must be a non-empty list" });
+    };
+    if values.is_empty() || values.len() > 16 {
+        return json!({ "error": "actions must contain between 1 and 16 items" });
+    }
+    let mut actions = Vec::with_capacity(values.len());
+    for value in values {
+        match resolve_scheduled_action(rt, value, cx) {
+            Ok(action) => actions.push(action),
+            Err(error) => return json!({ "error": error }),
+        }
+    }
+    let delay = match u32::try_from(delay) {
+        Ok(delay) => delay,
+        Err(_) => return json!({ "error": "delay_seconds is too large" }),
+    };
+    match rt.schedule_actions(delay, actions, cx.surface) {
+        Ok(scheduled) => json!({
+            "ok": true,
+            "scheduled": scheduled.id,
+            "due": scheduled.due,
+            "delay_seconds": delay,
+            "actions": scheduled.actions.iter().map(|action| scheduled_action_result(rt, action)).collect::<Vec<_>>(),
+        }),
+        Err(problems) => json!({ "error": problems.join("; ") }),
+    }
+}
+
+fn list_scheduled_actions(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
+    let now = rt.now();
+    json!({
+        "scheduled_actions": rt.scheduled_actions().iter().map(|scheduled| json!({
+            "scheduled": scheduled.id,
+            "due": scheduled.due,
+            "in_seconds": (scheduled.due - now).max(0),
+            "actions": scheduled.actions.iter().map(|action| scheduled_action_result(rt, action)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn cancel_scheduled_action(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+    let Some(id) = a.get("scheduled").and_then(Value::as_u64) else {
+        return json!({ "error": "scheduled is required" });
+    };
+    let Ok(id) = u32::try_from(id) else {
+        return json!({ "error": "scheduled id is too large" });
+    };
+    if rt.cancel_scheduled_action(id) {
+        json!({ "ok": true, "cancelled": id })
+    } else {
+        json!({ "error": format!("no scheduled action {id}") })
     }
 }
 
@@ -4018,6 +4178,12 @@ const GOAL_ORIENTED_GUIDANCE: &str = "GOAL-ORIENTED ACTIVITY\n\
          unrelated media, access control, security, automations, or rooms that are not part of the \
          goal. If the activity or destination genuinely has more than one plausible meaning, ask \
          one short question.\n\
+         For a journey such as \"I'm going to bed\" from the kitchen, light the destination and \
+         necessary path immediately. Then use schedule_actions once to turn off the room being \
+         left and any transit rooms after enough walking time; roughly 60–120 seconds is a useful \
+         default for an ordinary indoor route, adjusted for the actual plan. Keep the destination \
+         lit unless the person explicitly asks for it to go dark too. Do not wait in the model and \
+         do not create a standing automation for this one journey.\n\
          Before choosing an inferred lighting level, compare the exact local time, solar/daylight \
          context, current room and route state, and applicable household or personal memories. A \
          useful default after bedtime is a narrow, warm 10–25 percent path; evening may be \
