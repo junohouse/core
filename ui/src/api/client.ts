@@ -12,7 +12,7 @@ import type {
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Floorplan,
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
-  WorldModel, HouseSnapshot, AiTestExpectationRevision,
+  WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
   WorkingMemory,
   Sighted, SystemStats, Agents,
 } from "./types";
@@ -140,6 +140,27 @@ async function reviseAiTestExpectations(
     throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
   }
   const body = await response.json().catch(() => ({})) as AiTestExpectationRevision;
+  if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
+  return body;
+}
+
+async function generateAiTestScenario(
+  prompt: string,
+  room: string,
+  available: { rooms: string[]; devices: { name: string; room: string | null; kind: string }[] },
+): Promise<AiTestScenarioGeneration> {
+  const path = `${aiBase()}/tests/generate`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt, room, available }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const body = await response.json().catch(() => ({})) as AiTestScenarioGeneration;
   if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
 }
@@ -273,6 +294,10 @@ export const api = {
   /** Revise only an evaluation oracle. This endpoint exposes no Core control tools and never
    * runs the scenario; the returned conditions remain editable and require human review. */
   reviseAiTestExpectations,
+
+  /** Author editable scenario metadata from only the person's prompt and selected source room.
+   * The auxiliary model receives no controller tools and cannot execute the situation. */
+  generateAiTestScenario,
 
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
 

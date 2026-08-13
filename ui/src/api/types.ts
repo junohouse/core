@@ -274,6 +274,17 @@ export type AiTestExpectationRevision = {
   seconds?: number;
   error?: string;
 };
+export type AiTestScenarioGeneration = {
+  ok?: boolean;
+  title?: string;
+  purpose?: string;
+  complexity?: number;
+  setup?: { room: string; state: "on" | "off"; level?: number }[];
+  expected?: Record<string, unknown>[];
+  route?: string;
+  seconds?: number;
+  error?: string;
+};
 export type SpatialPreview = {
   ok?: boolean; observed_spaces: string[]; illuminated_spaces: string[];
   findings: { level: "warning" | "info"; binding?: number; spaces?: string[]; message: string }[];

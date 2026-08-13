@@ -375,29 +375,55 @@ function NewScenario({ project, onCancel, onCreate }: {
   project: Project; onCancel: () => void; onCreate: (scenario: AiTestScenario) => void;
 }) {
   const first = project.rooms[0]?.title ?? "";
-  const [title, setTitle] = useState("New AI situation");
   const [source, setSource] = useState(first);
-  const [complexity, setComplexity] = useState<AiTestScenario["complexity"]>(3);
-  const [prompts, setPrompts] = useState("Turn on the lights.");
-  const [why, setWhy] = useState("A custom controller behavior to review.");
-  function create() {
-    const lines = prompts.split("\n").map((line) => line.trim()).filter(Boolean);
-    if (!title.trim() || !source || !lines.length) return;
-    onCreate({ id: uid("scenario"), title: title.trim(), complexity, room: source, prompts: lines,
-      why: why.trim(), custom: true, verdict: "pending",
-      setup: [{ id: uid("setup"), room: source, state: "off" }],
-      expected: [{ id: uid("expected"), type: "room_lights", room: source, state: "on" }] });
+  const [prompt, setPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function create() {
+    const said = prompt.trim();
+    if (!source || !said || busy) return;
+    setBusy(true);
+    try {
+      const available = {
+        rooms: project.rooms.map((room) => room.title),
+        devices: project.devices.flatMap((device) => device.bindings.map((binding) => ({
+          name: binding.name, room: binding.room, kind: binding.kind,
+        }))),
+      };
+      const generated = await api.generateAiTestScenario(said, source, available);
+      if (!generated.title?.trim() || !generated.purpose?.trim()) {
+        throw new Error("AI returned an incomplete situation");
+      }
+      const complexity = Math.max(1, Math.min(5, Math.round(generated.complexity ?? 3))) as AiTestScenario["complexity"];
+      const setup: TestSetup[] = (generated.setup ?? []).map((item) => ({
+        id: uid("setup"), room: item.room || source, state: item.state === "on" ? "on" : "off",
+        ...(item.state === "on" && typeof item.level === "number" ? { level: item.level } : {}),
+      }));
+      onCreate({
+        id: uid("scenario"), title: generated.title.trim(), complexity, room: source,
+        prompts: [said], why: generated.purpose.trim(), custom: true, verdict: "pending", setup,
+        expected: normaliseExpected(generated.expected, source),
+      });
+      toast.success("Situation generated — review or edit it before running");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
   }
   return <section className="ai-test-new card">
     <div className="ai-test-section-head"><b>Add a situation</b><button className="icon-btn" onClick={onCancel}><X size={16} /></button></div>
     <div className="ai-test-editor-grid">
-      <label>Title<input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} /></label>
-      <label>Complexity<select value={complexity} onChange={(event) => setComplexity(Number(event.target.value) as AiTestScenario["complexity"])}>{[1, 2, 3, 4, 5].map((value) => <option key={value}>{value}</option>)}</select></label>
       <label>Source room<RoomSelect rooms={project.rooms.map((room) => room.title)} value={source} onChange={setSource} /></label>
-      <label className="wide">Purpose<input value={why} onChange={(event) => setWhy(event.target.value)} /></label>
-      <label className="wide">Conversation · one prompt per line<textarea rows={5} value={prompts} onChange={(event) => setPrompts(event.target.value)} /></label>
+      <label className="wide">User prompt<textarea autoFocus rows={5} value={prompt}
+        placeholder="e.g. I’m going to bed."
+        onChange={(event) => setPrompt(event.target.value)} /></label>
     </div>
-    <div className="ai-test-new-actions"><button className="act quiet" onClick={onCancel}>Cancel</button><button className="act primary" onClick={create}>Add and edit conditions</button></div>
+    <p className="hint">An isolated auxiliary AI will generate the title, purpose, complexity, starting world, and expected results. You can edit all of them afterward.</p>
+    <div className="ai-test-new-actions"><button className="act quiet" disabled={busy} onClick={onCancel}>Cancel</button>
+      <button className="act primary" disabled={busy || !source || !prompt.trim()} onClick={() => void create()}>
+        {busy ? <LoaderCircle className="spin-icon" size={14} /> : <Sparkles size={14} />}
+        {busy ? "Generating" : "Generate situation"}
+      </button></div>
   </section>;
 }
 
