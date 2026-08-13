@@ -34,8 +34,12 @@ const checks = evaluateExpectations([
   { id: "guest", type: "room_unchanged", room: "Guest Bedroom" },
   { id: "reply", type: "reply_contains", text: "done" },
   { id: "context", type: "room_context", room: "Bedroom" },
+  { id: "scheduled", type: "scheduled_room_lights", room: "Guest Bedroom", state: "off",
+    min_seconds: 60, max_seconds: 120 },
 ], snapshot(0), snapshot(25), [{ prompt: "Dim it", turn: {
-  reply: "Done", room: "Bedroom", tool_calls: [], seconds: .1,
+  reply: "Done", room: "Bedroom", tool_calls: [{ name: "schedule_actions", arguments: {
+    delay_seconds: 90, actions: [{ room: "Guest Bedroom", command: "all_lights_off" }],
+  } }], seconds: .1,
 } }]);
 assert.ok(checks.every((check) => check.passed), checks);
 
@@ -53,4 +57,3 @@ assert.match(staleTitle[0].detail, /current title/i,
   "a renamed room is surfaced for manual repair instead of matching an import key");
 
 console.log("AI test suite checks passed");
-

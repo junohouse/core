@@ -11,6 +11,7 @@ export type TestSetup = {
 
 export type TestExpectation =
   | { id: string; type: "room_lights"; room: string; state: "on" | "off"; level?: number; tolerance?: number }
+  | { id: string; type: "scheduled_room_lights"; room: string; state: "on" | "off"; min_seconds?: number; max_seconds?: number }
   | { id: string; type: "room_unchanged"; room: string }
   | { id: string; type: "no_changes" }
   | { id: string; type: "asks" }

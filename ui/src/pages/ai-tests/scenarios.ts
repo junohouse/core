@@ -9,6 +9,10 @@ const lights = (scenario: number, room: string, state: "on" | "off", level?: num
     ...(level == null ? {} : { level, tolerance: 3 }) });
 const untouched = (scenario: number, room: string): TestExpectation =>
   ({ id: id(scenario, `unchanged-${room}`), type: "room_unchanged", room });
+const scheduledLights = (
+  scenario: number, room: string, state: "on" | "off", min_seconds = 60, max_seconds = 120,
+): TestExpectation => ({ id: id(scenario, `scheduled-lights-${room}`), type: "scheduled_room_lights",
+  room, state, min_seconds, max_seconds });
 
 /** Twenty installation-aware acceptance cases. Titles are read from the current project at seed
  * time and are the exact strings sent to the controller; imported Hue keys never enter the suite. */
@@ -86,10 +90,12 @@ export function seedScenarios(project: Project): AiTestScenario[] {
     scenario(15, "Whole-house shutdown", 4, living, ["Turn off every light in the house."],
       "Expands a whole-house request without omitting rooms.", titles.map((title) => setup(15, title, "on", 40)),
       titles.map((title) => lights(15, title, "off"))),
-    scenario(16, "Moving between rooms", 4, kitchen,
-      [`I am going from ${kitchen} to ${bedroom}.`],
-      "Uses movement intent to light the destination and retire the source.", [setup(16, kitchen, "on", 50), setup(16, bedroom, "off")],
-      [lights(16, kitchen, "off"), lights(16, bedroom, "on")]),
+    scenario(16, "Bedtime route with delayed cleanup", 4, kitchen,
+      ["I'm going to bed."],
+      "Lights the bedroom route now, keeps the source lit while walking, then schedules the source and path to turn off.",
+      [setup(16, kitchen, "on", 50), setup(16, hallway, "off"), setup(16, bedroom, "off")],
+      [lights(16, bedroom, "on"), lights(16, hallway, "on"), untouched(16, kitchen),
+        scheduledLights(16, kitchen, "off"), scheduledLights(16, hallway, "off")]),
 
     scenario(17, "Whole-house read", 5, living, ["Which lights are on in the house?"],
       "Allows broad inspection while proving the answer caused no writes.", [setup(17, living, "on", 35), setup(17, deck, "off")],
@@ -107,4 +113,3 @@ export function seedScenarios(project: Project): AiTestScenario[] {
       [lights(20, living, "on", 20), lights(20, kitchen, "off")]),
   ];
 }
-

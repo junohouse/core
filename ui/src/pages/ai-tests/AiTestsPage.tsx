@@ -14,7 +14,12 @@ function restore(project: Project): AiTestScenario[] {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as unknown;
     if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((item) => item && typeof item === "object")) {
-      return parsed as AiTestScenario[];
+      const saved = parsed as AiTestScenario[];
+      const delayedRoute = seedScenarios(project).find((scenario) => scenario.id === "seed-16");
+      // Preserve review decisions and custom situations, but replace the one old built-in whose
+      // immediate source shutdown became unsafe once the controller learned walking delays.
+      return saved.map((scenario) => scenario.id === "seed-16" && scenario.title === "Moving between rooms" && delayedRoute
+        ? delayedRoute : scenario);
     }
   } catch {
     // A corrupt local review file should not take the whole Configurator down.
@@ -324,6 +329,8 @@ function ExpectedRow({ item, rooms, onChange, onRemove }: {
 }) {
   function changeType(type: TestExpectation["type"]) {
     if (type === "room_lights") onChange({ type, room: rooms[0] ?? "", state: "on" } as Partial<TestExpectation>);
+    else if (type === "scheduled_room_lights") onChange({ type, room: rooms[0] ?? "", state: "off",
+      min_seconds: 60, max_seconds: 120 } as Partial<TestExpectation>);
     else if (type === "room_unchanged" || type === "room_context") onChange({ type, room: rooms[0] ?? "" } as Partial<TestExpectation>);
     else if (type === "reply_contains" || type === "reply_excludes") onChange({ type, text: "" } as Partial<TestExpectation>);
     else onChange({ type } as Partial<TestExpectation>);
@@ -331,16 +338,24 @@ function ExpectedRow({ item, rooms, onChange, onRemove }: {
   return <div className="ai-test-condition-row expected">
     <select value={item.type} onChange={(event) => changeType(event.target.value as TestExpectation["type"])}>
       <option value="room_lights">room lights</option><option value="room_unchanged">room unchanged</option>
+      <option value="scheduled_room_lights">scheduled room lights</option>
       <option value="no_changes">no device changes</option><option value="asks">asks a question</option>
       <option value="reply_contains">reply includes</option><option value="reply_excludes">reply excludes</option>
       <option value="room_context">conversation room</option>
     </select>
-    {(item.type === "room_lights" || item.type === "room_unchanged" || item.type === "room_context") &&
+    {(item.type === "room_lights" || item.type === "scheduled_room_lights" || item.type === "room_unchanged" || item.type === "room_context") &&
       <RoomSelect rooms={rooms} value={item.room} onChange={(room) => onChange({ room } as Partial<TestExpectation>)} />}
     {item.type === "room_lights" && <>
       <select value={item.state} onChange={(event) => onChange({ state: event.target.value as "on" | "off" })}><option value="on">on</option><option value="off">off</option></select>
       <input type="number" min="0" max="100" aria-label="Expected level, blank for any" placeholder="any %" value={item.level ?? ""}
         onChange={(event) => onChange({ level: event.target.value === "" ? undefined : Number(event.target.value) })} />
+    </>}
+    {item.type === "scheduled_room_lights" && <>
+      <select value={item.state} onChange={(event) => onChange({ state: event.target.value as "on" | "off" })}><option value="on">on</option><option value="off">off</option></select>
+      <input type="number" min="1" max="86400" aria-label="Minimum delay in seconds" value={item.min_seconds ?? 60}
+        onChange={(event) => onChange({ min_seconds: Number(event.target.value) } as Partial<TestExpectation>)} />
+      <input type="number" min="1" max="86400" aria-label="Maximum delay in seconds" value={item.max_seconds ?? 120}
+        onChange={(event) => onChange({ max_seconds: Number(event.target.value) } as Partial<TestExpectation>)} />
     </>}
     {(item.type === "reply_contains" || item.type === "reply_excludes") && <input value={item.text}
       placeholder="words" onChange={(event) => onChange({ text: event.target.value } as Partial<TestExpectation>)} />}
@@ -393,6 +408,7 @@ function actionSummary(calls: { name: string; arguments: Record<string, unknown>
 
 function expectationLabel(condition: TestExpectation) {
   if (condition.type === "room_lights") return `${condition.room} lights ${condition.state}${condition.level == null ? "" : ` at ${condition.level}%`}`;
+  if (condition.type === "scheduled_room_lights") return `${condition.room} lights scheduled ${condition.state} in ${condition.min_seconds ?? 1}–${condition.max_seconds ?? 86400}s`;
   if (condition.type === "room_unchanged") return `${condition.room} stays unchanged`;
   if (condition.type === "no_changes") return "No device state changes";
   if (condition.type === "asks") return "AI asks for clarification";
@@ -402,7 +418,7 @@ function expectationLabel(condition: TestExpectation) {
 
 function normaliseExpected(value: Record<string, unknown>[] | undefined, fallbackRoom: string): TestExpectation[] {
   if (!Array.isArray(value) || !value.length) throw new Error("AI returned no expected conditions");
-  const allowed = new Set(["room_lights", "room_unchanged", "no_changes", "asks", "reply_contains", "reply_excludes", "room_context"]);
+  const allowed = new Set(["room_lights", "scheduled_room_lights", "room_unchanged", "no_changes", "asks", "reply_contains", "reply_excludes", "room_context"]);
   return value.map((row) => {
     const type = String(row.type ?? "");
     if (!allowed.has(type)) throw new Error(`AI returned an unsupported condition: ${type || "empty"}`);
@@ -411,6 +427,10 @@ function normaliseExpected(value: Record<string, unknown>[] | undefined, fallbac
       state: row.state === "off" ? "off" : "on",
       ...(typeof row.level === "number" ? { level: Math.max(0, Math.min(100, row.level)) } : {}),
       ...(typeof row.tolerance === "number" ? { tolerance: Math.max(0, Math.min(20, row.tolerance)) } : {}) };
+    if (type === "scheduled_room_lights") return { id, type, room: String(row.room || fallbackRoom),
+      state: row.state === "on" ? "on" : "off",
+      ...(typeof row.min_seconds === "number" ? { min_seconds: Math.max(1, Math.min(86400, row.min_seconds)) } : {}),
+      ...(typeof row.max_seconds === "number" ? { max_seconds: Math.max(1, Math.min(86400, row.max_seconds)) } : {}) };
     if (type === "room_unchanged" || type === "room_context") return { id, type, room: String(row.room || fallbackRoom) } as TestExpectation;
     if (type === "reply_contains" || type === "reply_excludes") return { id, type, text: String(row.text ?? "") };
     return { id, type } as TestExpectation;

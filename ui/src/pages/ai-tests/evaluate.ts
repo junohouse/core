@@ -27,6 +27,28 @@ function evaluateOne(
   condition: TestExpectation, before: HouseSnapshot, after: HouseSnapshot,
   exchanges: TestExchange[], replies: string,
 ): TestCheck {
+  if (condition.type === "scheduled_room_lights") {
+    const wanted = condition.state === "on" ? "all_lights_on" : "all_lights_off";
+    const min = condition.min_seconds ?? 1;
+    const max = condition.max_seconds ?? 86_400;
+    const schedules = exchanges.flatMap(({ turn }) => turn.tool_calls)
+      .filter((call) => call.name === "schedule_actions")
+      .map((call) => ({ delay: Number(call.arguments.delay_seconds),
+        actions: Array.isArray(call.arguments.actions) ? call.arguments.actions : [] }));
+    const matching = schedules.find(({ delay, actions }) => Number.isFinite(delay)
+      && delay >= min && delay <= max && actions.some((raw) => {
+        if (!raw || typeof raw !== "object") return false;
+        const action = raw as Record<string, unknown>;
+        return action.room === condition.room && action.command === wanted;
+      }));
+    return {
+      passed: Boolean(matching),
+      label: `${condition.room} lights scheduled ${condition.state}`,
+      detail: matching
+        ? `One-shot cleanup is scheduled after ${matching.delay} seconds.`
+        : `No matching ${min}–${max} second one-shot action was returned.`,
+    };
+  }
   if (condition.type === "no_changes") {
     const passed = allFingerprint(before) === allFingerprint(after);
     return { passed, label: "No device state changes", detail: passed ? "Snapshot is unchanged." : "At least one device changed." };
@@ -90,4 +112,3 @@ export function recheck(scenario: AiTestScenario, expected: TestExpectation[]) {
   return { ...scenario, expected, result: { ...scenario.result,
     checks: evaluateExpectations(expected, scenario.result.before, scenario.result.after, scenario.result.exchanges) } };
 }
-
