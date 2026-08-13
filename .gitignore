@@ -8,7 +8,12 @@
 node_modules/
 
 # Rust
-.cargo
+.cargo/*
+# ...except this one, which holds no credential — it only tells cargo to fetch git dependencies
+# by shelling out to `git`, so whatever authentication a developer already has is the one that
+# is used. Without it, `sysmon` (a private repo) fails to fetch with an error that sends you
+# looking for a credential helper that was never going to exist.
+!.cargo/config.toml
 
 # Local testing tb
 *.db

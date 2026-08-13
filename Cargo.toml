@@ -30,6 +30,12 @@ publish = false
 # `cargo update -p driver-sdk` on purpose.
 driver-sdk = { git = "https://github.com/junohouse/driver-sdk", branch = "main", features = ["pack"] }
 
+# The same sampler the `sysmond` agent runs on access points and bridges, linked in here so the
+# controller reports itself without a second process on the box. One implementation, or the two
+# answer the same question differently and a graph with both on it is a lie. Tracks `main` for
+# the reason `driver-sdk` does.
+sysmon = { git = "https://github.com/junohouse/sysmon", branch = "main" }
+
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

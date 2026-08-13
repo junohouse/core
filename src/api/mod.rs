@@ -62,6 +62,7 @@
 pub mod ai;
 pub mod job;
 pub mod mcp;
+pub mod site;
 
 use crate::runtime::Runtime;
 use parking_lot::Mutex;
@@ -743,6 +744,13 @@ fn route(
     param: &dyn Fn(&str) -> Option<String>,
     body: &[u8],
 ) -> Value {
+    // Identity, people, dealer consent and the network inventory. Answered first and in their
+    // own module: none of it is the house, and this function is long enough already. `None`
+    // means it was not one of those, so the house gets asked as it always did.
+    if let Some(answer) = site::route(rt, store, jobs, method, path, param, body) {
+        return answer;
+    }
+
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
 

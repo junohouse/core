@@ -198,6 +198,77 @@ impl Http {
 
         Ok((status, mime, bytes))
     }
+
+    /// One hop of a reverse proxy: forward a request to a device and hand back everything it
+    /// said, headers included.
+    ///
+    /// The other three entry points here all throw the response headers away, because a driver
+    /// wants a body and a status. A proxy cannot: `Content-Type`, `Location`, `Set-Cookie` and
+    /// `WWW-Authenticate` are the difference between a device's login page working in a browser
+    /// and a blank tab.
+    ///
+    /// It inherits [`device`]'s certificate policy, which is the whole reason this lives here
+    /// rather than in `site::link`. Legacy hardware serves its own web UI over TLS with a
+    /// certificate it issued to itself in 2014 — no CA has heard of it and no CA ever will —
+    /// and a proxy that verified would refuse every device it exists to reach. What vouches for
+    /// the address is that it answered a scan on the customer's own LAN and appears in the
+    /// inventory; see `site::network`.
+    pub fn proxy(
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+        let host = host_of(url)?;
+        let mut build = ureq::http::Request::builder()
+            .method(method.to_uppercase().as_str())
+            .uri(url);
+        for (name, value) in headers {
+            build = build.header(name, value);
+        }
+        let request = build
+            .header("connection", "close")
+            .body(body.to_vec())
+            .map_err(|e| format!("`{url}` is not a usable request: {e}"))?;
+
+        let mut response = device(&host)
+            .run(request)
+            .map_err(|e| format!("{url}: {e}"))?;
+        let status = response.status().as_u16();
+        let out = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                let name = name.as_str().to_ascii_lowercase();
+                // Hop-by-hop headers describe *this* connection, not the message. Forwarding
+                // `content-length` alongside a body the far end will re-frame, or `connection:
+                // keep-alive` onto a connection that is about to close, is how a proxied page
+                // arrives truncated.
+                if matches!(
+                    name.as_str(),
+                    "connection"
+                        | "content-length"
+                        | "keep-alive"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "proxy-authenticate"
+                        | "proxy-authorization"
+                        | "te"
+                        | "trailer"
+                ) {
+                    return None;
+                }
+                Some((name, value.to_str().ok()?.to_string()))
+            })
+            .collect();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .read_to_vec()
+            .map_err(|e| format!("reading from {url}: {e}"))?;
+        Ok((status, out, bytes))
+    }
 }
 
 /// Reassemble a `Transfer-Encoding: chunked` body.

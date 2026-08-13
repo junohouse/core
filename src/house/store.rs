@@ -126,6 +126,76 @@ pub struct StoredSuggestion {
     pub reviewed_at: i64,
 }
 
+/// Somebody who lives here.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Person {
+    pub id: i64,
+    pub name: String,
+    /// Blank for somebody who never leaves the LAN. Only remote access needs an address.
+    pub email: String,
+    /// `owner`, `resident`, or `guest`.
+    pub role: String,
+    pub created: i64,
+    /// `''`, `active`, or `revoked`.
+    pub remote: String,
+    pub remote_at: i64,
+}
+
+/// A device that has been paired, and its pinned key.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Peer {
+    /// SHA-256 of the public key, hex. What a request identifies itself as.
+    pub fingerprint: String,
+    pub pubkey: String,
+    /// What to call it on screen — "Sam's iPhone", "Kitchen panel".
+    pub label: String,
+    /// Who is holding it. `None` for a shared panel, which belongs to the house rather than
+    /// to a person.
+    pub person: Option<i64>,
+    pub paired: i64,
+    pub last_seen: i64,
+}
+
+/// The household's decision to let a dealer in.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Consent {
+    pub id: i64,
+    pub dealer: String,
+    pub scope: String,
+    pub granted_by: Option<i64>,
+    pub at: i64,
+    /// Unix seconds; 0 means until revoked.
+    pub until: i64,
+    pub revoked_at: i64,
+}
+
+/// Something found on the network. Not necessarily anything Juno drives.
+///
+/// This is also the **allowlist**: the remote proxy will only reach an address that is in this
+/// table, because it got there by answering a scan. See `site::proxy`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Sighted {
+    pub ip: String,
+    #[serde(default)]
+    pub mac: String,
+    /// Read off the MAC's OUI. Blank when the prefix is not one we know.
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub hostname: String,
+    pub ports: Vec<u16>,
+    /// `https`, `http`, or blank. Which one to speak to reach its own web UI.
+    #[serde(default)]
+    pub scheme: String,
+    /// A person's name for it, and their notes. Never written by a scan.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub note: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
 /// One step in the life of an automation or a suggested automation.
 ///
 /// Rules are deliberately kept as documents in `config.db`; this is their operational record in
@@ -280,7 +350,92 @@ impl Store {
              -- a format added later does not have to re-open every row to say what it is.
              CREATE TABLE IF NOT EXISTS underlay (id INTEGER PRIMARY KEY CHECK (id = 1),
                                                   mime  TEXT NOT NULL,
-                                                  bytes BLOB NOT NULL);",
+                                                  bytes BLOB NOT NULL);
+
+             -- Who lives here. In `config.db` because a restore that brings back the house
+             -- without the people brings back a house that cannot tell who is asking, and
+             -- every habit the history has learned is suddenly nobody's.
+             --
+             -- `email` is only for remote access and is blank for somebody who never leaves
+             -- the LAN — a child with a bedroom panel is a person here without an account
+             -- anywhere. The unique index is partial for exactly that reason: several people
+             -- may have no email, and none may share one.
+             CREATE TABLE IF NOT EXISTS people (
+                 id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name     TEXT NOT NULL,
+                 email    TEXT NOT NULL DEFAULT '',
+                 -- `owner`, `resident`, `guest`. Owners may pair, grant dealer access and
+                 -- manage other people; residents may drive the house; guests are scoped by
+                 -- whoever invited them.
+                 role     TEXT NOT NULL DEFAULT 'resident',
+                 created  INTEGER NOT NULL,
+                 -- Remote access for this person: '' never granted, `active`, or `revoked`.
+                 -- Kept here rather than only in the cloud so the controller stays the
+                 -- authority on who may reach it — revoking works with the uplink down.
+                 remote    TEXT NOT NULL DEFAULT '',
+                 remote_at INTEGER NOT NULL DEFAULT 0);
+             CREATE UNIQUE INDEX IF NOT EXISTS people_email
+                 ON people(email) WHERE email <> '';
+
+             -- A phone, tablet or panel that has been paired, and its pinned public key.
+             --
+             -- A peer is a *device*, and `person` is who is holding it — they are not the same
+             -- thing and collapsing them is how the kitchen tablet makes every suggestion
+             -- belong to whoever set it up. A shared panel legitimately has no person.
+             CREATE TABLE IF NOT EXISTS peers (
+                 fingerprint TEXT PRIMARY KEY,
+                 pubkey      TEXT NOT NULL,
+                 label       TEXT NOT NULL DEFAULT '',
+                 person      INTEGER REFERENCES people(id) ON DELETE SET NULL,
+                 paired      INTEGER NOT NULL,
+                 last_seen   INTEGER NOT NULL DEFAULT 0);
+
+             -- A pairing PIN, waiting to be used. One row per open attempt.
+             --
+             -- On disk rather than in memory so a controller restarted mid-pairing does not
+             -- silently invalidate the number somebody is looking at on screen. They are
+             -- short-lived and deleted the moment they are used — see `take_pairing`.
+             CREATE TABLE IF NOT EXISTS pairings (
+                 pin     TEXT PRIMARY KEY,
+                 expires INTEGER NOT NULL,
+                 person  INTEGER REFERENCES people(id) ON DELETE CASCADE,
+                 label   TEXT NOT NULL DEFAULT '');
+
+             -- Owner consent for a dealer to reach this house. Recorded here and never in the
+             -- cloud: the cloud says a technician works for a company, the household says
+             -- whether that company may come in, and those are different claims that must not
+             -- be answerable by the same party.
+             CREATE TABLE IF NOT EXISTS consents (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 dealer     TEXT NOT NULL,
+                 scope      TEXT NOT NULL DEFAULT '',
+                 granted_by INTEGER REFERENCES people(id) ON DELETE SET NULL,
+                 at         INTEGER NOT NULL,
+                 -- Unix seconds; 0 means until somebody revokes it.
+                 until      INTEGER NOT NULL DEFAULT 0,
+                 revoked_at INTEGER NOT NULL DEFAULT 0);
+
+             -- Everything on the network, whether or not Juno drives it. The list a dealer
+             -- browses, and — more importantly — the allowlist that stops the remote proxy
+             -- being a way to reach anything else on the customer's LAN. Every row here got
+             -- here by being *found*; nothing is ever inserted from a request body.
+             CREATE TABLE IF NOT EXISTS inventory (
+                 ip         TEXT PRIMARY KEY,
+                 mac        TEXT NOT NULL DEFAULT '',
+                 vendor     TEXT NOT NULL DEFAULT '',
+                 hostname   TEXT NOT NULL DEFAULT '',
+                 -- JSON array of open TCP ports, newest scan wins.
+                 ports      TEXT NOT NULL DEFAULT '[]',
+                 -- `https`, `http`, or '' when nothing web-shaped answered.
+                 scheme     TEXT NOT NULL DEFAULT '',
+                 -- What somebody called it, and what they wrote about it. The label and the
+                 -- note are the only columns here a person owns; a scan must never overwrite
+                 -- them, which is why the upsert lists its columns rather than replacing the
+                 -- row.
+                 label      TEXT NOT NULL DEFAULT '',
+                 note       TEXT NOT NULL DEFAULT '',
+                 first_seen INTEGER NOT NULL,
+                 last_seen  INTEGER NOT NULL);",
         )?;
 
         // A schema-2 file has the suggestions table without the review columns. Everything in it
@@ -1510,6 +1665,353 @@ impl Store {
             .execute("DELETE FROM suggestions WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    // -- who lives here, and what has been paired ----------------------------------------
+
+    pub fn people(&self) -> Result<Vec<Person>> {
+        let mut stmt = self.config.prepare(
+            "SELECT id, name, email, role, created, remote, remote_at FROM people ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], person_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn person(&self, id: i64) -> Result<Option<Person>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT id, name, email, role, created, remote, remote_at FROM people WHERE id = ?1",
+                params![id],
+                person_row,
+            )
+            .optional()?)
+    }
+
+    /// Look somebody up by the address they sign in with.
+    ///
+    /// Lower-cased on the way in and on the way out. Addresses are compared case-insensitively
+    /// by every mail system on earth, and a household where `Sam@` and `sam@` are two people is
+    /// a household where one of them cannot get in and nobody can see why.
+    pub fn person_by_email(&self, email: &str) -> Result<Option<Person>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT id, name, email, role, created, remote, remote_at
+                 FROM people WHERE email = ?1",
+                params![email.trim().to_lowercase()],
+                person_row,
+            )
+            .optional()?)
+    }
+
+    pub fn add_person(&self, name: &str, email: &str, role: &str) -> Result<i64> {
+        self.config.execute(
+            "INSERT INTO people (name, email, role, created) VALUES (?1, ?2, ?3, ?4)",
+            params![name, email.trim().to_lowercase(), role, unix_now()],
+        )?;
+        Ok(self.config.last_insert_rowid())
+    }
+
+    pub fn update_person(&self, id: i64, name: &str, email: &str, role: &str) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE people SET name = ?2, email = ?3, role = ?4 WHERE id = ?1",
+            params![id, name, email.trim().to_lowercase(), role],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Grant or take away this person's remote access. `state` is `active` or `revoked`.
+    ///
+    /// Revoking is a write here and nowhere else, which is what makes it work with the uplink
+    /// down: the cloud can say who a person is, but only the controller says whether they may
+    /// come in.
+    pub fn set_person_remote(&self, id: i64, state: &str) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE people SET remote = ?2, remote_at = ?3 WHERE id = ?1",
+            params![id, state, unix_now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remove somebody, and every device paired as them.
+    ///
+    /// The peers go too. A phone left pinned to a person who no longer lives here still
+    /// authenticates — the row that made it *theirs* is what was deleted, not the key.
+    pub fn remove_person(&self, id: i64) -> Result<bool> {
+        self.config
+            .execute("DELETE FROM peers WHERE person = ?1", params![id])?;
+        let n = self
+            .config
+            .execute("DELETE FROM people WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn peers(&self) -> Result<Vec<Peer>> {
+        let mut stmt = self.config.prepare(
+            "SELECT fingerprint, pubkey, label, person, paired, last_seen
+             FROM peers ORDER BY paired DESC",
+        )?;
+        let rows = stmt.query_map([], peer_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn peer(&self, fingerprint: &str) -> Result<Option<Peer>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT fingerprint, pubkey, label, person, paired, last_seen
+                 FROM peers WHERE fingerprint = ?1",
+                params![fingerprint],
+                peer_row,
+            )
+            .optional()?)
+    }
+
+    /// Pin a device's public key.
+    ///
+    /// `INSERT OR REPLACE` deliberately: re-pairing the same phone — after a reinstall, say —
+    /// produces the same fingerprint and should reset its label and owner rather than fail.
+    pub fn save_peer(
+        &self,
+        fingerprint: &str,
+        pubkey: &str,
+        label: &str,
+        person: Option<i64>,
+    ) -> Result<()> {
+        self.config.execute(
+            "INSERT INTO peers (fingerprint, pubkey, label, person, paired, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(fingerprint) DO UPDATE SET
+                 pubkey = excluded.pubkey, label = excluded.label, person = excluded.person",
+            params![fingerprint, pubkey, label, person, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_peer(&self, fingerprint: &str) -> Result<()> {
+        self.config.execute(
+            "UPDATE peers SET last_seen = ?2 WHERE fingerprint = ?1",
+            params![fingerprint, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    /// Unpair. The one revocation here that is immediate rather than an expiry — see the note
+    /// on [`crate::site`].
+    pub fn forget_peer(&self, fingerprint: &str) -> Result<bool> {
+        let n = self
+            .config
+            .execute("DELETE FROM peers WHERE fingerprint = ?1", params![fingerprint])?;
+        Ok(n > 0)
+    }
+
+    pub fn begin_pairing(&self, pin: &str, expires: i64, person: Option<i64>, label: &str) -> Result<()> {
+        self.config.execute(
+            "INSERT OR REPLACE INTO pairings (pin, expires, person, label) VALUES (?1, ?2, ?3, ?4)",
+            params![pin, expires, person, label],
+        )?;
+        Ok(())
+    }
+
+    /// Consume a PIN, if it is live. Returns who it was opened for.
+    ///
+    /// One statement, and it deletes: a PIN that could be used twice is a PIN that pairs the
+    /// attacker who was watching the screen as well as the person holding the phone. `RETURNING`
+    /// makes the read and the delete the same operation, so two requests racing on the same PIN
+    /// cannot both win.
+    pub fn take_pairing(&self, pin: &str, now: i64) -> Result<Option<(Option<i64>, String)>> {
+        Ok(self
+            .config
+            .query_row(
+                "DELETE FROM pairings WHERE pin = ?1 AND expires > ?2
+                 RETURNING person, label",
+                params![pin, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn expire_pairings(&self, now: i64) -> Result<usize> {
+        Ok(self
+            .config
+            .execute("DELETE FROM pairings WHERE expires <= ?1", params![now])?)
+    }
+
+    pub fn consents(&self) -> Result<Vec<Consent>> {
+        let mut stmt = self.config.prepare(
+            "SELECT id, dealer, scope, granted_by, at, until, revoked_at
+             FROM consents ORDER BY at DESC",
+        )?;
+        let rows = stmt.query_map([], consent_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn record_consent(
+        &self,
+        dealer: &str,
+        scope: &str,
+        granted_by: Option<i64>,
+        until: i64,
+    ) -> Result<i64> {
+        self.config.execute(
+            "INSERT INTO consents (dealer, scope, granted_by, at, until) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![dealer, scope, granted_by, unix_now(), until],
+        )?;
+        Ok(self.config.last_insert_rowid())
+    }
+
+    /// The live consent for a dealer, if there is one.
+    ///
+    /// Newest first, so re-granting after a revocation works without having to tidy up the old
+    /// row — and the trail of both stays readable, which is the point of keeping them.
+    pub fn consent_for(&self, dealer: &str, now: i64) -> Result<Option<Consent>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT id, dealer, scope, granted_by, at, until, revoked_at
+                 FROM consents
+                 WHERE dealer = ?1 AND revoked_at = 0 AND (until = 0 OR until > ?2)
+                 ORDER BY at DESC LIMIT 1",
+                params![dealer, now],
+                consent_row,
+            )
+            .optional()?)
+    }
+
+    pub fn revoke_consent(&self, id: i64) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE consents SET revoked_at = ?2 WHERE id = ?1 AND revoked_at = 0",
+            params![id, unix_now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    // -- what is on the network ------------------------------------------------------------
+
+    pub fn inventory(&self) -> Result<Vec<Sighted>> {
+        let mut stmt = self.config.prepare(
+            "SELECT ip, mac, vendor, hostname, ports, scheme, label, note, first_seen, last_seen
+             FROM inventory ORDER BY last_seen DESC",
+        )?;
+        let rows = stmt.query_map([], sighted_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn sighted(&self, ip: &str) -> Result<Option<Sighted>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT ip, mac, vendor, hostname, ports, scheme, label, note, first_seen, last_seen
+                 FROM inventory WHERE ip = ?1",
+                params![ip],
+                sighted_row,
+            )
+            .optional()?)
+    }
+
+    /// Write down what a scan found.
+    ///
+    /// The upsert names its columns rather than replacing the row, and `label` and `note` are
+    /// not among them. Those two belong to whoever typed them; a scan that ran overnight must
+    /// not be able to erase "this is the AV rack switch — do not power cycle".
+    ///
+    /// `first_seen` is likewise never updated, which is what makes "this appeared on the
+    /// network last Tuesday" answerable at all.
+    pub fn record_sighting(&self, seen: &Sighted) -> Result<()> {
+        let ports = serde_json::to_string(&seen.ports)?;
+        self.config.execute(
+            "INSERT INTO inventory (ip, mac, vendor, hostname, ports, scheme, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(ip) DO UPDATE SET
+                 -- A device that answered ARP this time but not last keeps the MAC it had:
+                 -- an empty reading means we did not learn it, not that it has none.
+                 mac      = CASE WHEN excluded.mac      <> '' THEN excluded.mac      ELSE inventory.mac END,
+                 vendor   = CASE WHEN excluded.vendor   <> '' THEN excluded.vendor   ELSE inventory.vendor END,
+                 hostname = CASE WHEN excluded.hostname <> '' THEN excluded.hostname ELSE inventory.hostname END,
+                 ports     = excluded.ports,
+                 scheme    = excluded.scheme,
+                 last_seen = excluded.last_seen",
+            params![
+                seen.ip,
+                seen.mac,
+                seen.vendor,
+                seen.hostname,
+                ports,
+                seen.scheme,
+                seen.last_seen
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What a person called it, and what they wrote about it.
+    pub fn annotate_sighting(&self, ip: &str, label: &str, note: &str) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE inventory SET label = ?2, note = ?3 WHERE ip = ?1",
+            params![ip, label, note],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn forget_sighting(&self, ip: &str) -> Result<bool> {
+        let n = self
+            .config
+            .execute("DELETE FROM inventory WHERE ip = ?1", params![ip])?;
+        Ok(n > 0)
+    }
+}
+
+fn person_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Person> {
+    Ok(Person {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        email: r.get(2)?,
+        role: r.get(3)?,
+        created: r.get(4)?,
+        remote: r.get(5)?,
+        remote_at: r.get(6)?,
+    })
+}
+
+fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
+    Ok(Peer {
+        fingerprint: r.get(0)?,
+        pubkey: r.get(1)?,
+        label: r.get(2)?,
+        person: r.get(3)?,
+        paired: r.get(4)?,
+        last_seen: r.get(5)?,
+    })
+}
+
+fn consent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Consent> {
+    Ok(Consent {
+        id: r.get(0)?,
+        dealer: r.get(1)?,
+        scope: r.get(2)?,
+        granted_by: r.get(3)?,
+        at: r.get(4)?,
+        until: r.get(5)?,
+        revoked_at: r.get(6)?,
+    })
+}
+
+fn sighted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sighted> {
+    Ok(Sighted {
+        ip: r.get(0)?,
+        mac: r.get(1)?,
+        vendor: r.get(2)?,
+        hostname: r.get(3)?,
+        // A row whose ports column somehow is not a JSON array reads as no open ports rather
+        // than failing the whole listing. One unreadable row must not take the inventory —
+        // and therefore the proxy allowlist — down with it.
+        ports: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+        scheme: r.get(5)?,
+        label: r.get(6)?,
+        note: r.get(7)?,
+        first_seen: r.get(8)?,
+        last_seen: r.get(9)?,
+    })
 }
 
 #[cfg(test)]

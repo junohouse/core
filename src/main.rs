@@ -560,6 +560,23 @@ fn main() -> Result<()> {
 
             let rt = Arc::new(Mutex::new(rt));
             let store = Arc::new(Mutex::new(store));
+
+            // The way in from outside the house, when there is one. Off unless `JUNO_LINK`
+            // names a cloud: a controller that dialled out by default would be a controller
+            // that phones home, and nobody asked it to.
+            //
+            // A plain thread, before the server starts, because it holds a blocking socket and
+            // forwards to the API over loopback — one hop, which Rule 1 says is free, and which
+            // buys remote and local clients travelling identical routes.
+            match std::env::var("JUNO_LINK") {
+                Ok(url) if !url.trim().is_empty() => {
+                    println!("  remote access via {url}");
+                    let (store, api) = (Arc::clone(&store), addr.clone());
+                    std::thread::spawn(move || junod::site::link::run(&url, store, api));
+                }
+                _ => println!("  no remote access — set JUNO_LINK to a wss:// address"),
+            }
+
             // Carry out whatever `bind_all` queued before the first request arrives.
             junod::api::serve_with(rt, &addr, Some(store))?;
         }
