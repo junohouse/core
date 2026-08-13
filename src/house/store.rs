@@ -169,33 +169,6 @@ pub struct Consent {
     pub revoked_at: i64,
 }
 
-/// Something found on the network. Not necessarily anything Juno drives.
-///
-/// This is also the **allowlist**: the remote proxy will only reach an address that is in this
-/// table, because it got there by answering a scan. See `site::proxy`.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct Sighted {
-    pub ip: String,
-    #[serde(default)]
-    pub mac: String,
-    /// Read off the MAC's OUI. Blank when the prefix is not one we know.
-    #[serde(default)]
-    pub vendor: String,
-    #[serde(default)]
-    pub hostname: String,
-    pub ports: Vec<u16>,
-    /// `https`, `http`, or blank. Which one to speak to reach its own web UI.
-    #[serde(default)]
-    pub scheme: String,
-    /// A person's name for it, and their notes. Never written by a scan.
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub note: String,
-    pub first_seen: i64,
-    pub last_seen: i64,
-}
-
 /// One step in the life of an automation or a suggested automation.
 ///
 /// Rules are deliberately kept as documents in `config.db`; this is their operational record in
@@ -421,28 +394,7 @@ impl Store {
                  -- Unix seconds; 0 means until somebody revokes it.
                  until      INTEGER NOT NULL DEFAULT 0,
                  revoked_at INTEGER NOT NULL DEFAULT 0);
-
-             -- Everything on the network, whether or not Juno drives it. The list a dealer
-             -- browses, and — more importantly — the allowlist that stops the remote proxy
-             -- being a way to reach anything else on the customer's LAN. Every row here got
-             -- here by being *found*; nothing is ever inserted from a request body.
-             CREATE TABLE IF NOT EXISTS inventory (
-                 ip         TEXT PRIMARY KEY,
-                 mac        TEXT NOT NULL DEFAULT '',
-                 vendor     TEXT NOT NULL DEFAULT '',
-                 hostname   TEXT NOT NULL DEFAULT '',
-                 -- JSON array of open TCP ports, newest scan wins.
-                 ports      TEXT NOT NULL DEFAULT '[]',
-                 -- `https`, `http`, or '' when nothing web-shaped answered.
-                 scheme     TEXT NOT NULL DEFAULT '',
-                 -- What somebody called it, and what they wrote about it. The label and the
-                 -- note are the only columns here a person owns; a scan must never overwrite
-                 -- them, which is why the upsert lists its columns rather than replacing the
-                 -- row.
-                 label      TEXT NOT NULL DEFAULT '',
-                 note       TEXT NOT NULL DEFAULT '',
-                 first_seen INTEGER NOT NULL,
-                 last_seen  INTEGER NOT NULL);",
+",
         )?;
 
         // A schema-2 file has the suggestions table without the review columns. Everything in it
@@ -1942,79 +1894,6 @@ impl Store {
         Ok(n > 0)
     }
 
-    // -- what is on the network ------------------------------------------------------------
-
-    pub fn inventory(&self) -> Result<Vec<Sighted>> {
-        let mut stmt = self.config.prepare(
-            "SELECT ip, mac, vendor, hostname, ports, scheme, label, note, first_seen, last_seen
-             FROM inventory ORDER BY last_seen DESC",
-        )?;
-        let rows = stmt.query_map([], sighted_row)?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
-    }
-
-    pub fn sighted(&self, ip: &str) -> Result<Option<Sighted>> {
-        Ok(self
-            .config
-            .query_row(
-                "SELECT ip, mac, vendor, hostname, ports, scheme, label, note, first_seen, last_seen
-                 FROM inventory WHERE ip = ?1",
-                params![ip],
-                sighted_row,
-            )
-            .optional()?)
-    }
-
-    /// Write down what a scan found.
-    ///
-    /// The upsert names its columns rather than replacing the row, and `label` and `note` are
-    /// not among them. Those two belong to whoever typed them; a scan that ran overnight must
-    /// not be able to erase "this is the AV rack switch — do not power cycle".
-    ///
-    /// `first_seen` is likewise never updated, which is what makes "this appeared on the
-    /// network last Tuesday" answerable at all.
-    pub fn record_sighting(&self, seen: &Sighted) -> Result<()> {
-        let ports = serde_json::to_string(&seen.ports)?;
-        self.config.execute(
-            "INSERT INTO inventory (ip, mac, vendor, hostname, ports, scheme, first_seen, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-             ON CONFLICT(ip) DO UPDATE SET
-                 -- A device that answered ARP this time but not last keeps the MAC it had:
-                 -- an empty reading means we did not learn it, not that it has none.
-                 mac      = CASE WHEN excluded.mac      <> '' THEN excluded.mac      ELSE inventory.mac END,
-                 vendor   = CASE WHEN excluded.vendor   <> '' THEN excluded.vendor   ELSE inventory.vendor END,
-                 hostname = CASE WHEN excluded.hostname <> '' THEN excluded.hostname ELSE inventory.hostname END,
-                 ports     = excluded.ports,
-                 scheme    = excluded.scheme,
-                 last_seen = excluded.last_seen",
-            params![
-                seen.ip,
-                seen.mac,
-                seen.vendor,
-                seen.hostname,
-                ports,
-                seen.scheme,
-                seen.last_seen
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// What a person called it, and what they wrote about it.
-    pub fn annotate_sighting(&self, ip: &str, label: &str, note: &str) -> Result<bool> {
-        let n = self.config.execute(
-            "UPDATE inventory SET label = ?2, note = ?3 WHERE ip = ?1",
-            params![ip, label, note],
-        )?;
-        Ok(n > 0)
-    }
-
-    pub fn forget_sighting(&self, ip: &str) -> Result<bool> {
-        let n = self
-            .config
-            .execute("DELETE FROM inventory WHERE ip = ?1", params![ip])?;
-        Ok(n > 0)
-    }
 }
 
 fn person_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Person> {
@@ -2052,23 +1931,6 @@ fn consent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Consent> {
     })
 }
 
-fn sighted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sighted> {
-    Ok(Sighted {
-        ip: r.get(0)?,
-        mac: r.get(1)?,
-        vendor: r.get(2)?,
-        hostname: r.get(3)?,
-        // A row whose ports column somehow is not a JSON array reads as no open ports rather
-        // than failing the whole listing. One unreadable row must not take the inventory —
-        // and therefore the proxy allowlist — down with it.
-        ports: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
-        scheme: r.get(5)?,
-        label: r.get(6)?,
-        note: r.get(7)?,
-        first_seen: r.get(8)?,
-        last_seen: r.get(9)?,
-    })
-}
 
 #[cfg(test)]
 mod audit_tests {

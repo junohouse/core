@@ -1073,7 +1073,7 @@ fn route(
     // Identity, people, dealer consent and the network inventory. Answered first and in their
     // own module: none of it is the house, and this function is long enough already. `None`
     // means it was not one of those, so the house gets asked as it always did.
-    if let Some(answer) = site::route(rt, store, jobs, method, path, param, body) {
+    if let Some(answer) = site::route(store, method, path, param, body) {
         return answer;
     }
 

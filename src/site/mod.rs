@@ -31,9 +31,9 @@
 //! The one exception is a peer: unpairing a phone deletes its pinned key here, immediately, and
 //! that is a local write.
 
+pub mod agents;
 pub mod capability;
 pub mod link;
-pub mod network;
 pub mod pair;
 pub mod people;
 pub mod ticket;
@@ -145,38 +145,6 @@ pub fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// What this controller's own hardware is doing.
-///
-/// The first caller starts a background sampler; everybody after that reads its latest sample.
-/// It has to work that way: CPU percentage and network throughput are differences between two
-/// readings, so a function that built a sampler, read it once and returned would report `0.0%`
-/// every time — correct by the letter of the API and useless. See [`sysmon`].
-///
-/// `None` only in the second or two before the first sample lands.
-pub fn stats() -> Option<sysmon::Stats> {
-    use std::sync::OnceLock;
-    static LATEST: OnceLock<std::sync::Arc<parking_lot::Mutex<Option<sysmon::Stats>>>> =
-        OnceLock::new();
-
-    let latest = LATEST.get_or_init(|| {
-        let latest = std::sync::Arc::new(parking_lot::Mutex::new(None));
-        let writer = std::sync::Arc::clone(&latest);
-        std::thread::spawn(move || {
-            let mut monitor = sysmon::Monitor::new();
-            loop {
-                let sample = monitor.sample();
-                *writer.lock() = Some(sample);
-                // Fifteen seconds. This is a house's controller, not a datacentre: nobody is
-                // graphing sub-minute CPU, and a tighter loop is work the box does instead of
-                // answering a light switch.
-                std::thread::sleep(std::time::Duration::from_secs(15));
-            }
-        });
-        latest
-    });
-    latest.lock().clone()
 }
 
 /// What this controller says about itself before anyone has authenticated.

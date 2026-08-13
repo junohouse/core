@@ -16,12 +16,21 @@
 //!   GET  /consents              dealer access this household agreed to
 //!   POST /consent/grant         {dealer, scope, granted_by, until}; /consent/revoke {id}
 //!
-//!   GET  /inventory             everything found on the network
-//!   POST /inventory/scan        sweep now — a job, because it takes tens of seconds
-//!   POST /inventory/note        {ip, label, note}; /inventory/forget {ip}
+//!   GET  /inventory             everything found on the network   ─┐ forwarded to `netmon`
+//!   POST /inventory/scan        sweep now                          │
+//!   POST /inventory/note        {ip, label, note}; /inventory/forget {ip}  ─┘
 //!
-//!   GET  /system                this box: CPU, memory, disks, network, temperature
+//!   GET  /system                this box: CPU, memory, disks, …   — forwarded to `sysmon`
+//!   GET  /agents                which of those two this controller can see
 //! ```
+//!
+//! # The last four are not this controller's work
+//!
+//! Sweeping a network and reading a machine's temperature are done by [`crate::site::agents`] —
+//! two optional services beside the controller, found over mDNS. They stay at *these* paths
+//! rather than making callers learn a second address, because the configurator, the portal and
+//! the remote link all reach a house through this API, and "where is the network monitor" is
+//! this controller's problem rather than theirs.
 //!
 //! Split out of [`super`]'s match rather than added to it: that function is four thousand
 //! lines of house, and none of this is the house. It is who is *allowed* at the house.
@@ -40,7 +49,7 @@
 //! `link::scope_for`, which already exists and already knows which paths are management.
 
 use crate::house::store::Store;
-use crate::site::{self, Identity, capability, network, pair, people, ticket};
+use crate::site::{self, Identity, agents, capability, pair, people, ticket};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -48,22 +57,23 @@ use std::sync::Arc;
 /// Answer, if this is one of ours. `None` means "not a site route", and [`super::route`]
 /// carries on to the house.
 pub fn route(
-    rt: &Arc<Mutex<crate::runtime::Runtime>>,
     store: Option<&Arc<Mutex<Store>>>,
-    jobs: &Arc<super::job::Jobs>,
     method: &str,
     path: &str,
     param: &dyn Fn(&str) -> Option<String>,
     body: &[u8],
 ) -> Option<Value> {
-    // `/system` is the one route here that needs no store: it reads the machine, not the house.
-    // Answering it before the store check means a controller running the in-memory demo still
-    // reports its own hardware, which is exactly when somebody is watching it.
+    // The two routes here that need no store, because they read a machine and a network rather
+    // than the house. Answered before the store check so a controller running the in-memory demo
+    // still reports them, which is exactly when somebody is watching.
     if (method, path) == ("GET", "/system") {
-        return Some(match site::stats() {
-            Some(stats) => json!({ "stats": stats }),
-            None => json!({ "error": "no sample yet" }),
+        return Some(match agents::ask(agents::Agent::System, "GET", "/stats", None) {
+            Ok(stats) => json!({ "stats": stats }),
+            Err(e) => json!({ "error": e }),
         });
+    }
+    if (method, path) == ("GET", "/agents") {
+        return Some(agents::present());
     }
 
     let ours = path.starts_with("/pair")
@@ -132,6 +142,7 @@ pub fn route(
                 .flatten()
                 .is_some_and(|k| !k.is_empty()),
             "link": std::env::var("JUNO_LINK").unwrap_or_default(),
+            "agents": agents::present(),
         }),
 
         ("POST", "/site/register") => {
@@ -278,56 +289,34 @@ pub fn route(
         },
 
         // -- what is on the network --------------------------------------------------------
-        ("GET", "/inventory") => match store.inventory() {
-            Ok(found) => json!({ "inventory": found, "ports": network::PORTS }),
-            Err(e) => json!({ "error": e.to_string() }),
-        },
+        //
+        // Forwarded to `netmon`, which owns the scan, the inventory and the notes. Kept at these
+        // paths rather than making callers learn a second address: the configurator, the portal
+        // and the remote link all reach a house through this API, and "where is the network
+        // monitor" is this controller's problem rather than theirs.
+        ("GET", "/inventory") => forward(agents::Agent::Network, "GET", "/inventory", None),
 
-        // A job, not an answer. Sweeping 254 addresses on four ports takes tens of seconds even
-        // in parallel, and a request that waited for it is a spinner somebody force-quits. Same
-        // shape as the driver setup flow: start it, watch `/events`, read the job.
         ("POST", "/inventory/scan") => {
-            // Released before the job starts: the sweep is half a minute of network waiting,
+            // The store guard is released first. A sweep is tens of seconds of network waiting
             // and `config.db` is also the house's configuration — holding it that long would
             // stall every light switch in the building.
             drop(store);
-            let writer = Arc::clone(held);
-            let started = jobs.start(rt, "inventory", "network sweep", move |progress| {
-                progress.note("sweeping the network");
-                // ponytail: no hostnames yet. The map is where a name from mDNS would go; until
-                // something fills it, a device is its address, its vendor and whatever a person
-                // typed in as its label — which is what a dealer reads anyway. Reverse DNS is
-                // the wrong source (most houses have no reverse zone and it is 254 more
-                // timeouts); reading the `<title>` off port 80 is the one worth doing.
-                let found = network::sweep(&Default::default());
-                progress.note(&format!("found {}, writing them down", found.len()));
-                let store = writer.lock();
-                for device in &found {
-                    // One failed row must not lose the other fifty — and must not lose the
-                    // allowlist, which is what this table is for.
-                    if let Err(e) = store.record_sighting(device) {
-                        eprintln!("inventory: could not record {}: {e:#}", device.ip);
-                    }
-                }
-                Ok(json!({ "found": found.len(), "devices": found }))
-            });
-            json!({ "ok": true, "job": started })
+            forward(agents::Agent::Network, "POST", "/scan", Some(String::new()))
         }
 
-        ("POST", "/inventory/note") => {
-            let ip = field("ip");
-            match store.annotate_sighting(&ip, &field("label"), &field("note")) {
-                Ok(true) => json!({ "ok": true }),
-                Ok(false) => json!({ "error": format!("{ip} is not in the inventory") }),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
-        }
+        ("POST", "/inventory/note") => forward(
+            agents::Agent::Network,
+            "POST",
+            "/note",
+            Some(String::from_utf8_lossy(body).into_owned()),
+        ),
 
-        ("POST", "/inventory/forget") => match store.forget_sighting(&field("ip")) {
-            Ok(true) => json!({ "ok": true }),
-            Ok(false) => json!({ "error": "that address is not in the inventory" }),
-            Err(e) => json!({ "error": e.to_string() }),
-        },
+        ("POST", "/inventory/forget") => forward(
+            agents::Agent::Network,
+            "POST",
+            "/forget",
+            Some(String::from_utf8_lossy(body).into_owned()),
+        ),
 
         // A path in one of our prefixes that is not a route. Answered here rather than falling
         // through to the house, so `/people/typo` reads as a typo instead of as an unknown
@@ -339,6 +328,18 @@ pub fn route(
         }
     };
     Some(answer)
+}
+
+/// Pass a request through to an agent and hand back whatever it said.
+///
+/// A refusal comes back as `{error}` rather than as a transport failure, because every caller of
+/// this API already reads that shape — and because "no network monitor was found" is something to
+/// put on a screen, not a 502 for somebody to decode.
+fn forward(agent: agents::Agent, method: &str, path: &str, body: Option<String>) -> Value {
+    match agents::ask(agent, method, path, body) {
+        Ok(answer) => answer,
+        Err(e) => json!({ "error": e }),
+    }
 }
 
 /// Claim a bind code, proving with a signature that this is the controller it says it is.

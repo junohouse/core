@@ -1409,6 +1409,25 @@ which is public and which core depends on — see §12.
 
 **One crate to start.** Split into a workspace when compile times hurt, not before.
 
+### What the controller deliberately does not do
+
+Sweeping a network and reading a machine's temperature are **`netmon`** and **`sysmon`**, two
+optional services found over mDNS (`site/agents.rs`) and reachable at this API's own
+`/inventory`, `/system` and `/agents` — so nothing that talks to a house has to learn a second
+address.
+
+They are out of this process for three reasons, in increasing order of weight. They are
+*optional*: a house with no managed network needs neither. They belong *somewhere else*: the
+controller sits where the automation needs it, and the thing that sweeps a network sits where the
+network is — on a site with three VLANs, three different rooms. And `netmon` holds an SSH client,
+a TLS client that deliberately verifies nothing, and a parser for whatever a device feels like
+sending, none of which should share an address space with the pairing keys and HomeKit long-term
+secrets.
+
+That last one is what makes in-browser SSH possible at all: a browser cannot speak SSH down a
+byte pipe, so something has to be a real SSH client, and out in `netmon` its blast radius is a
+process that can be restarted.
+
 ---
 
 ## 12. The other repos
@@ -1424,6 +1443,10 @@ which is public and which core depends on — see §12.
 | **docs** | The open driver SDK. Docusaurus over plain markdown; the proxy reference is generated from `driver-sdk/proxies/` and committed here by that repo's CI. |
 | **registry** | Driver catalog site and the index core's configurator fetches. Builds come from per-driver repos in [junohouse](https://github.com/junohouse). |
 | **seeed-respeaker** | **Reference and demo only — frozen.** Its pipeline is the proof the design works; features get rebuilt and scaled in `ai` and `voice-switch`, not moved. |
+| **sysmon** | What a box is doing — CPU, memory, disks, temperature. A service, not a crate: it runs on the controller and on anything else, and announces itself as `_juno-sysmon._tcp`. |
+| **netmon** | What is on a network, and a way in to each of it: the scan, the inventory, per-device notes, the device web proxy, and telnet/SSH terminals. Optional, one per subnet where a site needs it, `_juno-netmon._tcp`. |
+| **cloud** | Accounts, households, controller registration and binding, the link server and the WebConnect broker. The only thing outside a house that knows a house exists. |
+| **portal** | The browser UI for remote access — sites and a map, inventory and notes, controller stats, household and dealer access, the terminal. |
 
 ---
 

@@ -50,8 +50,6 @@ use anyhow::{Result, anyhow, bail};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -155,14 +153,14 @@ fn serve(url: &str, store: &Arc<Mutex<Store>>, api: &str) -> Result<()> {
     // a login somebody walked away from.
     live.store(false, Ordering::Relaxed);
     for (_, stream) in streams.lock().drain() {
-        let _ = stream.socket.shutdown(std::net::Shutdown::Both);
+        let _ = stream.agent.lock().close(None);
     }
     result
 }
 
-/// A raw TCP session — telnet to a switch, a line protocol to an AV receiver.
+/// One terminal session, held open against `netmon`.
 struct Stream {
-    socket: TcpStream,
+    agent: Arc<Mutex<tungstenite::WebSocket<Line>>>,
 }
 
 fn pump(
@@ -243,14 +241,13 @@ fn pump(
                 });
             }
             "data" => {
-                // Held only long enough to write. A slow device must not block the reader, and
-                // `try_clone` is what lets the write happen without holding the map.
-                let handle = streams
-                    .lock()
-                    .get(&id)
-                    .and_then(|s| s.socket.try_clone().ok());
-                if let Some(mut handle) = handle {
-                    let _ = handle.write_all(&body);
+                // The handle is cloned out of the map rather than the map held across the write:
+                // a slow device must not stop the reader answering anything else.
+                let handle = streams.lock().get(&id).map(|s| Arc::clone(&s.agent));
+                if let Some(handle) = handle {
+                    let _ = handle
+                        .lock()
+                        .send(tungstenite::Message::Binary(body.clone().into()));
                 } else {
                     let _ = write(
                         &socket,
@@ -261,7 +258,7 @@ fn pump(
             }
             "close" => {
                 if let Some(stream) = streams.lock().remove(&id) {
-                    let _ = stream.socket.shutdown(std::net::Shutdown::Both);
+                    let _ = stream.agent.lock().close(None);
                 }
             }
             "ping" => {
@@ -355,10 +352,17 @@ fn request(
 
     let headers = forwarded(header);
 
+    // Two destinations, and the scope check differs because the questions do.
+    //
+    // An empty target is for the controller itself, and goes straight back out to its own
+    // listener rather than into the runtime — remote and local clients then travel identical
+    // routes, and one place decides what an answer looks like.
+    //
+    // A target is a device on the customer's LAN, which is `netmon`'s business. This checks the
+    // *grant*; `netmon` checks the *address* against what it actually found on a scan. Two
+    // checks in two places, each holding the fact it needs — see `site::agents`.
+    let mut headers = headers;
     let url = if target.is_empty() {
-        // For the controller itself. Straight back out to its own listener rather than into the
-        // runtime: remote and local clients then travel identical routes, and there is one place
-        // that decides what an answer looks like.
         if !claims.has(scope_for(path)) {
             bail!("that is not within this session's grant");
         }
@@ -367,24 +371,22 @@ fn request(
         if !claims.has("proxy") {
             bail!("that is not within this session's grant");
         }
-        let (address, port) = reachable(&store.lock(), target)?;
-        let scheme = if port == 443 { "https" } else { "http" };
-        format!("{scheme}://{address}:{port}{path}")
+        let base = crate::site::agents::find(crate::site::agents::Agent::Network)
+            .ok_or_else(|| anyhow!("no network monitor was found on this network"))?;
+        // This controller's credential for the agent, not the caller's — `forwarded` strips
+        // every inbound `Authorization` precisely so it cannot be confused with one. Without it
+        // an agent off loopback refuses, and the 401 surfaces at the browser as if the *device*
+        // had rejected the session.
+        if let Ok(token) = std::env::var("JUNO_NETMON_TOKEN")
+            && !token.is_empty()
+        {
+            headers.push(("authorization".into(), format!("Bearer {token}")));
+        }
+        format!("{base}/proxy/{target}{path}")
     };
 
-    let (status, mut out, bytes) =
+    let (status, out, bytes) =
         Http::proxy(&method, &url, &headers, body).map_err(|e| anyhow!("{e}"))?;
-
-    // Cookie bleed. Every session in the cloud lives under one wildcard domain, so a device
-    // that sets `Domain=.example.com` hands its cookie to every *other* live session on that
-    // domain — including another dealer's, in another house. Stripping the attribute forces a
-    // host-only cookie, which the random hostname then isolates for free. The broker strips it
-    // too; it is three lines in each and neither should be the only place it happens.
-    for (name, value) in &mut out {
-        if name == "set-cookie" {
-            *value = strip_cookie_domain(value);
-        }
-    }
 
     Ok((
         json!({ "t": "res", "id": id, "status": status, "headers": headers_json(&out) }),
@@ -430,40 +432,6 @@ fn headers_json(headers: &[(String, String)]) -> Value {
     )
 }
 
-/// Remove the `Domain` attribute from a `Set-Cookie`, leaving everything else alone.
-fn strip_cookie_domain(value: &str) -> String {
-    value
-        .split(';')
-        .filter(|part| {
-            !part
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("domain=")
-        })
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-/// Resolve `host:port` against the inventory, or refuse.
-///
-/// **The one check that must never be relaxed.** The address comes from a request; the
-/// inventory comes from a scan of this LAN. Only an address in both is reachable, so a session
-/// that has been stolen — or a dealer account that has been — can reach the devices a
-/// technician was let in to fix and nothing else on the customer's network.
-fn reachable(store: &Store, target: &str) -> Result<(String, u16)> {
-    let (address, port) = match target.rsplit_once(':') {
-        Some((a, p)) => (a.to_string(), p.parse::<u16>().unwrap_or(0)),
-        None => (target.to_string(), 80),
-    };
-    let Some(seen) = store.sighted(&address)? else {
-        bail!("{address} is not a device this controller has found on its network");
-    };
-    if !seen.ports.contains(&port) {
-        bail!("nothing was found listening on {address}:{port}");
-    }
-    Ok((address, port))
-}
-
 fn refusal(id: u64, why: &str) -> (Value, Vec<u8>) {
     let body = json!({ "error": why }).to_string().into_bytes();
     (
@@ -479,17 +447,19 @@ fn refusal(id: u64, why: &str) -> (Value, Vec<u8>) {
 
 // -- terminal sessions --------------------------------------------------------------------
 
-/// Open a raw TCP session to a device and pump it into the link.
+/// Open a terminal session and pump it into the link.
 ///
-/// Raw TCP, deliberately. Telnet on 23 is bytes in and bytes out, and so is nearly every AV
-/// control protocol worth reaching this way — Extron, AMX, a Denon receiver, a projector. All
-/// of them work in a browser terminal today.
+/// The bytes come from `netmon`, not from a socket opened here. This process checks the *grant*
+/// — whether this session may have a terminal at all — and `netmon` checks the address against
+/// what it found on a scan, dials the device, and speaks SSH where the port calls for it.
 ///
-/// **SSH does not**, and pretending otherwise is the trap here: a browser cannot speak SSH down
-/// a byte pipe, because SSH is a key exchange and a cipher, not a line protocol. Reaching a
-/// device on 22 needs an SSH client *on this side* presenting a stream — `russh`, roughly a day
-/// of work and a dependency with cryptography in it. Worth doing the first time a dealer asks
-/// for it; not worth carrying before then.
+/// That split is the reason SSH exists at all. A browser cannot speak SSH down a byte pipe, so
+/// something has to be a real SSH client, and a crate full of cryptography and network parsing
+/// has no business in the address space holding the pairing keys. Out in `netmon` its blast
+/// radius is a process that can be restarted.
+///
+/// The cost is one extra hop. It is a websocket to a service on this box or one LAN away,
+/// carrying a person's typing — Rule 1's "a proxy hop is free for control" applies exactly.
 fn open(
     socket: &Socket,
     store: &Arc<Mutex<Store>>,
@@ -505,44 +475,76 @@ fn open(
     let target = header
         .get("target")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (address, port) = reachable(&store.lock(), target)?;
-    if port == 22 {
-        bail!(
-            "this controller cannot bridge SSH — a browser terminal needs an SSH client on \
-             this side, which is not built. Telnet and raw line protocols work."
+        .unwrap_or_default()
+        .to_string();
+
+    let base = crate::site::agents::find(crate::site::agents::Agent::Network)
+        .ok_or_else(|| anyhow!("no network monitor was found on this network"))?;
+    let rest = base.trim_start_matches("http://").trim_start_matches("https://");
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(7440)),
+        None => (rest.to_string(), 7440u16),
+    };
+
+    let line = Line::connect(&host, port).map_err(|e| anyhow!("{e}"))?;
+    let mut line = line;
+    line.set_read_timeout(Duration::from_secs(15));
+    let mut request = tungstenite::http::Request::builder()
+        .method("GET")
+        .uri(format!(
+            "ws://{host}:{port}/terminal?target={}",
+            form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
+        ))
+        .header("Host", format!("{host}:{port}"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
         );
+    if let Ok(token) = std::env::var("JUNO_NETMON_TOKEN")
+        && !token.is_empty()
+    {
+        request = request.header("Authorization", format!("Bearer {token}"));
     }
+    let request = request
+        .body(())
+        .map_err(|e| anyhow!("building the terminal handshake: {e}"))?;
 
-    let stream = TcpStream::connect_timeout(
-        &format!("{address}:{port}")
-            .parse()
-            .map_err(|_| anyhow!("{address}:{port} is not an address"))?,
-        Duration::from_secs(5),
-    )?;
-    // A deadline rather than blocking forever, so the reader below wakes often enough to notice
-    // that the link has gone and stop.
-    stream.set_read_timeout(Some(TURN))?;
-    let reader = stream.try_clone()?;
-    streams.lock().insert(id, Stream { socket: stream });
+    let (agent, _) = tungstenite::client::client_with_config(request, line, None)
+        .map_err(|e| anyhow!("the network monitor refused a terminal: {e}"))?;
 
+    let agent = Arc::new(Mutex::new(agent));
+    streams.lock().insert(id, Stream { agent: Arc::clone(&agent) });
     write(socket, &json!({ "t": "opened", "id": id }), &[])?;
 
     let socket = Arc::clone(socket);
     let streams = Arc::clone(streams);
     let live = Arc::clone(live);
     std::thread::spawn(move || {
-        let mut reader = reader;
-        let mut buffer = [0u8; 8192];
         while live.load(Ordering::Relaxed) {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if write(&socket, &json!({ "t": "data", "id": id }), &buffer[..n]).is_err() {
+            let message = {
+                let mut held = agent.lock();
+                held.get_mut().set_read_timeout(TURN);
+                held.read()
+            };
+            match message {
+                Ok(tungstenite::Message::Binary(bytes)) => {
+                    if write(&socket, &json!({ "t": "data", "id": id }), &bytes).is_err() {
                         break;
                     }
                 }
-                Err(e)
+                // `netmon` says "connected to …", "session ended" and its refusals as text, and
+                // every one of them is meant for the person watching the terminal.
+                Ok(tungstenite::Message::Text(text)) => {
+                    if write(&socket, &json!({ "t": "data", "id": id }), text.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                Ok(tungstenite::Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -641,45 +643,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_devices_cookie_cannot_escape_its_own_session() {
-        assert_eq!(
-            strip_cookie_domain("id=abc; Domain=.webconnect.example.net; Path=/; HttpOnly"),
-            "id=abc; Path=/; HttpOnly"
-        );
-        // Case and spacing are the attribute's, not ours.
-        assert_eq!(strip_cookie_domain("id=abc;domain=example.net"), "id=abc");
-        // Nothing else moves — in particular a cookie whose *value* mentions a domain.
-        assert_eq!(
-            strip_cookie_domain("host=domain=x; Path=/"),
-            "host=domain=x; Path=/"
-        );
-    }
-
-    #[test]
-    fn only_addresses_that_answered_a_scan_are_reachable() {
-        let store = Store::memory().unwrap();
-        store
-            .record_sighting(&crate::house::store::Sighted {
-                ip: "192.168.1.20".into(),
-                ports: vec![80, 443],
-                last_seen: super::super::now(),
-                ..Default::default()
-            })
-            .unwrap();
-
-        assert_eq!(
-            reachable(&store, "192.168.1.20:443").unwrap(),
-            ("192.168.1.20".to_string(), 443)
-        );
-        // The pivot this check exists to stop: an address supplied by whoever is asking.
-        reachable(&store, "192.168.1.99:80").expect_err("an unscanned address is not reachable");
-        reachable(&store, "10.0.0.1:22").expect_err("nor one on another network");
-        reachable(&store, "127.0.0.1:7420")
-            .expect_err("nor this controller's own API, which would bypass every scope check");
-        // Found, but not on that port. A device with a web UI is not a device with a shell.
-        reachable(&store, "192.168.1.20:22").expect_err("a port that was not open is not open");
-    }
+    // The two checks that used to be tested here — that a device's cookie cannot escape its
+    // session, and that only a scanned address is reachable — moved to `netmon` with the code
+    // that does them. They are covered by `proxy::tests` and `store::tests` over there, beside
+    // the inventory those checks read.
 
     #[test]
     fn management_routes_need_more_than_control() {
