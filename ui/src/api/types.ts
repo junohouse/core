@@ -239,6 +239,41 @@ export type AiTurn = {
   route?: "nlp" | "small" | "large" | string;
   timing?: { parse?: number; small?: number; large?: number; rounds?: number };
 };
+
+/** One binding in Core's live/simulated dashboard snapshot. The AI test runner compares the
+ * raw state, not the prose summary, so an unchanged expectation can catch subtle level changes. */
+export type HouseSnapshotDevice = {
+  id: number;
+  device: number;
+  name: string;
+  kind: string;
+  state: string;
+  active: boolean;
+  dummy: boolean;
+  raw: Record<string, unknown> | null;
+  is_group?: boolean;
+  group?: number | null;
+  members?: number[];
+};
+
+export type HouseSnapshot = {
+  rooms: {
+    id: number;
+    key: string;
+    title: string;
+    aliases: string[];
+    devices: HouseSnapshotDevice[];
+  }[];
+  testing_mode: boolean;
+};
+
+export type AiTestExpectationRevision = {
+  expected?: Record<string, unknown>[];
+  summary?: string;
+  route?: string;
+  seconds?: number;
+  error?: string;
+};
 export type SpatialPreview = {
   ok?: boolean; observed_spaces: string[]; illuminated_spaces: string[];
   findings: { level: "warning" | "info"; binding?: number; spaces?: string[]; message: string }[];

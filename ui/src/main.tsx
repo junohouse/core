@@ -17,6 +17,7 @@ import "./styles/plan.css";
 import "./styles/settings.css";
 import "./styles/memory.css";
 import "./styles/network.css";
+import "./styles/ai-tests.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

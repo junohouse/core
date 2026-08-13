@@ -12,7 +12,7 @@ import type {
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Floorplan,
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
-  WorldModel,
+  WorldModel, HouseSnapshot, AiTestExpectationRevision,
   WorkingMemory,
   Sighted, SystemStats, Agents,
 } from "./types";
@@ -120,6 +120,27 @@ async function reviseSuggestionWithAi(
   }
   const body = await response.json().catch(() => ({})) as SuggestionRevision;
   if (!response.ok) throw new Error(body.error ?? `${path}: ${response.status}`);
+  return body;
+}
+
+async function reviseAiTestExpectations(
+  scenario: Record<string, unknown>,
+  request: string,
+  available: { rooms: string[]; devices: { name: string; room: string | null; kind: string }[] },
+): Promise<AiTestExpectationRevision> {
+  const path = `${aiBase()}/tests/revise`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scenario, request, available }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const body = await response.json().catch(() => ({})) as AiTestExpectationRevision;
+  if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
 }
 
@@ -249,9 +270,15 @@ export const api = {
    * tools, and Core keeps the verified result staged until a separate approval. */
   reviseSuggestionWithAi,
 
+  /** Revise only an evaluation oracle. This endpoint exposes no Core control tools and never
+   * runs the scenario; the returned conditions remain editable and require human review. */
+  reviseAiTestExpectations,
+
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
 
   world: () => json<WorldModel>("/world-model"),
+
+  snapshot: () => json<HouseSnapshot>("/snapshot"),
 
   saveWorld: (world: WorldModel) =>
     json<{ ok?: boolean; unplaced?: number[]; unattached?: number[]; problems?: string[]; error?: string }>("/world-model", {
