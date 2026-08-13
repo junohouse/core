@@ -1338,3 +1338,25 @@ fn a_canonical_device_correction_does_not_create_redundant_memory() {
     }));
     assert!(rt.project.memories.is_empty());
 }
+
+#[test]
+fn a_room_correction_keeps_the_previous_title_as_a_spoken_alias() {
+    let mut rt = runtime();
+    let room = rt.project.add_room("hue_import_room", "Guest Room");
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "correct_room".into(),
+            arguments: serde_json::json!({ "room": "Guest Room", "title": "Bedroom" }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(ai::resolve_room(&rt.project, "Bedroom"), Ok(room));
+    assert_eq!(ai::resolve_room(&rt.project, "Guest Room"), Ok(room));
+    assert!(matches!(
+        ai::resolve_room(&rt.project, "hue_import_room"),
+        Err(ai::ResolveError::NotFound(_))
+    ));
+}

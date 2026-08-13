@@ -3734,10 +3734,7 @@ fn route(
             let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id as u32) else {
                 return json!({ "error": format!("no room {id}") });
             };
-            let previous_title = room.title.clone();
-            if let Some(v) = req.get("title").and_then(Value::as_str) {
-                room.title = v.trim().to_string();
-            }
+            let new_title = req.get("title").and_then(Value::as_str);
             if let Some(v) = req.get("floor").and_then(Value::as_str) {
                 room.floor = v.to_string();
             }
@@ -3758,22 +3755,14 @@ fn route(
                     .map(str::to_string)
                     .collect();
             }
-            // Bridge imports and old clients may keep referring to the name they originally
-            // supplied. A rename changes the display title, not the room's identity, so retain
-            // the former title as a speech/API alias automatically.
-            if !previous_title.trim().is_empty()
-                && !previous_title.eq_ignore_ascii_case(&room.title)
-                && !room
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(&previous_title))
+            // Rename after a submitted alias list has replaced the old one, so the previous
+            // household name is retained even when both fields are edited in one request.
+            if let Some(v) = new_title
+                && let Err(error) = room.rename(v)
             {
-                room.aliases.push(previous_title);
+                return json!({ "error": error });
             }
-            room.aliases
-                .retain(|alias| !alias.eq_ignore_ascii_case(&room.title));
-            room.aliases.sort_by_key(|alias| alias.to_lowercase());
-            room.aliases.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            room.tidy_aliases();
             if let Some(v) = req.get("labels").and_then(Value::as_array) {
                 // Lower-cased and de-duplicated: a label is a key, and `Open-Plan` and
                 // `open-plan` being two of them is the whole failure mode of free-form tags.

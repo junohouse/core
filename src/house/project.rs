@@ -180,7 +180,8 @@ impl Default for HouseSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Room {
     pub id: RoomId,
-    /// Stable slug used in automations and the API.
+    /// Stable import/API identity. This is deliberately not a name people can use to address
+    /// the room; imported keys often describe an old name after somebody renames the room.
     pub key: String,
     pub title: String,
     /// Which icon the tree draws. Empty means "work it out from the name", which is right for
@@ -221,6 +222,38 @@ pub struct Room {
     /// a second kind of room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub av_zone: Option<BindingId>,
+}
+
+impl Room {
+    /// Change the household-facing name without making the former name stop working overnight.
+    ///
+    /// The key is an opaque identity owned by imports and stored references. Human-facing room
+    /// resolution uses `title` and `aliases`, so every rename path must retain the previous title
+    /// here instead of trying to derive a name from that key later.
+    pub fn rename(&mut self, title: &str) -> Result<(), &'static str> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("title cannot be empty");
+        }
+
+        let previous = std::mem::replace(&mut self.title, title.to_string());
+        if !previous.trim().is_empty() && !previous.eq_ignore_ascii_case(title) {
+            self.aliases.push(previous.trim().to_string());
+        }
+        self.tidy_aliases();
+        Ok(())
+    }
+
+    /// Keep authored and rename-derived speech aliases canonical and distinct from the title.
+    pub fn tidy_aliases(&mut self) {
+        for alias in &mut self.aliases {
+            *alias = alias.trim().to_string();
+        }
+        self.aliases
+            .retain(|alias| !alias.is_empty() && !alias.eq_ignore_ascii_case(&self.title));
+        self.aliases.sort_by_key(|alias| alias.to_lowercase());
+        self.aliases.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
