@@ -1769,7 +1769,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "upsert_memory",
-        description: "Remember one durable fact or preference immediately when no canonical house, room, device, scene, or automation field represents the correction. Reuse the same semantic key to replace an earlier value. Household is the default; personal requires a recognised speaker. Do not duplicate a canonical change. A separate preference may accompany a canonical edit normally. Successful writes are silent.",
+        description: "Remember one short, durable, standalone fact or preference when no canonical house, room, device, scene, or automation field represents it. It must remain meaningful outside this conversation and source room. Never store a command, correction utterance, pronoun/context follow-up, transcript, exact action sequence, or tool-call plan. Reuse the same semantic key to replace an earlier value. Household is the default; personal requires a recognised speaker. Successful writes are silent.",
         schema: || {
             json!({ "type": "object", "properties": {
             "scope": { "type": "string", "enum": ["household", "personal"] },
@@ -1777,8 +1777,8 @@ pub const TOOLS: &[Tool] = &[
             "subject": { "type": "string", "description": "Canonical object name/id. Omit for house or the recognised person." },
             "kind": { "type": "string", "enum": ["fact", "preference"] },
             "key": { "type": "string", "description": "Stable semantic key such as lighting.night_level" },
-            "value": {},
-            "summary": { "type": "string", "description": "One concise statement of what should be remembered" },
+            "value": { "description": "Compact semantic data only, such as 20, warm, or {\"level\":20}; never calls, actions, commands, or transcript." },
+            "summary": { "type": "string", "maxLength": 240, "description": "One short standalone description of the lasting fact or preference, not a command mapping." },
             "source": { "type": "string", "enum": ["explicit", "inferred"] },
             "applies_to": { "type": "array", "items": { "type": "object", "properties": {
                 "tool": { "type": "string" }, "command": { "type": "string" },
@@ -4258,12 +4258,18 @@ const AUTOMATION_GUARDRAIL: &str = "AUTOMATION PROPOSALS\n\
          \n";
 
 const MEMORY_GUIDANCE: &str = "MEMORY\n\
-         A correction should only be needed once. When the person corrects a name, room, house \
+         When the person corrects a name, room, house \
          description, scene or automation, update that canonical object with the corresponding \
-         correction/edit tool. Do not also create a memory for the same correction. For a durable \
-         fact or preference with no canonical field, call upsert_memory in the same turn. Explicit \
-         and reasonably inferred durable preferences take effect immediately. Current device state \
-         is telemetry, not memory, unless the person plainly makes it a lasting fact or preference.\n\
+         correction/edit tool. Do not also create a memory for the same correction. An ordinary \
+         control request or contextual follow-up is not memory: 'turn off the kitchen too', 'make \
+         them 20 percent', and similar turns derive their meaning from this conversation and must \
+         never be saved. Do not infer a preference merely because the person corrected an action.\n\
+         Only call upsert_memory for a lasting fact or preference with no canonical field when the \
+         wording establishes that it should remain true, such as remember, I prefer, usually, or \
+         always. The summary must be short and standalone, and still make sense if the current room \
+         and transcript disappear. Store compact semantic data, never a command, exact action \
+         sequence, tool calls, or conversation excerpt. Example: Sam prefers warm bedroom lighting \
+         at 20 percent after 9 PM. Current device state is telemetry, not memory.\n\
          Household is the default scope. Use personal only when the person says for me/when I, \
          contrasts people, or otherwise makes the preference personal and a recognised person is \
          present. Successful learning is silent; only say something if saving failed. Memory is \
@@ -4276,9 +4282,7 @@ const MEMORY_GUIDANCE: &str = "MEMORY\n\
          edit clause were removed. Example: \
          edit a scene's levels and separately remember that a recognised person prefers that scene \
          after 9 PM. Put exact clock applicability in applies_to.time_range rather than reducing \
-         it to a broad daypart; [\"21:00\",\"05:00\"] means after 9 PM through early morning. \
-         These applicability rules gate learned/cached intents before they can run, so updating or \
-         forgetting the memory changes future routing without copying the preference into the scene.\n\
+         it to a broad daypart; [\"21:00\",\"05:00\"] means after 9 PM through early morning.\n\
          \n";
 
 fn memory_digest(
@@ -4290,10 +4294,8 @@ fn memory_digest(
     use crate::house::working_memory::MemorySubject;
     let mut lines = Vec::new();
     for memory in rt.project.active_memories(person) {
-        // Learned utterance mappings are executable routing data, not household knowledge. The
-        // AI process matches them before a model is called and supplies the one being corrected
-        // explicitly when necessary. Injecting every cached phrase here would spend tokens on
-        // implementation detail and teach the model to imitate stale actions.
+        // Old project files may still contain executable intent records until restore migration
+        // saves the cleaned project. They are never household knowledge or prompt context.
         if memory.key.starts_with("intent.") {
             continue;
         }

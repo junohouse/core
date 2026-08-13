@@ -1451,10 +1451,11 @@ fn active_memory_enters_the_prompt_but_audit_conversation_does_not() {
 }
 
 #[test]
-fn learned_intent_memory_is_routing_data_not_model_prompt_knowledge() {
+fn executable_intent_plans_are_refused_as_memory() {
     use junod::house::working_memory::*;
     let mut rt = runtime();
-    rt.project
+    let error = rt
+        .project
         .upsert_memory(
             MemoryWrite {
                 id: None,
@@ -1478,11 +1479,13 @@ fn learned_intent_memory_is_routing_data_not_model_prompt_knowledge() {
             None,
             1,
         )
-        .unwrap();
+        .unwrap_err();
 
-    let prompt = ai::house_prompt_for(&rt, None, None, None);
-    assert!(!prompt.contains("private learned phrase"));
-    assert!(!prompt.contains("intent.deadbeef"));
+    assert!(
+        error.contains("not commands or executable plans"),
+        "{error}"
+    );
+    assert!(rt.project.memories.is_empty());
 }
 
 #[test]

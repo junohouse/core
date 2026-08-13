@@ -2066,12 +2066,19 @@ impl Runtime {
     /// eventually rebuild only one of them.
     pub(crate) fn replace_project(
         &mut self,
-        project: crate::house::project::Project,
+        mut project: crate::house::project::Project,
         automations: Vec<crate::house::automation::Automation>,
         state: BTreeMap<BindingId, Args>,
         scratch: BTreeMap<DeviceId, BTreeMap<String, Value>>,
     ) -> Vec<String> {
         let mut problems = Vec::new();
+        let discarded_memories = project.discard_executable_memories();
+        if discarded_memories > 0 {
+            problems.push(format!(
+                "discarded {discarded_memories} legacy executable memor{}",
+                if discarded_memories == 1 { "y" } else { "ies" }
+            ));
+        }
         if project.settings.timezone.trim().is_empty() {
             crate::house::clock::reset();
         } else if let Err(error) = crate::house::clock::configure(&project.settings.timezone) {

@@ -426,7 +426,7 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
 }
 
 #[test]
-fn learned_intent_records_do_not_match_unrelated_commands_as_general_preferences() {
+fn executable_intent_records_are_refused_by_the_memory_api() {
     let port = start_demo();
     let saved = post_json(
         port,
@@ -444,19 +444,13 @@ fn learned_intent_records_do_not_match_unrelated_commands_as_general_preferences
             "applies_to": [{"tool": "room_command", "command": "all_lights_off"}]
         }),
     );
-    assert_eq!(saved["ok"], true, "{saved}");
-
-    let matched = post_json(
-        port,
-        "/memories/match",
-        json!({
-            "room": "Kitchen", "daypart": "evening",
-            "calls": [{"name": "room_command", "arguments": {
-                "room": "Kitchen", "command": "all_lights_off"
-            }}]
-        }),
+    assert!(
+        saved["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("not commands")),
+        "{saved}"
     );
-    assert_eq!(matched["matched"], false, "{matched}");
+    assert_eq!(get_json(port, "/memories")["count"], 0);
 }
 
 #[test]

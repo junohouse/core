@@ -231,6 +231,31 @@ fn clean_evidence(mut evidence: MemoryEvidence) -> MemoryEvidence {
     evidence
 }
 
+fn contains_executable_plan(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            let has_calls = object
+                .get("calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| {
+                    calls.iter().any(|call| {
+                        call.as_object().is_some_and(|call| {
+                            call.get("name").and_then(Value::as_str).is_some()
+                                && call.get("arguments").and_then(Value::as_object).is_some()
+                        })
+                    })
+                });
+            has_calls || object.values().any(contains_executable_plan)
+        }
+        Value::Array(values) => values.iter().any(contains_executable_plan),
+        _ => false,
+    }
+}
+
+fn is_executable_memory(memory: &WorkingMemory) -> bool {
+    memory.key.starts_with("intent.") || contains_executable_plan(&memory.value)
+}
+
 impl Project {
     /// Add or replace one active memory. Identity is semantic rather than textual: the same
     /// scoped subject/kind/key is one belief, and a correction revises it in place.
@@ -242,7 +267,13 @@ impl Project {
     ) -> Result<MemoryId, String> {
         write.person = clean_person(write.person, write.scope)?;
         write.key = normal_key(&write.key)?;
-        write.summary = clean_token(&write.summary, 300, "summary")?;
+        if write.key.starts_with("intent.") || contains_executable_plan(&write.value) {
+            return Err(
+                "memory stores short facts and preferences, not commands or executable plans"
+                    .into(),
+            );
+        }
+        write.summary = clean_token(&write.summary, 240, "summary")?;
         if serde_json::to_vec(&write.value)
             .map_err(|e| e.to_string())?
             .len()
@@ -345,6 +376,14 @@ impl Project {
         let before = self.memories.len();
         self.memories.retain(|memory| memory.id != id);
         self.memories.len() != before
+    }
+
+    /// Remove action-plan records produced by AI versions that treated a contextual turn as a
+    /// reusable command. Import and startup restoration both pass through this migration.
+    pub fn discard_executable_memories(&mut self) -> usize {
+        let before = self.memories.len();
+        self.memories.retain(|memory| !is_executable_memory(memory));
+        before - self.memories.len()
     }
 
     /// Household defaults with any matching personal belief replaced for this person.
@@ -489,6 +528,54 @@ mod tests {
         assert_eq!(project.memories[0].value, json!(10));
         assert_eq!(project.memories[0].evidence.len(), 2);
         assert_eq!(project.memories[0].source, MemorySource::Inferred);
+    }
+
+    #[test]
+    fn executable_plans_are_not_memories_and_legacy_plans_are_discarded() {
+        let mut project = Project::default();
+        let mut intent = write(
+            MemoryScope::Household,
+            None,
+            "intent.deadbeef",
+            "Replay a command",
+        );
+        assert_eq!(
+            project.upsert_memory(intent.clone(), None, 1).unwrap_err(),
+            "memory stores short facts and preferences, not commands or executable plans"
+        );
+        intent.key = "lighting.context".into();
+        intent.value = json!({"plan": {"calls": [{
+            "name": "room_command", "arguments": {
+                "room": "Kitchen", "command": "all_lights_off"
+            }
+        }]}});
+        assert!(project.upsert_memory(intent, None, 1).is_err());
+
+        let good = write(
+            MemoryScope::Household,
+            None,
+            "lighting.night_level",
+            "Prefer 20 percent warm light at night",
+        );
+        project.upsert_memory(good, None, 1).unwrap();
+        project.memories.push(WorkingMemory {
+            id: 99,
+            scope: MemoryScope::Household,
+            person: None,
+            subject: MemorySubject::House,
+            kind: MemoryKind::Preference,
+            key: "intent.legacy".into(),
+            value: json!({"calls": [{"name": "room_command", "arguments": {}}]}),
+            summary: "Legacy plan".into(),
+            applies_to: vec![],
+            source: MemorySource::Inferred,
+            created_at: 1,
+            updated_at: 1,
+            evidence: vec![],
+        });
+        assert_eq!(project.discard_executable_memories(), 1);
+        assert_eq!(project.memories.len(), 1);
+        assert_eq!(project.memories[0].key, "lighting.night_level");
     }
 
     #[test]

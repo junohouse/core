@@ -1393,9 +1393,8 @@ fn route(
                 .active_memories(person)
                 .into_iter()
                 .filter(|memory| {
-                    // Learned utterance plans have their own exact phrase/room/daypart matcher in
-                    // the AI router. They are not general preferences for every command sharing
-                    // the same Core action shape.
+                    // Legacy executable intent records are never general preferences. Startup and
+                    // import migration remove them; keep this filter for an in-flight old project.
                     !memory.key.starts_with("intent.")
                         && memory.kind == MemoryKind::Preference
                         && memory_subject_matches(&rt, &memory.subject, room, person, &calls)
