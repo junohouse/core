@@ -7,6 +7,26 @@
 
 import type { Doc } from "../lib/doc";
 
+/** One durable household identity from Core's `/people` surface. */
+export type Person = {
+  id: number;
+  name: string;
+  email: string;
+  role: "owner" | "resident" | "guest";
+  created: number;
+  remote: "" | "active" | "revoked";
+  remote_at: number;
+};
+
+/** The AI service state needed by the configurator's People page. */
+export type AiHealth = {
+  ok: boolean;
+  service: string;
+  speaker_model: boolean;
+  speaker_detail: string;
+  voices: string[];
+};
+
 /** One argument, already narrowed to what this device accepts: a bulb's real kelvin range,
  *  a Roku's actual channels. Controls are built from these, so they cannot offer something
  *  the hardware will refuse. */

@@ -14,8 +14,9 @@ import type {
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
   WorkingMemory,
-  Sighted, SystemStats, Agents,
+  Sighted, SystemStats, Agents, Person, AiHealth,
 } from "./types";
+import { enrolmentForm } from "../lib/people";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init);
@@ -56,6 +57,42 @@ async function askAi(said: string, room: string, sessionId: string): Promise<AiT
   const body = await response.json().catch(() => ({})) as { error?: unknown } & AiTurn;
   if (!response.ok) throw new Error(typeof body.error === "string" ? body.error : `${path}: ${response.status}`);
   return body;
+}
+
+async function aiHealth(): Promise<AiHealth> {
+  const path = `${aiBase()}/health`;
+  let response: Response;
+  try {
+    response = await fetch(path);
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const answer = await response.json().catch(() => ({})) as Partial<AiHealth> & { error?: string };
+  if (!response.ok || answer.service !== "juno") {
+    throw new Error(answer.error || `${path} is not a Juno AI service`);
+  }
+  return {
+    ok: answer.ok === true,
+    service: answer.service,
+    speaker_model: answer.speaker_model === true,
+    speaker_detail: answer.speaker_detail || "Speaker model status was not reported",
+    voices: Array.isArray(answer.voices) ? answer.voices : [],
+  };
+}
+
+async function enrolVoice(name: string, clips: readonly Blob[]) {
+  const path = `${aiBase()}/enrol`;
+  let response: Response;
+  try {
+    response = await fetch(path, { method: "POST", body: enrolmentForm(name, clips) });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const answer = await response.json().catch(() => ({})) as {
+    ok?: boolean; name?: string; clips?: number; voices?: string[]; error?: string;
+  };
+  if (!response.ok || answer.error) throw new Error(answer.error || `${path}: ${response.status}`);
+  return { ...answer, voices: answer.voices ?? [] };
 }
 
 async function forgetAiConversation(sessionId: string): Promise<void> {
@@ -224,6 +261,15 @@ async function setupJob(path: string, body: unknown) {
 
 export const api = {
   project: () => json<Project>("/project"),
+
+  /** Household identity belongs to Core; voiceprints remain in the replaceable AI service. */
+  people: () => json<{ people: Person[]; roles: Person["role"][]; error?: string }>("/people"),
+
+  addPerson: (person: Pick<Person, "name" | "email" | "role">) =>
+    post<{ ok?: boolean; person?: Person; error?: string }>("/people", person),
+
+  aiHealth,
+  enrolVoice,
 
   // -- the two optional services beside the controller --------------------------------------
   //
