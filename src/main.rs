@@ -487,17 +487,10 @@ fn main() -> Result<()> {
                 bail!("could not load the virtual drivers: {e}");
             }
 
-            // Groups are core's own, so this is not behind `--demo`: a real house saves a group
-            // and `restore` refuses a project whose drivers are missing.
-            if let Err(e) = junod::group::load(&mut rt) {
-                bail!("could not load the group driver: {e}");
-            }
-
-            // So is the voice endpoint. It ships built in rather than as a package because the
-            // voice path is core's own — core is what tells a speaker where to send audio — and a
-            // house should not need a download before it can be set up by talking to it.
-            if let Err(e) = junod::voice::load(&mut rt) {
-                bail!("could not load the voice endpoint driver: {e}");
+            // The built-ins are core's own, so this is not behind `--demo`: a real house saves a
+            // group and a speaker, and `restore` refuses a project whose drivers are missing.
+            if let Err(e) = junod::builtin_drivers::load_all(&mut rt) {
+                bail!("could not load the built-in drivers: {e}");
             }
 
             // Drivers first — `restore` refuses a project whose drivers are missing, and it is

@@ -1,0 +1,34 @@
+//! The drivers that ship inside core.
+//!
+//! Everything else core drives arrives as a `.junodrv` — built by CI from its own repo, versioned
+//! and installed. These do not, and the bar for being here is narrow: a driver belongs in this
+//! directory when core cannot do its job without it.
+//!
+//! - [`group`] — a light group has no hardware at all. It exists because core fans a command out
+//!   to members, and a device with no driver behind it has no contract.
+//! - [`voice`] — the voice path is core's own: core is what tells a speaker where to send its
+//!   audio. A house cannot be set up by talking to it if the driver that adopts the microphone has
+//!   to be downloaded first, and certifying a driver against a protocol core itself defines is a
+//!   circle.
+//!
+//! Being built in costs something, and it is worth naming: these ship on core's release cycle
+//! rather than their own, so a fix here waits for a core release. That is the wrong trade for
+//! anything that talks to somebody else's hardware over somebody else's protocol — which is why
+//! Hue, Roku and the rest are packages, and why this list should stay short.
+//!
+//! They are otherwise ordinary. `runtime = "builtin"` in the manifest, the same `DriverModule`
+//! trait a plugin implements, the same contract validation, and the same discovery: a manifest
+//! here declaring `mdns` is scanned for exactly as a package's would be.
+
+pub mod group;
+pub mod voice;
+
+/// Load every built-in, before the house is read back.
+///
+/// Order does not matter, but *timing* does: `restore` refuses a project whose drivers are
+/// missing, and a saved house names these, so they have to be in place first.
+pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
+    group::load(rt)?;
+    voice::load(rt)?;
+    Ok(())
+}

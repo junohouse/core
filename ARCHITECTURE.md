@@ -1356,10 +1356,12 @@ Closing that means one of the two moving: the switch forwarding the idle stream 
 inference, or detection returning to the device. Until then `ai` holds a second implementation of
 this link, which is a duplication to resolve rather than a design.
 
-**The driver is built in.** `juno.voice.endpoint` (`src/voice.rs`) ships inside core rather than as
-a `.junodrv`, alongside `juno.group.light` — a house cannot be set up by talking to it if the
-driver that adopts the microphone has to be downloaded first, and certifying a driver against a
-protocol core itself defines is a circle. It is generalised past the hardware on purpose: the
+**The driver is built in.** `juno.voice.endpoint` ships inside core rather than as a `.junodrv`,
+alongside `juno.group.light` in `src/builtin-drivers/`: a house cannot be set up by talking to it if
+the driver that adopts the microphone has to be downloaded first, and certifying a driver against a
+protocol core itself defines is a circle. The bar for that directory is narrow — core cannot do its
+job without it — because a built-in ships on core's release cycle instead of its own, which is the
+wrong trade for anything driving somebody else's hardware. It is generalised past the hardware on purpose: the
 `voice_speaker` proxy and the `_junovoice._tcp` protocol are what core talks to, so a second kind
 of speaker needs no second driver, and the manifest claims only what the firmware actually exposes
 today (wake word, route, restart) rather than everything the XVF3800 chip can do.

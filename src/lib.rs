@@ -48,14 +48,20 @@
 //! disambiguate each other for it.
 
 pub mod api;
+// The directory is hyphenated to read as a name rather than as a Rust path — `builtin-drivers`
+// is what it is, and the underscore in the module path is Rust's constraint, not the concept's.
+#[path = "builtin-drivers/mod.rs"]
+pub mod builtin_drivers;
 pub mod demo;
 pub mod discovery;
 pub mod driver;
 pub mod floorplan;
-pub mod group;
+// Re-exported at the root because it was here first and is named in a few hundred places, in
+// tests most of all. Moving the file is worth doing; making every caller say where it moved to
+// is not.
+pub use builtin_drivers::group;
 pub mod house;
 pub mod runtime;
 pub mod site;
 pub mod transport;
-pub mod voice;
 pub mod world;
