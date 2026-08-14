@@ -493,6 +493,13 @@ fn main() -> Result<()> {
                 bail!("could not load the group driver: {e}");
             }
 
+            // So is the voice endpoint. It ships built in rather than as a package because the
+            // voice path is core's own — core is what tells a speaker where to send audio — and a
+            // house should not need a download before it can be set up by talking to it.
+            if let Err(e) = junod::voice::load(&mut rt) {
+                bail!("could not load the voice endpoint driver: {e}");
+            }
+
             // Drivers first — `restore` refuses a project whose drivers are missing, and it is
             // right to, so they have to be in place before the house is read back.
             if drivers.is_dir() {
@@ -574,6 +581,31 @@ fn main() -> Result<()> {
                     std::thread::spawn(move || junod::site::link::run(&url, store, api));
                 }
                 _ => println!("  no remote access — set JUNO_LINK to a wss:// address"),
+            }
+
+            // Announce the controller so voice endpoints find it by themselves. Held for the
+            // life of the process: dropping the handle withdraws the advert, so binding it to
+            // `_` here would un-announce core immediately and silently.
+            //
+            // The port is the API's. The route is where endpoints should send voice, from
+            // JUNO_VOICE_ROUTE — empty until voice-switch is pointed at, which endpoints read
+            // as "core is here but has nowhere to send audio yet".
+            let voice_route = std::env::var("JUNO_VOICE_ROUTE").unwrap_or_default();
+            let api_port = addr
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(7420);
+            let _advert = junod::discovery::announce_controller(api_port, &voice_route);
+            if _advert.is_some() {
+                println!(
+                    "  announcing _junocore._tcp on {api_port}{}",
+                    if voice_route.is_empty() {
+                        " — no voice route set (JUNO_VOICE_ROUTE)".to_string()
+                    } else {
+                        format!(" — voice to {voice_route}")
+                    }
+                );
             }
 
             // Carry out whatever `bind_all` queued before the first request arrives.

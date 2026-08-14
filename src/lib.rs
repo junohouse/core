@@ -57,4 +57,5 @@ pub mod house;
 pub mod runtime;
 pub mod site;
 pub mod transport;
+pub mod voice;
 pub mod world;

@@ -642,8 +642,48 @@ fn wait_for(accept: &Accept, read_ms: u32) -> Result<(Line, String), String> {
     Ok((Line::accept_tls(socket, &cert, &key)?, from))
 }
 
+/// Announce this controller so voice endpoints can find it without being told an address.
+///
+/// A speaker on a counter has no screen and no keyboard. Somebody flashing one should not have
+/// to discover the controller's IP and type it in, and they certainly should not have to redo
+/// that when the controller moves — so core says where it is, and endpoints look.
+///
+/// Deliberately a different service name from the AI server's `_junoai._tcp`. Both used to be
+/// `_juno._tcp`, and a device that found one had no way to tell which it had reached: it would
+/// happily open a voice path to a service that does not configure anything.
+///
+/// The TXT carries the API port and the voice route so an endpoint knows where to send audio
+/// without a second round trip. Empty `route` is honest rather than absent: it means core is
+/// here but has nowhere to send voice yet, which is a different state from unreachable.
+///
+/// Returns `None` when mDNS will not start — a blocked multicast network is not a reason to
+/// refuse to run, and an address can still be set by hand.
+pub fn announce_controller(port: u16, route: &str) -> Option<Advert> {
+    let txt = [
+        ("proto", "1".to_string()),
+        ("api", port.to_string()),
+        ("route", route.to_string()),
+    ];
+    match advertise_with_txt("_junocore._tcp", "juno-core", port, &txt) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            eprintln!("  not announcing over mDNS: {e}");
+            None
+        }
+    }
+}
+
 /// Say a service is here, for as long as the returned handle lives.
 fn advertise(ty: &str, name: &str, port: u16) -> Result<Advert, String> {
+    advertise_with_txt(ty, name, port, &[])
+}
+
+fn advertise_with_txt(
+    ty: &str,
+    name: &str,
+    port: u16,
+    txt: &[(&str, String)],
+) -> Result<Advert, String> {
     let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| format!("mDNS: {e}"))?;
     // Trailing dot or not is the sort of thing that silently advertises nothing.
     let ty = if ty.ends_with(".local.") {
@@ -651,8 +691,13 @@ fn advertise(ty: &str, name: &str, port: u16) -> Result<Advert, String> {
     } else {
         format!("{}.local.", ty.trim_end_matches('.'))
     };
-    let service = mdns_sd::ServiceInfo::new(&ty, name, &format!("{name}.local."), (), port, None)
-        .map_err(|e| format!("mDNS: {e}"))?
+    let props: std::collections::HashMap<String, String> = txt
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let service =
+        mdns_sd::ServiceInfo::new(&ty, name, &format!("{name}.local."), (), port, props)
+            .map_err(|e| format!("mDNS: {e}"))?
         // Fills in this host's addresses, which is the whole point — a driver cannot know
         // which interface a controller will be reached on.
         .enable_addr_auto();
@@ -662,7 +707,7 @@ fn advertise(ty: &str, name: &str, port: u16) -> Result<Advert, String> {
 }
 
 /// An advertisement that is withdrawn when it goes out of scope.
-struct Advert {
+pub struct Advert {
     daemon: mdns_sd::ServiceDaemon,
     full: String,
 }

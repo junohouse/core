@@ -1303,6 +1303,61 @@ existed.
 
 ---
 
+## 9a. The voice path
+
+Four processes, and they find each other rather than being wired together:
+
+```
+  ┌────────────────┐  _junocore._tcp   ┌──────────┐
+  │ voice endpoint │ ────────────────► │  core    │  configures the endpoint over its HTTP API
+  │  (a speaker)   │                   │          │  and hands it a route
+  └────────────────┘ ◄──────────────── └──────────┘
+         │  audio + wake events            │ JUNO_VOICE_ROUTE, republished in core's own TXT
+         ▼                                 ▼
+  ┌───────────────────────────────────────────────┐   _junoai._tcp   ┌────────┐
+  │  voice-switch   turn-taking, barge-in, echo   │ ───────────────► │   ai   │
+  └───────────────────────────────────────────────┘ ◄─────────────── └────────┘
+         │  reply audio, back down the same socket        transcript, reply, speech
+         ▼
+   played on the endpoint — never on the switch's machine
+```
+
+**Who owns what.** The endpoint owns wake word detection and nothing else: it hears its name,
+opens a socket, and streams until told to stop. Every decision about when a turn *ends* is
+voice-switch's, because the switch is the only party that knows whether a reply is still playing —
+a device that endpointed for itself would cut somebody off mid-sentence while the assistant was
+talking over them. `ai` owns transcription, thinking and speech, and knows nothing about devices.
+Core owns configuration: which wake word each speaker listens for, and where its voice goes.
+
+**Discovery, four names.** `_junocore._tcp` is the controller, `_junoai._tcp` the AI server,
+`_junovoice._tcp` a voice endpoint, `_junoota._tcp` a development firmware server. Four names
+rather than one `_juno._tcp` with a role in the TXT: a browse for a specific type is answered by
+the right devices only, and nothing has to connect to a printer to find out it is a printer. An
+endpoint browses for core; core browses for endpoints; both are advertising while they browse.
+
+**Routing is a name, not an address.** Core hands an endpoint a route with `set_route`, and the
+endpoint does not learn what is behind it. Today that is voice-switch (`JUNO_VOICE_ROUTE`, which
+core also republishes in its own TXT so an endpoint can see the route before it is adopted).
+Tomorrow it could be a second switch per floor, or `ai` directly on a small house. None of that
+reaches the firmware, which is the point: the endpoint speaks one protocol for its whole service
+life while what answers it is replaced.
+
+**The reply goes back to the device.** Not to a speaker on the machine running the switch. That is
+not a preference — the ReSpeaker's echo canceller subtracts whatever it is fed over I2S as its
+far-end reference, so a reply that reaches the room by any other path is a reply it cannot remove
+from its own microphone, and interruption stops working. The endpoint plays what it is sent, which
+makes cancellation the hardware's problem rather than a heuristic's.
+
+**The driver is built in.** `juno.voice.endpoint` (`src/voice.rs`) ships inside core rather than as
+a `.junodrv`, alongside `juno.group.light` — a house cannot be set up by talking to it if the
+driver that adopts the microphone has to be downloaded first, and certifying a driver against a
+protocol core itself defines is a circle. It is generalised past the hardware on purpose: the
+`voice_speaker` proxy and the `_junovoice._tcp` protocol are what core talks to, so a second kind
+of speaker needs no second driver, and the manifest claims only what the firmware actually exposes
+today (wake word, route, restart) rather than everything the XVF3800 chip can do.
+
+---
+
 ## 10. Two front ends, deliberately
 
 Control4 ships Composer Pro and Navigator, and the split is right: the person who *wires* the
@@ -1437,12 +1492,12 @@ process that can be restarted.
 | **core** | This document. Devices, rooms, routing, automations, the API, and the installer UI. Closed. |
 | **driver-sdk** | The contract between a controller and a driver, and therefore public: the types, the proxy contracts, the manifest and package formats, `junodrv`, and the renderer that publishes the proxy reference. Depends on nothing of Juno's. |
 | **ai** | STT → LLM → TTS, local models. Consumes core's tool surface. Exposes an OpenAI-compatible endpoint. |
-| **voice-switch** | LiveKit. Voice from phones/tablets/remotes/speakers to `ai`; intercom between endpoints. |
+| **voice-switch** | The voice path between an endpoint and `ai`: turn-taking, barge-in, echo rejection, conversation follow-ups. One socket per endpoint, held open. See §9a. |
 | **webui** | Resident dashboard: rooms, favourites, chat, voice. Links out to Open WebUI for general chat. |
 | **mobile-ios** | The dashboard on iOS, plus the deterministic room signal that makes voice context reliable. |
 | **docs** | The open driver SDK. Docusaurus over plain markdown; the proxy reference is generated from `driver-sdk/proxies/` and committed here by that repo's CI. |
 | **registry** | Driver catalog site and the index core's configurator fetches. Builds come from per-driver repos in [junohouse](https://github.com/junohouse). |
-| **seeed-respeaker** | **Reference and demo only — frozen.** Its pipeline is the proof the design works; features get rebuilt and scaled in `ai` and `voice-switch`, not moved. |
+| **seeed-respeaker** | Firmware for the first Juno voice endpoint — ESP32-S3 + XVF3800. Wake word, Wi-Fi onboarding, OTA, and it flashes the XVF's own audio firmware over I2C. Everything above the microphone lives in `voice-switch` and `ai`. |
 | **sysmon** | What a box is doing — CPU, memory, disks, temperature. A service, not a crate: it runs on the controller and on anything else, and announces itself as `_juno-sysmon._tcp`. |
 | **netmon** | What is on a network, and a way in to each of it: the scan, the inventory, per-device notes, the device web proxy, and telnet/SSH terminals. Optional, one per subnet where a site needs it, `_juno-netmon._tcp`. |
 | **cloud** | Accounts, households, controller registration and binding, the link server and the WebConnect broker. The only thing outside a house that knows a house exists. |
