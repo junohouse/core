@@ -1,0 +1,242 @@
+import { useCallback, useEffect, useState } from "react";
+import { Check, Mic, RefreshCw, ShieldCheck, UserPlus, Users } from "lucide-react";
+import { toast } from "sonner";
+import { api, type AiHealth, type Person } from "../../api";
+import { ENROLMENT_PHRASES, hasVoice, preferredRecordingType } from "../../lib/people";
+
+const emptyClips = (): (Blob | null)[] => ENROLMENT_PHRASES.map(() => null);
+
+export function PeoplePage() {
+  const [people, setPeople] = useState<Person[]>([]);
+  const [roles, setRoles] = useState<Person["role"][]>(["owner", "resident", "guest"]);
+  const [ai, setAi] = useState<AiHealth | null>(null);
+  const [aiProblem, setAiProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [adding, setAdding] = useState(false);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState<Person["role"]>("owner");
+  const [clips, setClips] = useState<(Blob | null)[]>(emptyClips);
+  const [recording, setRecording] = useState<number | null>(null);
+  const [seconds, setSeconds] = useState(0);
+  const [enrolling, setEnrolling] = useState(false);
+
+  const refresh = useCallback(async () => {
+    const directory = await api.people().catch((error): Awaited<ReturnType<typeof api.people>> => ({
+      people: [], roles: [], error: String(error),
+    }));
+    if (directory.error) setProblem(directory.error);
+    else {
+      setProblem(null);
+      setPeople(directory.people);
+      setRoles(directory.roles.length ? directory.roles : ["owner", "resident", "guest"]);
+      setRole((current) => directory.people.length === 0 ? "owner"
+        : current === "owner" ? "resident" : current);
+    }
+
+    try {
+      setAi(await api.aiHealth());
+      setAiProblem(null);
+    } catch (error) {
+      setAi(null);
+      setAiProblem(String(error));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+
+  const selected = people.find((person) => person.id === selectedId) ?? null;
+  const registered = selected ? hasVoice(ai?.voices ?? [], selected.name) : false;
+
+  useEffect(() => {
+    setClips(emptyClips());
+    setRecording(null);
+  }, [selectedId]);
+
+  async function addPerson() {
+    const cleanName = name.trim();
+    if (!cleanName) return;
+    if (people.some((person) => person.name.toLocaleLowerCase() === cleanName.toLocaleLowerCase())) {
+      toast.error("Use a distinct name so voice recognition can tell household members apart");
+      return;
+    }
+    setAdding(true);
+    try {
+      const answer = await api.addPerson({ name: cleanName, email: email.trim(), role });
+      if (answer.error || !answer.person) throw new Error(answer.error || "The person was not saved");
+      setName("");
+      setEmail("");
+      await refresh();
+      setSelectedId(answer.person.id);
+      toast.success(`${answer.person.name} added. Record their voice next.`);
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  async function record(index: number) {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      toast.error("This browser cannot record audio. Open the configurator on localhost or HTTPS.");
+      return;
+    }
+
+    setRecording(index);
+    setSeconds(5);
+    let stream: MediaStream | null = null;
+    let interval = 0;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      const mimeType = preferredRecordingType((mime) => MediaRecorder.isTypeSupported(mime));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      const chunks: BlobPart[] = [];
+      const sample = new Promise<Blob>((resolve, reject) => {
+        recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+        recorder.onerror = () => reject(new Error("The browser could not record that sample"));
+        recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
+      });
+      recorder.start(250);
+      interval = window.setInterval(() => setSeconds((left) => Math.max(0, left - 1)), 1_000);
+      window.setTimeout(() => { if (recorder.state !== "inactive") recorder.stop(); }, 5_000);
+      const clip = await sample;
+      if (clip.size < 1_024) throw new Error("That recording was empty. Check microphone permission and try again.");
+      setClips((current) => current.map((value, i) => i === index ? clip : value));
+      toast.success(`Sample ${index + 1} recorded`);
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      if (interval) window.clearInterval(interval);
+      stream?.getTracks().forEach((track) => track.stop());
+      setRecording(null);
+      setSeconds(0);
+    }
+  }
+
+  async function enrol() {
+    if (!selected) return;
+    const samples = clips.filter((clip): clip is Blob => clip !== null);
+    if (samples.length !== ENROLMENT_PHRASES.length) return;
+    setEnrolling(true);
+    try {
+      const answer = await api.enrolVoice(selected.name, samples);
+      if (answer.error || !answer.ok) throw new Error(answer.error || "Voice enrollment failed");
+      setAi((current) => current ? { ...current, voices: answer.voices } : current);
+      setClips(emptyClips());
+      toast.success(`${selected.name}'s voice is registered`);
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setEnrolling(false);
+    }
+  }
+
+  if (loading) return <div className="people-page pane"><p className="empty">Loading people…</p></div>;
+
+  return <div className="people-page pane">
+    <div className="people-head">
+      <div>
+        <h1>People</h1>
+        <p className="lede">Household identity, roles, and optional voice recognition. A voice
+          identifies context such as whose music to play. It is never authentication.</p>
+      </div>
+      <button className="act" onClick={() => void refresh()}><RefreshCw size={14} /> Refresh</button>
+    </div>
+
+    <div className="people-metrics">
+      <div><Users size={15} /><span>Household</span><b>{people.length}</b></div>
+      <div><Mic size={15} /><span>Voices</span><b>{ai?.voices.length ?? 0}</b></div>
+      <div className={ai?.speaker_model ? "ready" : "warn"}><ShieldCheck size={15} />
+        <span>Recognition</span><b>{ai?.speaker_model ? "Ready" : "Unavailable"}</b></div>
+    </div>
+
+    {problem && <p className="people-problem">{problem}</p>}
+
+    <div className="people-grid">
+      <section className="people-panel">
+        <div className="people-panel-title">
+          <div><h2>Household</h2><p>Add the people who can live in or use this home.</p></div>
+          <UserPlus size={18} />
+        </div>
+
+        <div className="people-form">
+          <label><span>Name</span><input value={name} maxLength={80} placeholder="Sam"
+            onChange={(event) => setName(event.target.value)} /></label>
+          <label><span>Email <small>optional</small></span><input value={email} type="email"
+            placeholder="sam@example.com" onChange={(event) => setEmail(event.target.value)} /></label>
+          <label><span>Role</span><select value={role} onChange={(event) => setRole(event.target.value as Person["role"])}>
+            {roles.map((value) => <option key={value} value={value}>{value}</option>)}
+          </select></label>
+          <button className="act primary" disabled={adding || !name.trim()}
+            onClick={() => void addPerson()}>{adding ? "Adding…" : "Add person"}</button>
+        </div>
+
+        <div className="people-list">
+          {people.length === 0 && <p className="empty">No people are registered yet.</p>}
+          {people.map((person) => {
+            const voiced = hasVoice(ai?.voices ?? [], person.name);
+            return <button key={person.id} className={selectedId === person.id ? "person on" : "person"}
+              onClick={() => setSelectedId(person.id)}>
+              <span className="person-avatar">{person.name.slice(0, 1).toUpperCase()}</span>
+              <span className="person-copy"><b>{person.name}</b>
+                <small>{person.email || "Local household member"}</small></span>
+              <span className="person-meta"><i>{person.role}</i>
+                <i className={voiced ? "voice on" : "voice"}>{voiced ? "voice ready" : "no voice"}</i></span>
+            </button>;
+          })}
+        </div>
+      </section>
+
+      <section className="people-panel voice-panel">
+        <div className="people-panel-title">
+          <div><h2>Voice registration</h2><p>Three varied samples make one averaged voiceprint.</p></div>
+          <Mic size={18} />
+        </div>
+
+        {!selected && <div className="voice-empty"><Mic size={26} /><p>Add or select a person to
+          record their voice.</p></div>}
+
+        {selected && <>
+          <div className="voice-person">
+            <div><span>Registering</span><b>{selected.name}</b></div>
+            <span className={registered ? "voice-badge on" : "voice-badge"}>
+              {registered ? <><Check size={13} /> Voice registered</> : "No voiceprint yet"}
+            </span>
+          </div>
+
+          {aiProblem && <div className="voice-warning"><b>AI server unavailable</b><span>{aiProblem}</span></div>}
+          {ai && !ai.speaker_model && <div className="voice-warning"><b>Speaker model unavailable</b>
+            <span>{ai.speaker_detail}</span></div>}
+
+          <ol className="voice-samples">
+            {ENROLMENT_PHRASES.map((phrase, index) => {
+              const done = clips[index] !== null;
+              const active = recording === index;
+              return <li key={phrase} className={done ? "done" : active ? "recording" : ""}>
+                <span className="sample-number">{done ? <Check size={14} /> : index + 1}</span>
+                <div><q>{phrase}</q><small>{active ? `Recording… ${seconds}s` : done
+                  ? "Sample ready. Record again to replace it." : "Speak normally from your usual position."}</small></div>
+                <button className="act" disabled={recording !== null || enrolling || !ai?.speaker_model}
+                  onClick={() => void record(index)}>{active ? "Recording…" : done ? "Re-record" : "Record 5s"}</button>
+              </li>;
+            })}
+          </ol>
+
+          <div className="voice-actions">
+            <p>Recordings are sent to the local Juno AI service. Only the averaged voiceprint is retained.</p>
+            <button className="act primary" disabled={enrolling || clips.some((clip) => clip === null)
+              || !ai?.speaker_model} onClick={() => void enrol()}>
+              {enrolling ? "Registering…" : registered ? "Replace voiceprint" : "Register voice"}
+            </button>
+          </div>
+        </>}
+      </section>
+    </div>
+  </div>;
+}

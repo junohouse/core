@@ -7,25 +7,25 @@ import { PackageDropZone } from "./components/PackageDropZone";
 import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
 import { LogsPage } from "./pages/logs/LogsPage";
-import { CommandTesterPage } from "./pages/commands/CommandTesterPage";
 import { HouseSettingsPage } from "./pages/settings/HouseSettingsPage";
 import { WorldModelPage } from "./pages/world/WorldModelPage";
-import { MemoryPage } from "./pages/memory/MemoryPage";
 import { NetworkPage } from "./pages/network/NetworkPage";
+import { PeoplePage } from "./pages/people/PeoplePage";
+import { AiConfigurationPage, type AiConfigurationView } from "./pages/ai/AiConfigurationPage";
 import logo from "./juno-logo.svg";
 import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simulation";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "world" | "automations" | "commands" | "memory" | "network" | "logs" | "settings";
+type View = "design" | "world" | "automations" | "ai" | "people" | "network" | "logs" | "settings";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "world", label: "World Model" },
   { id: "automations", label: "Automations" },
-  { id: "commands", label: "Command Tester" },
-  { id: "memory", label: "Memory" },
+  { id: "ai", label: "AI Configuration" },
+  { id: "people", label: "People" },
   // Not "Devices": these are the things Juno does *not* drive — a switch, a UPS, a router — and
   // calling them devices next to a System Design tab full of actual devices is how somebody
   // looks for their dimmer in here.
@@ -38,7 +38,9 @@ export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<View>("design");
+  const [aiView, setAiView] = useState<AiConfigurationView>("commands");
   const [switchingTest, setSwitchingTest] = useState(false);
+  const [aiTestRunning, setAiTestRunning] = useState(false);
   const [worldSimulation, setWorldSimulation] = useState<SpatialPreview | null>(null);
   const [simulationReturnView, setSimulationReturnView] = useState<View>("automations");
 
@@ -56,6 +58,12 @@ export default function App() {
   // there is intentionally no interval fetch here.
   useEffect(() => { void refresh(); }, [refresh]);
   useHouseEvents(refresh);
+
+  useEffect(() => {
+    const running = (event: Event) => setAiTestRunning(Boolean((event as CustomEvent<boolean>).detail));
+    window.addEventListener("juno:ai-test-running", running);
+    return () => window.removeEventListener("juno:ai-test-running", running);
+  }, []);
 
   useEffect(() => {
     const open = (event: Event) => {
@@ -108,9 +116,10 @@ export default function App() {
         <span className="grow" />
         <button
           className={`testing-toggle${project.testing_mode ? " on" : ""}`}
-          disabled={switchingTest}
+          disabled={switchingTest || aiTestRunning}
           onClick={() => void toggleTesting(!project.testing_mode)}
-          title="Disconnect physical bridges and simulate the configured house"
+          title={aiTestRunning ? "Testing Mode is locked while an AI scenario runs"
+            : "Disconnect physical bridges and simulate the configured house"}
         >
           {project.testing_mode ? "Testing Mode · On" : "Testing Mode"}
         </button>
@@ -120,7 +129,7 @@ export default function App() {
         <div className="testing-banner" role="status">
           <b>TESTING</b>
           <span>Physical bridges are disconnected. Every configured device is simulated.</span>
-          <button disabled={switchingTest} onClick={() => void toggleTesting(false)}>
+          <button disabled={switchingTest || aiTestRunning} onClick={() => void toggleTesting(false)}>
             Return to live house
           </button>
         </div>
@@ -141,10 +150,11 @@ export default function App() {
               }} />
           : view === "automations"
             ? <div className="pane"><AutomationsPage project={project} refresh={refresh} /></div>
-            : view === "commands"
-            ? <CommandTesterPage project={project} refresh={refresh} />
-            : view === "memory"
-            ? <MemoryPage project={project} refresh={refresh} />
+            : view === "ai"
+            ? <AiConfigurationPage project={project} refresh={refresh} page={aiView}
+                setPage={setAiView} enterTesting={() => toggleTesting(true)} />
+            : view === "people"
+            ? <PeoplePage />
             : view === "network"
             ? <NetworkPage />
             : view === "logs"

@@ -126,6 +126,172 @@ fn trusted_room_controls_use_stable_id_after_the_display_name_changes() {
 }
 
 #[test]
+fn ai_can_switch_every_light_in_the_house_with_one_command() {
+    let mut rt = house();
+    rt.add_device("test.lamp", "Kitchen Light")
+        .expect("a second lamp");
+    rt.add_device("test.lamp", "Unassigned Light")
+        .expect("an unassigned third lamp");
+    let hall = rt.project.add_room("hall", "Hall");
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let mut lights = rt
+        .project
+        .bindings
+        .iter()
+        .map(|binding| binding.id)
+        .collect::<Vec<_>>();
+    lights.sort_unstable();
+    assert_eq!(lights.len(), 3);
+    rt.project.assign(hall, lights[0]);
+    rt.project.assign(kitchen, lights[1]);
+
+    let on = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "house_command".into(),
+            arguments: serde_json::json!({
+                "command": "all_lights_on",
+                "args": { "level": 37 },
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(on["ok"], true, "{on}");
+    assert_eq!(on["rooms"].as_array().map(Vec::len), Some(2));
+    assert_eq!(on["unassigned"].as_array().map(Vec::len), Some(1));
+    for light in &lights {
+        let state = rt.state_of(*light).expect("light has state");
+        assert_eq!(state.get("on"), Some(&Value::Bool(true)));
+        assert_eq!(state.get("level"), Some(&Value::from(37)));
+    }
+
+    let off = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "house_command".into(),
+            arguments: serde_json::json!({ "command": "all_lights_off" }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(off["ok"], true, "{off}");
+    for light in &lights {
+        assert_eq!(
+            rt.state_of(*light).and_then(|state| state.get("on")),
+            Some(&Value::Bool(false))
+        );
+    }
+}
+
+#[test]
+fn ai_can_light_a_bedtime_route_now_and_turn_only_the_path_off_later() {
+    let mut rt = house();
+    rt.add_device("test.lamp", "Hallway Light")
+        .expect("a hallway lamp");
+    rt.add_device("test.lamp", "Bedroom Light")
+        .expect("a bedroom lamp");
+    let kitchen = rt.project.add_room("kitchen-import-key", "Kitchen");
+    let hallway = rt.project.add_room("hall-import-key", "Hallway");
+    let bedroom = rt.project.add_room("bedroom-import-key", "Bedroom");
+    let bindings = rt
+        .project
+        .bindings
+        .iter()
+        .map(|binding| (binding.name.clone(), binding.id))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    rt.project.assign(kitchen, bindings["Hall Light"]);
+    rt.project.assign(hallway, bindings["Hallway Light"]);
+    rt.project.assign(bedroom, bindings["Bedroom Light"]);
+
+    for room in ["Kitchen", "Hallway", "Bedroom"] {
+        let on = ai::execute(
+            &mut rt,
+            &ai::ToolCall {
+                name: "room_command".into(),
+                arguments: serde_json::json!({
+                    "room": room, "command": "all_lights_on", "args": { "level": 20 },
+                }),
+            },
+            &ai::Ctx::room_only(None),
+        );
+        assert_eq!(on["ok"], true, "{on}");
+    }
+
+    let scheduled = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "schedule_actions".into(),
+            arguments: serde_json::json!({
+                "delay_seconds": 90,
+                "actions": [
+                    { "room": "Kitchen", "command": "all_lights_off" },
+                    { "room": "Hallway", "command": "all_lights_off" },
+                ],
+            }),
+        },
+        &ai::Ctx {
+            room: Some(kitchen),
+            surface: junod::runtime::Surface::Voice,
+            store: None,
+            person: None,
+            evidence: None,
+        },
+    );
+    assert_eq!(scheduled["ok"], true, "{scheduled}");
+    assert_eq!(scheduled["actions"].as_array().map(Vec::len), Some(2));
+    let due = scheduled["due"].as_i64().expect("deadline returned");
+    assert_eq!(rt.scheduled_actions().len(), 1);
+    assert!(!rt.tick_scheduled_actions_at(due - 1));
+    assert!(rt.tick_scheduled_actions_at(due));
+
+    for name in ["Hall Light", "Hallway Light"] {
+        assert_eq!(
+            rt.state_of(bindings[name])
+                .and_then(|state| state.get("on")),
+            Some(&Value::Bool(false)),
+            "{name} should turn off after the walking delay"
+        );
+    }
+    assert_eq!(
+        rt.state_of(bindings["Bedroom Light"])
+            .and_then(|state| state.get("on")),
+        Some(&Value::Bool(true)),
+        "the destination stays lit"
+    );
+    assert!(rt.scheduled_actions().is_empty());
+}
+
+#[test]
+fn delayed_actions_persist_and_testing_mode_discards_test_only_schedules() {
+    use junod::house::automation::Action;
+    use junod::house::store::Store;
+    use junod::runtime::Surface;
+
+    let mut rt = house();
+    let room = rt.project.add_room("kitchen", "Kitchen");
+    let binding = rt.project.bindings[0].id;
+    rt.project.assign(room, binding);
+    let action = Action::Room {
+        room,
+        command: "all_lights_off".into(),
+        args: Default::default(),
+    };
+    let real = rt
+        .schedule_actions(120, vec![action.clone()], Surface::Voice)
+        .expect("valid real schedule");
+    let store = Store::memory().expect("store opens");
+    rt.save(&store).expect("schedule saves");
+    assert_eq!(store.load_scheduled_actions().unwrap(), vec![real.clone()]);
+
+    rt.set_testing_mode(true);
+    rt.schedule_actions(30, vec![action], Surface::Ui)
+        .expect("valid simulated schedule");
+    rt.save(&store).expect("testing save keeps real queue");
+    assert_eq!(store.load_scheduled_actions().unwrap(), vec![real.clone()]);
+    rt.set_testing_mode(false);
+    assert_eq!(rt.scheduled_actions(), &[real]);
+}
+
+#[test]
 fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
     let mut rt = house();
     let light = rt
@@ -734,6 +900,8 @@ fn both_tiers_reason_from_immediate_goals_without_requiring_device_words() {
         assert!(prompt.contains("I gotta pee"), "{prompt}");
         assert!(prompt.contains("practical end goal"), "{prompt}");
         assert!(prompt.contains("necessary transit rooms"), "{prompt}");
+        assert!(prompt.contains("schedule_actions once"), "{prompt}");
+        assert!(prompt.contains("Keep the destination lit"), "{prompt}");
         assert!(prompt.contains("distinct from a social cue"), "{prompt}");
     }
 }
@@ -1283,10 +1451,11 @@ fn active_memory_enters_the_prompt_but_audit_conversation_does_not() {
 }
 
 #[test]
-fn learned_intent_memory_is_routing_data_not_model_prompt_knowledge() {
+fn executable_intent_plans_are_refused_as_memory() {
     use junod::house::working_memory::*;
     let mut rt = runtime();
-    rt.project
+    let error = rt
+        .project
         .upsert_memory(
             MemoryWrite {
                 id: None,
@@ -1310,11 +1479,13 @@ fn learned_intent_memory_is_routing_data_not_model_prompt_knowledge() {
             None,
             1,
         )
-        .unwrap();
+        .unwrap_err();
 
-    let prompt = ai::house_prompt_for(&rt, None, None, None);
-    assert!(!prompt.contains("private learned phrase"));
-    assert!(!prompt.contains("intent.deadbeef"));
+    assert!(
+        error.contains("not commands or executable plans"),
+        "{error}"
+    );
+    assert!(rt.project.memories.is_empty());
 }
 
 #[test]
@@ -1359,4 +1530,80 @@ fn a_room_correction_keeps_the_previous_title_as_a_spoken_alias() {
         ai::resolve_room(&rt.project, "hue_import_room"),
         Err(ai::ResolveError::NotFound(_))
     ));
+}
+
+#[test]
+fn ai_can_replace_add_and_remove_room_aliases_as_one_edit() {
+    let mut rt = runtime();
+    let room = rt.project.add_room("opaque-import-id", "Living Room");
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|candidate| candidate.id == room)
+        .unwrap()
+        .aliases = vec!["Den".into(), "Lounge".into()];
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "correct_room".into(),
+            arguments: serde_json::json!({
+                "room": "Living Room",
+                "title": "Common Room",
+                "aliases": [" Family Room ", "Den"],
+                "add_aliases": ["Great Room", "den"],
+                "remove_aliases": ["Den"],
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["room"], "Common Room");
+    assert_eq!(
+        out["aliases"],
+        serde_json::json!(["Family Room", "Great Room", "Living Room"])
+    );
+    assert_eq!(ai::resolve_room(&rt.project, "Common Room"), Ok(room));
+    assert_eq!(ai::resolve_room(&rt.project, "Family Room"), Ok(room));
+    assert_eq!(ai::resolve_room(&rt.project, "Great Room"), Ok(room));
+    assert_eq!(ai::resolve_room(&rt.project, "Living Room"), Ok(room));
+    assert!(matches!(
+        ai::resolve_room(&rt.project, "opaque-import-id"),
+        Err(ai::ResolveError::NotFound(_))
+    ));
+}
+
+#[test]
+fn ai_refuses_a_room_alias_that_already_names_another_room_atomically() {
+    let mut rt = runtime();
+    let living = rt.project.add_room("living", "Living Room");
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|candidate| candidate.id == living)
+        .unwrap()
+        .context
+        .description = "Original".into();
+    rt.project.add_room("kitchen", "Kitchen");
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "correct_room".into(),
+            arguments: serde_json::json!({
+                "room": "Living Room",
+                "description": "This must not be partially applied",
+                "add_alias": "Kitchen",
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert!(ai::failed(&out), "{out}");
+    assert_eq!(
+        rt.project.room(living).unwrap().context.description,
+        "Original"
+    );
+    assert!(rt.project.room(living).unwrap().aliases.is_empty());
 }

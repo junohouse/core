@@ -7,6 +7,26 @@
 
 import type { Doc } from "../lib/doc";
 
+/** One durable household identity from Core's `/people` surface. */
+export type Person = {
+  id: number;
+  name: string;
+  email: string;
+  role: "owner" | "resident" | "guest";
+  created: number;
+  remote: "" | "active" | "revoked";
+  remote_at: number;
+};
+
+/** The AI service state needed by the configurator's People page. */
+export type AiHealth = {
+  ok: boolean;
+  service: string;
+  speaker_model: boolean;
+  speaker_detail: string;
+  voices: string[];
+};
+
 /** One argument, already narrowed to what this device accepts: a bulb's real kelvin range,
  *  a Roku's actual channels. Controls are built from these, so they cannot offer something
  *  the hardware will refuse. */
@@ -238,6 +258,52 @@ export type AiTurn = {
   /** Older running AI servers omit this; current cascade servers identify the winning tier. */
   route?: "nlp" | "small" | "large" | string;
   timing?: { parse?: number; small?: number; large?: number; rounds?: number };
+};
+
+/** One binding in Core's live/simulated dashboard snapshot. The AI test runner compares the
+ * raw state, not the prose summary, so an unchanged expectation can catch subtle level changes. */
+export type HouseSnapshotDevice = {
+  id: number;
+  device: number;
+  name: string;
+  kind: string;
+  state: string;
+  active: boolean;
+  dummy: boolean;
+  raw: Record<string, unknown> | null;
+  is_group?: boolean;
+  group?: number | null;
+  members?: number[];
+};
+
+export type HouseSnapshot = {
+  rooms: {
+    id: number;
+    key: string;
+    title: string;
+    aliases: string[];
+    devices: HouseSnapshotDevice[];
+  }[];
+  testing_mode: boolean;
+};
+
+export type AiTestExpectationRevision = {
+  expected?: Record<string, unknown>[];
+  summary?: string;
+  route?: string;
+  seconds?: number;
+  error?: string;
+};
+export type AiTestScenarioGeneration = {
+  ok?: boolean;
+  title?: string;
+  purpose?: string;
+  complexity?: number;
+  setup?: { room: string; state: "on" | "off"; level?: number }[];
+  expected?: Record<string, unknown>[];
+  route?: string;
+  seconds?: number;
+  error?: string;
 };
 export type SpatialPreview = {
   ok?: boolean; observed_spaces: string[]; illuminated_spaces: string[];

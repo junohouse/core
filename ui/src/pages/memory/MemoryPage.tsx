@@ -113,7 +113,7 @@ export function MemoryPage({ project, refresh }: { project: Project; refresh: ()
 
   return <div className="pane memory-page">
     <div className="row between memory-title">
-      <div><h1>Memory</h1><p className="lede">Durable facts and preferences learned from corrections.</p></div>
+      <div><h1>Memory</h1><p className="lede">Short facts and preferences that remain true beyond one room or conversation.</p></div>
       <button className="act primary" onClick={() => setDraft(toDraft())}>Add memory</button>
     </div>
     <div className="memory-filters">
@@ -151,7 +151,7 @@ export function MemoryPage({ project, refresh }: { project: Project; refresh: ()
         </select></div>
         <div><label htmlFor="memory-edit-key">Semantic key</label><input id="memory-edit-key" value={draft.key} placeholder="lighting.night_level" onChange={(e) => setDraft({ ...draft, key: e.target.value })} /></div>
       </div>
-      <div className="field"><label htmlFor="memory-edit-summary">Summary</label><input id="memory-edit-summary" value={draft.summary} onChange={(e) => setDraft({ ...draft, summary: e.target.value })} /></div>
+      <div className="field"><label htmlFor="memory-edit-summary">Short standalone description</label><input id="memory-edit-summary" maxLength={240} value={draft.summary} onChange={(e) => setDraft({ ...draft, summary: e.target.value })} /></div>
       <div className="memory-grid two">
         <div><label htmlFor="memory-edit-value">Value · JSON</label><textarea id="memory-edit-value" rows={5} value={draft.value} onChange={(e) => setDraft({ ...draft, value: e.target.value })} /></div>
         <div><label htmlFor="memory-edit-applies">Applicability · JSON list</label><textarea id="memory-edit-applies" rows={5} value={draft.applies} onChange={(e) => setDraft({ ...draft, applies: e.target.value })} /></div>

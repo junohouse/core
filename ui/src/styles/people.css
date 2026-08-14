@@ -1,0 +1,85 @@
+.people-page { max-width:1240px; margin:0 auto; }
+.people-head { display:flex; align-items:flex-end; justify-content:space-between; gap:18px; margin-bottom:16px; }
+.people-head .lede { margin-bottom:0; }
+.people-head .act { display:inline-flex; align-items:center; gap:6px; }
+.people-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); overflow:hidden;
+  margin-bottom:13px; border:1px solid var(--line); border-radius:10px; background:var(--side); }
+.people-metrics > div { display:grid; grid-template-columns:auto 1fr auto; align-items:center; gap:8px;
+  padding:10px 13px; color:var(--dim); }
+.people-metrics > div + div { border-left:1px solid var(--line); }
+.people-metrics svg { color:var(--accent); }
+.people-metrics span { font-size:10.5px; text-transform:uppercase; letter-spacing:.05em; }
+.people-metrics b { color:var(--text); font-size:12px; }
+.people-metrics .ready svg,.people-metrics .ready b { color:var(--on); }
+.people-metrics .warn svg,.people-metrics .warn b { color:var(--warn); }
+.people-problem { padding:9px 12px; border:1px solid #ff6b6b55; border-radius:8px;
+  color:var(--bad); background:#ff6b6b0b; }
+.people-grid { display:grid; grid-template-columns:minmax(360px,.85fr) minmax(480px,1.15fr); gap:13px; }
+.people-panel { min-width:0; overflow:hidden; border:1px solid var(--line); border-radius:10px;
+  background:var(--side); }
+.people-panel-title { display:flex; align-items:flex-start; justify-content:space-between; gap:12px;
+  padding:16px 17px 13px; border-bottom:1px solid var(--line); }
+.people-panel-title h2 { margin:0; font-size:14px; }
+.people-panel-title p { margin:2px 0 0; color:var(--dim); font-size:11.5px; }
+.people-panel-title > svg { color:var(--accent); }
+.people-form { display:grid; grid-template-columns:1fr 1.25fr .75fr; gap:9px; padding:15px 17px;
+  border-bottom:1px solid var(--line); }
+.people-form label { display:grid; align-content:start; gap:4px; margin:0; }
+.people-form label span { display:flex; align-items:baseline; justify-content:space-between; }
+.people-form label small { color:#686e7b; font-size:9px; }
+.people-form input,.people-form select { min-width:0; width:100%; text-transform:none; letter-spacing:0; }
+.people-form .act { grid-column:1/-1; justify-self:start; }
+.people-list { display:grid; gap:7px; padding:11px; }
+.people-list > .empty { padding:18px 7px; text-align:center; }
+.person { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px;
+  width:100%; padding:9px; border:1px solid transparent; border-radius:8px; color:var(--text);
+  background:transparent; text-align:left; cursor:pointer; }
+.person:hover { background:#ffffff07; border-color:var(--line); }
+.person.on { border-color:#6ea8ff66; background:#6ea8ff0c; }
+.person-avatar { display:grid; width:34px; height:34px; place-items:center; border:1px solid #6ea8ff55;
+  border-radius:50%; color:var(--accent); background:#6ea8ff10; font-weight:700; }
+.person-copy { display:grid; min-width:0; }
+.person-copy b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.person-copy small { overflow:hidden; color:var(--dim); font-size:10.5px; text-overflow:ellipsis; white-space:nowrap; }
+.person-meta { display:grid; justify-items:end; gap:4px; }
+.person-meta i { color:var(--dim); font-size:9px; font-style:normal; text-transform:uppercase; letter-spacing:.05em; }
+.person-meta .voice { padding:1px 6px; border:1px solid var(--line); border-radius:99px; }
+.person-meta .voice.on { color:var(--on); border-color:#5ad18e66; }
+.voice-panel { align-self:start; }
+.voice-empty { display:grid; min-height:330px; place-items:center; align-content:center; gap:7px; color:var(--dim); }
+.voice-empty p { margin:0; }
+.voice-person { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 17px;
+  border-bottom:1px solid var(--line); }
+.voice-person > div { display:grid; }
+.voice-person > div span { color:var(--dim); font-size:9.5px; text-transform:uppercase; letter-spacing:.05em; }
+.voice-badge { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border:1px solid var(--line);
+  border-radius:99px; color:var(--dim); font-size:10px; }
+.voice-badge.on { color:var(--on); border-color:#5ad18e66; }
+.voice-warning { display:grid; gap:2px; margin:12px 17px 0; padding:9px 11px; border:1px solid #ffb02e55;
+  border-radius:8px; color:var(--warn); background:#ffb02e0b; }
+.voice-warning span { color:var(--dim); font-size:10.5px; overflow-wrap:anywhere; }
+.voice-samples { display:grid; gap:8px; margin:0; padding:14px 17px; list-style:none; }
+.voice-samples li { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px;
+  padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); }
+.voice-samples li.recording { border-color:#ff6b6b88; box-shadow:inset 0 0 0 1px #ff6b6b22; }
+.voice-samples li.done { border-color:#5ad18e55; }
+.sample-number { display:grid; width:25px; height:25px; place-items:center; border:1px solid var(--line);
+  border-radius:50%; color:var(--dim); font-size:11px; }
+.done .sample-number { color:#07140d; border-color:var(--on); background:var(--on); }
+.recording .sample-number { border-color:var(--bad); color:var(--bad); animation:voice-pulse 1s ease-in-out infinite; }
+.voice-samples q { display:block; color:var(--text); font-size:11.5px; line-height:1.45; }
+.voice-samples small { display:block; margin-top:2px; color:var(--dim); font-size:10px; }
+.voice-actions { display:flex; align-items:center; justify-content:space-between; gap:18px; padding:13px 17px;
+  border-top:1px solid var(--line); }
+.voice-actions p { max-width:54ch; margin:0; color:var(--dim); font-size:10.5px; }
+.voice-actions .act { flex:none; }
+@keyframes voice-pulse { 50% { box-shadow:0 0 0 5px #ff6b6b1a; } }
+@media(max-width:950px){
+  .people-grid{grid-template-columns:1fr}.voice-panel{align-self:stretch}
+}
+@media(max-width:650px){
+  .people-head{align-items:stretch;flex-direction:column}.people-metrics{grid-template-columns:1fr}
+  .people-metrics>div+div{border-top:1px solid var(--line);border-left:0}.people-form{grid-template-columns:1fr}
+  .voice-samples li{grid-template-columns:auto minmax(0,1fr)}.voice-samples li .act{grid-column:1/-1}
+  .voice-actions{align-items:stretch;flex-direction:column}.voice-actions .act{width:100%}
+}

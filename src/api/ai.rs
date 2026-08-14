@@ -36,6 +36,7 @@
 use crate::driver::Args;
 use crate::driver::DeviceId;
 use crate::floorplan::{Going, ItemKind};
+use crate::house::automation::Action;
 use crate::house::command::{Command, Issued};
 use crate::house::project::{BindingId, Project, RoomId};
 use crate::runtime::{Cause, Runtime, Surface};
@@ -1342,6 +1343,22 @@ fn automation_input_schema() -> Value {
     json!({ "oneOf": [saved_automation_schema(), draft_automation_schema()] })
 }
 
+fn scheduled_action_schema() -> Value {
+    json!({ "oneOf": [
+        { "type": "object", "properties": {
+            "room": { "type": "string", "description": "Current room title or spoken alias" },
+            "command": { "type": "string" },
+            "args": { "type": "object" }
+        }, "required": ["room", "command"], "additionalProperties": false },
+        { "type": "object", "properties": {
+            "device": { "type": "string" },
+            "room": { "type": "string", "description": "Room for device disambiguation" },
+            "command": { "type": "string" },
+            "args": { "type": "object" }
+        }, "required": ["device", "command"], "additionalProperties": false }
+    ] })
+}
+
 /// Everything a tool is given besides its own arguments.
 ///
 /// A struct rather than a list of parameters because this grew once already: adding the store
@@ -1500,6 +1517,50 @@ pub const TOOLS: &[Tool] = &[
               "required": ["room", "command"] })
         },
         run: room_command,
+    },
+    Tool {
+        name: "house_command",
+        description: "Control every light in the house with one command. Use all_lights_on, \
+                      optionally with args.level, or all_lights_off. Do not enumerate rooms.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "command": { "type": "string", "enum": ["all_lights_on", "all_lights_off"] },
+                "args": { "type": "object", "description": "Optional {\"level\": 30} for all_lights_on" }
+            }, "required": ["command"] })
+        },
+        run: house_command,
+    },
+    Tool {
+        name: "schedule_actions",
+        description: "Schedule one group of room/device actions to run once after a delay. Core \
+                      owns the clock, persists the plan, and executes it even if the AI disconnects. \
+                      For a journey, light the destination and route immediately, then schedule \
+                      only the source/transit lights to turn off after enough walking time. Never \
+                      schedule unlock/open/disarm.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "delay_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                "actions": { "type": "array", "minItems": 1, "maxItems": 16,
+                    "items": scheduled_action_schema() }
+            }, "required": ["delay_seconds", "actions"] })
+        },
+        run: schedule_actions,
+    },
+    Tool {
+        name: "list_scheduled_actions",
+        description: "List one-shot actions still waiting for their deadline.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: list_scheduled_actions,
+    },
+    Tool {
+        name: "cancel_scheduled_action",
+        description: "Cancel one waiting one-shot action group by its scheduled id.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "scheduled": { "type": "integer" }
+            }, "required": ["scheduled"] })
+        },
+        run: cancel_scheduled_action,
     },
     Tool {
         name: "discover",
@@ -1708,7 +1769,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "upsert_memory",
-        description: "Remember one durable fact or preference immediately when no canonical house, room, device, scene, or automation field represents the correction. Reuse the same semantic key to replace an earlier value. Household is the default; personal requires a recognised speaker. Do not duplicate a canonical change. A separate preference may accompany a canonical edit normally. Successful writes are silent.",
+        description: "Remember one short, durable, standalone fact or preference when no canonical house, room, device, scene, or automation field represents it. It must remain meaningful outside this conversation and source room. Never store a command, correction utterance, pronoun/context follow-up, transcript, exact action sequence, or tool-call plan. Reuse the same semantic key to replace an earlier value. Household is the default; personal requires a recognised speaker. Successful writes are silent.",
         schema: || {
             json!({ "type": "object", "properties": {
             "scope": { "type": "string", "enum": ["household", "personal"] },
@@ -1716,8 +1777,8 @@ pub const TOOLS: &[Tool] = &[
             "subject": { "type": "string", "description": "Canonical object name/id. Omit for house or the recognised person." },
             "kind": { "type": "string", "enum": ["fact", "preference"] },
             "key": { "type": "string", "description": "Stable semantic key such as lighting.night_level" },
-            "value": {},
-            "summary": { "type": "string", "description": "One concise statement of what should be remembered" },
+            "value": { "description": "Compact semantic data only, such as 20, warm, or {\"level\":20}; never calls, actions, commands, or transcript." },
+            "summary": { "type": "string", "maxLength": 240, "description": "One short standalone description of the lasting fact or preference, not a command mapping." },
             "source": { "type": "string", "enum": ["explicit", "inferred"] },
             "applies_to": { "type": "array", "items": { "type": "object", "properties": {
                 "tool": { "type": "string" }, "command": { "type": "string" },
@@ -1753,12 +1814,19 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "correct_room",
-        description: "Correct a canonical room name, description, or spoken alias. Prefer this over storing the correction as a memory.",
+        description: "Edit a room's canonical name, description, or spoken aliases. Use aliases \
+                      to replace the complete alias list, add_alias/add_aliases to append, and \
+                      remove_alias/remove_aliases to delete. Prefer this over storing room names \
+                      as memory.",
         schema: || {
             json!({ "type": "object", "properties": {
             "room": { "type": "string" }, "title": { "type": "string" },
             "description": { "type": "string" }, "add_alias": { "type": "string" },
-            "remove_alias": { "type": "string" }
+            "remove_alias": { "type": "string" },
+            "aliases": { "type": "array", "items": { "type": "string" }, "maxItems": 32,
+                "description": "Replace every spoken alias. Use [] to clear them." },
+            "add_aliases": { "type": "array", "items": { "type": "string" }, "maxItems": 32 },
+            "remove_aliases": { "type": "array", "items": { "type": "string" }, "maxItems": 32 }
         }, "required": ["room"] })
         },
         run: correct_room,
@@ -1802,6 +1870,7 @@ pub fn is_reading_tool(name: &str) -> bool {
             | "list_devices"
             | "list_suggestions"
             | "query_history"
+            | "list_scheduled_actions"
     )
 }
 
@@ -2715,6 +2784,230 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     }
 }
 
+fn house_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(command) = str_arg(a, "command") else {
+        return json!({ "error": "command is required" });
+    };
+    if !matches!(command.as_str(), "all_lights_on" | "all_lights_off") {
+        return json!({
+            "error": format!("unsupported whole-house command `{command}`"),
+            "available": ["all_lights_on", "all_lights_off"],
+        });
+    }
+
+    // Copy the editable room identities before executing. Applying a command mutably borrows the
+    // runtime, while this directory belongs to the project inside it. More importantly, this is
+    // deliberately the current room list: imported/stable keys are not household room identity.
+    let rooms: Vec<(RoomId, String)> = rt
+        .project
+        .rooms
+        .iter()
+        .map(|room| (room.id, room.title.clone()))
+        .collect();
+    let args = nested_args(a);
+    let mut completed = Vec::new();
+    let mut unassigned_completed = Vec::new();
+    let mut errors = Vec::new();
+
+    for (room, title) in rooms {
+        let issued = Issued::new(
+            Command::Room {
+                room,
+                command: command.clone(),
+                args: args.clone(),
+            },
+            Cause::Person(cx.surface),
+            rt.now(),
+        );
+        match issued.apply(rt) {
+            Ok(outcome) => completed.push(json!({
+                "room": title,
+                "did": outcome.steps,
+                "events": outcome.events,
+                "problems": outcome.problems,
+                "fired": outcome.fired,
+            })),
+            Err(error) => errors.push(format!("{title}: {error}")),
+        }
+    }
+
+    // A configured fixture can temporarily be outside every room while an installer is drawing
+    // or reorganising the house. "Every light" still includes it. Group members are already
+    // covered when their logical group belongs to a room; otherwise address the physical member
+    // directly so an unassigned group cannot make a real load disappear from this command.
+    let unassigned: Vec<(BindingId, String, bool)> = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|binding| {
+            matches!(binding.proxy_type.as_str(), "light" | "switch")
+                && rt.project.room_of(binding.id).is_none()
+                && !rt.is_group(binding.device)
+                && rt
+                    .group_binding_of(binding.id)
+                    .is_none_or(|group| rt.project.room_of(group).is_none())
+        })
+        .map(|binding| {
+            (
+                binding.id,
+                binding.name.clone(),
+                rt.contract_of(binding.id)
+                    .is_some_and(|contract| contract.supports("set_level")),
+            )
+        })
+        .collect();
+    for (binding, name, dims) in unassigned {
+        let (device_command, device_args) = match command.as_str() {
+            "all_lights_off" => ("off".to_string(), Args::new()),
+            _ if dims && args.contains_key("level") => ("set_level".to_string(), args.clone()),
+            _ => ("on".to_string(), Args::new()),
+        };
+        let issued = Issued::new(
+            Command::Device {
+                binding,
+                command: device_command.clone(),
+                args: device_args,
+            },
+            Cause::Person(cx.surface),
+            rt.now(),
+        );
+        match issued.apply(rt) {
+            Ok(outcome) => unassigned_completed.push(json!({
+                "device": name,
+                "did": device_command,
+                "events": outcome.events,
+            })),
+            Err(error) => errors.push(format!("{name}: {error}")),
+        }
+    }
+
+    if errors.is_empty() {
+        json!({
+            "ok": true,
+            "command": command,
+            "rooms": completed,
+            "unassigned": unassigned_completed,
+        })
+    } else {
+        json!({
+            "error": errors.join("; "),
+            "command": command,
+            "rooms": completed,
+            "unassigned": unassigned_completed,
+        })
+    }
+}
+
+fn resolve_scheduled_action(rt: &Runtime, value: &Value, cx: &Ctx) -> Result<Action, String> {
+    let Some(command) = str_arg(value, "command") else {
+        return Err("every delayed action needs a command".into());
+    };
+    let args = nested_args(value);
+    if let Some(device) = str_arg(value, "device") {
+        let room = match str_arg(value, "room") {
+            Some(room) => Some(resolve_room(&rt.project, &room).map_err(|e| e.to_string())?),
+            None => cx.room,
+        };
+        let binding = resolve_device(rt, &device, room).map_err(|e| e.to_string())?;
+        Ok(Action::Device {
+            binding,
+            command,
+            args,
+        })
+    } else if let Some(room) = str_arg(value, "room") {
+        Ok(Action::Room {
+            room: resolve_room(&rt.project, &room).map_err(|e| e.to_string())?,
+            command,
+            args,
+        })
+    } else {
+        Err("every delayed action needs a room or device".into())
+    }
+}
+
+fn scheduled_action_result(rt: &Runtime, action: &Action) -> Value {
+    match action {
+        Action::Room {
+            room,
+            command,
+            args,
+        } => json!({
+            "room": rt.project.room(*room).map(|room| room.title.clone()).unwrap_or_else(|| room.to_string()),
+            "command": command,
+            "args": args,
+        }),
+        Action::Device {
+            binding,
+            command,
+            args,
+        } => json!({
+            "device": rt.project.binding(*binding).map(|binding| binding.name.clone()).unwrap_or_else(|| binding.to_string()),
+            "room": rt.project.room_of(*binding).and_then(|room| rt.project.room(room)).map(|room| room.title.clone()),
+            "command": command,
+            "args": args,
+        }),
+    }
+}
+
+fn schedule_actions(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(delay) = a.get("delay_seconds").and_then(Value::as_u64) else {
+        return json!({ "error": "delay_seconds is required" });
+    };
+    let Some(values) = a.get("actions").and_then(Value::as_array) else {
+        return json!({ "error": "actions must be a non-empty list" });
+    };
+    if values.is_empty() || values.len() > 16 {
+        return json!({ "error": "actions must contain between 1 and 16 items" });
+    }
+    let mut actions = Vec::with_capacity(values.len());
+    for value in values {
+        match resolve_scheduled_action(rt, value, cx) {
+            Ok(action) => actions.push(action),
+            Err(error) => return json!({ "error": error }),
+        }
+    }
+    let delay = match u32::try_from(delay) {
+        Ok(delay) => delay,
+        Err(_) => return json!({ "error": "delay_seconds is too large" }),
+    };
+    match rt.schedule_actions(delay, actions, cx.surface) {
+        Ok(scheduled) => json!({
+            "ok": true,
+            "scheduled": scheduled.id,
+            "due": scheduled.due,
+            "delay_seconds": delay,
+            "actions": scheduled.actions.iter().map(|action| scheduled_action_result(rt, action)).collect::<Vec<_>>(),
+        }),
+        Err(problems) => json!({ "error": problems.join("; ") }),
+    }
+}
+
+fn list_scheduled_actions(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
+    let now = rt.now();
+    json!({
+        "scheduled_actions": rt.scheduled_actions().iter().map(|scheduled| json!({
+            "scheduled": scheduled.id,
+            "due": scheduled.due,
+            "in_seconds": (scheduled.due - now).max(0),
+            "actions": scheduled.actions.iter().map(|action| scheduled_action_result(rt, action)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn cancel_scheduled_action(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+    let Some(id) = a.get("scheduled").and_then(Value::as_u64) else {
+        return json!({ "error": "scheduled is required" });
+    };
+    let Ok(id) = u32::try_from(id) else {
+        return json!({ "error": "scheduled id is too large" });
+    };
+    if rt.cancel_scheduled_action(id) {
+        json!({ "ok": true, "cancelled": id })
+    } else {
+        json!({ "error": format!("no scheduled action {id}") })
+    }
+}
+
 // Setup is a conversation with the driver, which can need a link button pressed or an id
 // typed in — more than a voice turn can carry. Point at the configurator rather than
 // pretending a device appeared.
@@ -3361,6 +3654,39 @@ fn corrected_text(a: &Value, key: &str, max: usize) -> Result<Option<String>, St
     Ok(Some(value.to_string()))
 }
 
+fn corrected_text_list(
+    a: &Value,
+    key: &str,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(value) = a.get(key) else {
+        return Ok(None);
+    };
+    let Some(values) = value.as_array() else {
+        return Err(format!("{key} must be a list of text"));
+    };
+    if values.len() > max_items {
+        return Err(format!("{key} may contain at most {max_items} aliases"));
+    }
+    let mut corrected = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(value) = value.as_str() else {
+            return Err(format!("every {key} entry must be text"));
+        };
+        let value = value.trim();
+        if value.chars().count() > max_chars {
+            return Err(format!(
+                "each {key} entry must be at most {max_chars} characters"
+            ));
+        }
+        if !value.is_empty() {
+            corrected.push(value.to_string());
+        }
+    }
+    Ok(Some(corrected))
+}
+
 fn correct_house(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let name = match corrected_text(a, "name", 80) {
         Ok(v) => v,
@@ -3409,32 +3735,95 @@ fn correct_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         Ok(v) => v,
         Err(e) => return json!({"error":e}),
     };
-    if title.is_none() && description.is_none() && add_alias.is_none() && remove_alias.is_none() {
+    let aliases = match corrected_text_list(a, "aliases", 32, 80) {
+        Ok(v) => v,
+        Err(e) => return json!({"error":e}),
+    };
+    let add_aliases = match corrected_text_list(a, "add_aliases", 32, 80) {
+        Ok(v) => v,
+        Err(e) => return json!({"error":e}),
+    };
+    let remove_aliases = match corrected_text_list(a, "remove_aliases", 32, 80) {
+        Ok(v) => v,
+        Err(e) => return json!({"error":e}),
+    };
+    if title.is_none()
+        && description.is_none()
+        && add_alias.is_none()
+        && remove_alias.is_none()
+        && aliases.is_none()
+        && add_aliases.is_none()
+        && remove_aliases.is_none()
+    {
         return json!({ "error": "nothing to correct" });
     }
+    // Stage the complete correction before touching the project. An alias conflict must not leave
+    // half of a combined title/description/alias edit behind.
+    let mut corrected = rt
+        .project
+        .rooms
+        .iter()
+        .find(|room| room.id == id)
+        .cloned()
+        .expect("resolved room exists");
+    if let Some(aliases) = aliases {
+        corrected.aliases = aliases;
+    }
+    // Replace aliases before renaming so Room::rename can retain the former current title. A
+    // combined edit must not accidentally make yesterday's household name stop resolving.
+    if let Some(title) = title
+        && let Err(error) = corrected.rename(&title)
+    {
+        return json!({ "error": error });
+    }
+    if let Some(description) = description {
+        corrected.context.description = description;
+    }
+    if let Some(alias) = add_alias.filter(|v| !v.is_empty()) {
+        corrected.aliases.push(alias);
+    }
+    if let Some(additions) = add_aliases {
+        corrected.aliases.extend(additions);
+    }
+    if let Some(alias) = remove_alias {
+        corrected
+            .aliases
+            .retain(|value| !value.eq_ignore_ascii_case(&alias));
+    }
+    if let Some(removals) = remove_aliases {
+        corrected.aliases.retain(|value| {
+            !removals
+                .iter()
+                .any(|alias| value.eq_ignore_ascii_case(alias))
+        });
+    }
+    corrected.tidy_aliases();
+
+    for alias in &corrected.aliases {
+        if let Some(other) = rt.project.rooms.iter().find(|room| {
+            room.id != id
+                && (norm(&room.title) == norm(alias)
+                    || room.aliases.iter().any(|known| norm(known) == norm(alias)))
+        }) {
+            return json!({
+                "error": format!("alias `{alias}` already names {}", other.title),
+            });
+        }
+    }
+
     let room = rt
         .project
         .rooms
         .iter_mut()
         .find(|room| room.id == id)
         .expect("resolved room exists");
-    if let Some(title) = title
-        && let Err(error) = room.rename(&title)
-    {
-        return json!({ "error": error });
-    }
-    if let Some(description) = description {
-        room.context.description = description;
-    }
-    if let Some(alias) = add_alias.filter(|v| !v.is_empty()) {
-        room.aliases.push(alias);
-    }
-    if let Some(alias) = remove_alias {
-        room.aliases
-            .retain(|value| !value.eq_ignore_ascii_case(&alias));
-    }
-    room.tidy_aliases();
-    json!({ "ok": true, "room": room.title, "silent": true })
+    *room = corrected;
+    json!({
+        "ok": true,
+        "room": room.title,
+        "aliases": room.aliases,
+        "silent": true,
+    })
 }
 
 fn correct_device(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
@@ -3789,6 +4178,12 @@ const GOAL_ORIENTED_GUIDANCE: &str = "GOAL-ORIENTED ACTIVITY\n\
          unrelated media, access control, security, automations, or rooms that are not part of the \
          goal. If the activity or destination genuinely has more than one plausible meaning, ask \
          one short question.\n\
+         For a journey such as \"I'm going to bed\" from the kitchen, light the destination and \
+         necessary path immediately. Then use schedule_actions once to turn off the room being \
+         left and any transit rooms after enough walking time; roughly 60–120 seconds is a useful \
+         default for an ordinary indoor route, adjusted for the actual plan. Keep the destination \
+         lit unless the person explicitly asks for it to go dark too. Do not wait in the model and \
+         do not create a standing automation for this one journey.\n\
          Before choosing an inferred lighting level, compare the exact local time, solar/daylight \
          context, current room and route state, and applicable household or personal memories. A \
          useful default after bedtime is a narrow, warm 10–25 percent path; evening may be \
@@ -3863,12 +4258,18 @@ const AUTOMATION_GUARDRAIL: &str = "AUTOMATION PROPOSALS\n\
          \n";
 
 const MEMORY_GUIDANCE: &str = "MEMORY\n\
-         A correction should only be needed once. When the person corrects a name, room, house \
+         When the person corrects a name, room, house \
          description, scene or automation, update that canonical object with the corresponding \
-         correction/edit tool. Do not also create a memory for the same correction. For a durable \
-         fact or preference with no canonical field, call upsert_memory in the same turn. Explicit \
-         and reasonably inferred durable preferences take effect immediately. Current device state \
-         is telemetry, not memory, unless the person plainly makes it a lasting fact or preference.\n\
+         correction/edit tool. Do not also create a memory for the same correction. An ordinary \
+         control request or contextual follow-up is not memory: 'turn off the kitchen too', 'make \
+         them 20 percent', and similar turns derive their meaning from this conversation and must \
+         never be saved. Do not infer a preference merely because the person corrected an action.\n\
+         Only call upsert_memory for a lasting fact or preference with no canonical field when the \
+         wording establishes that it should remain true, such as remember, I prefer, usually, or \
+         always. The summary must be short and standalone, and still make sense if the current room \
+         and transcript disappear. Store compact semantic data, never a command, exact action \
+         sequence, tool calls, or conversation excerpt. Example: Sam prefers warm bedroom lighting \
+         at 20 percent after 9 PM. Current device state is telemetry, not memory.\n\
          Household is the default scope. Use personal only when the person says for me/when I, \
          contrasts people, or otherwise makes the preference personal and a recognised person is \
          present. Successful learning is silent; only say something if saving failed. Memory is \
@@ -3881,9 +4282,7 @@ const MEMORY_GUIDANCE: &str = "MEMORY\n\
          edit clause were removed. Example: \
          edit a scene's levels and separately remember that a recognised person prefers that scene \
          after 9 PM. Put exact clock applicability in applies_to.time_range rather than reducing \
-         it to a broad daypart; [\"21:00\",\"05:00\"] means after 9 PM through early morning. \
-         These applicability rules gate learned/cached intents before they can run, so updating or \
-         forgetting the memory changes future routing without copying the preference into the scene.\n\
+         it to a broad daypart; [\"21:00\",\"05:00\"] means after 9 PM through early morning.\n\
          \n";
 
 fn memory_digest(
@@ -3895,10 +4294,8 @@ fn memory_digest(
     use crate::house::working_memory::MemorySubject;
     let mut lines = Vec::new();
     for memory in rt.project.active_memories(person) {
-        // Learned utterance mappings are executable routing data, not household knowledge. The
-        // AI process matches them before a model is called and supplies the one being corrected
-        // explicitly when necessary. Injecting every cached phrase here would spend tokens on
-        // implementation detail and teach the model to imitate stale actions.
+        // Old project files may still contain executable intent records until restore migration
+        // saves the cleaned project. They are never household knowledge or prompt context.
         if memory.key.starts_with("intent.") {
             continue;
         }

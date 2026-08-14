@@ -25,10 +25,11 @@
 //! when it is written, in front of the person who asked for it, not at 2am.
 
 use crate::driver::Args;
+use crate::house::command::{Command, Issued};
 use crate::house::program;
 use crate::house::project::{BindingId, RoomId};
 use crate::house::sun::SunEvent;
-use crate::runtime::{Event, Pending, Runtime, Timer};
+use crate::runtime::{Cause, Event, Pending, Runtime, Surface, Timer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -235,6 +236,19 @@ pub enum Action {
         #[serde(default)]
         args: Args,
     },
+}
+
+/// A one-shot group of actions owned by Core until its deadline.
+///
+/// This is deliberately not an automation: “turn the hall off in two minutes” is one request,
+/// not a standing rule that should remain in the household's automation list. It is serialised
+/// separately by the store so the AI can disconnect—or Core can restart—without losing it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScheduledActions {
+    pub id: u32,
+    pub due: i64,
+    pub actions: Vec<Action>,
+    pub surface: Surface,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -601,7 +615,15 @@ impl Runtime {
             validate_condition_rooms(self, c, &mut problems);
         }
 
-        for action in &a.actions {
+        problems.extend(self.check_actions(&a.actions));
+        problems
+    }
+
+    /// Validate standalone actions through the same contract gate as automation actions.
+    /// One-shot delayed plans use this so time does not become a way around command validation.
+    pub fn check_actions(&self, actions: &[Action]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for action in actions {
             match action {
                 Action::Device {
                     binding,
@@ -655,6 +677,151 @@ impl Runtime {
             }
         }
         problems
+    }
+
+    /// Keep a one-shot plan until its deadline. The caller supplies resolved ids; Core validates
+    /// them now and validates again naturally when each command crosses its normal execution
+    /// gate later.
+    pub fn schedule_actions(
+        &mut self,
+        after_seconds: u32,
+        actions: Vec<Action>,
+        surface: Surface,
+    ) -> Result<ScheduledActions, Vec<String>> {
+        let mut problems = Vec::new();
+        if !(1..=86_400).contains(&after_seconds) {
+            problems.push("a delayed action must be between 1 second and 24 hours away".into());
+        }
+        if actions.is_empty() {
+            problems.push("a delayed plan needs at least one action".into());
+        }
+        if actions.len() > 16 {
+            problems.push("a delayed plan may contain at most 16 actions".into());
+        }
+        for action in &actions {
+            if matches!(action, Action::Device { command, .. }
+                if matches!(command.as_str(), "unlock" | "open" | "disarm"))
+            {
+                problems.push(
+                    "access and security commands cannot be delayed; ask at the moment instead"
+                        .into(),
+                );
+            }
+        }
+        problems.extend(self.check_actions(&actions));
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+
+        self.next_scheduled_action = self.next_scheduled_action.saturating_add(1);
+        let plan = ScheduledActions {
+            id: self.next_scheduled_action,
+            due: self.now() + i64::from(after_seconds),
+            actions,
+            surface,
+        };
+        self.scheduled_actions.push(plan.clone());
+        self.scheduled_actions
+            .sort_by_key(|scheduled| (scheduled.due, scheduled.id));
+        self.record_log(
+            None,
+            "info",
+            format!("scheduled action {} in {} seconds", plan.id, after_seconds),
+        );
+        Ok(plan)
+    }
+
+    pub fn scheduled_actions(&self) -> &[ScheduledActions] {
+        &self.scheduled_actions
+    }
+
+    pub fn cancel_scheduled_action(&mut self, id: u32) -> bool {
+        let before = self.scheduled_actions.len();
+        self.scheduled_actions
+            .retain(|scheduled| scheduled.id != id);
+        let removed = self.scheduled_actions.len() != before;
+        if removed {
+            self.record_log(None, "info", format!("cancelled scheduled action {id}"));
+        }
+        removed
+    }
+
+    pub(crate) fn restore_scheduled_actions(&mut self, scheduled: Vec<ScheduledActions>) {
+        self.next_scheduled_action = scheduled
+            .iter()
+            .map(|plan| plan.id)
+            .max()
+            .unwrap_or_default();
+        self.scheduled_actions = scheduled;
+        self.scheduled_actions
+            .sort_by_key(|plan| (plan.due, plan.id));
+    }
+
+    /// Execute every one-shot plan whose deadline has arrived. Returns whether the durable queue
+    /// changed, so the housekeeping owner knows to persist it after the in-memory transition.
+    pub fn tick_scheduled_actions(&mut self) -> bool {
+        self.tick_scheduled_actions_at(self.now())
+    }
+
+    pub fn tick_scheduled_actions_at(&mut self, now: i64) -> bool {
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.scheduled_actions)
+            .into_iter()
+            .partition(|plan| plan.due <= now);
+        self.scheduled_actions = waiting;
+        if due.is_empty() {
+            return false;
+        }
+
+        for plan in due {
+            let mut problems = Vec::new();
+            for action in plan.actions {
+                let command = match action {
+                    Action::Device {
+                        binding,
+                        command,
+                        args,
+                    } => Command::Device {
+                        binding,
+                        command,
+                        args,
+                    },
+                    Action::Room {
+                        room,
+                        command,
+                        args,
+                    } => Command::Room {
+                        room,
+                        command,
+                        args,
+                    },
+                };
+                match Issued::new(command, Cause::Person(plan.surface), now).apply(self) {
+                    Ok(outcome) => {
+                        problems.extend(outcome.problems);
+                        self.fire(&outcome.events);
+                    }
+                    Err(error) => problems.push(error),
+                }
+            }
+            if problems.is_empty() {
+                self.record_log(
+                    None,
+                    "info",
+                    format!("scheduled action {} completed", plan.id),
+                );
+            } else {
+                self.record_log(
+                    None,
+                    "warn",
+                    format!(
+                        "scheduled action {} completed with problems: {}",
+                        plan.id,
+                        problems.join("; ")
+                    ),
+                );
+            }
+        }
+        true
     }
 
     fn matches(&self, trigger: &Trigger, event: &Event) -> bool {
