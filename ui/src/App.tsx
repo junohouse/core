@@ -12,17 +12,19 @@ import { WorldModelPage } from "./pages/world/WorldModelPage";
 import { NetworkPage } from "./pages/network/NetworkPage";
 import { PeoplePage } from "./pages/people/PeoplePage";
 import { AiConfigurationPage, type AiConfigurationView } from "./pages/ai/AiConfigurationPage";
+import { ScenesPage } from "./pages/scenes/ScenesPage";
 import logo from "./juno-logo.svg";
 import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simulation";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "world" | "automations" | "ai" | "people" | "network" | "logs" | "settings";
+type View = "design" | "world" | "scenes" | "automations" | "ai" | "people" | "network" | "logs" | "settings";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
   { id: "world", label: "World Model" },
+  { id: "scenes", label: "Scenes" },
   { id: "automations", label: "Automations" },
   { id: "ai", label: "AI Configuration" },
   { id: "people", label: "People" },
@@ -150,6 +152,8 @@ export default function App() {
               }} />
           : view === "automations"
             ? <div className="pane"><AutomationsPage project={project} refresh={refresh} /></div>
+            : view === "scenes"
+            ? <ScenesPage project={project} refresh={refresh} />
             : view === "ai"
             ? <AiConfigurationPage project={project} refresh={refresh} page={aiView}
                 setPage={setAiView} enterTesting={() => toggleTesting(true)} />
@@ -167,6 +171,7 @@ export default function App() {
         <span>{project.devices.length} devices</span>
         <span>{project.drivers.length} drivers</span>
         <span>{project.automations.length} automations</span>
+        <span>{project.scenes.length} scenes</span>
         <span>{project.memory_count ?? 0} memories</span>
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>

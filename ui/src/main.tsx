@@ -20,6 +20,7 @@ import "./styles/people.css";
 import "./styles/network.css";
 import "./styles/ai-tests.css";
 import "./styles/ai-configuration.css";
+import "./styles/scenes.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

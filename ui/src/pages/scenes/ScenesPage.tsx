@@ -1,0 +1,394 @@
+import { useMemo, useState } from "react";
+import { Lightbulb, Palette, Plus, Save, Trash2, X } from "lucide-react";
+import { toast } from "sonner";
+import { api, type Project, type Scene } from "../../api";
+import { useDialog } from "../../components/Dialogs";
+import { ColourField, colourHex, type Colour } from "../../components/fields";
+import { cctName } from "../../lib/color";
+import {
+  COLOUR_PRESETS,
+  colourFromPreset,
+  compileLightSteps,
+  preservedSceneSteps,
+  sceneLights,
+  settingForLight,
+  type EditableLight,
+  type LightSetting,
+  type SceneColour,
+} from "./model";
+
+type Draft = {
+  id?: number;
+  title: string;
+  rooms: number[];
+  settings: Record<number, LightSetting>;
+  preserved: ReturnType<typeof preservedSceneSteps>;
+};
+
+export function ScenesPage({ project, refresh }: { project: Project; refresh: () => void }) {
+  const dialog = useDialog();
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const makeDraft = (scene?: Scene): Draft => {
+    const rooms = scene?.rooms ?? (project.rooms[0] ? [project.rooms[0].id] : []);
+    const settings = Object.fromEntries(
+      sceneLights(project, rooms).map((light) => [
+        light.binding.id,
+        settingForLight(light, scene, !scene),
+      ]),
+    );
+    return {
+      id: scene?.id,
+      title: scene?.title ?? "",
+      rooms,
+      settings,
+      preserved: preservedSceneSteps(project, scene),
+    };
+  };
+
+  async function replaceDraft(next: Draft) {
+    if (dirty && !await dialog.confirm({
+      title: "Discard unsaved scene changes?",
+      description: "The scene has changes that have not been saved.",
+      confirmLabel: "Discard changes",
+      danger: true,
+    })) return;
+    setDraft(next);
+    setDirty(false);
+  }
+
+  const lights = useMemo(
+    () => draft ? sceneLights(project, draft.rooms) : [],
+    [project, draft?.rooms],
+  );
+  const sourceScene = draft?.id === undefined
+    ? undefined
+    : project.scenes.find((scene) => scene.id === draft.id);
+  const visibleSettings: Record<number, LightSetting> = draft ? { ...draft.settings } : {};
+  if (draft) {
+    for (const light of lights) {
+      visibleSettings[light.binding.id] ??=
+        settingForLight(light, sourceScene, draft.id === undefined);
+    }
+  }
+  const steps = draft ? compileLightSteps(lights, visibleSettings, draft.preserved) : [];
+  const included = lights.filter((light) => visibleSettings[light.binding.id]?.included).length;
+
+  function change(patch: Partial<Draft>) {
+    setDraft((current) => current ? { ...current, ...patch } : current);
+    setDirty(true);
+  }
+
+  function setRooms(rooms: number[]) {
+    if (!draft) return;
+    const source = draft.id === undefined
+      ? undefined
+      : project.scenes.find((scene) => scene.id === draft.id);
+    const settings = { ...draft.settings };
+    for (const light of sceneLights(project, rooms)) {
+      settings[light.binding.id] ??= settingForLight(light, source, draft.id === undefined);
+    }
+    change({ rooms, settings });
+  }
+
+  function setSetting(binding: number, next: LightSetting) {
+    if (!draft) return;
+    change({ settings: { ...draft.settings, [binding]: next } });
+  }
+
+  function applyPreset(preset: (typeof COLOUR_PRESETS)[number]) {
+    if (!draft) return;
+    const settings = { ...draft.settings };
+    for (const light of lights) {
+      const current = settings[light.binding.id];
+      if (!current?.included) continue;
+      const colour = colourFromPreset(light, preset);
+      if (colour) settings[light.binding.id] = { ...current, colour, colourEnabled: true };
+    }
+    change({ settings });
+  }
+
+  async function save() {
+    if (!draft) return;
+    if (!draft.title.trim()) {
+      toast.error("Name the scene first");
+      return;
+    }
+    if (steps.length === 0) {
+      toast.error("Include at least one light");
+      return;
+    }
+    setSaving(true);
+    try {
+      const result = await api.saveScene(draft.title.trim(), draft.rooms, steps, draft.id);
+      if (result.error || result.scene === undefined) {
+        toast.error(result.error ?? "The scene was not saved");
+        return;
+      }
+      setDraft({ ...draft, id: result.scene, title: draft.title.trim() });
+      setDirty(false);
+      toast.success("Scene saved");
+      await refresh();
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function remove() {
+    if (!draft?.id) return;
+    if (!await dialog.confirm({
+      title: `Delete ${draft.title}?`,
+      description: "Automations or keypads that refer to it will no longer be able to run it.",
+      confirmLabel: "Delete scene",
+      danger: true,
+    })) return;
+    const result = await api.removeScene(draft.id);
+    if (result.error) {
+      toast.error(result.error);
+      return;
+    }
+    setDraft(null);
+    setDirty(false);
+    toast.success("Scene deleted");
+    refresh();
+  }
+
+  return (
+    <div className="scenes-page">
+      <header className="scenes-head">
+        <div>
+          <h1>Scenes</h1>
+          <p>Save the brightness and colour of each light without changing the live house.</p>
+        </div>
+        <button className="act primary" onClick={() => void replaceDraft(makeDraft())}>
+          <Plus size={15} /> New scene
+        </button>
+      </header>
+
+      <div className="scenes-layout">
+        <aside className="scene-list" aria-label="Saved scenes">
+          {project.scenes.map((scene) => {
+            const roomNames = scene.rooms.length === 0
+              ? "Whole house"
+              : scene.rooms.map((id) => project.rooms.find((room) => room.id === id)?.title)
+                .filter(Boolean).join(", ");
+            const fixtures = new Set(scene.steps.map((step) => step.binding)).size;
+            return (
+              <button key={scene.id} className={draft?.id === scene.id ? "on" : ""}
+                      onClick={() => void replaceDraft(makeDraft(scene))}>
+                <span className="scene-list-icon"><Lightbulb size={16} /></span>
+                <span>
+                  <b>{scene.title}</b>
+                  <small>{roomNames || "No rooms"} · {fixtures} light{fixtures === 1 ? "" : "s"}</small>
+                </span>
+              </button>
+            );
+          })}
+          {project.scenes.length === 0 && (
+            <div className="scene-list-empty">
+              <Lightbulb size={22} />
+              <span>No scenes yet.</span>
+            </div>
+          )}
+        </aside>
+
+        <main className="scene-editor">
+          {!draft ? (
+            <div className="scene-welcome">
+              <Palette size={30} />
+              <h2>Choose a scene to edit</h2>
+              <p>Or create one and set every light exactly where you want it.</p>
+              <button className="act primary" onClick={() => void replaceDraft(makeDraft())}>
+                <Plus size={15} /> New scene
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="scene-editor-head">
+                <div className="scene-name-field">
+                  <label htmlFor="scene-name">Scene name</label>
+                  <input id="scene-name" value={draft.title} placeholder="For example, Relax"
+                         autoFocus={draft.id === undefined}
+                         onChange={(event) => change({ title: event.target.value })} />
+                </div>
+                {dirty && <span className="tag warn">Unsaved</span>}
+                <div className="scene-actions">
+                  {draft.id !== undefined && (
+                    <button className="act danger" aria-label="Delete scene" onClick={remove}>
+                      <Trash2 size={14} /> <span>Delete</span>
+                    </button>
+                  )}
+                  <button className="act" onClick={() => {
+                    const source = draft.id === undefined
+                      ? null : project.scenes.find((scene) => scene.id === draft.id) ?? null;
+                    if (source) setDraft(makeDraft(source)); else setDraft(null);
+                    setDirty(false);
+                  }}>
+                    <X size={14} /> Cancel
+                  </button>
+                  <button className="act primary" disabled={saving} onClick={save}>
+                    <Save size={14} /> {saving ? "Saving…" : "Save"}
+                  </button>
+                </div>
+              </div>
+
+              <section className="scene-scope">
+                <label>Rooms</label>
+                <div className="scene-room-chips">
+                  <button className={draft.rooms.length === 0 ? "on" : ""}
+                          aria-pressed={draft.rooms.length === 0}
+                          onClick={() => setRooms([])}>Whole house</button>
+                  {project.rooms.map((room) => {
+                    const on = draft.rooms.includes(room.id);
+                    return (
+                      <button key={room.id} className={on ? "on" : ""} aria-pressed={on}
+                              onClick={() => setRooms(on
+                                ? (draft.rooms.length === 1
+                                  ? draft.rooms : draft.rooms.filter((id) => id !== room.id))
+                                : draft.rooms.length === 0 ? [room.id] : [...draft.rooms, room.id])}>
+                        {room.title}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="scene-presets">
+                <div>
+                  <label>Colour presets</label>
+                  <p>Apply to the {included} included light{included === 1 ? "" : "s"} that support it.</p>
+                </div>
+                <div className="scene-preset-row">
+                  {COLOUR_PRESETS.map((preset) => (
+                    <button key={preset.id} disabled={included === 0} title={preset.hint}
+                            onClick={() => applyPreset(preset)}>
+                      <i style={{ background: preset.kind === "white" && preset.kelvin
+                        ? colourHex({ mode: "cct", kelvin: preset.kelvin })
+                        : `hsl(${preset.hue} ${preset.sat}% 58%)` }} />
+                      {preset.name}
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <div className="scene-lights">
+                {lights.map((light) => {
+                  // A discovery or room-assignment event can add a light while this document is
+                  // open. Give it the same deliberate default as widening the room scope instead
+                  // of rendering one refresh with an undefined setting.
+                  const setting = visibleSettings[light.binding.id];
+                  return (
+                    <LightEditor key={light.binding.id} light={light} project={project}
+                                 setting={setting}
+                                 onChange={(next) => setSetting(light.binding.id, next)} />
+                  );
+                })}
+                {lights.length === 0 && (
+                  <div className="scene-no-lights">
+                    <Lightbulb size={24} />
+                    <p>No individual lights are assigned to this scope.</p>
+                    <span>Add or place lights in System Design, then return here.</span>
+                  </div>
+                )}
+              </div>
+
+              {draft.preserved.length > 0 && (
+                <p className="scene-preserved">
+                  {draft.preserved.length} existing non-fixture or group step{draft.preserved.length === 1 ? " is" : "s are"}
+                  {" "}kept unchanged.
+                </p>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+function LightEditor({ light, setting, project, onChange }: {
+  light: EditableLight;
+  setting: LightSetting;
+  project: Project;
+  onChange: (setting: LightSetting) => void;
+}) {
+  const supportsColour = light.colour || light.cct;
+  const colour = setting.colour as Colour;
+  const swatch = colourHex(colour);
+  const colourName = colour.mode === "cct"
+    ? `${cctName(colour.kelvin)} · ${colour.kelvin}K`
+    : `Hue ${Math.round(colour.hue)}° · ${Math.round(colour.sat)}%`;
+  const update = (patch: Partial<LightSetting>) => onChange({ ...setting, ...patch });
+
+  return (
+    <article className={`scene-light-card${setting.included ? " included" : ""}`}>
+      <div className="scene-light-head">
+        <label className="scene-include">
+          <input type="checkbox" checked={setting.included}
+                 onChange={(event) => update({ included: event.target.checked })} />
+          <span>
+            <b>{light.binding.name}</b>
+            <small>{light.room.title}</small>
+          </span>
+        </label>
+        <span className="scene-light-level">{setting.level === 0 ? "Off" : `${setting.level}%`}</span>
+      </div>
+
+      <div className="scene-light-body" aria-disabled={!setting.included}>
+        {light.level ? (
+          <div className="scene-level-row">
+            <label htmlFor={`scene-level-${light.binding.id}`}>Brightness</label>
+            <input id={`scene-level-${light.binding.id}`} type="range" min={0} max={100}
+                   value={setting.level} disabled={!setting.included}
+                   onChange={(event) => update({ level: Number(event.target.value) })} />
+            <input type="number" min={0} max={100} value={setting.level}
+                   aria-label={`${light.binding.name} brightness percent`}
+                   disabled={!setting.included}
+                   onChange={(event) => update({
+                     level: Math.min(100, Math.max(0, Number(event.target.value) || 0)),
+                   })} />
+            <span>%</span>
+          </div>
+        ) : (
+          <div className="scene-power-row">
+            <label>Power</label>
+            <div role="group" aria-label={`${light.binding.name} power`}>
+              <button className={setting.level === 0 ? "on" : ""} disabled={!setting.included}
+                      onClick={() => update({ level: 0 })}>Off</button>
+              <button className={setting.level > 0 ? "on" : ""} disabled={!setting.included}
+                      onClick={() => update({ level: 100 })}>On</button>
+            </div>
+          </div>
+        )}
+
+        {supportsColour && (
+          <div className={`scene-colour${setting.level === 0 ? " unavailable" : ""}`}>
+            <label className="scene-colour-toggle">
+              <input type="checkbox" checked={setting.colourEnabled}
+                     disabled={!setting.included || setting.level === 0}
+                     onChange={(event) => update({ colourEnabled: event.target.checked })} />
+              <span>Set colour in this scene</span>
+            </label>
+            {setting.colourEnabled && setting.level > 0 && (
+              <details>
+                <summary>
+                  <i style={{ background: swatch }} />
+                  <span>{colourName}</span>
+                  <small>Change</small>
+                </summary>
+                <ColourField key={`${light.binding.id}-${colour.mode}`}
+                             value={colour} onChange={(next) => update({ colour: next as SceneColour })}
+                             project={project} automations={project.automations}
+                             hue={light.colour} kelvin={light.kelvin} />
+              </details>
+            )}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}

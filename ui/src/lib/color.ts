@@ -35,6 +35,11 @@ export function projectColors(project: Project, automations: Automation[]): Hs[]
       }
     }
   }
+  for (const scene of project.scenes) {
+    for (const step of scene.steps) {
+      if (step.command === "set_color") add(step.args.hue, step.args.sat);
+    }
+  }
   for (const d of project.devices) {
     for (const b of d.bindings) add(b.values?.hue, b.values?.sat);
   }

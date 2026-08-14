@@ -13,7 +13,7 @@ import type {
   AutomationVerification, LogEntry, Floorplan,
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
-  WorkingMemory,
+  WorkingMemory, SceneStep,
   Sighted, SystemStats, Agents, Person, AiHealth, VoicePosition,
 } from "./types";
 import { enrolmentForm } from "../lib/people";
@@ -583,7 +583,7 @@ export const api = {
    *  person's words come through and resolves names the way the assistant does, while this one is
    *  handed ids the drawing already knows. */
   saveScene: (title: string, rooms: number[],
-              steps: { binding: number; command: string; args: Record<string, unknown> }[],
+              steps: SceneStep[],
               id?: number) =>
     post<{ ok?: boolean; scene?: number; error?: string }>("/scene", { id, title, rooms, steps }),
 

@@ -537,12 +537,18 @@ export type Proxy = { name: string; title: string; category: string; commands: s
 /** A named arrangement — "Relax". `rooms` is the set it covers: one for an ordinary room,
  *  several for an open plan where the walls and the space disagree, empty for the whole house.
  *  Flat, with ids, the same way a room carries its bindings; the client joins them. */
+export type SceneStep = {
+  binding: number;
+  command: string;
+  args: Record<string, unknown>;
+};
+
 export type Scene = {
   id: number;
   key: string;
   title: string;
   rooms: number[];
-  steps: { binding: number; command: string; args: Record<string, unknown> }[];
+  steps: SceneStep[];
 };
 
 export type Project = {
