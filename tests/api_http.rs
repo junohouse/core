@@ -505,6 +505,39 @@ fn light_groups_are_control_targets_but_never_world_model_fixtures() {
 }
 
 #[test]
+fn microphone_zero_reference_survives_the_public_world_model_api() {
+    let port = start();
+    let model = json!({
+        "version": 1,
+        "north_bearing_deg": 15,
+        "floors": [{
+            "id": "ground", "name": "Ground floor", "elevation": 0,
+            "width": 10, "depth": 8, "ceiling_height": 2.6
+        }],
+        "placements": {},
+        "microphones": {
+            "juno-c59c": {
+                "floor_id": "ground", "x": 3.25, "y": 2.5,
+                "height": 0.8, "usb_heading_deg": 270
+            }
+        }
+    });
+
+    let (status, text) = request(port, "PUT", "/world-model", Some(&model.to_string()));
+    assert_eq!(status, 200, "PUT answered {status}: {text}");
+    let saved: Value = serde_json::from_str(&text).expect("save reply is JSON");
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let exposed = get_json(port, "/world-model");
+    assert_eq!(exposed["microphones"]["juno-c59c"]["floor_id"], "ground");
+    assert_eq!(exposed["microphones"]["juno-c59c"]["x"], 3.25);
+    assert_eq!(
+        exposed["microphones"]["juno-c59c"]["usb_heading_deg"],
+        json!(270.0)
+    );
+}
+
+#[test]
 fn the_whole_surface_answers_over_http() {
     let port = start();
 

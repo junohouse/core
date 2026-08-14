@@ -401,6 +401,22 @@ pub struct DevicePose {
     pub coverage: Coverage,
 }
 
+/// Fixed pose of a microphone array whose hardware beam angles are measured from its USB edge.
+/// It is separate from binding placements because a ReSpeaker belongs to the voice service, not a
+/// Core device driver, but it still needs to live in the same portable physical model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicrophonePose {
+    pub floor_id: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub height: f64,
+    /// Local floor-plan heading from array centre toward the USB/notched edge. XVF beam 0° points
+    /// along this line, then measured angles increase clockwise in SVG/plan coordinates.
+    #[serde(default)]
+    pub usb_heading_deg: f64,
+}
+
 impl DevicePose {
     fn appears_on_floor(&self, floor_id: &str) -> bool {
         self.floor_id == floor_id || self.additional_floor_ids.iter().any(|id| id == floor_id)
@@ -426,6 +442,9 @@ pub struct WorldModel {
     /// different physical places, while a bridge has no reason to appear on a plan at all.
     #[serde(default)]
     pub placements: BTreeMap<BindingId, DevicePose>,
+    /// ReSpeaker id to its fixed array centre and USB zero-degree reference.
+    #[serde(default)]
+    pub microphones: BTreeMap<String, MicrophonePose>,
     /// User supplied symbols that floor-plan editors keep at project scope. They are kept with
     /// the world document so an entourage item still has its picture after moving controllers.
     #[serde(default)]
@@ -443,6 +462,7 @@ impl Default for WorldModel {
             north_bearing_deg: 0.0,
             floors: Vec::new(),
             placements: BTreeMap::new(),
+            microphones: BTreeMap::new(),
             entourage_defs: Vec::new(),
         }
     }
@@ -888,6 +908,41 @@ impl WorldModel {
                 );
             }
         }
+        for (device, pose) in &self.microphones {
+            let at = format!("microphone `{device}`");
+            if device.trim().is_empty() {
+                out.push("microphone id cannot be empty".into());
+            }
+            let Some(floor) = self.floor(&pose.floor_id) else {
+                out.push(format!("{at}: names unknown floor `{}`", pose.floor_id));
+                continue;
+            };
+            point_in_floor(
+                &Point {
+                    x: pose.x,
+                    y: pose.y,
+                },
+                floor,
+                &at,
+                &mut out,
+            );
+            span(
+                &at,
+                "height",
+                pose.height,
+                0.0,
+                floor.ceiling_height,
+                &mut out,
+            );
+            span(
+                &at,
+                "USB reference heading",
+                pose.usb_heading_deg,
+                -3600.0,
+                3600.0,
+                &mut out,
+            );
+        }
         out
     }
 
@@ -1011,6 +1066,24 @@ impl WorldModel {
                     "configured_reaches": self.covered_spaces(pose).into_iter().collect::<Vec<_>>(),
                 })}))
                 .collect::<Vec<_>>(),
+            "microphones": self.microphones.iter().filter_map(|(device, pose)| {
+                let floor = self.floor(&pose.floor_id)?;
+                let house_heading = normalized_bearing(pose.usb_heading_deg + floor.heading_deg);
+                Some(json!({
+                    "device": device,
+                    "floor": pose.floor_id,
+                    "floor_name": floor.name,
+                    "x": pose.x,
+                    "y": pose.y,
+                    "height_m": pose.height,
+                    "space": space_at(floor, Point { x: pose.x, y: pose.y })
+                        .map(|space| space.name.clone()),
+                    "usb_heading_deg": pose.usb_heading_deg,
+                    "house_usb_heading_deg": house_heading,
+                    "usb_bearing_deg": normalized_bearing(self.north_bearing_deg + 90.0 + house_heading),
+                    "angle_reference": "XVF voice beam 0 degrees points from the array centre toward the USB/notched edge",
+                }))
+            }).collect::<Vec<_>>(),
         })
     }
 

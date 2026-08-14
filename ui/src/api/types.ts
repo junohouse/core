@@ -260,8 +260,14 @@ export type DevicePose = {
   mount: "unspecified" | "ceiling" | "wall" | "floor_lamp" | "tabletop" | "freestanding";
   height: number; heading_deg: number; coverage: WorldCoverage;
 };
+/** Fixed ReSpeaker location. `usb_heading_deg` points from the array centre toward its USB/notched
+ * edge, which is the hardware's zero-degree voice-beam reference. */
+export type MicrophonePose = {
+  floor_id: string; x: number; y: number; height: number; usb_heading_deg: number;
+};
 export type WorldModel = {
   version: number; north_bearing_deg: number; floors: WorldFloor[]; placements: Record<string, DevicePose>;
+  microphones: Record<string, MicrophonePose>;
   entourage_defs: WorldEntourageDef[];
 };
 export type LogEntry = {

@@ -241,7 +241,13 @@ fn the_editable_world_model_survives_a_restart_without_being_folded_away() {
             }],
             "boundaries": [], "connectors": [], "furniture": []
         }],
-        "placements": {}
+        "placements": {},
+        "microphones": {
+            "juno-c59c": {
+                "floor_id": "ground", "x": 4.0, "y": 2.25,
+                "height": 0.8, "usb_heading_deg": 135.0
+            }
+        }
     }))
     .unwrap();
     before.save(&store).unwrap();
@@ -253,6 +259,10 @@ fn the_editable_world_model_survives_a_restart_without_being_folded_away() {
     assert_eq!(after.project.world, before.project.world);
     assert_eq!(after.project.world.floors[0].heading_deg, 90.0);
     assert_eq!(after.project.world.floors[0].spaces[0].points.len(), 4);
+    assert_eq!(
+        after.project.world.microphones["juno-c59c"].usb_heading_deg,
+        135.0
+    );
 }
 
 #[test]

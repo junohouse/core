@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { coveragePolygon, dragCoverage, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
+import { coveragePolygon, dragCoverage, dragMicrophoneUsbHeading, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
   furnitureColor, furnitureName, lightColor, lightLevel, originAlignedToConnector, sensorActive,
-  spatialDeviceKind, poseAppearsOnFloor, pointBetweenFloors, poseOnFloor } from "./world.ts";
-import type { DevicePose, WorldFloor } from "../api/types.ts";
+  spatialDeviceKind, poseAppearsOnFloor, pointBetweenFloors, poseOnFloor, microphoneUsbPoint } from "./world.ts";
+import type { DevicePose, MicrophonePose, WorldFloor } from "../api/types.ts";
 
 const cone: DevicePose = {
   floor_id: "ground", x: 0, y: 0, mount: "wall", height: 2.2, heading_deg: 0,
@@ -47,6 +47,14 @@ const omni: DevicePose = { ...cone, heading_deg: 37, coverage: { kind: "omni", r
 const resized = dragCoverage(omni, { x: 100, y: 0 }, "range");
 assert.equal(resized.coverage.range, 80);
 assert.equal(resized.heading_deg, 37);
+
+const microphone: MicrophonePose = {
+  floor_id: "ground", x: 2, y: 3, height: .8, usb_heading_deg: 0,
+};
+assert.deepEqual(microphoneUsbPoint(microphone), { x: 2.8, y: 3 },
+  "the USB reference handle starts along the array zero-degree axis");
+assert.ok(Math.abs(dragMicrophoneUsbHeading(microphone, { x: 2, y: 2 }).usb_heading_deg - 270) < .0001,
+  "dragging the USB handle above the array persists the matching local beam heading");
 
 assert.equal(furnitureArtKind("Dining Table"), "dining_table");
 assert.equal(furnitureArtKind("tumble-dryer"), "washer_dryer");

@@ -107,6 +107,19 @@
 .world-device-label { fill:#cdd6e7; font-size:.24px; pointer-events:none; }
 .display-live .world-device-label { display:none; }
 .display-live .world-device-mark.selected .world-device-label { display:block; }
+.display-live .world-microphone-mark.selected .world-device-label { display:block; }
+.world-microphone-mark { cursor:pointer; touch-action:none; }
+.world-microphone-usb-axis { stroke:#79d7ff; stroke-width:.05; stroke-dasharray:.1 .055; pointer-events:none; }
+.world-microphone-body { fill:#1e3540; stroke:#79d7ff; stroke-width:.055; cursor:grab; }
+.world-microphone-body:active { cursor:grabbing; }
+.world-microphone-core { fill:#79d7ff; stroke:#d9f6ff; stroke-width:.025; pointer-events:none; }
+.world-microphone-slots { fill:none; stroke:#b9ecff; stroke-width:.025; pointer-events:none; }
+.world-microphone-usb-handle { fill:#101b22; stroke:#79d7ff; stroke-width:.06; cursor:crosshair; }
+.world-microphone-usb-handle:hover { fill:#79d7ff; stroke:#fff; }
+.world-microphone-usb-label { fill:#8edfff; font-size:.16px; text-anchor:middle; paint-order:stroke; stroke:#111820; stroke-width:.04px; pointer-events:none; }
+.world-microphone-mark.selected .world-microphone-body { fill:#315c70; stroke:#fff; stroke-width:.09; }
+.world-microphone-mark.selected .world-microphone-usb-axis { stroke:#fff; stroke-width:.065; }
+.world-microphone-mark.offline { opacity:.62; }
 .world-light-environment { pointer-events:none; }
 .world-light-spread { opacity:calc(.07 + var(--light-level) * .18); filter:blur(.045px); mix-blend-mode:screen; pointer-events:none; transition:d .28s ease, opacity .28s ease; }
 .world-light-fixture, .world-sensor-fixture { cursor:pointer; touch-action:none; }
@@ -183,6 +196,15 @@
 .world-device span { min-width:0; flex:1; }.world-device b, .world-device small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.world-device small { color:var(--dim); font-size:10.5px; margin-top:2px; }
 .world-device .act { margin:0; }
 .world-devices-complete { margin:8px 12px 0; }
+.world-microphone-list { border-bottom:1px solid var(--line); }
+.world-microphone-list .world-device-help b { color:var(--text); font-size:11px; }
+.world-microphone-row { padding-left:6px; }
+.world-microphone-icon { flex:none; color:#79d7ff; }
+.world-microphone-empty { margin:9px 12px 12px; }
+.world-microphone-form h3 { display:flex; align-items:center; gap:6px; }
+.world-microphone-status { display:flex; align-items:center; gap:7px; margin:-3px 0 12px; color:var(--dim); font-size:10.5px; }
+.world-key.microphone { background:#60707d; }
+.world-microphone-status.connected .world-key.microphone { background:#79d7ff; box-shadow:0 0 7px #79d7ff88; }
 .world-live-panel { padding:14px 12px; }
 .world-live-panel h3 { margin:0 0 12px; }
 .world-live-summary { display:flex; align-items:center; gap:7px; margin:7px 0; color:var(--text); }

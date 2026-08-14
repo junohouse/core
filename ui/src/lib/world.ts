@@ -1,4 +1,4 @@
-import type { Binding, DevicePose, WorldBoundary, WorldConnector, WorldFloor, WorldPoint } from "../api";
+import type { Binding, DevicePose, MicrophonePose, WorldBoundary, WorldConnector, WorldFloor, WorldPoint } from "../api";
 
 /** One physical device can affect vertically connected floors without becoming two bindings. */
 export function poseAppearsOnFloor(pose: DevicePose, floorId: string): boolean {
@@ -354,6 +354,19 @@ export function localToHouse(floor: WorldFloor, point: WorldPoint): WorldPoint {
     x: (floor.origin?.x || 0) + point.x * Math.cos(angle) - point.y * Math.sin(angle),
     y: (floor.origin?.y || 0) + point.x * Math.sin(angle) + point.y * Math.cos(angle),
   };
+}
+
+/** The visible USB reference handle for a microphone array. Voice beam 0° points here. */
+export function microphoneUsbPoint(pose: MicrophonePose, length = .8): WorldPoint {
+  const angle = radians(pose.usb_heading_deg);
+  return { x: pose.x + Math.cos(angle) * length, y: pose.y + Math.sin(angle) * length };
+}
+
+/** Rotate a microphone by dragging its USB reference handle around the fixed array centre. */
+export function dragMicrophoneUsbHeading(pose: MicrophonePose, point: WorldPoint): MicrophonePose {
+  if (Math.hypot(point.x - pose.x, point.y - pose.y) < .01) return pose;
+  const heading = Math.atan2(point.y - pose.y, point.x - pose.x) * 180 / Math.PI;
+  return { ...pose, usb_heading_deg: (heading + 360) % 360 };
 }
 
 export interface FloorView {

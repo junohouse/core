@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, Compass, Download, Eye, EyeOff, GripVertical, MapPin, Pause, Play, RotateCcw, Save, Trash2, Undo2, Upload, X } from "lucide-react";
+import { ChevronLeft, Compass, Download, Eye, EyeOff, GripVertical, MapPin, Mic, Pause, Play, RotateCcw, Save, Trash2, Undo2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { ContextFields } from "../design/properties/ContextFields";
-import { api, type Binding, type DevicePose, type Project, type WorldAnnotation, type WorldBackground,
+import { api, type Binding, type DevicePose, type MicrophonePose, type Project, type ReSpeaker, type WorldAnnotation, type WorldBackground,
   type WorldBoundary, type WorldColumn, type WorldConnector, type WorldEntourage, type WorldFloor, type WorldFurniture,
   type AutomationSimulationStep, type SpatialPreview, type WorldGuide, type WorldMeasurement, type WorldModel, type WorldOpening, type WorldPoint,
   type WorldSpace, type WorldTextAnnotation } from "../../api";
-import { coveragePolygon, dragCoverage, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
+import { coveragePolygon, dragCoverage, dragMicrophoneUsbHeading, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
   furnitureColor, furnitureName, lightColor, lightLevel, originAlignedToConnector, sensorActive,
-  spatialDeviceKind, pointBetweenFloors, poseAppearsOnFloor, poseOnFloor, type CoverageHandle } from "../../lib/world";
+  spatialDeviceKind, microphoneUsbPoint, pointBetweenFloors, poseAppearsOnFloor, poseOnFloor, type CoverageHandle } from "../../lib/world";
 import { OpenPlanFurniture } from "./OpenPlanFurniture";
 
 type Tool = "select" | "space" | "wall" | "open" | "half_wall" | "door" | "window" | "archway" | "stairs" | "furniture" | "column";
@@ -18,14 +18,17 @@ type Selection = { kind: "space"; id: string } | { kind: "boundary"; id: string 
   | { kind: "column"; id: string } | { kind: "guide"; id: string }
   | { kind: "measurement"; id: string } | { kind: "annotation"; id: string }
   | { kind: "text"; id: string } | { kind: "entourage"; id: string }
+  | { kind: "microphone"; id: string }
   | { kind: "background" } | null;
 type DeviceDrag = { id: number; handle: "move" | CoverageHandle };
+type MicrophoneDrag = { id: string; handle: "move" | "usb" };
 type SpaceDrag = { id: string; index: number };
 type LayerCycle = { x: number; y: number; keys: string[]; index: number };
 type WorldDisplayMode = "live" | "edit";
 
 const GRID = 0.25;
 const WORLD_BINDING_MIME = "application/x-juno-world-binding";
+const WORLD_MICROPHONE_MIME = "application/x-juno-world-microphone";
 const COMPASS_POINTS = [
   ["N", 0], ["NE", 45], ["E", 90], ["SE", 135],
   ["S", 180], ["SW", 225], ["W", 270], ["NW", 315],
@@ -58,7 +61,11 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
   const [selection, setSelection] = useState<Selection>(null);
   const [moving, setMoving] = useState<Exclude<Selection, null> | null>(null);
   const [placing, setPlacing] = useState<number | null>(null);
+  const [placingMicrophone, setPlacingMicrophone] = useState<string | null>(null);
   const [deviceDrag, setDeviceDrag] = useState<DeviceDrag | null>(null);
+  const [microphoneDrag, setMicrophoneDrag] = useState<MicrophoneDrag | null>(null);
+  const [respeakers, setRespeakers] = useState<ReSpeaker[]>([]);
+  const [microphoneDiscoveryError, setMicrophoneDiscoveryError] = useState<string | null>(null);
   const [deviceDropActive, setDeviceDropActive] = useState(false);
   const [editingSpace, setEditingSpace] = useState<string | null>(null);
   const [spaceDrag, setSpaceDrag] = useState<SpaceDrag | null>(null);
@@ -98,7 +105,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
 
   const setDisplayMode = (mode: WorldDisplayMode) => {
     setDisplayModeState(mode); window.localStorage.setItem("juno.world.display", mode);
-    setTool("select"); setMoving(null); setPlacing(null); setDeviceDrag(null); setEditingSpace(null);
+    setTool("select"); setMoving(null); setPlacing(null); setPlacingMicrophone(null);
+    setDeviceDrag(null); setMicrophoneDrag(null); setEditingSpace(null);
     setSpaceDrag(null); setStart(null); setPreview(null);
   };
 
@@ -151,10 +159,25 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     api.world().then((next) => {
       if (!active) return;
       undoRef.current = []; setUndoCount(0);
-      replaceWorld(next); setFloorId(next.floors[0]?.id ?? null);
+      const compatible = { ...next, microphones: next.microphones ?? {} };
+      replaceWorld(compatible); setFloorId(compatible.floors[0]?.id ?? null);
     }).catch((error) => toast.error(String(error)));
     return () => { active = false; };
   }, [replaceWorld]);
+
+  useEffect(() => {
+    let active = true;
+    api.aiHealth().then((health) => {
+      if (!active) return;
+      setRespeakers(health.respeakers);
+      setMicrophoneDiscoveryError(null);
+    }).catch((error) => {
+      if (!active) return;
+      setRespeakers([]);
+      setMicrophoneDiscoveryError(String(error));
+    });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     if (editingSpace && (selection?.kind !== "space" || selection.id !== editingSpace)) {
@@ -192,7 +215,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     setUndoCount(undoRef.current.length);
     setFloorId((current) => previous.floors.some((candidate) => candidate.id === current)
       ? current : previous.floors[0]?.id ?? null);
-    setSelection(null); setMoving(null); setPlacing(null); setDeviceDrag(null); setEditingSpace(null);
+    setSelection(null); setMoving(null); setPlacing(null); setPlacingMicrophone(null);
+    setDeviceDrag(null); setMicrophoneDrag(null); setEditingSpace(null);
     setSpaceDrag(null); setStart(null); setPreview(null);
     toast.message("Undone");
   }, []);
@@ -204,6 +228,12 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
         const placements = { ...current.placements };
         delete placements[selection.id];
         return { ...current, placements };
+      });
+    } else if (selection.kind === "microphone") {
+      update((current) => {
+        const microphones = { ...current.microphones };
+        delete microphones[selection.id];
+        return { ...current, microphones };
       });
     } else {
       update((current) => ({ ...current, floors: current.floors.map((candidate) => {
@@ -223,7 +253,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
         return { ...candidate, background: undefined };
       }) }));
     }
-    setSelection(null); setMoving(null); setPlacing(null); setEditingSpace(null); setSpaceDrag(null);
+    setSelection(null); setMoving(null); setPlacing(null); setPlacingMicrophone(null);
+    setDeviceDrag(null); setMicrophoneDrag(null); setEditingSpace(null); setSpaceDrag(null);
     setStart(null); setPreview(null);
     toast.message("Removed from this draft");
   }, [floorId, selection, update]);
@@ -239,6 +270,15 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
         const [at] = shiftedWithin([{ x: local.x, y: local.y }], dx, dy, viewed.width, viewed.depth);
         const primaryAt = pointBetweenFloors(at, viewed, primary);
         return { ...current, placements: { ...current.placements, [target.id]: { ...pose, ...primaryAt } } };
+      }
+      if (target.kind === "microphone") {
+        const pose = current.microphones[target.id];
+        const viewed = current.floors.find((candidate) => candidate.id === floorId);
+        if (!pose || !viewed || pose.floor_id !== viewed.id) return current;
+        const [at] = shiftedWithin([{ x: pose.x, y: pose.y }], dx, dy, viewed.width, viewed.depth);
+        return { ...current, microphones: {
+          ...current.microphones, [target.id]: { ...pose, ...at },
+        } };
       }
       return { ...current, floors: current.floors.map((candidate) => {
         if (candidate.id !== floorId) return candidate;
@@ -311,7 +351,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
   useEffect(() => {
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      setSelection(null); setMoving(null); setPlacing(null); setDeviceDrag(null);
+      setSelection(null); setMoving(null); setPlacing(null); setPlacingMicrophone(null);
+      setDeviceDrag(null); setMicrophoneDrag(null);
       setEditingSpace(null); setSpaceDrag(null); setStart(null); setPreview(null);
       setDeviceDropActive(false); setTool("select");
       layerCycleRef.current = null; layeredClickRef.current = false;
@@ -369,7 +410,7 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     });
   }
 
-  function point(event: React.PointerEvent<SVGSVGElement> | React.DragEvent<SVGSVGElement>): WorldPoint {
+  function point(event: React.PointerEvent<SVGSVGElement> | React.DragEvent<SVGSVGElement>, snapToGrid = true): WorldPoint {
     const width = floor?.width ?? 1; const depth = floor?.depth ?? 1;
     const screen = event.currentTarget.getScreenCTM();
     let viewed: WorldPoint;
@@ -384,8 +425,9 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       };
     }
     const local = planView?.toLocal(viewed) ?? viewed;
-    return { x: Math.max(0, Math.min(width, snap(local.x))),
-      y: Math.max(0, Math.min(depth, snap(local.y))) };
+    const x = snapToGrid ? snap(local.x) : local.x;
+    const y = snapToGrid ? snap(local.y) : local.y;
+    return { x: Math.max(0, Math.min(width, x)), y: Math.max(0, Math.min(depth, y)) };
   }
 
   function begin(event: React.PointerEvent<SVGSVGElement>) {
@@ -394,8 +436,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       if (event.button === 0) setSelection(null);
       return;
     }
-    if (event.button === 0 && tool === "select" && moving === null && placing === null) {
-      setSelection(null); setEditingSpace(null); setSpaceDrag(null); setDeviceDrag(null);
+    if (event.button === 0 && tool === "select" && moving === null && placing === null && placingMicrophone === null) {
+      setSelection(null); setEditingSpace(null); setSpaceDrag(null); setDeviceDrag(null); setMicrophoneDrag(null);
       setStart(null); setPreview(null);
       return;
     }
@@ -405,6 +447,13 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       const id = placing;
       place(id, at);
       setDeviceDrag({ id, handle: "range" });
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+    if (placingMicrophone !== null) {
+      const id = placingMicrophone;
+      placeMicrophone(id, at);
+      setMicrophoneDrag({ id, handle: "usb" });
       event.currentTarget.setPointerCapture(event.pointerId);
       return;
     }
@@ -421,6 +470,11 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     }
     if (deviceDrag) {
       setDeviceDrag(null);
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+      return;
+    }
+    if (microphoneDrag) {
+      setMicrophoneDrag(null);
       if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
       return;
     }
@@ -511,14 +565,32 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     setPlacing(null); setSelection({ kind: "binding", id: binding });
   }
 
+  function placeMicrophone(device: string, at: WorldPoint) {
+    if (!floor) return;
+    update((current) => {
+      const previous = current.microphones[device];
+      const pose: MicrophonePose = previous
+        ? { ...previous, floor_id: floor.id, x: at.x, y: at.y }
+        : { floor_id: floor.id, x: at.x, y: at.y, height: .8, usb_heading_deg: 0 };
+      return { ...current, microphones: { ...current.microphones, [device]: pose } };
+    });
+    setPlacingMicrophone(null); setSelection({ kind: "microphone", id: device });
+  }
+
   function dropDevice(event: React.DragEvent<SVGSVGElement>) {
     const raw = event.dataTransfer.getData(WORLD_BINDING_MIME);
-    if (!raw) return;
+    const microphone = event.dataTransfer.getData(WORLD_MICROPHONE_MIME);
+    if (!raw && !microphone) return;
     event.preventDefault();
     setDeviceDropActive(false);
+    setTool("select"); setMoving(null); setEditingSpace(null); setSpaceDrag(null); setStart(null); setPreview(null);
+    if (microphone) {
+      if (!respeakers.some((candidate) => candidate.device === microphone) && !world?.microphones[microphone]) return;
+      placeMicrophone(microphone, point(event));
+      return;
+    }
     const binding = Number(raw);
     if (!Number.isInteger(binding) || !bindings.some((candidate) => candidate.id === binding)) return;
-    setTool("select"); setMoving(null); setEditingSpace(null); setSpaceDrag(null); setStart(null); setPreview(null);
     place(binding, point(event));
   }
 
@@ -580,6 +652,12 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     } }));
   }
 
+  function changeMicrophonePose(id: string, patch: Partial<MicrophonePose>) {
+    update((current) => ({ ...current, microphones: {
+      ...current.microphones, [id]: { ...current.microphones[id], ...patch },
+    } }));
+  }
+
   /** A stair link is reciprocal. Keeping both ends together is what makes navigation and AI
    * layout reasoning deterministic when either floor is opened first. */
   function linkConnector(id: string, targetFloor?: string, targetConnector?: string) {
@@ -637,7 +715,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     if (!connector.to_floor || !connector.to_connector) return;
     setFloorId(connector.to_floor);
     setSelection({ kind: "connector", id: connector.to_connector });
-    setMoving(null); setPlacing(null); setDeviceDrag(null); setEditingSpace(null); setSpaceDrag(null);
+    setMoving(null); setPlacing(null); setPlacingMicrophone(null); setDeviceDrag(null); setMicrophoneDrag(null);
+    setEditingSpace(null); setSpaceDrag(null);
   }
 
   function beginDeviceDrag(event: React.PointerEvent<SVGElement>, id: number, handle: DeviceDrag["handle"]) {
@@ -646,7 +725,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     setSelection({ kind: "binding", id });
     didDragRef.current = false;
     setDeviceDrag({ id, handle });
-    setMoving(null); setPlacing(null); setEditingSpace(null); setSpaceDrag(null);
+    setMoving(null); setPlacing(null); setPlacingMicrophone(null); setMicrophoneDrag(null);
+    setEditingSpace(null); setSpaceDrag(null);
     if (worldRef.current) remember(worldRef.current);
   }
 
@@ -668,13 +748,38 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     }, false);
   }
 
+  function beginMicrophoneDrag(event: React.PointerEvent<SVGElement>, id: string, handle: MicrophoneDrag["handle"]) {
+    event.stopPropagation();
+    event.currentTarget.ownerSVGElement?.setPointerCapture(event.pointerId);
+    setSelection({ kind: "microphone", id });
+    didDragRef.current = false;
+    setMicrophoneDrag({ id, handle });
+    setMoving(null); setPlacing(null); setPlacingMicrophone(null); setDeviceDrag(null);
+    setEditingSpace(null); setSpaceDrag(null);
+    if (worldRef.current) remember(worldRef.current);
+  }
+
+  function continueMicrophoneDrag(at: WorldPoint) {
+    if (!microphoneDrag) return;
+    didDragRef.current = true;
+    update((current) => {
+      const pose = current.microphones[microphoneDrag.id];
+      const viewed = current.floors.find((candidate) => candidate.id === floorId);
+      if (!pose || !viewed || pose.floor_id !== viewed.id) return current;
+      const next = microphoneDrag.handle === "move" ? { ...pose, x: snap(at.x), y: snap(at.y) }
+        : dragMicrophoneUsbHeading(pose, at);
+      return { ...current, microphones: { ...current.microphones, [microphoneDrag.id]: next } };
+    }, false);
+  }
+
   function beginSpaceCornerDrag(event: React.PointerEvent<SVGCircleElement>, id: string, index: number) {
     event.stopPropagation();
     event.currentTarget.ownerSVGElement?.setPointerCapture(event.pointerId);
     setSelection({ kind: "space", id });
     didDragRef.current = false;
     setSpaceDrag({ id, index });
-    setMoving(null); setPlacing(null); setDeviceDrag(null); setStart(null); setPreview(null);
+    setMoving(null); setPlacing(null); setPlacingMicrophone(null); setDeviceDrag(null); setMicrophoneDrag(null);
+    setStart(null); setPreview(null);
     if (worldRef.current) remember(worldRef.current);
   }
 
@@ -687,7 +792,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
 
   function cycleSelectionAt(event: React.MouseEvent<SVGSVGElement>) {
     if (didDragRef.current) { didDragRef.current = false; return; }
-    if (tool !== "select" || moving || placing !== null || editingSpace || spaceDrag || start) return;
+    if (tool !== "select" || moving || placing !== null || placingMicrophone !== null
+      || editingSpace || spaceDrag || deviceDrag || microphoneDrag || start) return;
     const seen = new Set<string>();
     const candidates: { key: string; selection: Exclude<Selection, null> }[] = [];
     for (const element of document.elementsFromPoint(event.clientX, event.clientY)) {
@@ -709,7 +815,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     const index = sameSpot && sameLayers ? (previous.index + 1) % candidates.length : 0;
     layerCycleRef.current = { x: event.clientX, y: event.clientY, keys, index };
     setSelection(candidates[index].selection);
-    setMoving(null); setPlacing(null); setEditingSpace(null); setSpaceDrag(null);
+    setMoving(null); setPlacing(null); setPlacingMicrophone(null); setDeviceDrag(null); setMicrophoneDrag(null);
+    setEditingSpace(null); setSpaceDrag(null);
   }
 
   async function importFile(input: HTMLInputElement) {
@@ -719,7 +826,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       const parsed = JSON.parse(await selected.text());
       const r = await api.importWorld(parsed);
       if (r.error) { toast.error(r.problems?.join(" · ") || r.error); return; }
-      const fresh = await api.world(); replaceWorld(fresh, true); setFloorId(fresh.floors[0]?.id ?? null);
+      const fresh = await api.world(); const compatible = { ...fresh, microphones: fresh.microphones ?? {} };
+      replaceWorld(compatible, true); setFloorId(compatible.floors[0]?.id ?? null);
       toast.success(r.report?.join(" ") || "World model imported");
     } catch (error) { toast.error(`${selected.name}: ${String(error)}`); }
   }
@@ -745,11 +853,14 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
         return [[id, { ...pose, ...at, floor_id: promoted, additional_floor_ids: rest,
           heading_deg: target ? pose.heading_deg + floor.heading_deg - target.heading_deg : pose.heading_deg }]];
       }));
-      return { ...current, placements, floors: current.floors.map((candidate) => candidate.id === floor.id
+      const microphones = Object.fromEntries(Object.entries(current.microphones)
+        .filter(([, pose]) => pose.floor_id !== floor.id));
+      return { ...current, placements, microphones, floors: current.floors.map((candidate) => candidate.id === floor.id
         ? { ...candidate, spaces: [], boundaries: [], connectors: [], furniture: [], columns: [], guides: [],
             measurements: [], annotations: [], text_annotations: [], entourage: [], background: undefined, groups: [] } : candidate) };
     });
-    setSelection(null); setPlacing(null); setEditingSpace(null); setSpaceDrag(null); setStart(null); setPreview(null);
+    setSelection(null); setPlacing(null); setPlacingMicrophone(null); setDeviceDrag(null); setMicrophoneDrag(null);
+    setEditingSpace(null); setSpaceDrag(null); setStart(null); setPreview(null);
     toast.message(`${floor.name} cleared. Save when ready.`);
   }
 
@@ -758,6 +869,9 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
   const selectedBoundary = selection?.kind === "boundary" ? floor?.boundaries.find((b) => b.id === selection.id) : undefined;
   const selectedOpening = selection?.kind === "opening" ? floor?.boundaries.find((b) => b.id === selection.boundary)?.openings.find((o) => o.id === selection.id) : undefined;
   const selectedPose = selection?.kind === "binding" ? world.placements[selection.id] : undefined;
+  const selectedMicrophonePose = selection?.kind === "microphone" ? world.microphones[selection.id] : undefined;
+  const selectedReSpeaker = selection?.kind === "microphone"
+    ? respeakers.find((candidate) => candidate.device === selection.id) : undefined;
   const selectedConnector = selection?.kind === "connector" ? floor?.connectors.find((c) => c.id === selection.id) : undefined;
   const selectedFurniture = selection?.kind === "furniture" ? floor?.furniture.find((item) => item.id === selection.id) : undefined;
   const selectedColumn = selection?.kind === "column" ? floor?.columns.find((item) => item.id === selection.id) : undefined;
@@ -792,7 +906,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       <div className="panel-head"><span className="panel-title">Floors</span><span className="grow" />
         <button onClick={addFloor}>+ Floor</button></div>
       {world.floors.map((f) => <button key={f.id} className={f.id === floorId ? "on" : ""}
-        onClick={() => { setFloorId(f.id); setSelection(null); setPlacing(null); setDeviceDrag(null); setEditingSpace(null); setSpaceDrag(null); }}
+        onClick={() => { setFloorId(f.id); setSelection(null); setPlacing(null); setPlacingMicrophone(null);
+          setDeviceDrag(null); setMicrophoneDrag(null); setEditingSpace(null); setSpaceDrag(null); }}
         onDoubleClick={() => askName("Floor name", f.name, (name) => update((current) => ({ ...current, floors: current.floors.map((candidate) => candidate.id === f.id ? { ...candidate, name } : candidate) })))}>{f.name}<small>{f.elevation.toFixed(1)}m</small></button>)}
       {world.floors.length === 0 && <p className="hint">Add the first floor, then draw walls and named spaces.</p>}
       <div className="world-actions">
@@ -822,14 +937,19 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
             {showFurniture ? <Eye size={14} /> : <EyeOff size={14} />} Furniture
           </button>
           {placing !== null && <span className="world-place">Click and drag to place and size {bindings.find((b) => b.id === placing)?.name}</span>}
+          {placingMicrophone !== null && <span className="world-place">Click, then drag toward the USB edge to place {placingMicrophone}</span>}
         </div>
         <svg className={`world-canvas display-${displayMode}${deviceDropActive ? " drop-target" : ""}`} viewBox={`0 0 ${planView?.width ?? floor.width} ${planView?.depth ?? floor.depth}`} onPointerDown={begin}
-             onPointerMove={(e) => spaceDrag ? continueSpaceCornerDrag(point(e)) : deviceDrag ? continueDeviceDrag(point(e)) : start && setPreview(point(e))}
-             onPointerUp={finish} onPointerCancel={() => { setSpaceDrag(null); setDeviceDrag(null); setStart(null); setPreview(null); }}
+             onPointerMove={(e) => spaceDrag ? continueSpaceCornerDrag(point(e))
+               : deviceDrag ? continueDeviceDrag(point(e))
+               : microphoneDrag ? continueMicrophoneDrag(point(e, microphoneDrag.handle === "move"))
+               : start && setPreview(point(e))}
+             onPointerUp={finish} onPointerCancel={() => { setSpaceDrag(null); setDeviceDrag(null); setMicrophoneDrag(null); setStart(null); setPreview(null); }}
              onClickCapture={cycleSelectionAt}
              onDoubleClickCapture={(event) => { if (layeredClickRef.current) { event.preventDefault(); event.stopPropagation(); } }}
              onDragOver={(event) => {
-               if (!event.dataTransfer.types.includes(WORLD_BINDING_MIME)) return;
+               if (!event.dataTransfer.types.includes(WORLD_BINDING_MIME)
+                 && !event.dataTransfer.types.includes(WORLD_MICROPHONE_MIME)) return;
                event.preventDefault(); event.dataTransfer.dropEffect = "move"; setDeviceDropActive(true);
              }}
              onDragLeave={(event) => {
@@ -877,6 +997,12 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
             selected={selection?.kind === "binding" && selection.id === Number(raw)}
             onSelect={() => setSelection({ kind: "binding", id: Number(raw) })}
             onDragStart={(event, handle) => beginDeviceDrag(event, Number(raw), handle)} />] : []; })}
+          {Object.entries(world.microphones).filter(([, pose]) => pose.floor_id === floor.id)
+            .map(([device, pose]) => <MicrophoneMark key={device} device={device} pose={pose} displayMode={displayMode}
+              connected={respeakers.some((candidate) => candidate.device === device)}
+              selected={selection?.kind === "microphone" && selection.id === device}
+              onSelect={() => setSelection({ kind: "microphone", id: device })}
+              onDragStart={(event, handle) => beginMicrophoneDrag(event, device, handle)} />)}
           {displayMode === "edit" && selectedSpace && editingSpace === selectedSpace.id && <SpaceCornerHandles space={selectedSpace}
             onDragStart={(event, index) => beginSpaceCornerDrag(event, selectedSpace.id, index)} />}
           {displayMode === "edit" && start && preview && <Preview tool={tool} start={start} end={preview} />}
@@ -889,12 +1015,13 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
           : deviceDropActive ? "Drop here to place the device on this floor."
           : selectedSpace && editingSpace === selectedSpace.id
           ? `Editing ${selectedSpace.name} · drag a blue corner to resize its boundary · changes snap to the 25 cm grid.`
-          : "Grid: 25 cm · repeated clicks cycle overlapping objects · arrow keys nudge selection (Shift: 5 cm) · drag blue handles to edit coverage."}</p>
+          : "Grid: 25 cm · repeated clicks cycle overlapping objects · arrow keys nudge selection (Shift: 5 cm) · drag a microphone's USB point to set its 0° beam direction."}</p>
       </> : <div className="world-blank"><MapPin size={26} /><h2>Draw the house Juno operates</h2><p>Add a floor to model rooms, barriers, lights and sensors.</p><button className="act primary" onClick={addFloor}>Add first floor</button></div>}
     </main>
     <aside className="world-details">
       <div className="panel-head">{selection && <button className="world-back" title="Back to floor and device placement" onClick={() => {
-        setSelection(null); setMoving(null); setPlacing(null); setDeviceDrag(null); setEditingSpace(null);
+        setSelection(null); setMoving(null); setPlacing(null); setPlacingMicrophone(null);
+        setDeviceDrag(null); setMicrophoneDrag(null); setEditingSpace(null);
         setSpaceDrag(null); setStart(null); setPreview(null);
       }}><ChevronLeft size={14} /> Back</button>}<span className="panel-title">{simulation?.simulation ? "Animation" : selection ? "Properties" : "Floor & devices"}</span>
         {selection && <button className="act world-delete" title="Remove selected item (Backspace)" onClick={deleteSelection}><Trash2 size={14} /> Remove</button>}
@@ -905,7 +1032,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
         onMove={() => { setEditingSpace(null); setSpaceDrag(null); setMoving({ kind: "space", id: selectedSpace.id }); }}
         onEdit={() => {
           setEditingSpace((current) => current === selectedSpace.id ? null : selectedSpace.id);
-          setSpaceDrag(null); setMoving(null); setPlacing(null); setDeviceDrag(null); setTool("select");
+          setSpaceDrag(null); setMoving(null); setPlacing(null); setPlacingMicrophone(null);
+          setDeviceDrag(null); setMicrophoneDrag(null); setTool("select");
         }}
         onChange={(patch) => changeFloor((f) => ({ ...f, spaces: f.spaces.map((s) => s.id === selectedSpace.id ? { ...s, ...patch } : s) }))} />}
       {selectedBoundary && <BoundaryProperties boundary={selectedBoundary} onMove={() => setMoving({ kind: "boundary", id: selectedBoundary.id })} onChange={(patch) => changeFloor((f) => ({ ...f, boundaries: f.boundaries.map((b) => b.id === selectedBoundary.id ? { ...b, ...patch } : b) }))} />}
@@ -931,6 +1059,10 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
             onChange={(patch) => changePose(selection.id, patch)} onMove={() => setPlacing(selection.id)}
             powerBusy={powerBusy} onPower={(command) => selectedBinding && void setLightPower(selectedBinding, command)}
             onSaveContext={selectedDevice ? (patch) => saveDeviceContext(selectedDevice.id, patch) : undefined} />)}
+      {selectedMicrophonePose && selection?.kind === "microphone" && <MicrophoneProperties
+        device={selection.id} pose={selectedMicrophonePose} floor={floor} respeaker={selectedReSpeaker}
+        onChange={(patch) => changeMicrophonePose(selection.id, patch)}
+        onMove={() => { setPlacingMicrophone(selection.id); setPlacing(null); setTool("select"); }} />}
       {simulation?.simulation && <AutomationAnimationPane preview={simulation} step={simulationStep}
         playing={simulationPlaying} onStep={setSimulationStep} onPlaying={setSimulationPlaying}
         onClose={() => { setSimulationPlaying(false); onCloseSimulation?.(); }} />}
@@ -938,9 +1070,44 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       {!selection && floor && displayMode === "edit" && <><HouseOrientation bearing={world.north_bearing_deg ?? 0}
         onChange={(north_bearing_deg) => update((current) => ({ ...current, north_bearing_deg }))} />
         <FloorProperties floor={floor} onChange={(patch) => changeFloor((candidate) => ({ ...candidate, ...patch }))} />
+        <MicrophonePalette respeakers={respeakers} discoveryError={microphoneDiscoveryError}
+          world={world} floor={floor} onPlace={(device) => {
+            setPlacingMicrophone(device); setPlacing(null); setTool("select");
+          }} onDragEnd={() => setDeviceDropActive(false)} />
         <DevicePalette bindings={bindings} rooms={project.rooms} world={world} floor={floor}
-          onPlace={(id) => { setPlacing(id); setTool("select"); }} onDragEnd={() => setDeviceDropActive(false)} /></>}
+          onPlace={(id) => { setPlacing(id); setPlacingMicrophone(null); setTool("select"); }} onDragEnd={() => setDeviceDropActive(false)} /></>}
     </aside>
+  </div>;
+}
+
+function MicrophonePalette({ respeakers, discoveryError, world, floor, onPlace, onDragEnd }: {
+  respeakers: ReSpeaker[]; discoveryError: string | null; world: WorldModel; floor: WorldFloor | null;
+  onPlace: (device: string) => void; onDragEnd: () => void;
+}) {
+  const devices = [...new Set([...respeakers.map((device) => device.device), ...Object.keys(world.microphones)])]
+    .sort((a, b) => a.localeCompare(b));
+  const row = (device: string) => {
+    const pose = world.microphones[device];
+    const connected = respeakers.find((candidate) => candidate.device === device);
+    const placedFloor = pose && world.floors.find((candidate) => candidate.id === pose.floor_id);
+    return <div key={device} className="world-device world-microphone-row" draggable title="Drag the microphone array onto the floor plan"
+      onDragStart={(event) => {
+        event.dataTransfer.setData(WORLD_MICROPHONE_MIME, device);
+        event.dataTransfer.effectAllowed = "move";
+      }} onDragEnd={onDragEnd}>
+      <GripVertical className="world-device-grip" size={13} aria-hidden="true" />
+      <Mic className="world-microphone-icon" size={14} aria-hidden="true" />
+      <span><b>{device}</b><small>{connected ? `${connected.address} · connected` : "saved · offline"}{pose
+        ? ` · ${floor && pose.floor_id === floor.id ? "on this floor" : placedFloor?.name ?? "placed"}` : " · unplaced"}</small></span>
+      <button className="act" onClick={() => onPlace(device)}>{pose ? "Move" : "Place"}</button>
+    </div>;
+  };
+  return <div className="world-device-list world-microphone-list">
+    <p className="world-device-help"><b>Microphone arrays</b><br />Place the centre, then point the USB handle along the hardware's 0° beam direction.</p>
+    {devices.map(row)}
+    {devices.length === 0 && <p className="hint world-microphone-empty">{discoveryError
+      ? "The AI voice service is unavailable. Saved arrays will still appear here."
+      : "No ReSpeaker microphone arrays are connected."}</p>}
   </div>;
 }
 
@@ -1096,6 +1263,25 @@ function EntourageProperties({ item, onChange, onMove }: { item: WorldEntourage;
 function BackgroundProperties({ item, onChange, onMove }: { item: WorldBackground; onChange: (patch: Partial<WorldBackground>) => void; onMove: () => void }) {
   const point = (axis: "x" | "y", value: number) => onChange({ position: { ...item.position, [axis]: value } });
   return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>X (m)<NumberInput value={item.position.x} onChange={(v) => point("x", v)} /></label><label>Y (m)<NumberInput value={item.position.y} onChange={(v) => point("y", v)} /></label><label>Scale<NumberInput value={item.scale} step={.1} onChange={(v) => onChange({ scale: v })} /></label><label>Opacity<NumberInput value={item.opacity} step={.1} onChange={(v) => onChange({ opacity: v })} /></label><label>Heading (degrees)<NumberInput value={item.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label><input type="checkbox" checked={item.locked} onChange={(e) => onChange({ locked: e.target.checked })} /> Locked</label><p className="hint">The image stays embedded in the portable world model.</p></div>;
+}
+function MicrophoneProperties({ device, pose, floor, respeaker, onChange, onMove }: {
+  device: string; pose: MicrophonePose; floor: WorldFloor | null; respeaker?: ReSpeaker;
+  onChange: (patch: Partial<MicrophonePose>) => void; onMove: () => void;
+}) {
+  const houseHeading = normalizeBearing(pose.usb_heading_deg + (floor?.heading_deg ?? 0));
+  return <div className="world-form world-microphone-form"><h3><Mic size={15} /> {device}</h3>
+    <p className={`world-microphone-status${respeaker ? " connected" : ""}`}>
+      <span className="world-key microphone" />{respeaker ? `${respeaker.address} · ${respeaker.mode}` : "Saved placement · microphone offline"}
+    </p>
+    <button className="act" onClick={onMove}>Move on plan</button>
+    <label>X (m)<NumberInput value={pose.x} onChange={(x) => onChange({ x })} /></label>
+    <label>Y (m)<NumberInput value={pose.y} onChange={(y) => onChange({ y })} /></label>
+    <label>Height above floor (m)<NumberInput value={pose.height} onChange={(height) => onChange({ height })} /></label>
+    <label>USB / beam 0° heading<NumberInput value={pose.usb_heading_deg} step={1}
+      onChange={(usb_heading_deg) => onChange({ usb_heading_deg: normalizeBearing(usb_heading_deg) })} /></label>
+    <p className="world-orientation-reading"><Compass size={13} /><span>USB points <strong>{houseHeading.toFixed(0)}°</strong> in the house frame</span></p>
+    <p className="hint">Drag the offset USB point on the plan until its line points from the array centre toward the physical USB/notched edge. Every reported voice angle is measured clockwise from that 0° line.</p>
+  </div>;
 }
 function PoseProperties({ binding, device, floor, floors, pose, onChange, onMove, powerBusy, onPower, onSaveContext }: {
   binding?: Binding; device?: Project["devices"][number]; floor: WorldFloor | null;
@@ -1287,6 +1473,29 @@ function SimulationCoverageLayer({ step, floor, floors, placements, bindings }: 
   const footprint = coveragePolygon(pose, floor);
   if (!footprint.length) return null;
   return <path className="world-simulation-footprint sensor" d={`${footprint.map((point, index) => `${index ? "L" : "M"} ${point.x} ${point.y}`).join(" ")} Z`} />;
+}
+
+function MicrophoneMark({ device, pose, displayMode, connected, selected, onSelect, onDragStart }: {
+  device: string; pose: MicrophonePose; displayMode: WorldDisplayMode; connected: boolean; selected: boolean;
+  onSelect: () => void;
+  onDragStart: (event: React.PointerEvent<SVGElement>, handle: MicrophoneDrag["handle"]) => void;
+}) {
+  const usb = microphoneUsbPoint(pose);
+  const down = (event: React.PointerEvent<SVGElement>) => {
+    if (displayMode === "edit") onDragStart(event, "move");
+    else { event.stopPropagation(); onSelect(); }
+  };
+  return <g data-world-selection={selectionToken({ kind: "microphone", id: device })}
+    className={`world-microphone-mark${selected ? " selected" : ""}${connected ? " connected" : " offline"}`}>
+    <line className="world-microphone-usb-axis" x1={pose.x} y1={pose.y} x2={usb.x} y2={usb.y} />
+    <circle className="world-microphone-body" cx={pose.x} cy={pose.y} r=".27" onPointerDown={down} />
+    <circle className="world-microphone-core" cx={pose.x} cy={pose.y} r=".08" onPointerDown={down} />
+    <path className="world-microphone-slots" d={`M ${pose.x - .15} ${pose.y} A .15 .15 0 0 1 ${pose.x + .15} ${pose.y} M ${pose.x - .11} ${pose.y + .11} A .155 .155 0 0 0 ${pose.x + .11} ${pose.y + .11}`} />
+    {displayMode === "edit" && <circle className="world-microphone-usb-handle" cx={usb.x} cy={usb.y} r=".15"
+      onPointerDown={(event) => onDragStart(event, "usb")} />}
+    <text className="world-microphone-usb-label" x={usb.x} y={usb.y - .21}>USB · 0°</text>
+    <text className="world-device-label" x={pose.x + .34} y={pose.y - .3}>{device}</text>
+  </g>;
 }
 
 function DeviceMark({ id, pose, floor, binding, displayMode, simulatedLevel, simulationActive, selected, onSelect, onDragStart }: {
@@ -1490,7 +1699,7 @@ function parseSelectionToken(value: string): Exclude<Selection, null> | null {
     if (kind === "opening") return typeof parsed.boundary === "string" && typeof parsed.id === "string"
       ? { kind, boundary: parsed.boundary, id: parsed.id } : null;
     const kinds = ["space", "boundary", "connector", "furniture", "column", "guide",
-      "measurement", "annotation", "text", "entourage"] as const;
+      "measurement", "annotation", "text", "entourage", "microphone"] as const;
     return typeof parsed.id === "string" && kinds.some((candidate) => candidate === kind)
       ? { kind: kind as typeof kinds[number], id: parsed.id } : null;
   } catch { return null; }
