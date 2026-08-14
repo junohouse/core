@@ -102,6 +102,29 @@ async function recordReSpeaker(device: string, seconds = 5): Promise<Blob> {
   return clip.type === "audio/wav" ? clip : new Blob([clip], { type: "audio/wav" });
 }
 
+async function identifyReSpeaker(device: string, seconds = 5) {
+  const path = `${aiBase()}/respeaker/identify`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, seconds }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const answer = await response.json().catch(() => ({})) as {
+    recognized?: boolean; person?: string; result?: string; error?: string;
+  };
+  if (!response.ok || answer.error) throw new Error(answer.error || `${path}: ${response.status}`);
+  return {
+    recognized: answer.recognized === true,
+    person: answer.person || "",
+    result: answer.result || (answer.recognized ? answer.person || "Recognized" : "Not recognized"),
+  };
+}
+
 async function enrolVoice(name: string, clips: readonly Blob[]) {
   const path = `${aiBase()}/enrol`;
   let response: Response;
@@ -292,6 +315,7 @@ export const api = {
 
   aiHealth,
   recordReSpeaker,
+  identifyReSpeaker,
   enrolVoice,
 
   // -- the two optional services beside the controller --------------------------------------

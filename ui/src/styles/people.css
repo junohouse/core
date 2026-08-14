@@ -77,6 +77,20 @@
 .recording .sample-number { border-color:var(--bad); color:var(--bad); animation:voice-pulse 1s ease-in-out infinite; }
 .voice-samples q { display:block; color:var(--text); font-size:11.5px; line-height:1.45; }
 .voice-samples small { display:block; margin-top:2px; color:var(--dim); font-size:10px; }
+.sample-buttons { display:flex; align-items:center; justify-content:flex-end; gap:6px; }
+.sample-buttons .act { display:inline-flex; align-items:center; justify-content:center; gap:5px; }
+.sample-buttons .sample-play { min-width:68px; }
+.people-voice-test { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; align-items:center;
+  gap:12px; margin:0 0 13px; padding:11px 13px; border:1px solid #6ea8ff55; border-radius:10px;
+  background:#6ea8ff08; }
+.people-voice-test > svg { color:var(--accent); }
+.people-voice-test > div { display:grid; gap:2px; }
+.people-voice-test b { font-size:12px; }
+.people-voice-test span { color:var(--dim); font-size:10.5px; }
+.people-voice-test output { min-width:102px; padding:4px 8px; border:1px solid var(--line); border-radius:99px;
+  color:var(--dim); font-size:10.5px; text-align:center; }
+.people-voice-test output.recognized { color:var(--on); border-color:#5ad18e66; background:#5ad18e0b; }
+.people-voice-test output.unknown { color:var(--warn); border-color:#ffb02e66; background:#ffb02e0b; }
 .voice-actions { display:flex; align-items:center; justify-content:space-between; gap:18px; padding:13px 17px;
   border-top:1px solid var(--line); }
 .voice-actions p { max-width:54ch; margin:0; color:var(--dim); font-size:10.5px; }
@@ -88,6 +102,8 @@
 @media(max-width:650px){
   .people-head{align-items:stretch;flex-direction:column}.people-metrics{grid-template-columns:1fr}
   .people-metrics>div+div{border-top:1px solid var(--line);border-left:0}.people-form{grid-template-columns:1fr}
-  .voice-samples li{grid-template-columns:auto minmax(0,1fr)}.voice-samples li .act{grid-column:1/-1}
+  .voice-samples li{grid-template-columns:auto minmax(0,1fr)}.sample-buttons{grid-column:1/-1;justify-content:flex-end}
+  .people-voice-test{grid-template-columns:auto 1fr}.people-voice-test output{grid-column:2;justify-self:start}
+  .people-voice-test .act{grid-column:1/-1;width:100%}
   .voice-actions{align-items:stretch;flex-direction:column}.voice-actions .act{width:100%}
 }

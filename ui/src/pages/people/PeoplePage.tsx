@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { Check, Mic, RefreshCw, ShieldCheck, UserPlus, Users } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Mic, Play, RefreshCw, ShieldCheck, Square, UserPlus, Users } from "lucide-react";
 import { toast } from "sonner";
 import { api, type AiHealth, type Person } from "../../api";
 import { ENROLMENT_PHRASES, hasVoice } from "../../lib/people";
@@ -21,8 +21,29 @@ export function PeoplePage() {
   const [clips, setClips] = useState<(Blob | null)[]>(emptyClips);
   const [microphone, setMicrophone] = useState("");
   const [recording, setRecording] = useState<number | null>(null);
+  const [playing, setPlaying] = useState<number | null>(null);
+  const [testingVoice, setTestingVoice] = useState(false);
+  const [testResult, setTestResult] = useState<{ recognized: boolean; result: string } | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [enrolling, setEnrolling] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playbackUrlRef = useRef("");
+
+  const stopPlayback = useCallback((updateState = true) => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.currentTime = 0;
+      audioRef.current = null;
+    }
+    if (playbackUrlRef.current) {
+      URL.revokeObjectURL(playbackUrlRef.current);
+      playbackUrlRef.current = "";
+    }
+    if (updateState) setPlaying(null);
+  }, []);
 
   const refresh = useCallback(async () => {
     const directory = await api.people().catch((error): Awaited<ReturnType<typeof api.people>> => ({
@@ -49,6 +70,7 @@ export function PeoplePage() {
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => () => stopPlayback(false), [stopPlayback]);
 
   // The device may join a few seconds after the AI service advertises itself. Keep this one small
   // status surface live without repeatedly reloading the Core-owned household directory.
@@ -75,9 +97,10 @@ export function PeoplePage() {
   }, [microphone, selectedMicrophone]);
 
   useEffect(() => {
+    stopPlayback();
     setClips(emptyClips());
     setRecording(null);
-  }, [selectedId]);
+  }, [selectedId, stopPlayback]);
 
   async function addPerson() {
     const cleanName = name.trim();
@@ -108,6 +131,7 @@ export function PeoplePage() {
       return;
     }
 
+    stopPlayback();
     setRecording(index);
     setSeconds(5);
     let interval = 0;
@@ -125,6 +149,39 @@ export function PeoplePage() {
     }
   }
 
+  async function play(index: number) {
+    const clip = clips[index];
+    if (!clip) return;
+    if (playing === index) {
+      stopPlayback();
+      return;
+    }
+
+    stopPlayback();
+    const url = URL.createObjectURL(clip);
+    const audio = new Audio(url);
+    playbackUrlRef.current = url;
+    audioRef.current = audio;
+    audio.onended = () => {
+      if (audioRef.current === audio) stopPlayback();
+    };
+    audio.onerror = () => {
+      if (audioRef.current === audio) {
+        stopPlayback();
+        toast.error(`Sample ${index + 1} could not be played`);
+      }
+    };
+    setPlaying(index);
+    try {
+      await audio.play();
+    } catch (error) {
+      if (audioRef.current === audio) {
+        stopPlayback();
+        toast.error(`Playback failed: ${String(error)}`);
+      }
+    }
+  }
+
   async function enrol() {
     if (!selected) return;
     const samples = clips.filter((clip): clip is Blob => clip !== null);
@@ -133,13 +190,41 @@ export function PeoplePage() {
     try {
       const answer = await api.enrolVoice(selected.name, samples);
       if (answer.error || !answer.ok) throw new Error(answer.error || "Voice enrollment failed");
+      stopPlayback();
       setAi((current) => current ? { ...current, voices: answer.voices } : current);
       setClips(emptyClips());
+      setTestResult(null);
       toast.success(`${selected.name}'s voice is registered`);
     } catch (error) {
       toast.error(String(error));
     } finally {
       setEnrolling(false);
+    }
+  }
+
+  async function testRecognition() {
+    if (!selectedMicrophone) {
+      toast.error("Connect the Seeed ReSpeaker to the Juno AI service first");
+      return;
+    }
+
+    stopPlayback();
+    setTestingVoice(true);
+    setTestResult(null);
+    setSeconds(5);
+    let interval = 0;
+    try {
+      interval = window.setInterval(() => setSeconds((left) => Math.max(0, left - 1)), 1_000);
+      const answer = await api.identifyReSpeaker(selectedMicrophone.device, 5);
+      setTestResult({ recognized: answer.recognized, result: answer.result });
+      if (answer.recognized) toast.success(`Recognized ${answer.person}`);
+      else toast.info("Voice not recognized");
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      if (interval) window.clearInterval(interval);
+      setTestingVoice(false);
+      setSeconds(0);
     }
   }
 
@@ -163,6 +248,20 @@ export function PeoplePage() {
     </div>
 
     {problem && <p className="people-problem">{problem}</p>}
+
+    <section className="people-voice-test">
+      <Mic size={18} />
+      <div><b>Test voice recognition</b><span>{selectedMicrophone
+        ? `Speak naturally for five seconds using ${selectedMicrophone.device}.`
+        : "Connect a Seeed ReSpeaker to test a voice."}</span></div>
+      {testResult && <output className={testResult.recognized ? "recognized" : "unknown"}>
+        {testResult.result}
+      </output>}
+      <button className="act" disabled={recording !== null || enrolling || testingVoice
+        || !ai?.speaker_model || !selectedMicrophone} onClick={() => void testRecognition()}>
+        {testingVoice ? `Listening… ${seconds}s` : "Test voice"}
+      </button>
+    </section>
 
     <div className="people-grid">
       <section className="people-panel">
@@ -240,16 +339,22 @@ export function PeoplePage() {
                 <span className="sample-number">{done ? <Check size={14} /> : index + 1}</span>
                 <div><q>{phrase}</q><small>{active ? `Recording… ${seconds}s` : done
                   ? "Sample ready. Record again to replace it." : "Speak normally from your usual position."}</small></div>
-                <button className="act" disabled={recording !== null || enrolling || !ai?.speaker_model
-                  || !selectedMicrophone}
-                  onClick={() => void record(index)}>{active ? "Recording…" : done ? "Re-record" : "Record 5s"}</button>
+                <div className="sample-buttons">
+                  {done && <button className="act sample-play" disabled={recording !== null || enrolling || testingVoice}
+                    aria-label={`${playing === index ? "Stop" : "Play"} sample ${index + 1}`}
+                    onClick={() => void play(index)}>{playing === index
+                      ? <><Square size={12} /> Stop</> : <><Play size={12} /> Play</>}</button>}
+                  <button className="act" disabled={recording !== null || enrolling || testingVoice || !ai?.speaker_model
+                    || !selectedMicrophone}
+                    onClick={() => void record(index)}>{active ? "Recording…" : done ? "Re-record" : "Record 5s"}</button>
+                </div>
               </li>;
             })}
           </ol>
 
           <div className="voice-actions">
             <p>Samples come from the ReSpeaker's beamformed, echo-cancelled microphone. Only the averaged voiceprint is retained.</p>
-            <button className="act primary" disabled={enrolling || clips.some((clip) => clip === null)
+            <button className="act primary" disabled={enrolling || testingVoice || clips.some((clip) => clip === null)
               || !ai?.speaker_model} onClick={() => void enrol()}>
               {enrolling ? "Registering…" : registered ? "Replace voiceprint" : "Register voice"}
             </button>
