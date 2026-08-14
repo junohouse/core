@@ -1583,11 +1583,20 @@ impl Runtime {
         .ok()
     }
 
-    /// Every driver this controller can use — the list the configurator adds devices from.
+    /// Every user-installable driver this controller can use — the list the configurator adds
+    /// devices from.
+    ///
+    /// Core's group implementation is registered as a driver because group bindings need an
+    /// ordinary proxy contract at runtime. It is not hardware and is created through the group
+    /// workflow, so exposing it here would incorrectly present a core concept as a driver that
+    /// can be discovered or manually installed.
     pub fn available_drivers(&self) -> Vec<crate::driver::Available> {
         self.drivers
             .values()
-            .filter(|driver| driver.manifest.driver.id != crate::driver::dummy::DEVICE_DRIVER)
+            .filter(|driver| {
+                ![crate::driver::dummy::DEVICE_DRIVER, crate::group::DRIVER_ID]
+                    .contains(&driver.manifest.driver.id.as_str())
+            })
             .map(|d| crate::driver::Available {
                 driver_id: d.manifest.driver.id.clone(),
                 name: d.manifest.driver.name.clone(),
