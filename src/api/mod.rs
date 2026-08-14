@@ -5309,14 +5309,14 @@ fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<St
     let mut missing: Vec<String> = manifest
         .property
         .iter()
-        .filter(|p| match answered.get(&p.name) {
-            None => true,
-            // A required property that is present but blank is not answered. A Sonos API key
-            // ships with its default stamped in by CI, so the field exists from the moment the
-            // driver is installed — and when no key was stamped it is an empty string, which
-            // would otherwise read as "set up" and leave somebody looking at a player that
-            // never connects and never says why.
-            Some(v) => p.required && v.as_str().is_some_and(str::is_empty),
+        .filter(|p| {
+            p.required
+                && match answered.get(&p.name) {
+                    None => true,
+                    // A required secret can ship with a blank default because the vendor account
+                    // does not exist at build time. Present-but-blank is still unfinished setup.
+                    Some(v) => v.as_str().is_some_and(str::is_empty),
+                }
         })
         .map(|p| p.name.clone())
         .collect();

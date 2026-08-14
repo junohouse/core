@@ -37,6 +37,7 @@ primary = true
 [[property]]
 name = "Bridge address"
 type = "string"
+required = true
 tooltip = "IP or hostname of the bridge"
 
 # The other kind of unanswered: a key whose default ships blank because there was none to ship.
@@ -48,6 +49,14 @@ type = "password"
 default = ""
 required = true
 tooltip = "From the vendor"
+
+# Optional enhancements are not unfinished setup. Sonos can use a key for richer push events,
+# but its local commands work without one; an absent optional value must not raise a warning.
+[[property]]
+name = "Enhanced API key"
+type = "password"
+required = false
+tooltip = "Optional vendor features"
 "#;
 
 /// A bridge that has to be asked several times before it admits the button was pressed. Three
@@ -287,7 +296,7 @@ fn a_skipped_device_is_added_and_marked_unfinished() {
     assert_eq!(
         device["missing"],
         serde_json::json!(["Bridge address", "Api key"]),
-        "a device added without its address should name the fields that are blank: {device}"
+        "only required blank fields should be named: {device}"
     );
 
     // And answering it clears the mark — otherwise the warning is permanent, and a warning
