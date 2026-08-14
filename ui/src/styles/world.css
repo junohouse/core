@@ -109,6 +109,8 @@
 .display-live .world-device-mark.selected .world-device-label { display:block; }
 .display-live .world-microphone-mark.selected .world-device-label { display:block; }
 .world-microphone-mark { cursor:pointer; touch-action:none; }
+.world-microphone-range { fill:#79d7ff0b; stroke:#79d7ff80; stroke-width:.035; stroke-dasharray:.16 .1; pointer-events:none; vector-effect:non-scaling-stroke; }
+.world-microphone-mark.selected .world-microphone-range { fill:#79d7ff14; stroke:#b9ecff; stroke-width:.055; }
 .world-microphone-usb-axis { stroke:#79d7ff; stroke-width:.05; stroke-dasharray:.1 .055; pointer-events:none; }
 .world-microphone-body { fill:#1e3540; stroke:#79d7ff; stroke-width:.055; cursor:grab; }
 .world-microphone-body:active { cursor:grabbing; }
@@ -117,6 +119,7 @@
 .world-microphone-usb-handle { fill:#101b22; stroke:#79d7ff; stroke-width:.06; cursor:crosshair; }
 .world-microphone-usb-handle:hover { fill:#79d7ff; stroke:#fff; }
 .world-microphone-usb-label { fill:#8edfff; font-size:.16px; text-anchor:middle; paint-order:stroke; stroke:#111820; stroke-width:.04px; pointer-events:none; }
+.world-microphone-range-label { fill:#8edfff; font-size:.16px; paint-order:stroke; stroke:#111820; stroke-width:.04px; pointer-events:none; }
 .world-microphone-mark.selected .world-microphone-body { fill:#315c70; stroke:#fff; stroke-width:.09; }
 .world-microphone-mark.selected .world-microphone-usb-axis { stroke:#fff; stroke-width:.065; }
 .world-microphone-mark.offline { opacity:.62; }

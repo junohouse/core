@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { coveragePolygon, dragCoverage, dragMicrophoneUsbHeading, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
   furnitureColor, furnitureName, lightColor, lightLevel, originAlignedToConnector, sensorActive,
-  spatialDeviceKind, poseAppearsOnFloor, pointBetweenFloors, poseOnFloor, microphoneUsbPoint } from "./world.ts";
+  spatialDeviceKind, poseAppearsOnFloor, pointBetweenFloors, poseOnFloor, microphoneUsbPoint,
+  MICROPHONE_RANGE_METRES } from "./world.ts";
 import type { DevicePose, MicrophonePose, WorldFloor } from "../api/types.ts";
 
 const cone: DevicePose = {
@@ -51,6 +52,7 @@ assert.equal(resized.heading_deg, 37);
 const microphone: MicrophonePose = {
   floor_id: "ground", x: 2, y: 3, height: .8, usb_heading_deg: 0,
 };
+assert.equal(MICROPHONE_RANGE_METRES, 5, "the world model shows the ReSpeaker's nominal pickup radius");
 assert.deepEqual(microphoneUsbPoint(microphone), { x: 2.8, y: 3 },
   "the USB reference handle starts along the array zero-degree axis");
 assert.ok(Math.abs(dragMicrophoneUsbHeading(microphone, { x: 2, y: 2 }).usb_heading_deg - 270) < .0001,

@@ -8,7 +8,8 @@ import { api, type Binding, type DevicePose, type MicrophonePose, type Project, 
   type WorldSpace, type WorldTextAnnotation } from "../../api";
 import { coveragePolygon, dragCoverage, dragMicrophoneUsbHeading, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
   furnitureColor, furnitureName, lightColor, lightLevel, originAlignedToConnector, sensorActive,
-  spatialDeviceKind, microphoneUsbPoint, pointBetweenFloors, poseAppearsOnFloor, poseOnFloor, type CoverageHandle } from "../../lib/world";
+  spatialDeviceKind, microphoneUsbPoint, MICROPHONE_RANGE_METRES, pointBetweenFloors, poseAppearsOnFloor, poseOnFloor,
+  type CoverageHandle } from "../../lib/world";
 import { OpenPlanFurniture } from "./OpenPlanFurniture";
 
 type Tool = "select" | "space" | "wall" | "open" | "half_wall" | "door" | "window" | "archway" | "stairs" | "furniture" | "column";
@@ -1103,7 +1104,7 @@ function MicrophonePalette({ respeakers, discoveryError, world, floor, onPlace, 
     </div>;
   };
   return <div className="world-device-list world-microphone-list">
-    <p className="world-device-help"><b>Microphone arrays</b><br />Place the centre, then point the USB handle along the hardware's 0° beam direction.</p>
+    <p className="world-device-help"><b>Microphone arrays</b><br />Place the centre, then point the USB handle along the hardware's 0° beam direction. The plan shows the nominal 5 m pickup radius.</p>
     {devices.map(row)}
     {devices.length === 0 && <p className="hint world-microphone-empty">{discoveryError
       ? "The AI voice service is unavailable. Saved arrays will still appear here."
@@ -1280,7 +1281,7 @@ function MicrophoneProperties({ device, pose, floor, respeaker, onChange, onMove
     <label>USB / beam 0° heading<NumberInput value={pose.usb_heading_deg} step={1}
       onChange={(usb_heading_deg) => onChange({ usb_heading_deg: normalizeBearing(usb_heading_deg) })} /></label>
     <p className="world-orientation-reading"><Compass size={13} /><span>USB points <strong>{houseHeading.toFixed(0)}°</strong> in the house frame</span></p>
-    <p className="hint">Drag the offset USB point on the plan until its line points from the array centre toward the physical USB/notched edge. Every reported voice angle is measured clockwise from that 0° line.</p>
+    <p className="hint"><strong>Nominal pickup radius: {MICROPHONE_RANGE_METRES} m.</strong> Drag the offset USB point on the plan until its line points from the array centre toward the physical USB/notched edge. Every reported voice angle is measured clockwise from that 0° line.</p>
   </div>;
 }
 function PoseProperties({ binding, device, floor, floors, pose, onChange, onMove, powerBusy, onPower, onSaveContext }: {
@@ -1487,6 +1488,7 @@ function MicrophoneMark({ device, pose, displayMode, connected, selected, onSele
   };
   return <g data-world-selection={selectionToken({ kind: "microphone", id: device })}
     className={`world-microphone-mark${selected ? " selected" : ""}${connected ? " connected" : " offline"}`}>
+    <circle className="world-microphone-range" cx={pose.x} cy={pose.y} r={MICROPHONE_RANGE_METRES} />
     <line className="world-microphone-usb-axis" x1={pose.x} y1={pose.y} x2={usb.x} y2={usb.y} />
     <circle className="world-microphone-body" cx={pose.x} cy={pose.y} r=".27" onPointerDown={down} />
     <circle className="world-microphone-core" cx={pose.x} cy={pose.y} r=".08" onPointerDown={down} />
@@ -1495,6 +1497,7 @@ function MicrophoneMark({ device, pose, displayMode, connected, selected, onSele
       onPointerDown={(event) => onDragStart(event, "usb")} />}
     <text className="world-microphone-usb-label" x={usb.x} y={usb.y - .21}>USB · 0°</text>
     <text className="world-device-label" x={pose.x + .34} y={pose.y - .3}>{device}</text>
+    <text className="world-microphone-range-label" x={pose.x + .34} y={pose.y - .08}>{MICROPHONE_RANGE_METRES} m range</text>
   </g>;
 }
 

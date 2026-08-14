@@ -356,6 +356,9 @@ export function localToHouse(floor: WorldFloor, point: WorldPoint): WorldPoint {
   };
 }
 
+/** Seeed's nominal far-field pickup radius for the installed ReSpeaker array. */
+export const MICROPHONE_RANGE_METRES = 5;
+
 /** The visible USB reference handle for a microphone array. Voice beam 0° points here. */
 export function microphoneUsbPoint(pose: MicrophonePose, length = .8): WorldPoint {
   const angle = radians(pose.usb_heading_deg);
