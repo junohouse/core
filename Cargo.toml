@@ -81,7 +81,9 @@ sunrise = "3"
 chrono = { version = "0.4.45", default-features = false }
 strsim = "0.11"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
-axum = "0.8.9"
+# `ws` is for the configurator's terminal: core relays a websocket to `netmon` because a browser
+# cannot set the Authorization header that agent requires. See `api::terminal`.
+axum = { version = "0.8.9", features = ["ws"] }
 rmcp = { version = "3.1.2", features = ["server", "transport-streamable-http-server", "macros", "schemars"] }
 tower-service = "0.3.3"
 async-stream = "0.3.6"
@@ -90,6 +92,10 @@ tower-http = { version = "0.7.0", features = ["fs"] }
 hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "http1", "tokio"] }
 hyper = { version = "1.11.0", features = ["client", "http1"] }
 parking_lot = "0.12.5"
+
+# Two traits — `SinkExt` and `StreamExt` — for splitting a websocket into a reader and a writer.
+# axum already depends on it.
+futures-util = { version = "0.3", default-features = false }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 mqtt-protocol = "0.12.0"
 

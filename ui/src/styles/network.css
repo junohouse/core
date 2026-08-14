@@ -92,3 +92,33 @@
 .network-note-open:hover strong { text-decoration: underline; }
 .network-actions { display: flex; gap: 0.35rem; white-space: nowrap; }
 .network-actions .act { display: inline-flex; align-items: center; gap: 0.3rem; }
+
+/* -- a terminal, over the page --
+   Fixed to the bottom rather than in the table's flow: an installer types a command, reads the
+   answer, and goes back to the list without losing where they were. */
+.device-terminal {
+  position: fixed;
+  inset: auto 0 0 0;
+  height: min(55vh, 28rem);
+  background: #0f1216;
+  border-top: 1px solid var(--line, #2a2f36);
+  display: flex;
+  flex-direction: column;
+  z-index: 20;
+}
+.device-terminal-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.3rem 0.6rem;
+  border-bottom: 1px solid var(--line, #2a2f36);
+}
+.device-terminal-screen { flex: 1; min-height: 0; padding: 0.4rem 0.6rem; }
+.device-terminal-auth {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--line, #2a2f36);
+}
+.device-terminal-auth input { width: auto; flex: 1; max-width: 13rem; }

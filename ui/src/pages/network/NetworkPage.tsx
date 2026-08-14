@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Cpu, ExternalLink, Radar, Trash2 } from "lucide-react";
+import { Cpu, ExternalLink, Radar, SquareTerminal, Trash2 } from "lucide-react";
 import { api, type Agents, type Sighted, type SystemStats } from "../../api";
 import { ago, bytes, offers, uptime } from "../../lib/units.network.ts";
+import { DeviceTerminal } from "./DeviceTerminal";
 
 /** What is on this network, and what the controller itself is doing.
  *
@@ -19,6 +20,7 @@ export function NetworkPage() {
   const [devices, setDevices] = useState<Sighted[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [terminal, setTerminal] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setAgents(await api.agents().catch(() => null));
@@ -73,7 +75,10 @@ export function NetworkPage() {
 
     {problem && agents?.network && <p className="network-problem">{problem}</p>}
 
-    {agents?.network && <DeviceTable devices={devices} refresh={refresh} onProblem={setProblem} />}
+    {agents?.network && <DeviceTable devices={devices} refresh={refresh}
+      onProblem={setProblem} onTerminal={setTerminal} />}
+
+    {terminal && <DeviceTerminal target={terminal} onClose={() => setTerminal(null)} />}
   </div>;
 }
 
@@ -154,10 +159,12 @@ function DeviceTable({
   devices,
   refresh,
   onProblem,
+  onTerminal,
 }: {
   devices: Sighted[];
   refresh: () => Promise<void>;
   onProblem: (why: string | null) => void;
+  onTerminal: (target: string) => void;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState({ label: "", note: "" });
@@ -220,6 +227,15 @@ function DeviceTable({
             href={`${device.scheme}://${device.ip}`}>
             <ExternalLink size={13} /> Open
           </a>}
+          {/* Telnet where the device offers it: it prompts for itself, so there is nothing to
+              type here first. Port 22 is SSH and asks for a username and password. */}
+          {(device.ports.includes(23) || device.ports.includes(22)) && <button
+            title={device.ports.includes(23)
+              ? "Telnet — the device does its own prompting"
+              : "SSH — you will be asked for a username and password"}
+            onClick={() => onTerminal(`${device.ip}:${device.ports.includes(23) ? 23 : 22}`)}>
+            <SquareTerminal size={13} />
+          </button>}
           <button title="Forget this device until the next scan finds it again"
             onClick={async () => {
               await api.forgetDevice(device.ip).catch(() => undefined);

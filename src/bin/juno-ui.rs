@@ -142,6 +142,22 @@ async fn forward(State(host): State<Host>, mut request: Request) -> Response {
             .into_response();
     };
     *request.uri_mut() = uri;
+
+    // An upgrade is not a request/response, so it cannot be handled by returning the answer:
+    // once both ends have agreed, the bytes belong to whatever protocol they agreed on and
+    // nothing here understands it. The two upgraded halves are joined instead.
+    //
+    // Without this the configurator's terminal fails at the handshake, and the symptom is a
+    // websocket that closes immediately — which reads as the far end refusing rather than as a
+    // proxy that never offered.
+    let upgrading = request
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    if upgrading {
+        return upgrade(host, request).await;
+    }
+
     // The controller is on another connection, so this one's `Host` is not its business.
     request.headers_mut().remove(axum::http::header::HOST);
 
@@ -155,6 +171,54 @@ async fn forward(State(host): State<Host>, mut request: Request) -> Response {
         )
             .into_response(),
     }
+}
+
+/// Join the two halves of an upgraded connection.
+///
+/// The handshake is forwarded like any other request — the controller answers `101` with its own
+/// `Sec-WebSocket-Accept`, computed from the key the *browser* sent, which is why the key is
+/// passed through untouched rather than regenerated. Afterwards both sides are hijacked and
+/// copied into each other, and neither this function nor anything else here has an opinion about
+/// what is in them.
+async fn upgrade(host: Host, mut request: Request) -> Response {
+    // Kept before the request is consumed, so this end can be hijacked once the far end agrees.
+    let ours = hyper::upgrade::on(&mut request);
+    request.headers_mut().remove(axum::http::header::HOST);
+
+    let answer = match host.client.request(request).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                format!("cannot reach the controller at {}: {e}", host.core),
+            )
+                .into_response();
+        }
+    };
+    // Anything but `101` is the controller declining, and it has said why in the body — a
+    // missing agent, a bad target. Passed straight back rather than replaced with a proxy error.
+    if answer.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
+        return answer.into_response();
+    }
+
+    let (parts, body) = answer.into_parts();
+    let theirs = hyper::upgrade::on(hyper::Response::from_parts(parts.clone(), body));
+
+    tokio::spawn(async move {
+        let (Ok(ours), Ok(theirs)) = (ours.await, theirs.await) else {
+            return;
+        };
+        let mut ours = hyper_util::rt::TokioIo::new(ours);
+        let mut theirs = hyper_util::rt::TokioIo::new(theirs);
+        // Bidirectional and byte-for-byte. A websocket is framed, but the frames are the far
+        // end's business: anything that parsed them here would be a second implementation to
+        // get wrong, and masking alone is a reason not to.
+        let _ = tokio::io::copy_bidirectional(&mut ours, &mut theirs).await;
+    });
+
+    // The `101` itself, with the controller's headers, so the browser completes its handshake
+    // against the accept key it is expecting.
+    Response::from_parts(parts, Body::empty())
 }
 
 #[cfg(test)]

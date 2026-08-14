@@ -69,6 +69,7 @@ mod geocode;
 pub mod job;
 pub mod mcp;
 pub mod site;
+pub mod terminal;
 
 use crate::runtime::Runtime;
 use parking_lot::Mutex;
@@ -481,6 +482,10 @@ async fn serve_async(
             "/floorplan/underlay",
             axum::routing::get(underlay_route).fallback(json_route),
         )
+        // A websocket, so it cannot go through `route`, which answers with one JSON object.
+        // Core relays it to `netmon` because a browser cannot set that agent's Authorization
+        // header — see `terminal`.
+        .route("/terminal", axum::routing::get(terminal::route))
         .route("/project", axum::routing::get(project_route))
         .route("/snapshot", axum::routing::get(snapshot_route))
         .nest_service(
