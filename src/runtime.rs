@@ -3080,27 +3080,28 @@ impl Runtime {
         // here, at the one door every node comes through, rather than trusted because it arrived
         // over a pipe we opened — the whole point of `[children]` is that a security panel cannot
         // present a `lock`, and a check the adapter path skipped would be no check at all.
-        let allowed: Vec<crate::driver::Node> = match self.drivers.get(&driver_id) {
-            None => return,
-            Some(loaded) => {
-                let manifest = loaded.manifest.clone();
-                let (ok, refused): (Vec<_>, Vec<_>) = nodes
-                    .into_iter()
-                    .partition(|n| manifest.may_present(&n.kind));
-                for node in refused {
-                    self.record_log(
-                        Some(coord),
-                        "warn",
-                        format!(
-                            "`{driver_id}` offered `{}` as a `{}`, which its manifest does not \
+        let (allowed, auto_adopt): (Vec<crate::driver::Node>, bool) =
+            match self.drivers.get(&driver_id) {
+                None => return,
+                Some(loaded) => {
+                    let manifest = loaded.manifest.clone();
+                    let (ok, refused): (Vec<_>, Vec<_>) = nodes
+                        .into_iter()
+                        .partition(|n| manifest.may_present(&n.kind));
+                    for node in refused {
+                        self.record_log(
+                            Some(coord),
+                            "warn",
+                            format!(
+                                "`{driver_id}` offered `{}` as a `{}`, which its manifest does not \
                              allow it to present — add it to [children] proxies if that is right",
-                            node.name, node.kind
-                        ),
-                    );
+                                node.name, node.kind
+                            ),
+                        );
+                    }
+                    (ok, manifest.auto_adopts_children())
                 }
-                ok
-            }
-        };
+            };
         let nodes = allowed;
 
         {
@@ -3164,7 +3165,15 @@ impl Runtime {
                 .filter(|n| self.device_of_node(coord, &n.node).is_none())
                 .map(|n| (coord, n))
                 .collect();
-            let entry = self.pending.entry(driver_id).or_default();
+            let automatic = if auto_adopt {
+                offers
+                    .iter()
+                    .map(|(_, node)| node.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let entry = self.pending.entry(driver_id.clone()).or_default();
             entry.retain(|(c, _)| *c != coord);
             entry.extend(offers);
             // Inventories carry the driver's live answer about nodes that are not adopted
@@ -3172,6 +3181,39 @@ impl Runtime {
             // no state key to journal for a newly discovered sensor, but the configurator
             // must still redraw the instant the Zigbee access point streams it in.
             self.touched();
+
+            // Some already-commissioned systems own an authoritative room inventory. Their
+            // manifest can opt into adopting that snapshot immediately: each node's current
+            // title is matched exactly to a Juno room (or creates it), so importing Sonos does
+            // not become a second room-by-room transcription exercise. Open mesh/radio drivers
+            // leave this false because hearing something is not consent to add it.
+            if auto_adopt {
+                let fallback = self.project.rooms.first().map(|room| room.id);
+                for node in automatic {
+                    if node.room.trim().is_empty() && fallback.is_none() {
+                        self.record_log(
+                            Some(coord),
+                            "warn",
+                            format!(
+                                "`{driver_id}` asked to auto-adopt `{}` without naming a room, \
+                                 but the project has no fallback room",
+                                node.name
+                            ),
+                        );
+                        continue;
+                    }
+                    // A non-empty node room wins inside `adopt_node`; zero is never used in that
+                    // case. An unnamed node only reaches here when a real fallback exists.
+                    let target = fallback.unwrap_or(0);
+                    if let Err(error) = self.adopt_node(&driver_id, coord, &node, target) {
+                        self.record_log(
+                            Some(coord),
+                            "warn",
+                            format!("could not auto-adopt `{}`: {error}", node.name),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -3499,6 +3541,25 @@ impl Runtime {
                 msg,
             });
             return Ok(());
+        }
+
+        // A dynamically presented node owns no transport. Its parent does, so device actions
+        // must follow the same route as proxy commands and tell the parent which node was
+        // selected. Adapter processes already perform this routing themselves.
+        if let Some((parent, node)) = self.node_parent(device)
+            && !self.is_adapter(parent)
+        {
+            let (module, _) = self
+                .driver_for(parent)
+                .ok_or(DispatchError::NoDriver(parent))?;
+            let inst = self
+                .instances
+                .get_mut(&parent)
+                .ok_or(DispatchError::NoDriver(parent))?;
+            let mut routed = args.clone();
+            routed.insert("node".into(), Value::from(node));
+            let calls = module.on_action(inst, name, &routed);
+            return self.process(parent, calls, 0, events);
         }
 
         let (module, _) = self

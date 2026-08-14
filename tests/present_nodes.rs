@@ -35,6 +35,12 @@ name = "Panel"
 # Sensors and partitions, and nothing else. A panel that offers a lock is a panel with a bug.
 [children]
 proxies = ["sensor", "security_partition"]
+
+[[action]]
+name = "identify"
+label = "Identify"
+description = "Ask a presented sensor to identify itself."
+on = "sensor"
 "#;
 
 /// A panel with two zones, one partition, and — on purpose — a lock it is not allowed to have.
@@ -52,6 +58,7 @@ fn zone(id: &str, name: &str) -> Node {
         ]
         .into_iter()
         .collect(),
+        room: "Hall".into(),
         ..Default::default()
     }
 }
@@ -70,6 +77,7 @@ impl DriverModule for Panel {
                     capabilities: [("has_away".to_string(), json!(true))]
                         .into_iter()
                         .collect(),
+                    room: "Downstairs".into(),
                     ..Default::default()
                 },
                 // Not in [children]. A firmware that starts calling something a lock must not be
@@ -126,11 +134,24 @@ impl DriverModule for Panel {
             },
         ]
     }
+
+    fn on_action(&self, inst: &mut Instance, action: &str, args: &Args) -> Vec<HostCall> {
+        let node = args
+            .get("node")
+            .and_then(Value::as_str)
+            .unwrap_or("missing");
+        inst.scratch
+            .insert("last_action".into(), json!(format!("{action}/{node}")));
+        vec![HostCall::Tx {
+            control: 0,
+            data: format!("{action} {node}\n").into_bytes(),
+        }]
+    }
 }
 
-fn setup() -> (Runtime, u32) {
+fn setup_from(manifest_src: &str) -> (Runtime, u32) {
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
-    let manifest = junod::driver::manifest::Manifest::parse(MANIFEST).expect("manifest parses");
+    let manifest = junod::driver::manifest::Manifest::parse(manifest_src).expect("manifest parses");
     rt.load_driver_from(manifest, Arc::new(Panel), "test", None)
         .expect("loads");
     let room = rt.project.add_room("hall", "Hall");
@@ -145,6 +166,10 @@ fn setup() -> (Runtime, u32) {
     }
     rt.bind_device(panel).expect("binds");
     (rt, panel)
+}
+
+fn setup() -> (Runtime, u32) {
+    setup_from(MANIFEST)
 }
 
 #[test]
@@ -211,5 +236,67 @@ fn a_node_command_reaches_the_parent_and_its_reply_reaches_the_node() {
         rt.state_of(binding).and_then(|s| s.get("armed")),
         Some(&Value::Bool(true)),
         "and the contract's derived state should follow"
+    );
+}
+
+#[test]
+fn a_node_action_reaches_the_parent_and_names_the_node() {
+    let (mut rt, panel) = setup();
+    let hall = rt.project.rooms[0].id;
+    let sensor = rt.pending_nodes()["test.panel"]
+        .iter()
+        .map(|(_, node)| node.clone())
+        .find(|node| node.kind == "sensor")
+        .expect("a sensor was offered");
+    let device = rt
+        .adopt_node("test.panel", panel, &sensor, hall)
+        .expect("adopts");
+
+    let mut events = Vec::new();
+    rt.action(device, "identify", &Args::new(), &mut events)
+        .expect("runs action");
+
+    assert_eq!(
+        rt.instance(panel)
+            .and_then(|instance| instance.scratch.get("last_action")),
+        Some(&json!("identify/zone-1")),
+        "the parent instance should receive the selected node id"
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, junod::runtime::Event::Tx { device, .. } if *device == panel)
+        ),
+        "action bytes must leave through the parent's transport"
+    );
+}
+
+#[test]
+fn a_commissioned_system_can_auto_adopt_its_room_inventory() {
+    let manifest = MANIFEST.replace(
+        "[children]\nproxies = [\"sensor\", \"security_partition\"]",
+        "[children]\nproxies = [\"sensor\", \"security_partition\"]\nauto_adopt = true",
+    );
+    let (rt, panel) = setup_from(&manifest);
+
+    assert!(
+        rt.pending_nodes()
+            .get("test.panel")
+            .is_none_or(Vec::is_empty),
+        "auto-adopted nodes must not remain offers"
+    );
+    assert_eq!(
+        rt.project
+            .devices
+            .iter()
+            .filter(|device| device.parent == Some(panel))
+            .count(),
+        3
+    );
+    assert!(
+        rt.project
+            .rooms
+            .iter()
+            .any(|room| room.title == "Downstairs"),
+        "a current room title reported by the commissioned system should be adopted exactly"
     );
 }
