@@ -37,6 +37,9 @@ pub const DRIVER_ID: &str = "juno.voice.endpoint";
 /// Only what the firmware actually exposes over HTTP today. The XVF3800 computes direction of
 /// arrival and its ring is addressable, but neither is reachable through `/api` — so claiming
 /// `has_direction` or `has_indicator` here would be a manifest that lies about the device.
+///
+/// `has_monitor` is the exception to that rule and belongs here anyway: whether a copy of the audio
+/// can be listened to is a fact about the switch holding the socket, not about the speaker.
 pub const MANIFEST: &str = r#"
 [driver]
 id = "juno.voice.endpoint"
@@ -50,7 +53,7 @@ id = 1
 type = "voice_speaker"
 primary = true
 name = "Speaker"
-capabilities = { has_adjustable_wake_word = true, wake_word_needs_restart = true, has_route = true }
+capabilities = { has_adjustable_wake_word = true, wake_word_needs_restart = true, has_route = true, has_monitor = true }
 
 [[transport]]
 kind = "network"
@@ -68,6 +71,16 @@ tooltip = "IP or hostname of the speaker, e.g. juno-3558.local"
 name = "Wake word"
 type = "string"
 tooltip = "Model to arm, e.g. wn9_alexa. Blank leaves whatever is flashed."
+
+[[property]]
+name = "Device"
+type = "string"
+tooltip = "Name it announces on the voice switch, e.g. juno-3558"
+
+[[property]]
+name = "Listen API"
+type = "string"
+tooltip = "Control address of the voice switch holding this speaker, e.g. http://10.0.0.2:9011"
 
 [discovery]
 # Deliberately not _http._tcp: half a house answers to that, and core would have to connect to
@@ -179,12 +192,66 @@ impl DriverModule for VoiceEndpoint {
                 "POST",
                 format!("http://{address}/api/reboot"),
             ))],
+            // Listening in. Core opens the session and nothing more: the audio is fetched from the
+            // switch by whoever wants to hear it, because a live microphone stream has no business
+            // passing through the process the rest of the house depends on.
+            //
+            // Addressed to the switch rather than to the speaker — the speaker does not hold its own
+            // audio, the thing at the other end of its socket does.
+            "listen" | "stop_listening" => {
+                let Some(api) = switch_api(inst) else {
+                    return vec![HostCall::Log {
+                        level: "warn".into(),
+                        msg: "set this speaker's `Listen API` property to the voice switch's \
+                              control address before listening in".into(),
+                    }];
+                };
+                let minutes = if cmd == "listen" {
+                    args.get("minutes").and_then(Value::as_u64).unwrap_or(5)
+                } else {
+                    // Zero closes it. One command shape for both directions, so the switch has one
+                    // route to serve and one thing to get right.
+                    0
+                };
+                let device = inst
+                    .property("Device")
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let body = json!({ "device": device, "minutes": minutes }).to_string();
+                vec![HostCall::Http(
+                    HttpRequest::new("POST", format!("{api}/session")).json(body),
+                )]
+            }
             _ => vec![HostCall::Log {
                 level: "warn".into(),
                 msg: format!("unknown command {cmd}"),
             }],
         }
     }
+}
+
+/// The switch's control address, without a trailing slash and with a scheme.
+///
+/// Typed in rather than discovered: a switch is not a device and does not advertise itself, and which
+/// one holds a given speaker is a fact about how the house is wired. Tolerant of a bare `host:port`
+/// because that is what somebody reading the switch's own startup banner will paste.
+fn switch_api(inst: &mut Instance) -> Option<String> {
+    let raw = inst
+        .property("Listen API")
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let with_scheme = if raw.contains("://") {
+        raw
+    } else {
+        format!("http://{raw}")
+    };
+    Some(with_scheme.trim_end_matches('/').to_string())
 }
 
 /// Offer whatever announced itself, and let an address be typed anyway.
@@ -333,6 +400,10 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     let mut properties: BTreeMap<String, Value> = BTreeMap::new();
     properties.insert("Address".into(), json!(address));
     properties.insert("Wake word".into(), json!(wake));
+    // What it calls itself on the switch. Stored now because this is the one moment it is known for
+    // certain: the switch identifies endpoints by the name in their hello, which is this, and an
+    // address is not a substitute — two speakers behind one NAT share one.
+    properties.insert("Device".into(), json!(host));
 
     (
         SetupStep::Done {
