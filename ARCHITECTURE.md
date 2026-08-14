@@ -1348,13 +1348,24 @@ far-end reference, so a reply that reaches the room by any other path is a reply
 from its own microphone, and interruption stops working. The endpoint plays what it is sent, which
 makes cancellation the hardware's problem rather than a heuristic's.
 
-**Where this actually stands.** Adoption and configuration work: core finds an endpoint, describes
-it from its TXT, adopts it, sets its wake word and hands it a route. The audio does not flow through
-the switch yet — the firmware currently connects straight to `ai`'s own ReSpeaker bridge, because
-wake-word inference moved server-side and the switch expects the device to detect its own wake word.
-Closing that means one of the two moving: the switch forwarding the idle stream to `ai` for
-inference, or detection returning to the device. Until then `ai` holds a second implementation of
-this link, which is a duplication to resolve rather than a design.
+**One process holds the sockets.** The switch, and only the switch. `ai` used to hold a connection per
+speaker as well — it ran wake-word inference, endpointed turns and posted them to its own `/voice` —
+which meant a models service could not be moved to the machine with the GPU without taking the
+hardware links with it, and that two processes both knew how to run a conversation. That is gone.
+`ai` kept the models and gained two routes for the switch to call: `POST /wake` to score a wake word,
+and `POST /capture`, which it calls the *other* way round when it needs microphone audio for voice
+enrolment. Asking for audio is a models service's business; owning the socket it arrives on is not.
+
+**Wake detection runs on either side.** The device's own model by default — cheap, private, and
+working with everything else down. `JUNO_SERVER_WAKE=1` on the switch arms `ai`'s much better model
+instead: the switch tells the endpoint to stream while idle and scores it upstream. Opt-in rather
+than automatic, because a room's audio crossing the LAN whenever somebody is in it should be a
+decision somebody made. Both paths end in the same event, so nothing downstream of the switch knows
+which fired.
+
+Unverified on hardware at the time of writing: the speaker is powered off. Everything above is
+tested against the protocol — a whole conversation from wake event to reply audio, and an enrolment
+capture over a real socket — which is not the same as a room.
 
 **The driver is built in.** `juno.voice.endpoint` ships inside core rather than as a `.junodrv`,
 alongside `juno.group.light` in `src/builtin-drivers/`: a house cannot be set up by talking to it if
