@@ -59,3 +59,21 @@ fn leaving_testing_mode_restarts_stream_owning_devices() {
             if String::from_utf8_lossy(data).contains("text/event-stream")
     )));
 }
+
+#[test]
+fn persistent_simulation_never_binds_the_real_driver() {
+    let mut runtime = Runtime::new(ProxyRegistry::bundled().unwrap());
+    runtime
+        .load_driver(Manifest::parse(MANIFEST).unwrap(), Arc::new(StreamOwner))
+        .unwrap();
+    runtime.add_simulated_device("test.stream", None).unwrap();
+
+    runtime.bind_all().unwrap();
+    assert!(runtime.take_outbox().is_empty());
+
+    // Leaving whole-house Testing Mode rebinds physical devices, but persistent simulations
+    // stay permanently behind Core's simulator and must not open the driver's event stream.
+    runtime.set_testing_mode(true);
+    runtime.set_testing_mode(false);
+    assert!(runtime.take_outbox().is_empty());
+}

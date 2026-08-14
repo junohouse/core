@@ -111,11 +111,11 @@ export type Device = {
   id: number;
   name: string;
   driver_id: string;
-  /** No hardware exists behind this device; its controls inject reports into Core. */
+  /** Persistent simulation (compatibility field name); no hardware is contacted. */
   dummy: boolean;
   /** This device is currently handled by the simulator, persistently or in Testing Mode. */
   simulated: boolean;
-  /** Original driver retained by a persistent contract-accurate dummy copy. */
+  /** Real driver whose contract shapes this persistent simulation. */
   simulated_from: string | null;
   /** Words and meaning authored for people and the assistant, never sent to the driver. */
   aliases: string[];
@@ -558,7 +558,7 @@ export type Project = {
   automations: Automation[];
   discoverable: { driver_id: string; name: string }[];
   proxies: Proxy[];
-  /** Compatibility flag for older configurators: at least one dummy driver is available. */
+  /** Compatibility flag for older configurators; simulated drivers are no longer advertised. */
   dev: boolean;
 };
 

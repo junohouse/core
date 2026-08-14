@@ -30,8 +30,8 @@ pub struct Device {
     /// Which driver runs this device. Shared with every other device using the same driver.
     pub driver_id: String,
     pub name: String,
-    /// Contract-accurate stand-in for a configured device. Kept on the device so a dummy copy
-    /// survives restart even when the original hardware or its driver later disappears.
+    /// Contract-accurate stand-in for a device from the selected driver. Kept on the device so
+    /// simulation survives restart without ever binding to or polling physical hardware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulation: Option<SimulationDevice>,
     /// Resolved contracts reported for dynamic adapter children.
@@ -483,9 +483,9 @@ impl Project {
         (device, binding)
     }
 
-    /// Install a contract-accurate dummy copy. Unlike a normal install, its bindings came from
-    /// one configured device rather than a driver's static manifest (adapter nodes in
-    /// particular are only known after discovery), so the resolved contracts travel with it.
+    /// Install a contract-accurate simulated device. Its bindings may come from either a
+    /// driver's static manifest or one configured device, so the resolved contracts travel
+    /// with it and simulation never depends on live hardware.
     pub(crate) fn install_simulation(
         &mut self,
         name: &str,
@@ -499,7 +499,7 @@ impl Project {
             .collect();
         self.devices.push(Device {
             id: device,
-            driver_id: crate::driver::dummy::DEVICE_DRIVER.into(),
+            driver_id: source_driver.to_string(),
             name: name.to_string(),
             simulation: Some(SimulationDevice {
                 source_driver: source_driver.to_string(),

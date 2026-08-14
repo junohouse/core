@@ -54,6 +54,13 @@ export function SystemDesign({ project, refresh }: {
       driver: Driver; room: string; browse?: number; applyTo?: number; roomFixed?: boolean;
     } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
+  // Simulation belongs to the driver being added, not to a parallel catalogue. Keeping the
+  // choice per row also makes a drag carry exactly what the switch showed when it started.
+  const [simulatedDrivers, setSimulatedDrivers] = useState<Set<string>>(new Set());
+  const toggleSimulation = (driverId: string) =>
+    setSimulatedDrivers((current) => toggleIn(current, driverId));
+  const chosenDriver = (driverId: string) =>
+    simulatedDrivers.has(driverId) ? `simulate:${driverId}` : driverId;
   // Whether what is highlighted in Items is a hub — the Add button needs no room for one.
   const pickedIsBridge = !!pickedDriver
     && (project.drivers.find((d) => d.driver_id === pickedDriver)?.proxies.includes("bridge")
@@ -76,8 +83,10 @@ export function SystemDesign({ project, refresh }: {
       ? roomOf(project, selectedDevice) ?? null
       : null;
 
-  async function addTo(driverId: string, room: Room | null) {
+  async function addTo(rawDriverId: string, room: Room | null) {
     setErr(null);
+    const simulated = rawDriverId.startsWith("simulate:");
+    const driverId = simulated ? rawDriverId.slice("simulate:".length) : rawDriverId;
     let driver = project.drivers.find((d) => d.driver_id === driverId);
 
     // Dragged from the registry rather than from what is installed. Dropping it is the
@@ -113,6 +122,16 @@ export function SystemDesign({ project, refresh }: {
     // than a dropdown does.
     if (!room && !driver.proxies.includes("bridge")) {
       setErr("Pick a room first.");
+      return;
+    }
+    if (simulated) {
+      const result = await api.addSimulatedDriver(driverId, room?.id);
+      if (result.error) {
+        toast.error(result.error);
+        return;
+      }
+      toast.success(`Added simulated ${driver.name}`);
+      refresh();
       return;
     }
     // Dropped onto a room, or added to the selected one. Either way the room is settled and
@@ -263,7 +282,7 @@ export function SystemDesign({ project, refresh }: {
           } },
         { label: "Add a device…", icon: <Plus size={14} />, onSelect: () => {
             setSel({ kind: "room", id: room.id });
-            if (pickedDriver) addTo(pickedDriver, room);
+            if (pickedDriver) addTo(chosenDriver(pickedDriver), room);
             else setErr("Pick a driver in Items, then right-click the room again.");
           } },
         { divider: true, label: "" },
@@ -340,7 +359,7 @@ export function SystemDesign({ project, refresh }: {
     const driver = target.driver;
     return [
       { label: `Add ${driver.name}…`, icon: <Plus size={14} />, disabled: !!driver.parent,
-        onSelect: () => addTo(driver.driver_id, selectedRoom) },
+        onSelect: () => addTo(chosenDriver(driver.driver_id), selectedRoom) },
       { label: "Show in Drivers", icon: <Cpu size={14} />,
         onSelect: () => setPicked(driver.driver_id) },
     ];
@@ -382,6 +401,8 @@ export function SystemDesign({ project, refresh }: {
         <div className="panel-head"><span className="panel-title">Items</span></div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
                       refresh={refresh} onMenu={menu.show}
+                      simulatedDrivers={simulatedDrivers}
+                      onToggleSimulation={toggleSimulation}
                       onAdd={(driverId) => {
                         const driver = project.drivers.find((d) => d.driver_id === driverId);
                         // No room preselected: something just found on the network has not said
@@ -400,9 +421,11 @@ export function SystemDesign({ project, refresh }: {
             <span style={{ width: "100%" }}>
               <button className="act primary" style={{ width: "100%" }}
                       disabled={!pickedDriver || (!selectedRoom && !pickedIsBridge)}
-                      onClick={() => addTo(pickedDriver!, selectedRoom)}>
-                {selectedRoom ? `Add to ${selectedRoom.title}`
-                 : pickedIsBridge ? "Add — no room needed"
+                      onClick={() => addTo(chosenDriver(pickedDriver!), selectedRoom)}>
+                {selectedRoom
+                  ? `Add ${simulatedDrivers.has(pickedDriver!) ? "simulated " : ""}to ${selectedRoom.title}`
+                 : pickedIsBridge
+                   ? `Add${simulatedDrivers.has(pickedDriver!) ? " simulated" : ""} — no room needed`
                  : "Select a room"}
               </button>
             </span>

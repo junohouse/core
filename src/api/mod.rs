@@ -3217,10 +3217,10 @@ fn route(
             }
         }
 
-        // Put a dummy device where it would be if the hardware existed: trip a motion sensor,
+        // Put a simulated device where it would be if the hardware existed: trip a motion sensor,
         // open a door contact, set a temperature.
         //
-        // Only explicitly-labelled dummies. It goes in the same door a driver's own socket
+        // Only explicitly-labelled simulations. It goes in the same door a driver's own socket
         // traffic does, so a hand-tripped sensor validates, journals and fires rules exactly as
         // the real thing would. Real hardware is refused below regardless of what the UI sends.
         ("POST", "/dev/set") => {
@@ -3246,9 +3246,9 @@ fn route(
                 && !rt
                     .project
                     .device(device)
-                    .is_some_and(|d| d.driver_id.starts_with("dummy."))
+                    .is_some_and(|d| d.simulation.is_some() || d.driver_id.starts_with("dummy."))
             {
-                return json!({ "error": "only a dummy device can be set by hand" });
+                return json!({ "error": "only a simulated device can be set by hand" });
             }
             let params = req.get("params").cloned();
             let result = rt.as_caused_by(crate::runtime::Cause::Device, |rt| {
@@ -3919,6 +3919,27 @@ fn route(
             let mut rt = rt.lock();
             match rt.clone_as_dummy(device as u32) {
                 Ok(copy) => json!({ "ok": true, "device": copy }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
+        // Simulation is a mode on an installed real driver, not a separate driver. This creates
+        // its declared bindings with resolved contracts, but deliberately never binds or polls
+        // the real implementation.
+        ("POST", "/device/simulated") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver_id) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let room = req
+                .get("room")
+                .and_then(Value::as_u64)
+                .map(|room| room as u32);
+            let mut rt = rt.lock();
+            match rt.add_simulated_device(driver_id, room) {
+                Ok(device) => json!({ "ok": true, "device": device }),
                 Err(error) => json!({ "error": error }),
             }
         }
@@ -5193,10 +5214,9 @@ fn snapshot(rt: &Runtime) -> Value {
                     let contract = rt.contract_of(*b);
                     let proxy = rt.proxies.get(&binding.proxy_type);
                     let dummy = rt.testing_mode()
-                        || rt
-                            .project
-                            .device(binding.device)
-                            .is_some_and(|device| device.driver_id.starts_with("dummy."));
+                        || rt.project.device(binding.device).is_some_and(|device| {
+                            device.simulation.is_some() || device.driver_id.starts_with("dummy.")
+                        });
                     // "Active" is what makes the dot light up: on, or detecting something.
                     let active = state.is_some_and(|s| {
                         s.get("on").and_then(Value::as_bool).unwrap_or(false)
@@ -5279,6 +5299,9 @@ fn snapshot(rt: &Runtime) -> Value {
 /// without being set up — the wizard was skipped, or the flow never reached the end — and the
 /// name is the property's, because that is the label the person will be typing next to.
 fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<String> {
+    if device.simulation.is_some() {
+        return Vec::new();
+    }
     let Some(manifest) = rt.manifest_of(device.id) else {
         return Vec::new();
     };
@@ -5382,12 +5405,16 @@ fn project_json(rt: &Runtime) -> Value {
                     })
                 })
                 .collect();
+            let persistent_simulation =
+                d.simulation.is_some() || d.driver_id.starts_with("dummy.");
             json!({
                 "id": d.id,
                 "name": d.name,
                 "driver_id": d.driver_id,
-                "dummy": d.driver_id.starts_with("dummy."),
-                "simulated": rt.testing_mode() || d.driver_id.starts_with("dummy."),
+                // `dummy` is retained as an API compatibility spelling for persistent
+                // simulation; the configurator presents it as Simulated.
+                "dummy": persistent_simulation,
+                "simulated": rt.testing_mode() || persistent_simulation,
                 "simulated_from": d.simulation.as_ref().map(|simulation| simulation.source_driver.clone()),
                 "aliases": d.context.aliases,
                 "description": d.context.description,
@@ -5449,8 +5476,8 @@ fn project_json(rt: &Runtime) -> Value {
         "scenes": rt.project.scenes.iter()
             .map(crate::house::scene::to_json).collect::<Vec<_>>(),
         "devices": devices,
-        // Kept for older configurators. Current ones flag each dummy device directly; this says
-        // whether the controller offers any driver whose reports may be set by hand.
+        // Kept for older configurators. Simulation is now a mode on every real driver, so no
+        // separate development driver is advertised.
         "dev": rt.available_drivers().iter()
             .any(|driver| driver.origin == crate::driver::dummy::ORIGIN),
         "drivers": rt.available_drivers(),

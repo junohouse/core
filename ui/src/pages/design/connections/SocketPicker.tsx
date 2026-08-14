@@ -27,8 +27,8 @@ export function SocketPicker({ socket, project, wiring, links, roomCommands, bus
 }) {
   const name = (d: number) =>
     project.devices.find((x) => x.id === d)?.name ?? `device ${d}`;
-  // A device with one binding usually names it the same thing, and "dummy.light ·
-  // dummy.light" reads as a bug. A room has no device to qualify it with at all.
+  // A device with one binding usually names it the same thing, and repeating it on both sides
+  // of the separator reads as a bug. A room has no device to qualify it with at all.
   const end = (s: Socket) =>
     s.kind === "room" || s.name === name(s.device)
       ? s.name

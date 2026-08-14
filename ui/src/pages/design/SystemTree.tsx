@@ -220,7 +220,7 @@ export function DeviceNode({ device, project, depth, sel, marked, expanded, onEx
         </span>
         <span className="tw-label">{device.name}</span>
         {device.dummy
-          ? <span className="tag">dummy</span>
+          ? <span className="tag">simulated</span>
           : project.testing_mode && <span className="tag warn">test</span>}
         {/* Added, but not finished. The row is the only place this is visible — the device
             otherwise looks like any other until something is asked of it and nothing

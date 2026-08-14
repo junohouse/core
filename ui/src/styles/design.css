@@ -158,6 +158,10 @@
 .item-meta { color:var(--dim); font-size:11px; margin-left:auto; white-space:nowrap;
              flex:none; max-width:45%; overflow:hidden; text-overflow:ellipsis; }
 .item.sel .item-meta { color:#cfe0f7; }
+.driver-sim-switch { display:flex; align-items:center; gap:4px; flex:none; color:var(--dim);
+                     font-size:10.5px; cursor:pointer; user-select:none; }
+.driver-sim-switch input { width:12px; height:12px; margin:0; accent-color:var(--accent); }
+.item.sel .driver-sim-switch { color:#cfe0f7; }
 /* A registry driver cannot be dragged onto a room until it is installed, so it must not
    look like it can. */
 .item.remote { opacity: 0.82; cursor: default; }

@@ -701,11 +701,9 @@ fn dummy_sensor_reports_cross_the_real_core_event_path() {
         .iter()
         .filter_map(|driver| driver["driver_id"].as_str())
         .collect();
-    assert!(offered.contains(&"dummy.light"), "{offered:?}");
-    assert!(offered.contains(&"dummy.lock"), "{offered:?}");
     assert!(
-        !offered.contains(&"dummy.device"),
-        "the copy restore driver is internal: {offered:?}"
+        offered.iter().all(|driver| !driver.starts_with("dummy.")),
+        "simulators are an internal implementation, not addable drivers: {offered:?}"
     );
 
     let before = get_json(port, "/snapshot");
@@ -1467,11 +1465,72 @@ fn fake_reports_are_refused_for_real_devices() {
         "/dev/set",
         json!({ "binding": house.sensor, "key": "detected", "value": true }),
     );
-    assert_eq!(answer["error"], "only a dummy device can be set by hand");
+    assert_eq!(
+        answer["error"],
+        "only a simulated device can be set by hand"
+    );
 }
 
 #[test]
-fn any_configured_device_can_be_copied_as_an_exact_persistent_dummy() {
+fn a_real_driver_can_be_added_as_persistent_simulation() {
+    let (port, store, _house) = start_house();
+    let project = get_json(port, "/project");
+    assert_eq!(project["testing_mode"], false);
+    let room = project["rooms"][0]["id"].as_u64().unwrap();
+
+    let made = post_json(
+        port,
+        "/device/simulated",
+        json!({ "driver_id": "test.lamp", "room": room }),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let device_id = made["device"].as_u64().unwrap();
+
+    let after = get_json(port, "/project");
+    let device = after["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["id"] == device_id)
+        .unwrap();
+    assert_eq!(device["driver_id"], "test.lamp");
+    assert_eq!(device["dummy"], true, "compatibility field: {device}");
+    assert_eq!(device["simulated"], true);
+    assert_eq!(device["simulated_from"], "test.lamp");
+    assert_eq!(device["missing"], json!([]));
+    assert_eq!(device["bindings"][0]["room"], "Hall");
+
+    let binding = device["bindings"][0]["id"].as_u64().unwrap();
+    let command = post_json(
+        port,
+        "/call",
+        json!({
+            "name": "device_command",
+            "arguments": {
+                "device": binding.to_string(),
+                "command": "set_level",
+                "args": { "level": 42 }
+            }
+        }),
+    );
+    assert!(command.get("error").is_none(), "{command}");
+    let snapshot = get_json(port, "/snapshot");
+    let tile = snapshot["rooms"][0]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tile| tile["id"] == binding)
+        .unwrap();
+    assert_eq!(tile["raw"]["level"], 42, "{tile}");
+
+    let saved = store.lock().load_project().unwrap().unwrap();
+    let saved_device = saved.device(device_id as u32).unwrap();
+    assert_eq!(saved_device.driver_id, "test.lamp");
+    assert!(saved_device.simulation.is_some());
+}
+
+#[test]
+fn any_configured_device_can_be_copied_as_an_exact_persistent_simulation() {
     let (port, store, house) = start_house();
     let before = get_json(port, "/project");
     let source = before["devices"]
@@ -1500,7 +1559,7 @@ fn any_configured_device_can_be_copied_as_an_exact_persistent_dummy() {
         .unwrap();
     assert_eq!(copy["dummy"], true, "{copy}");
     assert_eq!(copy["simulated"], true, "{copy}");
-    assert_eq!(copy["driver_id"], "dummy.device");
+    assert_eq!(copy["driver_id"], "test.lamp");
     assert_eq!(copy["simulated_from"], "test.lamp");
     assert_eq!(copy["bindings"][0]["kind"], source_binding["kind"]);
     assert_eq!(copy["bindings"][0]["commands"], source_binding["commands"]);
@@ -1543,8 +1602,8 @@ fn any_configured_device_can_be_copied_as_an_exact_persistent_dummy() {
         Some("test.lamp")
     );
 
-    // The copy's internal restore driver does not assume what kind of device was copied. It
-    // binds quietly, then commands continue through the saved resolved contract.
+    // Restore retains the real driver's identity but does not bind it; commands continue
+    // through the saved resolved contract and Core's simulator.
     use junod::driver::manifest::Manifest;
     use std::sync::Arc as StdArc;
     let mut restored = Runtime::new(ProxyRegistry::bundled().unwrap());

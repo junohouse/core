@@ -2084,6 +2084,17 @@ impl Runtime {
         } else if let Err(error) = crate::house::clock::configure(&project.settings.timezone) {
             problems.push(format!("house timezone: {error}"));
         }
+        // Early persistent simulations used the internal `dummy.device` placeholder as their
+        // driver id. Keep their exact contracts, but make the selected real driver their public
+        // identity now that simulation is a driver mode rather than a driver of its own.
+        for device in &mut project.devices {
+            if device.driver_id == crate::driver::dummy::DEVICE_DRIVER
+                && let Some(simulation) = &device.simulation
+                && self.driver_loaded(&simulation.source_driver)
+            {
+                device.driver_id = simulation.source_driver.clone();
+            }
+        }
         for device in &project.devices {
             if !self.driver_loaded(&device.driver_id) {
                 problems.push(format!(

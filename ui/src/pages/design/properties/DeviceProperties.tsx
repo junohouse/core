@@ -31,7 +31,6 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
     useState<
       "properties" | "controls" | "info" | "connections" | "docs"
     >("properties");
-  const [cloning, setCloning] = useState(false);
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
   const own = Object.keys(device.properties);
@@ -134,7 +133,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
         {bridge && <>{bridge.name} <span>›</span> </>}
         <b>{device.name}</b>
         {device.dummy
-          ? <span className="tag">dummy</span>
+          ? <span className="tag">simulated</span>
           : project.testing_mode && <span className="tag warn">test</span>}
       </div>
       <Tabs value={tab} onChange={setTab}
@@ -265,30 +264,6 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                     </div>
                   </>
                 )}
-              </>
-            )}
-
-            {!device.dummy && (
-              <>
-                <div className="section">Dummy copy</div>
-                <p className="hint">
-                  Make a permanent simulated copy with the same bindings, capabilities, room,
-                  context, placement and current readings. The real device is left unchanged.
-                </p>
-                <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
-                  <button className="act" disabled={cloning} onClick={async () => {
-                    setCloning(true);
-                    try {
-                      const result = await api.cloneDummy(device.id);
-                      if (result.error) toast.error(result.error);
-                      else { toast.success("Created dummy copy"); refresh(); }
-                    } catch (error) {
-                      toast.error(String(error));
-                    } finally {
-                      setCloning(false);
-                    }
-                  }}>{cloning ? "Making copy…" : "Make dummy copy"}</button>
-                </div>
               </>
             )}
 

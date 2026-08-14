@@ -1586,16 +1586,15 @@ impl Runtime {
     /// Every user-installable driver this controller can use — the list the configurator adds
     /// devices from.
     ///
-    /// Core's group implementation is registered as a driver because group bindings need an
-    /// ordinary proxy contract at runtime. It is not hardware and is created through the group
-    /// workflow, so exposing it here would incorrectly present a core concept as a driver that
-    /// can be discovered or manually installed.
+    /// Core's group and simulation implementations are registered as drivers because their
+    /// bindings need ordinary proxy contracts at runtime. Neither is hardware: groups are made
+    /// through the group workflow, and simulation is a mode on a real driver.
     pub fn available_drivers(&self) -> Vec<crate::driver::Available> {
         self.drivers
             .values()
             .filter(|driver| {
-                ![crate::driver::dummy::DEVICE_DRIVER, crate::group::DRIVER_ID]
-                    .contains(&driver.manifest.driver.id.as_str())
+                driver.origin != crate::driver::dummy::ORIGIN
+                    && driver.manifest.driver.id != crate::group::DRIVER_ID
             })
             .map(|d| crate::driver::Available {
                 driver_id: d.manifest.driver.id.clone(),
@@ -1661,7 +1660,94 @@ impl Runtime {
         Ok(device)
     }
 
-    /// Make a persistent dummy copy of any configured device, retaining all of its resolved
+    /// Add a device shaped like a real driver but permanently handled by Core's simulator.
+    ///
+    /// This is intentionally not `add_device` followed by a mode change. The real driver never
+    /// receives `on_bind`, never opens a transport, and never gets a chance to touch hardware.
+    pub fn add_simulated_device(
+        &mut self,
+        driver_id: &str,
+        room: Option<crate::house::project::RoomId>,
+    ) -> Result<DeviceId, String> {
+        if let Some(room) = room
+            && self.project.room(room).is_none()
+        {
+            return Err(format!("no room {room}"));
+        }
+
+        let (driver_name, definitions) = {
+            let loaded = self
+                .drivers
+                .get(driver_id)
+                .ok_or_else(|| format!("driver `{driver_id}` is not loaded"))?;
+            if loaded.origin == crate::driver::dummy::ORIGIN {
+                return Err("choose a real driver to simulate".into());
+            }
+            if driver_id == crate::group::DRIVER_ID {
+                return Err("light groups are created from devices, not added as drivers".into());
+            }
+            if loaded.manifest.driver.parent.is_some() {
+                return Err(format!(
+                    "{} is provided by its parent driver and cannot be added directly",
+                    loaded.manifest.driver.name
+                ));
+            }
+
+            let mut definitions = Vec::new();
+            for decl in &loaded.manifest.proxy {
+                let contract = loaded.contracts.get(&decl.id).cloned().ok_or_else(|| {
+                    format!(
+                        "{} has no resolved contract for proxy {}",
+                        loaded.manifest.driver.name, decl.id
+                    )
+                })?;
+                definitions.push((
+                    decl.id,
+                    decl.ty.clone(),
+                    decl.name
+                        .clone()
+                        .unwrap_or_else(|| loaded.manifest.driver.name.clone()),
+                    contract,
+                ));
+            }
+            if definitions.is_empty() {
+                return Err(format!(
+                    "{} does not declare a device to simulate",
+                    loaded.manifest.driver.name
+                ));
+            }
+            (loaded.manifest.driver.name.clone(), definitions)
+        };
+
+        let existing = self
+            .project
+            .devices
+            .iter()
+            .filter(|device| {
+                device
+                    .simulation
+                    .as_ref()
+                    .is_some_and(|simulation| simulation.source_driver == driver_id)
+            })
+            .count();
+        let name = if existing == 0 {
+            format!("{driver_name} (Simulated)")
+        } else {
+            format!("{driver_name} (Simulated {})", existing + 1)
+        };
+        let (device, bindings) = self
+            .project
+            .install_simulation(&name, driver_id, &definitions);
+        if let Some(room) = room {
+            for binding in bindings {
+                self.project.assign(room, binding);
+            }
+        }
+        self.instances.insert(device, Instance::new(device));
+        Ok(device)
+    }
+
+    /// Make a persistent simulated copy of any configured device, retaining all of its resolved
     /// bindings/capabilities, room assignments, world placement, context and current state.
     pub fn clone_as_dummy(&mut self, source: DeviceId) -> Result<DeviceId, String> {
         let source_device = self
@@ -1670,7 +1756,7 @@ impl Runtime {
             .cloned()
             .ok_or_else(|| format!("no device {source}"))?;
         if source_device.simulation.is_some() {
-            return Err("that device is already a dummy copy".into());
+            return Err("that device is already simulated".into());
         }
         let source_bindings: Vec<_> = self.project.bindings_of(source).cloned().collect();
         if source_bindings.is_empty() {
@@ -1683,9 +1769,9 @@ impl Runtime {
                 .cloned()
                 .ok_or_else(|| format!("{} has no resolved contract", binding.name))?;
             let binding_name = if binding.name == source_device.name {
-                format!("{} (Dummy)", source_device.name)
+                format!("{} (Simulated)", source_device.name)
             } else {
-                format!("{} (Dummy)", binding.name)
+                format!("{} (Simulated)", binding.name)
             };
             definitions.push((
                 binding.local,
@@ -1694,7 +1780,7 @@ impl Runtime {
                 contract,
             ));
         }
-        let name = format!("{} (Dummy)", source_device.name);
+        let name = format!("{} (Simulated)", source_device.name);
         let (device, added) =
             self.project
                 .install_simulation(&name, &source_device.driver_id, &definitions);
@@ -1756,6 +1842,9 @@ impl Runtime {
         let Some(d) = self.project.device(device) else {
             return Vec::new();
         };
+        if d.simulation.is_some() {
+            return Vec::new();
+        }
         let Some(manifest) = self.manifest_of(device) else {
             return Vec::new();
         };
@@ -1920,6 +2009,13 @@ impl Runtime {
 
     /// Bind one device — ask it where it stands. Used when a device is adopted after start-up.
     pub fn bind_device(&mut self, device: DeviceId) -> Result<Vec<Event>, DispatchError> {
+        if self
+            .project
+            .device(device)
+            .is_some_and(|device| device.simulation.is_some())
+        {
+            return Ok(Vec::new());
+        }
         let mut events = Vec::new();
         let Some((module, _)) = self.driver_for(device) else {
             return Err(DispatchError::NoDriver(device));
@@ -1939,6 +2035,7 @@ impl Runtime {
             .project
             .devices
             .iter()
+            .filter(|device| device.simulation.is_none())
             .map(|d| d.id)
             .collect::<Vec<_>>()
         {
@@ -1972,6 +2069,7 @@ impl Runtime {
             .project
             .devices
             .iter()
+            .filter(|device| device.simulation.is_none())
             .map(|d| d.id)
             .collect::<Vec<_>>()
             .into_iter()
@@ -2034,7 +2132,12 @@ impl Runtime {
         note: &str,
         args: &Args,
     ) -> Result<Vec<Event>, DispatchError> {
-        if self.testing_mode() {
+        if self.testing_mode()
+            || self
+                .project
+                .device(device)
+                .is_some_and(|device| device.simulation.is_some())
+        {
             return Ok(Vec::new());
         }
         let mut events = Vec::new();
@@ -2795,6 +2898,7 @@ impl Runtime {
             .devices
             .iter()
             .filter(|d| d.parent.is_none())
+            .filter(|d| d.simulation.is_none())
             .filter(|d| {
                 self.drivers.get(&d.driver_id).is_some_and(|l| {
                     l.manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter

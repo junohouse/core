@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, type Device } from "../../../api";
 import { coerce } from "../../../lib/project";
 
-/** Set a dummy device's state by hand.
+/** Set a simulated device's state by hand.
  *
  *  A sensor declares no commands — that is what a sensor *is* — so the Controls tab has nothing
  *  to offer one and there would otherwise be no way to make a mocked house do anything. The

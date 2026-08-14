@@ -61,29 +61,11 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
-  /** A dummy has no hardware setup flow, so add it immediately. */
-  async function addDummy() {
-    const target = room || project.rooms[0]?.title;
-    if (!target) { setErr("Make a room first."); return; }
-    setBusy(true); setErr(null);
-    try {
-      const r = await api.setupAdopt(driver.driver_id, [{
-        label: driver.name, kind: "", driver_id: driver.driver_id,
-        properties: {}, verified: "virtual device",
-      }], target, browseDevice);
-      if (r.error) { setErr(r.error); setBusy(false); }
-      else onDone();
-    } catch (e) { setErr(String(e)); setBusy(false); }
-  }
-
   // Begin as soon as the wizard opens — the driver was already chosen by dropping it.
   useEffect(() => {
     if (started) return;
     setStarted(true);
-    // A dummy stands in for hardware that is not here, so there is nothing to discover and
-    // nothing to ask. Its flow exists only to reach a one-item list with no choice on it —
-    // a screen whose only purpose is to be clicked past.
-    if (driver.origin === "dummy") addDummy(); else begin(driver.driver_id);
+    begin(driver.driver_id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, driver.driver_id]);
 
@@ -140,7 +122,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
           err ? <p className="err" style={{ marginTop: 0 }}>{err}</p>
               : <p className="wiz-wait">
                   <i className="spin" />
-                  {driver.origin === "dummy" ? "Adding…" : "Looking for it on the network…"}
+                  Looking for it on the network…
                 </p>
         )}
         {added && (
