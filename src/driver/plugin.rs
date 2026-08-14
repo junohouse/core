@@ -189,6 +189,17 @@ impl Plugin {
 }
 
 impl DriverModule for Plugin {
+    fn on_action(&self, inst: &mut Instance, action: &str, args: &Args) -> Vec<HostCall> {
+        let response = self.dispatch(&Request::OnAction {
+            driver_id: self.driver_id.clone(),
+            action: action.to_string(),
+            args: args.clone(),
+            instance: inst.clone(),
+        });
+        inst.scratch = response.scratch;
+        response.calls
+    }
+
     fn on_command(
         &self,
         inst: &mut Instance,
@@ -199,6 +210,26 @@ impl DriverModule for Plugin {
         let response = self.dispatch(&Request::OnCommand {
             driver_id: self.driver_id.clone(),
             proxy,
+            cmd: cmd.to_string(),
+            args: args.clone(),
+            instance: inst.clone(),
+        });
+        inst.scratch = response.scratch;
+        response.calls
+    }
+
+    fn on_node_command(
+        &self,
+        inst: &mut Instance,
+        node: &str,
+        kind: &str,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        let response = self.dispatch(&Request::OnNodeCommand {
+            driver_id: self.driver_id.clone(),
+            node: node.to_string(),
+            kind: kind.to_string(),
             cmd: cmd.to_string(),
             args: args.clone(),
             instance: inst.clone(),

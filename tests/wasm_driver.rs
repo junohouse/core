@@ -81,6 +81,35 @@ fn a_request_crosses_into_the_module_and_an_answer_comes_back() {
     );
 }
 
+/// Presented nodes are controlled through their parent's module. The guest ABI already carries
+/// that request; the host wrapper must forward it instead of falling back to the trait's empty
+/// default, which otherwise turns every packaged child command into a silent success.
+#[test]
+fn a_presented_node_command_crosses_the_wasm_boundary() {
+    let driver = load(
+        &fixture(
+            r#"{"calls":[{"call":"log","level":"warn","msg":"node reached"}]}"#,
+            "",
+        ),
+        "node-command",
+    )
+    .expect("fixture loads");
+
+    let mut inst = Instance::new(1);
+    let calls = driver.on_node_command(
+        &mut inst,
+        "RINCON_MOVE",
+        "media_player",
+        "set_volume",
+        &Args::new(),
+    );
+
+    assert!(
+        matches!(&calls[..], [HostCall::Log { msg, .. }] if msg == "node reached"),
+        "the host swallowed the node command: {calls:?}"
+    );
+}
+
 /// A driver that panics reaches the host as `proc_exit`, because there is no unwinder on this
 /// target. It must come back as a warning on that one device — not a poisoned instance that
 /// makes every later call fail, and not a controller that goes down with it.
