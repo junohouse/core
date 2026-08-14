@@ -27,6 +27,21 @@ export type ReSpeaker = {
   format: string;
   busy: boolean;
   mode: string;
+  position?: VoicePosition;
+};
+
+/** Spatial reading from the Seeed array during one captured utterance. */
+export type VoicePosition = {
+  device: string;
+  angleDegrees: number;
+  angleConfidence: number;
+  angleReference: string;
+  speechEnergy: number;
+  levelRms: number;
+  levelDbfs: number | null;
+  distanceMeters: number | null;
+  distanceMethod: "calibration_required" | "calibrated_rms_inverse_distance_low_confidence" | string;
+  samples: number;
 };
 
 export type AiHealth = {

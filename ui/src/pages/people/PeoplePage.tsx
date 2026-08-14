@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Mic, Play, RefreshCw, ShieldCheck, Square, UserPlus, Users } from "lucide-react";
 import { toast } from "sonner";
-import { api, type AiHealth, type Person } from "../../api";
+import { api, type AiHealth, type Person, type VoicePosition } from "../../api";
 import { ENROLMENT_PHRASES, hasVoice } from "../../lib/people";
 
 const emptyClips = (): (Blob | null)[] => ENROLMENT_PHRASES.map(() => null);
@@ -23,7 +23,9 @@ export function PeoplePage() {
   const [recording, setRecording] = useState<number | null>(null);
   const [playing, setPlaying] = useState<number | null>(null);
   const [testingVoice, setTestingVoice] = useState(false);
-  const [testResult, setTestResult] = useState<{ recognized: boolean; result: string } | null>(null);
+  const [testResult, setTestResult] = useState<{
+    recognized: boolean; result: string; position?: VoicePosition;
+  } | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [enrolling, setEnrolling] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -216,7 +218,7 @@ export function PeoplePage() {
     try {
       interval = window.setInterval(() => setSeconds((left) => Math.max(0, left - 1)), 1_000);
       const answer = await api.identifyReSpeaker(selectedMicrophone.device, 5);
-      setTestResult({ recognized: answer.recognized, result: answer.result });
+      setTestResult({ recognized: answer.recognized, result: answer.result, position: answer.position });
       if (answer.recognized) toast.success(`Recognized ${answer.person}`);
       else toast.info("Voice not recognized");
     } catch (error) {
@@ -254,9 +256,13 @@ export function PeoplePage() {
       <div><b>Test voice recognition</b><span>{selectedMicrophone
         ? `Speak naturally for five seconds using ${selectedMicrophone.device}.`
         : "Connect a Seeed ReSpeaker to test a voice."}</span></div>
-      {testResult && <output className={testResult.recognized ? "recognized" : "unknown"}>
-        {testResult.result}
-      </output>}
+      {testResult && <div className="voice-position-result">
+        <output className={testResult.recognized ? "recognized" : "unknown"}>{testResult.result}</output>
+        {testResult.position && <span>{Math.round(testResult.position.angleDegrees)}° from the array
+          {testResult.position.distanceMeters !== null
+            ? ` · approximately ${testResult.position.distanceMeters.toFixed(1)} m`
+            : " · distance needs a one-metre calibration"}</span>}
+      </div>}
       <button className="act" disabled={recording !== null || enrolling || testingVoice
         || !ai?.speaker_model || !selectedMicrophone} onClick={() => void testRecognition()}>
         {testingVoice ? `Listening… ${seconds}s` : "Test voice"}

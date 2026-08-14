@@ -87,6 +87,8 @@
 .people-voice-test > div { display:grid; gap:2px; }
 .people-voice-test b { font-size:12px; }
 .people-voice-test span { color:var(--dim); font-size:10.5px; }
+.voice-position-result { display:grid; justify-items:end; gap:3px; }
+.voice-position-result > span { max-width:230px; text-align:right; }
 .people-voice-test output { min-width:102px; padding:4px 8px; border:1px solid var(--line); border-radius:99px;
   color:var(--dim); font-size:10.5px; text-align:center; }
 .people-voice-test output.recognized { color:var(--on); border-color:#5ad18e66; background:#5ad18e0b; }
@@ -103,7 +105,8 @@
   .people-head{align-items:stretch;flex-direction:column}.people-metrics{grid-template-columns:1fr}
   .people-metrics>div+div{border-top:1px solid var(--line);border-left:0}.people-form{grid-template-columns:1fr}
   .voice-samples li{grid-template-columns:auto minmax(0,1fr)}.sample-buttons{grid-column:1/-1;justify-content:flex-end}
-  .people-voice-test{grid-template-columns:auto 1fr}.people-voice-test output{grid-column:2;justify-self:start}
+  .people-voice-test{grid-template-columns:auto 1fr}.voice-position-result{grid-column:2;justify-items:start}
+  .voice-position-result > span{text-align:left}
   .people-voice-test .act{grid-column:1/-1;width:100%}
   .voice-actions{align-items:stretch;flex-direction:column}.voice-actions .act{width:100%}
 }

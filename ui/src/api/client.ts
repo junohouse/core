@@ -14,7 +14,7 @@ import type {
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
   WorkingMemory,
-  Sighted, SystemStats, Agents, Person, AiHealth,
+  Sighted, SystemStats, Agents, Person, AiHealth, VoicePosition,
 } from "./types";
 import { enrolmentForm } from "../lib/people";
 
@@ -115,13 +115,14 @@ async function identifyReSpeaker(device: string, seconds = 5) {
     throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
   }
   const answer = await response.json().catch(() => ({})) as {
-    recognized?: boolean; person?: string; result?: string; error?: string;
+    recognized?: boolean; person?: string; result?: string; position?: VoicePosition; error?: string;
   };
   if (!response.ok || answer.error) throw new Error(answer.error || `${path}: ${response.status}`);
   return {
     recognized: answer.recognized === true,
     person: answer.person || "",
     result: answer.result || (answer.recognized ? answer.person || "Recognized" : "Not recognized"),
+    position: answer.position,
   };
 }
 
