@@ -151,9 +151,24 @@ impl DriverModule for VoiceEndpoint {
             }
             // Where its voice goes. Blank unroutes it: the firmware falls back to finding core
             // over mDNS, which is what an un-configured speaker should do.
+            //
+            // Split, because the device keeps the host and the port in separate fields and treats
+            // `server` as a bare host. Posting "10.0.0.2:9010" into it stores exactly that and the
+            // device then tries to resolve a hostname with a colon in it — which fails at the next
+            // reconnect rather than now, so it looks like a network fault an hour later.
             "set_route" => {
                 let route = args.get("route").and_then(Value::as_str).unwrap_or_default();
-                let body = json!({ "server": route }).to_string();
+                let (host, port) = match route.rsplit_once(':') {
+                    Some((h, p)) => (h, p.parse::<u16>().ok()),
+                    None => (route, None),
+                };
+                let body = match port {
+                    Some(port) => json!({ "server": host, "port": port }),
+                    // No port in the route, so leave whatever the device already has: a route of
+                    // "juno-switch.local" is a change of host, not a request to reset the port.
+                    None => json!({ "server": host }),
+                }
+                .to_string();
                 vec![HostCall::Http(
                     HttpRequest::new("POST", format!("http://{address}/api/config")).json(body),
                 )]
@@ -358,6 +373,31 @@ mod tests {
         let reg = driver_sdk::proxy::ProxyRegistry::bundled().unwrap();
         let manifest = crate::driver::manifest::Manifest::parse(MANIFEST).unwrap();
         assert_eq!(manifest.validate(&reg), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_route_is_split_into_the_host_and_port_the_device_keeps() {
+        let module = VoiceEndpoint;
+        let mut inst = Instance::default();
+        inst.properties
+            .insert("Address".into(), json!("192.168.1.157"));
+
+        let mut body = |route: &str| -> Value {
+            let mut args = Args::new();
+            args.insert("route".into(), json!(route));
+            let calls = module.on_command(&mut inst, 1, "set_route", &args);
+            match calls.into_iter().next() {
+                Some(HostCall::Http(r)) => serde_json::from_str(&r.body.unwrap_or_default()).unwrap(),
+                other => panic!("expected an HTTP call, got {other:?}"),
+            }
+        };
+
+        // The device stores `server` as a bare host, so a colon in it is a hostname it can never
+        // resolve — and it fails at the next reconnect, not when it is set.
+        assert_eq!(body("192.168.1.150:9010"), json!({ "server": "192.168.1.150", "port": 9010 }));
+        assert_eq!(body("juno-switch.local"), json!({ "server": "juno-switch.local" }));
+        // Unrouting leaves it to find core over mDNS again.
+        assert_eq!(body(""), json!({ "server": "" }));
     }
 
     #[test]
