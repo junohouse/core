@@ -168,7 +168,7 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
 
   useEffect(() => {
     let active = true;
-    api.aiHealth().then((health) => {
+    api.voiceHealth().then((health) => {
       if (!active) return;
       setRespeakers(health.respeakers);
       setMicrophoneDiscoveryError(null);

@@ -33,12 +33,17 @@ const post = <T>(path: string, body: unknown) =>
     body: JSON.stringify(body),
   });
 
-/** The AI server is deliberately separate from Core: it owns model weights and can restart or
- * move to a stronger host without ever taking device control down.  The configurator normally
- * finds it on the same LAN host at 7100; `?ai=http://host:port` is a useful override for a
- * remote model box or a tunnel. */
+/** The AI server is deliberately separate from both Core and Voice. It owns reasoning/model
+ * weights and can move to a stronger host without moving microphone audio with it. */
 function aiBase(): string {
   const selected = new URLSearchParams(window.location.search).get("ai");
+  return (selected || `http://${window.location.hostname}:7101`).replace(/\/+$/, "");
+}
+
+/** Voice owns STT, TTS, speaker identity, enrolment and physical microphone arrays. It stays on
+ * the public 7100 surface used by phones and supports `?voice=http://host:port` independently. */
+function voiceBase(): string {
+  const selected = new URLSearchParams(window.location.search).get("voice");
   return (selected || `http://${window.location.hostname}:7100`).replace(/\/+$/, "");
 }
 
@@ -59,17 +64,17 @@ async function askAi(said: string, room: string, sessionId: string): Promise<AiT
   return body;
 }
 
-async function aiHealth(): Promise<AiHealth> {
-  const path = `${aiBase()}/health`;
+async function voiceHealth(): Promise<AiHealth> {
+  const path = `${voiceBase()}/health`;
   let response: Response;
   try {
     response = await fetch(path);
   } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
   }
   const answer = await response.json().catch(() => ({})) as Partial<AiHealth> & { error?: string };
   if (!response.ok || answer.service !== "juno") {
-    throw new Error(answer.error || `${path} is not a Juno AI service`);
+    throw new Error(answer.error || `${path} is not a Juno Voice service`);
   }
   return {
     ok: answer.ok === true,
@@ -82,7 +87,7 @@ async function aiHealth(): Promise<AiHealth> {
 }
 
 async function recordReSpeaker(device: string, seconds = 5): Promise<Blob> {
-  const path = `${aiBase()}/respeaker/record`;
+  const path = `${voiceBase()}/respeaker/record`;
   let response: Response;
   try {
     response = await fetch(path, {
@@ -91,7 +96,7 @@ async function recordReSpeaker(device: string, seconds = 5): Promise<Blob> {
       body: JSON.stringify({ device, seconds }),
     });
   } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
   }
   if (!response.ok) {
     const answer = await response.json().catch(() => ({})) as { error?: string };
@@ -103,7 +108,7 @@ async function recordReSpeaker(device: string, seconds = 5): Promise<Blob> {
 }
 
 async function identifyReSpeaker(device: string, seconds = 5) {
-  const path = `${aiBase()}/respeaker/identify`;
+  const path = `${voiceBase()}/respeaker/identify`;
   let response: Response;
   try {
     response = await fetch(path, {
@@ -112,7 +117,7 @@ async function identifyReSpeaker(device: string, seconds = 5) {
       body: JSON.stringify({ device, seconds }),
     });
   } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
   }
   const answer = await response.json().catch(() => ({})) as {
     recognized?: boolean; person?: string; result?: string; position?: VoicePosition; error?: string;
@@ -127,12 +132,12 @@ async function identifyReSpeaker(device: string, seconds = 5) {
 }
 
 async function enrolVoice(name: string, clips: readonly Blob[]) {
-  const path = `${aiBase()}/enrol`;
+  const path = `${voiceBase()}/enrol`;
   let response: Response;
   try {
     response = await fetch(path, { method: "POST", body: enrolmentForm(name, clips) });
   } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
   }
   const answer = await response.json().catch(() => ({})) as {
     ok?: boolean; name?: string; clips?: number; voices?: string[]; error?: string;
@@ -314,7 +319,7 @@ export const api = {
   addPerson: (person: Pick<Person, "name" | "email" | "role">) =>
     post<{ ok?: boolean; person?: Person; error?: string }>("/people", person),
 
-  aiHealth,
+  voiceHealth,
   recordReSpeaker,
   identifyReSpeaker,
   enrolVoice,
@@ -368,9 +373,11 @@ export const api = {
   setTestingMode: (enabled: boolean) =>
     post<{ ok?: boolean; testing_mode?: boolean; error?: string }>("/testing-mode", { enabled }),
 
-  /** Preserve one configured device's exact resolved contracts as a permanent dummy copy. */
-  cloneDummy: (device: number) =>
-    post<{ ok?: boolean; device?: number; error?: string }>("/device/dummy-copy", { device }),
+  /** Add a real driver's device shape while keeping all I/O inside Core's simulator. */
+  addSimulatedDriver: (driver_id: string, room?: number) =>
+    post<{ ok?: boolean; device?: number; error?: string }>(
+      "/device/simulated", room === undefined ? { driver_id } : { driver_id, room },
+    ),
 
   /** Natural-language command entry point for the configurator.  This never bypasses Core's
    * tool validation; it only talks to the AI server's `POST /ask` front door. */
@@ -534,7 +541,7 @@ export const api = {
   updateDeviceContext: (device: number, patch: Record<string, unknown>) =>
     post<{ ok?: boolean; error?: string }>("/device/context", { device, ...patch }),
 
-  /** Put a dummy device where the hardware would be: trip a sensor, open a contact, set a
+  /** Put a simulated device where the hardware would be: trip a sensor, open a contact, set a
    *  temperature. Only explicitly labelled dummies — core refuses anything else. */
   setDummyState: (binding: number, key: string, value: unknown) =>
     post<{ ok?: boolean; fired?: number; error?: string }>("/dev/set", { binding, key, value }),

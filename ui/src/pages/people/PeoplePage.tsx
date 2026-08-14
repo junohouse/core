@@ -61,7 +61,7 @@ export function PeoplePage() {
     }
 
     try {
-      setAi(await api.aiHealth());
+      setAi(await api.voiceHealth());
       setAiProblem(null);
     } catch (error) {
       setAi(null);
@@ -78,7 +78,7 @@ export function PeoplePage() {
   // status surface live without repeatedly reloading the Core-owned household directory.
   useEffect(() => {
     const interval = window.setInterval(() => {
-      void api.aiHealth().then((health) => {
+      void api.voiceHealth().then((health) => {
         setAi(health);
         setAiProblem(null);
       }).catch((error) => setAiProblem(String(error)));
