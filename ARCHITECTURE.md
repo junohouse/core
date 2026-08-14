@@ -1348,6 +1348,14 @@ far-end reference, so a reply that reaches the room by any other path is a reply
 from its own microphone, and interruption stops working. The endpoint plays what it is sent, which
 makes cancellation the hardware's problem rather than a heuristic's.
 
+**Where this actually stands.** Adoption and configuration work: core finds an endpoint, describes
+it from its TXT, adopts it, sets its wake word and hands it a route. The audio does not flow through
+the switch yet — the firmware currently connects straight to `ai`'s own ReSpeaker bridge, because
+wake-word inference moved server-side and the switch expects the device to detect its own wake word.
+Closing that means one of the two moving: the switch forwarding the idle stream to `ai` for
+inference, or detection returning to the device. Until then `ai` holds a second implementation of
+this link, which is a duplication to resolve rather than a design.
+
 **The driver is built in.** `juno.voice.endpoint` (`src/voice.rs`) ships inside core rather than as
 a `.junodrv`, alongside `juno.group.light` — a house cannot be set up by talking to it if the
 driver that adopts the microphone has to be downloaded first, and certifying a driver against a
