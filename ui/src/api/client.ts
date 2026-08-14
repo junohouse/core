@@ -77,7 +77,29 @@ async function aiHealth(): Promise<AiHealth> {
     speaker_model: answer.speaker_model === true,
     speaker_detail: answer.speaker_detail || "Speaker model status was not reported",
     voices: Array.isArray(answer.voices) ? answer.voices : [],
+    respeakers: Array.isArray(answer.respeakers) ? answer.respeakers : [],
   };
+}
+
+async function recordReSpeaker(device: string, seconds = 5): Promise<Blob> {
+  const path = `${aiBase()}/respeaker/record`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ device, seconds }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  if (!response.ok) {
+    const answer = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(answer.error || `${path}: ${response.status}`);
+  }
+  const clip = await response.blob();
+  if (clip.size < 1_024) throw new Error("The ReSpeaker returned an empty recording");
+  return clip.type === "audio/wav" ? clip : new Blob([clip], { type: "audio/wav" });
 }
 
 async function enrolVoice(name: string, clips: readonly Blob[]) {
@@ -269,6 +291,7 @@ export const api = {
     post<{ ok?: boolean; person?: Person; error?: string }>("/people", person),
 
   aiHealth,
+  recordReSpeaker,
   enrolVoice,
 
   // -- the two optional services beside the controller --------------------------------------

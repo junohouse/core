@@ -58,6 +58,14 @@
 .voice-warning { display:grid; gap:2px; margin:12px 17px 0; padding:9px 11px; border:1px solid #ffb02e55;
   border-radius:8px; color:var(--warn); background:#ffb02e0b; }
 .voice-warning span { color:var(--dim); font-size:10.5px; overflow-wrap:anywhere; }
+.respeaker-status { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center;
+  gap:9px; margin:12px 17px 0; padding:9px 11px; border:1px solid #ffb02e55; border-radius:8px;
+  color:var(--warn); background:#ffb02e0b; }
+.respeaker-status.on { color:var(--on); border-color:#5ad18e55; background:#5ad18e0b; }
+.respeaker-status > div { display:grid; gap:1px; }
+.respeaker-status b { font-size:11px; }
+.respeaker-status span { color:var(--dim); font-size:10px; }
+.respeaker-status select { max-width:160px; }
 .voice-samples { display:grid; gap:8px; margin:0; padding:14px 17px; list-style:none; }
 .voice-samples li { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px;
   padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); }

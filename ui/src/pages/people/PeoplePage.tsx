@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Check, Mic, RefreshCw, ShieldCheck, UserPlus, Users } from "lucide-react";
 import { toast } from "sonner";
 import { api, type AiHealth, type Person } from "../../api";
-import { ENROLMENT_PHRASES, hasVoice, preferredRecordingType } from "../../lib/people";
+import { ENROLMENT_PHRASES, hasVoice } from "../../lib/people";
 
 const emptyClips = (): (Blob | null)[] => ENROLMENT_PHRASES.map(() => null);
 
@@ -19,6 +19,7 @@ export function PeoplePage() {
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<Person["role"]>("owner");
   const [clips, setClips] = useState<(Blob | null)[]>(emptyClips);
+  const [microphone, setMicrophone] = useState("");
   const [recording, setRecording] = useState<number | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [enrolling, setEnrolling] = useState(false);
@@ -49,8 +50,29 @@ export function PeoplePage() {
 
   useEffect(() => { void refresh(); }, [refresh]);
 
+  // The device may join a few seconds after the AI service advertises itself. Keep this one small
+  // status surface live without repeatedly reloading the Core-owned household directory.
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      void api.aiHealth().then((health) => {
+        setAi(health);
+        setAiProblem(null);
+      }).catch((error) => setAiProblem(String(error)));
+    }, 3_000);
+    return () => window.clearInterval(interval);
+  }, []);
+
   const selected = people.find((person) => person.id === selectedId) ?? null;
   const registered = selected ? hasVoice(ai?.voices ?? [], selected.name) : false;
+  const respeakers = ai?.respeakers ?? [];
+  const selectedMicrophone = respeakers.find((device) => device.device === microphone)
+    ?? respeakers[0] ?? null;
+
+  useEffect(() => {
+    if (selectedMicrophone && selectedMicrophone.device !== microphone) {
+      setMicrophone(selectedMicrophone.device);
+    }
+  }, [microphone, selectedMicrophone]);
 
   useEffect(() => {
     setClips(emptyClips());
@@ -81,39 +103,23 @@ export function PeoplePage() {
   }
 
   async function record(index: number) {
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      toast.error("This browser cannot record audio. Open the configurator on localhost or HTTPS.");
+    if (!selectedMicrophone) {
+      toast.error("Connect the Seeed ReSpeaker to the Juno AI service first");
       return;
     }
 
     setRecording(index);
     setSeconds(5);
-    let stream: MediaStream | null = null;
     let interval = 0;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-      });
-      const mimeType = preferredRecordingType((mime) => MediaRecorder.isTypeSupported(mime));
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      const chunks: BlobPart[] = [];
-      const sample = new Promise<Blob>((resolve, reject) => {
-        recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
-        recorder.onerror = () => reject(new Error("The browser could not record that sample"));
-        recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
-      });
-      recorder.start(250);
       interval = window.setInterval(() => setSeconds((left) => Math.max(0, left - 1)), 1_000);
-      window.setTimeout(() => { if (recorder.state !== "inactive") recorder.stop(); }, 5_000);
-      const clip = await sample;
-      if (clip.size < 1_024) throw new Error("That recording was empty. Check microphone permission and try again.");
+      const clip = await api.recordReSpeaker(selectedMicrophone.device, 5);
       setClips((current) => current.map((value, i) => i === index ? clip : value));
-      toast.success(`Sample ${index + 1} recorded`);
+      toast.success(`Sample ${index + 1} recorded on ${selectedMicrophone.device}`);
     } catch (error) {
       toast.error(String(error));
     } finally {
       if (interval) window.clearInterval(interval);
-      stream?.getTracks().forEach((track) => track.stop());
       setRecording(null);
       setSeconds(0);
     }
@@ -214,6 +220,18 @@ export function PeoplePage() {
           {ai && !ai.speaker_model && <div className="voice-warning"><b>Speaker model unavailable</b>
             <span>{ai.speaker_detail}</span></div>}
 
+          <div className={selectedMicrophone ? "respeaker-status on" : "respeaker-status"}>
+            <Mic size={15} />
+            <div><b>{selectedMicrophone ? "Seeed microphone connected" : "Waiting for Seeed microphone"}</b>
+              <span>{selectedMicrophone
+                ? `${selectedMicrophone.device} · beamformed/AEC · ${selectedMicrophone.rate / 1000} kHz`
+                : "Start Juno AI on this network, then the ReSpeaker connects automatically."}</span></div>
+            {respeakers.length > 1 && <select value={selectedMicrophone?.device ?? ""}
+              onChange={(event) => setMicrophone(event.target.value)}>
+              {respeakers.map((device) => <option key={device.device} value={device.device}>{device.device}</option>)}
+            </select>}
+          </div>
+
           <ol className="voice-samples">
             {ENROLMENT_PHRASES.map((phrase, index) => {
               const done = clips[index] !== null;
@@ -222,14 +240,15 @@ export function PeoplePage() {
                 <span className="sample-number">{done ? <Check size={14} /> : index + 1}</span>
                 <div><q>{phrase}</q><small>{active ? `Recording… ${seconds}s` : done
                   ? "Sample ready. Record again to replace it." : "Speak normally from your usual position."}</small></div>
-                <button className="act" disabled={recording !== null || enrolling || !ai?.speaker_model}
+                <button className="act" disabled={recording !== null || enrolling || !ai?.speaker_model
+                  || !selectedMicrophone}
                   onClick={() => void record(index)}>{active ? "Recording…" : done ? "Re-record" : "Record 5s"}</button>
               </li>;
             })}
           </ol>
 
           <div className="voice-actions">
-            <p>Recordings are sent to the local Juno AI service. Only the averaged voiceprint is retained.</p>
+            <p>Samples come from the ReSpeaker's beamformed, echo-cancelled microphone. Only the averaged voiceprint is retained.</p>
             <button className="act primary" disabled={enrolling || clips.some((clip) => clip === null)
               || !ai?.speaker_model} onClick={() => void enrol()}>
               {enrolling ? "Registering…" : registered ? "Replace voiceprint" : "Register voice"}

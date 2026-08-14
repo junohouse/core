@@ -19,12 +19,23 @@ export type Person = {
 };
 
 /** The AI service state needed by the configurator's People page. */
+export type ReSpeaker = {
+  device: string;
+  address: string;
+  rate: number;
+  channels: number;
+  format: string;
+  busy: boolean;
+  mode: string;
+};
+
 export type AiHealth = {
   ok: boolean;
   service: string;
   speaker_model: boolean;
   speaker_detail: string;
   voices: string[];
+  respeakers: ReSpeaker[];
 };
 
 /** One argument, already narrowed to what this device accepts: a bulb's real kelvin range,
