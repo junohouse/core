@@ -359,6 +359,13 @@ pub(crate) struct LoadedDriver {
 pub struct Runtime {
     pub proxies: ProxyRegistry,
     pub project: Project,
+    /// A driver changed the project and nothing has written it out yet.
+    ///
+    /// Every other edit to the project comes through an API handler, which saves before it
+    /// answers. A driver's does not: `HostCall::Connections` arrives on the transport pump, in
+    /// a loop with no request to answer and no save of its own — so without this the inputs a
+    /// television reported are correct until the controller restarts and then silently are not.
+    pub project_dirty: bool,
     /// One entry per *driver*, not per device. Five Roku TVs share one.
     pub(crate) drivers: BTreeMap<String, LoadedDriver>,
     /// One entry per device — the thing that makes those five TVs different.
@@ -591,6 +598,7 @@ impl Runtime {
         Runtime {
             proxies,
             project: Project::default(),
+            project_dirty: false,
             drivers: BTreeMap::new(),
             instances: BTreeMap::new(),
             state: BTreeMap::new(),
@@ -1871,6 +1879,22 @@ impl Runtime {
     pub fn manifest_of(&self, device: DeviceId) -> Option<&Manifest> {
         let driver_id = &self.project.device(device)?.driver_id;
         Some(&self.drivers.get(driver_id)?.manifest)
+    }
+
+    /// This device's signal connections: what its driver reported, or its manifest's guess.
+    ///
+    /// The one call anything outside the pathfinder should use. A manifest describes a product
+    /// line — see [`crate::house::project::Device::dynamic_connections`] — so reading
+    /// `manifest.connection` directly shows an installer four HDMI ports on a set that has
+    /// three, and offers the fourth as somewhere to draw a cable.
+    pub fn connections_of(&self, device: DeviceId) -> &[crate::driver::manifest::ConnectionDecl] {
+        let Some(manifest) = self.manifest_of(device) else {
+            return &[];
+        };
+        match self.project.device(device) {
+            Some(record) => crate::house::project::Project::connections(record, manifest),
+            None => &manifest.connection,
+        }
     }
 
     pub fn manifest_of_driver(&self, driver_id: &str) -> Option<&Manifest> {
@@ -4124,7 +4148,13 @@ impl Runtime {
                 // this one unit — see `Device::dynamic_connections`.
                 HostCall::Connections { connections } => {
                     if let Some(record) = self.project.device_mut(device) {
-                        record.dynamic_connections = Some(connections);
+                        // Only when it differs: this arrives on every bind and every reconnect,
+                        // and rewriting the project for an answer identical to the one already
+                        // held would put a disk write on a path a television walks routinely.
+                        if record.dynamic_connections.as_deref() != Some(connections.as_slice()) {
+                            record.dynamic_connections = Some(connections);
+                            self.project_dirty = true;
+                        }
                     }
                 }
                 // Re-aim at one of this device's nodes. A node nobody has adopted is not an

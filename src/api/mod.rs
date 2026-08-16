@@ -798,6 +798,17 @@ fn housekeeping_loop(
             }
         }
 
+        // A driver changed the project — see `Runtime::project_dirty`. Taken rather than read,
+        // so a change arriving while this writes is not lost with the flag it set.
+        if std::mem::take(&mut rt.lock().project_dirty)
+            && let Some(store) = store.as_ref()
+        {
+            let project = rt.lock().project.clone();
+            if let Err(error) = store.lock().save_project(&project) {
+                eprintln!("could not save what a driver reported: {error:#}");
+            }
+        }
+
         if scheduled_changed && let Some(store) = store.as_ref() {
             let scheduled = rt.lock().durable_scheduled_actions().to_vec();
             if let Err(error) = store.lock().save_scheduled_actions(&scheduled) {
@@ -2939,8 +2950,8 @@ fn route(
 
             // A cable joins a provider to a consumer of the same class. Both ends are listed
             // from this device's point of view: `links` is what is already plugged in.
-            let signal: Vec<Value> = manifest
-                .connection
+            let signal: Vec<Value> = rt
+                .connections_of(device)
                 .iter()
                 .map(|c| {
                     let is_provider = c.dir == driver_sdk::manifest::Direction::Provider;
@@ -2963,8 +2974,7 @@ fn route(
                             };
                             json!({
                                 "device": d, "connection": id, "device_name": name_of(d),
-                                "name": rt.manifest_of(d)
-                                    .and_then(|m| m.connection.iter().find(|x| x.id == id))
+                                "name": rt.connections_of(d).iter().find(|x| x.id == id)
                                     .map(|x| x.name.clone())
                                     .unwrap_or_default(),
                             })
@@ -2977,10 +2987,9 @@ fn route(
                         .iter()
                         .filter(|d| d.id != device)
                         .flat_map(|d| {
-                            let far = rt.manifest_of(d.id);
-                            far.into_iter().flat_map(move |m| {
-                                m.connection
-                                    .iter()
+                            let far = rt.connections_of(d.id);
+                            std::iter::once(far).flat_map(move |m| {
+                                m.iter()
                                     .filter(move |x| {
                                         x.class == c.class
                                             && (x.dir == driver_sdk::manifest::Direction::Provider)
@@ -3025,7 +3034,8 @@ fn route(
                 .iter()
                 .filter_map(|d| {
                     let m = rt.manifest_of(d.id)?;
-                    if m.control.is_empty() && m.connection.is_empty() {
+                    let signal = rt.connections_of(d.id);
+                    if m.control.is_empty() && signal.is_empty() {
                         return None;
                     }
                     Some(json!({
@@ -3036,7 +3046,7 @@ fn route(
                             "name": c.name,
                             "required": c.required,
                         })).collect::<Vec<_>>(),
-                        "signal": m.connection.iter().map(|c| json!({
+                        "signal": signal.iter().map(|c| json!({
                             "id": c.id,
                             "dir": if c.dir == driver_sdk::manifest::Direction::Provider {
                                 "provider"
@@ -3170,7 +3180,7 @@ fn route(
             // discovers on the evening it is used.
             let end = |device: u32, id: u32| {
                 rt.manifest_of(device)
-                    .and_then(|m| m.connection.iter().find(|c| c.id == id).cloned())
+                    .and_then(|_| rt.connections_of(device).iter().find(|c| c.id == id).cloned())
             };
             let (Some(from), Some(to)) = (
                 end(from_device, from_connection),
