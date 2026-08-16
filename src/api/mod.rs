@@ -514,9 +514,27 @@ pub(crate) async fn in_the_house<T: Send + 'static>(f: impl FnOnce() -> T + Send
 }
 
 fn cors(mut response: axum::response::Response) -> axum::response::Response {
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
         axum::http::HeaderValue::from_static("*"),
+    );
+    // Answered on every response, not only the preflight, because a browser that has to ask
+    // twice is a browser that waits twice — and these are two fixed strings.
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        axum::http::HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        axum::http::HeaderValue::from_static("content-type"),
+    );
+    // A preflight is not free: without this a browser re-asks before every single call, which
+    // on a screen polling a snapshot doubles the request count for nothing. A day is the
+    // longest most browsers will honour anyway.
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_MAX_AGE,
+        axum::http::HeaderValue::from_static("86400"),
     );
     response
 }
@@ -540,6 +558,24 @@ async fn json_route(
 ) -> axum::response::Response {
     let method = request.method().as_str().to_string();
     let uri = request.uri().clone();
+
+    // A preflight, answered here rather than in `route`.
+    //
+    // Every screen served from somewhere other than the controller is cross-origin, and a
+    // `content-type: application/json` on a POST is enough to make a browser ask permission
+    // first. Without this that question reaches `route`, which has no `OPTIONS` arm and answers
+    // a 404 — so the browser refuses to send the real request and the page reports the
+    // controller as unreachable while `curl` from the same box works perfectly. That is a
+    // genuinely horrible thing to debug from a television.
+    //
+    // It is deliberately before `to_bytes` and before `settle`: a preflight carries no body and
+    // must not touch the house. Answering it is a statement about what this port allows, not an
+    // act on anything.
+    if method == "OPTIONS" {
+        use axum::response::IntoResponse;
+        return cors(axum::http::StatusCode::NO_CONTENT.into_response());
+    }
+
     let body = match axum::body::to_bytes(request.into_body(), MAX_BODY).await {
         Ok(bytes) => bytes,
         // A claimed length is not a promise. Allocating whatever a client says it is about to
