@@ -11,7 +11,7 @@
 //! properties, their bindings, and their room.
 
 use crate::driver::DeviceId;
-use crate::driver::manifest::{ControlKind, Direction, LocalId, Manifest};
+use crate::driver::manifest::{ConnectionDecl, ControlKind, LocalId, Manifest};
 use crate::floorplan::Floorplan;
 use crate::world::WorldModel;
 use driver_sdk::proxy::Resolved;
@@ -43,6 +43,20 @@ pub struct Device {
     /// automations and exports remain contract-accurate without a live bridge.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dynamic_contracts: BTreeMap<LocalId, Resolved>,
+    /// The signal connections this device reported having, replacing its manifest's guess.
+    ///
+    /// A manifest describes a product line, so its `[[connection]]` list is right for no
+    /// particular unit: a four-HDMI declaration gives a three-port television a phantom input
+    /// the pathfinder will route a room through, and hides the fourth and fifth on a set that
+    /// has them. A driver that can ask its hardware answers with `HostCall::Connections` and
+    /// that answer lands here.
+    ///
+    /// Persisted with the project, and for the same reason `dynamic_contracts` is: a controller
+    /// that restarts while a television is unplugged must not fall back to the manifest's guess
+    /// and quietly re-route the room. Empty means the driver has never said — *not* that the
+    /// device has none, which is an empty `Vec` inside a `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_connections: Option<Vec<ConnectionDecl>>,
     #[serde(default)]
     pub properties: BTreeMap<String, Value>,
     /// The bridge this device lives behind, if any. Its properties are inherited.
@@ -416,6 +430,7 @@ impl Project {
             name: device_name.clone(),
             simulation: None,
             dynamic_contracts: BTreeMap::new(),
+            dynamic_connections: None,
             parent: None,
             group: None,
             context: ItemContext::default(),
@@ -467,6 +482,7 @@ impl Project {
             name: name.to_string(),
             simulation: None,
             dynamic_contracts: BTreeMap::new(),
+            dynamic_connections: None,
             parent: Some(parent),
             group: None,
             context: ItemContext::default(),
@@ -506,6 +522,7 @@ impl Project {
                 contracts,
             }),
             dynamic_contracts: BTreeMap::new(),
+            dynamic_connections: None,
             properties: BTreeMap::new(),
             parent: None,
             group: None,
@@ -705,11 +722,18 @@ impl Project {
         self.bindings.iter().filter(move |b| b.proxy_type == want)
     }
 
-    /// Signal endpoints a device exposes in a given direction, for the AV router.
-    pub fn endpoints(
-        manifest: &Manifest,
-        dir: Direction,
-    ) -> impl Iterator<Item = &crate::driver::manifest::ConnectionDecl> {
-        manifest.connection.iter().filter(move |c| c.dir == dir)
+    /// What a device's signal connections actually are: what its driver reported, or its
+    /// manifest's declaration if it has never reported any.
+    ///
+    /// The one place either is read. A manifest describes a product line and a television is a
+    /// particular unit — see [`Device::dynamic_connections`] — so a caller reaching past this
+    /// into `manifest.connection` gets the guess, silently, and routes a room through an input
+    /// that may not exist.
+    pub fn connections<'a>(device: &'a Device, manifest: &'a Manifest) -> &'a [ConnectionDecl] {
+        device
+            .dynamic_connections
+            .as_deref()
+            .unwrap_or(&manifest.connection)
     }
+
 }
