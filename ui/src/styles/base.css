@@ -34,6 +34,31 @@ body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; over
 .testing-banner button { margin-left:auto; border:1px solid #24180666; border-radius:6px;
   background:#24180618; color:inherit; font:inherit; font-weight:600; padding:3px 9px; cursor:pointer; }
 .testing-banner button:hover { background:#2418062a; }
+/* The bell, and what is behind it. Anchored to the bar rather than floated, so the panel hangs
+   off the button wherever the tabs before it push it to. */
+.notify { position:relative; align-self:center; display:flex; }
+.tabs button.notify-bell { display:flex; align-items:center; gap:5px; padding:6px 8px;
+  border-radius:6px; color:var(--dim); }
+.tabs button.notify-bell:hover { color:var(--text); background:#ffffff0d; }
+.tabs button.notify-bell.unread { color:var(--accent); }
+.notify-count { font-size:10.5px; font-weight:700; line-height:1; padding:2px 5px;
+  border-radius:999px; background:var(--accent); color:#0d1420; }
+.notify-list { position:absolute; top:100%; right:0; z-index:40; width:320px; max-height:60vh;
+  overflow:auto; background:var(--side); border:1px solid var(--line); border-radius:8px;
+  box-shadow:0 12px 32px #0009; padding:4px; }
+.notify-list .empty { color:var(--dim); padding:14px; margin:0; text-align:center; }
+.notify-item { padding:9px 10px; border-radius:6px; }
+.notify-item + .notify-item { border-top:1px solid var(--line); border-radius:0; }
+.notify-item b { display:block; font-size:12.5px; }
+.notify-item p { margin:3px 0 7px; color:var(--dim); font-size:11.5px; }
+.notify-actions { display:flex; gap:6px; }
+.notify-actions button, .notify-clear { border:1px solid var(--line); border-radius:6px;
+  background:transparent; color:var(--dim); font:inherit; font-size:11.5px; padding:3px 9px;
+  cursor:pointer; }
+.notify-actions button:hover, .notify-clear:hover { color:var(--text); background:#ffffff0d; }
+.notify-actions button.primary { color:#0d1420; background:var(--accent); border-color:var(--accent);
+  font-weight:600; }
+.notify-clear { display:block; width:calc(100% - 8px); margin:4px; text-align:center; }
 /* One bar: wordmark, then the view tabs. The tabs stretch so their selected underline lands
    on the bar's bottom edge; the logo would stretch with them, hence centring it on its own. */
 .brand-logo { height:18px; align-self:center; margin:0 14px 0 4px; display:block; }

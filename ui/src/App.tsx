@@ -4,6 +4,7 @@ import { api, type Project, type SpatialPreview } from "./api";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
+import { Notifications, ADOPT_FROM_HUB_EVENT } from "./components/Notifications";
 import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
 import { LogsPage } from "./pages/logs/LogsPage";
@@ -45,6 +46,10 @@ export default function App() {
   const [aiTestRunning, setAiTestRunning] = useState(false);
   const [worldSimulation, setWorldSimulation] = useState<SpatialPreview | null>(null);
   const [simulationReturnView, setSimulationReturnView] = useState<View>("automations");
+  // A hub whose new hardware somebody pressed Adopt on. Handed down as a prop rather than
+  // left for System Design to hear itself: the notification can be opened from any tab, so
+  // the page that owns the wizard may not be mounted when the event fires.
+  const [adoptFrom, setAdoptFrom] = useState<number | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -76,6 +81,15 @@ export default function App() {
     window.addEventListener(WORLD_SIMULATION_EVENT, open);
     return () => window.removeEventListener(WORLD_SIMULATION_EVENT, open);
   }, [view]);
+
+  useEffect(() => {
+    const adopt = (event: Event) => {
+      setAdoptFrom((event as CustomEvent<number>).detail);
+      setView("design");
+    };
+    window.addEventListener(ADOPT_FROM_HUB_EVENT, adopt);
+    return () => window.removeEventListener(ADOPT_FROM_HUB_EVENT, adopt);
+  }, []);
 
   const toggleTesting = async (enabled: boolean) => {
     setSwitchingTest(true);
@@ -116,6 +130,7 @@ export default function App() {
           </button>
         ))}
         <span className="grow" />
+        <Notifications />
         <button
           className={`testing-toggle${project.testing_mode ? " on" : ""}`}
           disabled={switchingTest || aiTestRunning}
@@ -143,7 +158,8 @@ export default function App() {
           above use. */}
       <div className="work">
         {view === "design"
-          ? <SystemDesign project={project} refresh={refresh} />
+          ? <SystemDesign project={project} refresh={refresh}
+              adoptFrom={adoptFrom} onAdoptOpened={() => setAdoptFrom(null)} />
           : view === "world"
           ? <WorldModelPage project={project} refresh={refresh} simulation={worldSimulation}
               onCloseSimulation={() => {

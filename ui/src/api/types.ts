@@ -274,6 +274,14 @@ export type LogEntry = {
   at: number; device?: number; level: string; message: string;
 };
 
+/** Something the house wants to say to somebody. `device` is who it is about, when there is
+ *  one — for `device_added` that is the hub the new hardware turned up on, which is what
+ *  browsing it for what is new takes. */
+export type Notification = {
+  id: number; at: number; kind: string; device?: number;
+  title: string; body: string; seen: boolean;
+};
+
 /** One tool result from the separate Juno AI service.  Core still executes and validates the
  * command; this shape is only what the command tester needs to render its outcome. */
 export type AiToolCall = {

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Cpu, Link2, PanelsTopLeft, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Device, type Driver, type Project, type Room } from "../../api";
@@ -34,8 +34,11 @@ export type MenuTarget =
  *  Drivers and Discovery both live here now: choosing a driver and finding the hardware it
  *  drives are the same job, and were two tabs away from each other and from the room you were
  *  putting it in. */
-export function SystemDesign({ project, refresh }: {
+export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened }: {
   project: Project; refresh: () => void;
+  /** A hub somebody pressed Adopt on in the notification bell, if any. */
+  adoptFrom?: number | null;
+  onAdoptOpened?: () => void;
 }) {
   const dialog = useDialog();
   const [sel, setSel] = useState<Sel>({ kind: "project" });
@@ -54,6 +57,18 @@ export function SystemDesign({ project, refresh }: {
       driver: Driver; room: string; browse?: number; applyTo?: number; roomFixed?: boolean;
     } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
+
+  // Adopt, pressed on a notification. The same wizard the bridge's own context menu opens —
+  // browsing a hub for what is new is one call, and it already exists.
+  useEffect(() => {
+    if (adoptFrom == null) return;
+    const device = project.devices.find((d) => d.id === adoptFrom);
+    const driver = device && project.drivers.find((d) => d.driver_id === device.driver_id);
+    // No room: a hub's devices are scattered across the house, so the first room in the list
+    // would be a guess dressed up as an answer. They come in unplaced and get filed from the tree.
+    if (driver) setWizard({ driver, room: "", browse: adoptFrom });
+    onAdoptOpened?.();
+  }, [adoptFrom, project.devices, project.drivers, onAdoptOpened]);
   // Simulation belongs to the driver being added, not to a parallel catalogue. Keeping the
   // choice per row also makes a drag carry exactly what the switch showed when it started.
   const [simulatedDrivers, setSimulatedDrivers] = useState<Set<string>>(new Set());

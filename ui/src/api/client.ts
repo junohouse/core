@@ -10,7 +10,7 @@ import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
   DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
-  AutomationVerification, LogEntry, Floorplan,
+  AutomationVerification, LogEntry, Notification, Floorplan,
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
   WorkingMemory, SceneStep,
@@ -401,6 +401,14 @@ export const api = {
   generateAiTestScenario,
 
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
+
+  /** Unread by default: that is what the count on the bell means. */
+  notifications: (all = false) =>
+    json<{ notifications: Notification[]; error?: string }>(`/notifications${all ? "?all=1" : ""}`),
+
+  /** No id clears every unread one. */
+  dismissNotification: (id?: number) =>
+    post<{ ok?: boolean; error?: string }>("/notifications/dismiss", id === undefined ? {} : { id }),
 
   world: () => json<WorldModel>("/world-model"),
 
