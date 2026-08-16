@@ -260,6 +260,12 @@ pub enum Event {
         level: String,
         msg: String,
     },
+    /// A device removed itself because its hardware is gone. By the time this is read the
+    /// device is already out of the project, so `device` is an id to report, not one to look up.
+    Gone {
+        device: DeviceId,
+        reason: String,
+    },
     /// An HTTP request a driver wants made. The I/O layer performs these; the routing logic
     /// does not change when it does.
     Http {
@@ -1971,6 +1977,56 @@ impl Runtime {
             loaded.module.as_ref(),
             request,
         ))
+    }
+
+    /// Remove a device because its hardware is gone, and say so afterwards.
+    ///
+    /// The saying-so is not decoration. [`Runtime::forget_device`] deletes every rule that
+    /// mentions the device, and a house losing an automation is not something to discover weeks
+    /// later when the hall light stops coming on — the person who unpaired one bulb at the hub
+    /// did not necessarily mean to give up the rule that used it. The notification carries the
+    /// count so it can be rebuilt deliberately.
+    ///
+    /// A hub is refused, for the same reason `POST /device/remove` refuses one: everything
+    /// behind it would be stranded with no parent and no way to reach its address. In practice a
+    /// hub does not report its own removal — it is not a resource on its own stream — so this is
+    /// a guard against a driver that gets it wrong, not a case that arises.
+    fn forget(&mut self, device: DeviceId, reason: &str) {
+        let Some(gone) = self.project.device(device) else {
+            return; // already removed; a stream that repeats a delete must not be an error
+        };
+        let name = gone.name.clone();
+        let children = self.project.children_of(device).count();
+        if children > 0 {
+            self.record_log(
+                Some(device),
+                "warn",
+                format!("{name} says it is gone, but {children} device(s) live behind it — kept"),
+            );
+            return;
+        }
+
+        let bindings: Vec<BindingId> = self.project.bindings_of(device).map(|b| b.id).collect();
+        let rules = self
+            .automations
+            .iter()
+            .filter(|a| crate::house::automation::mentions(a, &bindings))
+            .count();
+
+        self.forget_device(device);
+        self.record_log(None, "info", format!("removed {name} — {reason}"));
+        // Named "device_removed" rather than reusing "device_added"'s kind so a client can style
+        // the two differently: one is an offer with a button, this one is already done.
+        self.notify_user(
+            "device_removed",
+            None,
+            format!("{name} was removed"),
+            match rules {
+                0 => format!("{reason}. It has been taken out of the house."),
+                1 => format!("{reason}. It has been taken out of the house, with 1 rule that used it."),
+                n => format!("{reason}. It has been taken out of the house, with {n} rules that used it."),
+            },
+        );
     }
 
     /// Remove a device and everything core remembers about it.
@@ -3841,6 +3897,19 @@ impl Runtime {
                 HostCall::Log { level, msg } => {
                     self.record_log(Some(device), level.clone(), msg.clone());
                     events.push(Event::Log { device, level, msg });
+                }
+                // The hardware is gone at its source, so the device goes with it. `forget_device`
+                // is thorough — it takes the rules that mention it — which is right for somebody
+                // who removed a bulb at the hub and wrong for anything less certain, hence the
+                // narrowness insisted on at `HostCall::Gone`.
+                //
+                // Nothing after this call in the same batch can mean anything: it would be
+                // addressed to a device that no longer exists, and `binding_of` would resolve
+                // against a project that has already dropped it. So the batch stops here.
+                HostCall::Gone { reason } => {
+                    self.forget(device, &reason);
+                    events.push(Event::Gone { device, reason });
+                    break;
                 }
                 HostCall::Http(request) => {
                     let e = Event::Http { device, request };

@@ -69,6 +69,9 @@ impl DriverModule for Hub {
                     a.insert("online".into(), json!(true));
                     return HostCall::notify(1, "online_changed", a);
                 }
+                if name == "gone" {
+                    return HostCall::gone("unpaired at the test hub");
+                }
                 let mut a = Args::new();
                 a.insert("id".into(), json!(format!("rid-{name}")));
                 a.insert("name".into(), json!(name));
@@ -168,6 +171,69 @@ fn a_notification_wakes_the_screens() {
     let after_raise = rt.revision();
     rt.dismiss_notification(None);
     assert!(rt.revision() > after_raise, "so is clearing one");
+}
+
+/// A second device of the same driver, standing behind the hub the way a bulb stands behind a
+/// bridge. The driver is irrelevant to what is being tested — what matters is the parent link.
+fn child_of(rt: &mut Runtime, hub: u32, name: &str) -> u32 {
+    let child = rt.add_device("test.hub", name).expect("adds");
+    rt.project
+        .devices
+        .iter_mut()
+        .find(|d| d.id == child)
+        .expect("just added")
+        .parent = Some(hub);
+    child
+}
+
+#[test]
+fn hardware_unpaired_at_the_hub_takes_its_device_with_it() {
+    let (mut rt, hub) = hub();
+    let bulb = child_of(&mut rt, hub, "Porch");
+    assert!(rt.project.device(bulb).is_some());
+
+    paired(&mut rt, bulb, "gone");
+
+    assert!(rt.project.device(bulb).is_none(), "the device is removed");
+    // Removing it is not silent. Somebody who unpaired one bulb should not have to discover
+    // weeks later that this happened.
+    let unread = rt.notifications(false);
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].kind, "device_removed");
+    assert!(unread[0].title.contains("Porch"), "{:?}", unread[0].title);
+    assert!(
+        unread[0].body.contains("unpaired at the test hub"),
+        "the reason the driver gave is what a person needs: {:?}",
+        unread[0].body
+    );
+}
+
+#[test]
+fn a_hub_that_claims_to_be_gone_is_not_believed() {
+    // Everything behind it would be stranded: no parent, and no address to reach, since the
+    // children read the bridge's address from here. The same refusal `POST /device/remove` makes.
+    let (mut rt, hub) = hub();
+    let bulb = child_of(&mut rt, hub, "Porch");
+
+    paired(&mut rt, hub, "gone");
+
+    assert!(rt.project.device(hub).is_some(), "the hub stays");
+    assert!(rt.project.device(bulb).is_some(), "and so does what is behind it");
+    assert!(
+        rt.notifications(false).is_empty(),
+        "and nobody is told a device was removed, because none was"
+    );
+}
+
+#[test]
+fn a_repeated_delete_is_not_an_error() {
+    // Hue replays its event stream on reconnect, so the delete that removed a bulb arrives
+    // again against a project that no longer has it.
+    let (mut rt, hub) = hub();
+    let bulb = child_of(&mut rt, hub, "Porch");
+    paired(&mut rt, bulb, "gone");
+    paired(&mut rt, bulb, "gone");
+    assert_eq!(rt.notifications(false).len(), 1, "and is not told twice");
 }
 
 #[test]
