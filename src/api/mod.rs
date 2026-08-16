@@ -40,6 +40,7 @@
 //!   GET  /automations/regrets   rules the household keeps undoing, with the shape of it
 //!   GET  /drivers/check         whether a driver declared itself sensibly
 //!   GET  /project               everything the configurator draws
+//!   GET  /group/native?group=.. native bridge group status; POST links/creates/synchronizes
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
 //!   GET  /scenes                Core scenes plus read-only per-controller deployment plans
@@ -458,7 +459,7 @@ async fn serve_async(
         std::thread::spawn(move || housekeeping_loop(rt, io, store));
     }
     // Protocol adapters already provide a pushed stream. Wait for that stream separately from
-    // the 200 ms housekeeping cadence used for scheduled rules and genuinely polled protocols,
+    // the short housekeeping cadence used for scheduled rules and genuinely polled protocols,
     // so a Zigbee AP report is applied and forwarded to SSE as soon as its pipe line arrives.
     {
         let wake = rt.lock().adapter_waker();
@@ -744,7 +745,7 @@ async fn underlay_route(
     }
 }
 
-/// The 200 ms tick: decide, then act with nothing held.
+/// The 50 ms tick: decide, then act with nothing held.
 ///
 /// Synchronous on purpose and not a tokio task — see [`in_the_house`].
 fn housekeeping_loop(
@@ -754,7 +755,10 @@ fn housekeeping_loop(
 ) {
     let mut housekeeping = Housekeeping::default();
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // A physical control is an edge, so this is a user-visible latency budget rather than a
+        // housekeeping preference. Fifty milliseconds stays cheap for the in-memory no-op path
+        // while keeping the controller below the threshold where a wall switch feels detached.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let scheduled_changed = {
             // Deciding only: all of this is in-memory bookkeeping, so the lock is held for
             // microseconds. Anything that touches a network is below, with it released.
@@ -776,14 +780,23 @@ fn housekeeping_loop(
             rt.tick_adapters();
             scheduled_changed
         };
-        // The blocking half, with nothing held. A device that has been unplugged costs its
-        // own timeout here and nobody else's.
+        // The blocking half, with nothing held. A device that has been unplugged costs its own
+        // timeout here and nobody else's. Pump the decisions first, then listen, then immediately
+        // pump anything that push fired: leaving a dimmer's new light command on the outbox until
+        // the following tick added a whole scheduler interval to every physical automation.
         for problem in crate::transport::pump(&rt, &io) {
             eprintln!("io: {problem}");
             rt.lock()
                 .record_log(None, "warn", format!("transport: {problem}"));
         }
         crate::transport::listen(&rt, &io);
+        if rt.lock().outbox_len() > 0 {
+            for problem in crate::transport::pump(&rt, &io) {
+                eprintln!("io: {problem}");
+                rt.lock()
+                    .record_log(None, "warn", format!("transport: {problem}"));
+            }
+        }
 
         if scheduled_changed && let Some(store) = store.as_ref() {
             let scheduled = rt.lock().durable_scheduled_actions().to_vec();
@@ -821,7 +834,7 @@ fn adapter_event_loop(rt: Arc<Mutex<Runtime>>, wake: Arc<(Mutex<bool>, parking_l
 
 /// The background thread's slow half: writing history, pruning it, and looking for habits.
 ///
-/// Kept apart from the 200 ms loop because these run on their own much longer clocks, and
+/// Kept apart from the fast event loop because these run on their own much longer clocks, and
 /// because every one of them touches a disk. A miss costs nothing — the next tick picks it up.
 #[derive(Default)]
 struct Housekeeping {
@@ -3696,6 +3709,73 @@ fn route(
             json!({ "ok": problems.is_empty(), "group": group, "problems": problems })
         }
 
+        // Native bridge grouping is an optional acceleration behind an ordinary Juno group.
+        // The logical group remains authoritative, so unsupported/mismatched providers retain
+        // the same per-member behavior and existing projects require no migration.
+        ("GET", "/group/native") => {
+            let Some(group) = param("group").and_then(|value| value.parse::<u32>().ok()) else {
+                return json!({ "error": "group is required" });
+            };
+            let mut rt = rt.lock();
+            match rt.group_native(group, crate::driver::GroupOperation::Status) {
+                Ok((response, _)) => json!({
+                    "supported": response.disposition != crate::driver::GroupDisposition::Unsupported,
+                    "disposition": response.disposition,
+                    "status": response.status,
+                    "problem": response.problem,
+                }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
+        ("POST", "/group/native") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(group) = req.get("group").and_then(Value::as_u64) else {
+                return json!({ "error": "group is required" });
+            };
+            let operation = match req.get("mode").and_then(Value::as_str) {
+                Some("existing") => {
+                    let Some(resource) = req
+                        .get("resource")
+                        .or_else(|| req.get("zone"))
+                        .and_then(Value::as_str)
+                        .filter(|resource| !resource.is_empty())
+                    else {
+                        return json!({ "error": "resource is required for an existing zone" });
+                    };
+                    crate::driver::GroupOperation::Link {
+                        resource: resource.to_string(),
+                    }
+                }
+                Some("create") => crate::driver::GroupOperation::Create,
+                Some("synchronize") | Some("sync") => {
+                    crate::driver::GroupOperation::Synchronize
+                }
+                Some("detach") => crate::driver::GroupOperation::Detach,
+                _ => {
+                    return json!({
+                        "error": "mode must be existing, create, synchronize, or detach"
+                    });
+                }
+            };
+            let mut rt = rt.lock();
+            match rt.group_native(group as u32, operation) {
+                Ok((response, _)) => json!({
+                    "ok": matches!(
+                        response.disposition,
+                        crate::driver::GroupDisposition::Handled
+                            | crate::driver::GroupDisposition::Queued
+                    ),
+                    "disposition": response.disposition,
+                    "status": response.status,
+                    "problem": response.problem,
+                }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
         // Move one device in or out of a group. `group: null` takes it out.
         ("POST", "/device/group") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
@@ -4625,7 +4705,7 @@ pub(crate) fn settle(
             // so it is said out loud even though the request itself succeeded.
             eprintln!("could not save the project — changes will not survive a restart: {e:#}");
         }
-        // What this request just changed, written now rather than up to 200 ms later. The
+        // What this request just changed, written now rather than at the next background pass. The
         // background thread would get to it, but a person watching the history pane after
         // pressing a button should see the press, not a gap.
         let entries = rt.take_journal();

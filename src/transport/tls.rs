@@ -249,10 +249,20 @@ impl Tls {
     /// `from_utf8_lossy` would replace every byte of it that is not valid UTF-8 with U+FFFD,
     /// destroying the length field before anything could read it.
     pub fn read_bytes_available(&mut self, wait: Duration) -> Vec<u8> {
-        self.socket.set_read_timeout(Some(wait)).ok();
         let mut out = Vec::new();
         let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
+        let mut heard = false;
         loop {
+            // Wait for the first byte, then only drain what is already following it. Using the
+            // full listen window after an SSE event was complete added that window to every
+            // button automation while asking a quiet socket a question it had just answered.
+            self.socket
+                .set_read_timeout(Some(if heard {
+                    Duration::from_millis(1)
+                } else {
+                    wait
+                }))
+                .ok();
             // Pull whatever rustls already has decrypted before touching the socket: after a
             // handshake there is usually a record sitting in its buffer, and going to the socket
             // first would block for the whole deadline to find that out.
@@ -260,6 +270,7 @@ impl Tls {
                 Ok(0) => {}
                 Ok(n) => {
                     out.extend_from_slice(&buf[..n]);
+                    heard = true;
                     continue;
                 }
                 Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break,

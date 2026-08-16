@@ -5,10 +5,15 @@
 //! them can do, and a member is still an ordinary device you can name on its own.
 
 use driver_sdk::proxy::ProxyRegistry;
-use junod::driver::Args;
+use junod::driver::{
+    Args, DriverModule, GroupDisposition, GroupMemberCalls, GroupOperation, GroupRequest,
+    GroupResponse, HostCall, Instance,
+};
 use junod::house::automation::Automation;
 use junod::runtime::Runtime;
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A light that cannot dim. Every virtual light is a dimmer, and a group is only interesting
 /// once its members disagree — this is the member that takes the slider away.
@@ -27,6 +32,96 @@ primary = true
 capabilities = { dimmer = false }
 "#;
 
+const GROUP_BRIDGE: &str = r#"
+[driver]
+id = "test.group.bridge"
+name = "Native Group Bridge (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+group_control = true
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+capabilities = { child_driver = "test.group.light" }
+"#;
+
+const GROUP_LIGHT: &str = r#"
+[driver]
+id = "test.group.light"
+name = "Native Group Light (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+parent = "test.group.bridge"
+
+[[proxy]]
+id = 1
+type = "light"
+primary = true
+capabilities = { dimmer = true }
+"#;
+
+#[derive(Clone)]
+struct NativeGroupProvider {
+    accept: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl DriverModule for NativeGroupProvider {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: u32,
+        _cmd: &str,
+        _args: &Args,
+    ) -> Vec<HostCall> {
+        Vec::new()
+    }
+
+    fn on_group(&self, _inst: &mut Instance, request: &GroupRequest) -> GroupResponse {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.accept.load(Ordering::SeqCst) {
+            return GroupResponse {
+                disposition: GroupDisposition::Refused,
+                problem: Some("test fallback".into()),
+                ..Default::default()
+            };
+        }
+        let GroupOperation::Command { args, .. } = &request.operation else {
+            return GroupResponse {
+                disposition: GroupDisposition::Handled,
+                ..Default::default()
+            };
+        };
+        let level = args.get("level").cloned().unwrap_or(json!(100));
+        let members = request
+            .members
+            .iter()
+            .map(|member| GroupMemberCalls {
+                device: member.device,
+                calls: vec![HostCall::notify(
+                    member.proxy,
+                    "level_changed",
+                    Args::from([("level".into(), level.clone())]),
+                )],
+                scratch: None,
+            })
+            .collect();
+        GroupResponse {
+            disposition: GroupDisposition::Handled,
+            calls: vec![HostCall::Http(driver_sdk::HttpRequest::new(
+                "PUT",
+                "https://bridge.test/grouped_light/one",
+            ))],
+            members,
+            ..Default::default()
+        }
+    }
+}
+
 fn rt() -> Runtime {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
     junod::demo::load(&mut rt).expect("the virtual drivers load");
@@ -43,6 +138,28 @@ fn rt() -> Runtime {
         )),
     )
     .expect("the plain light loads");
+    rt
+}
+
+fn native_rt(accept: Arc<AtomicBool>, calls: Arc<AtomicUsize>) -> Runtime {
+    let mut rt = rt();
+    let bridge = junod::driver::manifest::Manifest::parse(GROUP_BRIDGE).expect("bridge parses");
+    rt.load_driver(
+        bridge,
+        Arc::new(NativeGroupProvider { accept, calls }),
+    )
+    .expect("bridge loads");
+    let light = junod::driver::manifest::Manifest::parse(GROUP_LIGHT).expect("light parses");
+    let contract = rt.proxies.get("light").expect("a light contract").clone();
+    rt.load_driver(
+        light,
+        Arc::new(junod::driver::dummy::Dummy::new(
+            "Native Group Light".into(),
+            contract,
+            1,
+        )),
+    )
+    .expect("child light loads");
     rt
 }
 
@@ -124,6 +241,64 @@ fn a_command_on_the_group_reaches_every_member() {
     for m in [one, two, three] {
         assert_eq!(level(&rt, m), json!(40), "member {m} did not move");
     }
+}
+
+#[test]
+fn an_opted_in_common_bridge_replaces_fanout_and_refusal_restores_it() {
+    let accept = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut rt = native_rt(accept.clone(), calls.clone());
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let bridge = rt
+        .add_device("test.group.bridge", "Bridge")
+        .expect("bridge device");
+    let one = add(&mut rt, kitchen, "test.group.light", "Can 1");
+    let two = add(&mut rt, kitchen, "test.group.light", "Can 2");
+    for member in [one, two] {
+        rt.set_parent(member, bridge).expect("member uses bridge");
+    }
+    let group = add(&mut rt, kitchen, junod::group::DRIVER_ID, "Island Cans");
+    for member in [one, two] {
+        rt.set_group(member, Some(group)).expect("joins group");
+    }
+    rt.recompute_group_contract(group);
+
+    let native = rt
+        .command(
+            light_binding(&rt, group),
+            "set_level",
+            &Args::from([("level".into(), json!(37))]),
+        )
+        .expect("native group command");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        native
+            .iter()
+            .filter(|event| matches!(event, junod::runtime::Event::Http { .. }))
+            .count(),
+        1,
+        "one bridge request must replace both child commands"
+    );
+    assert_eq!(level(&rt, one), json!(37));
+    assert_eq!(level(&rt, two), json!(37));
+
+    accept.store(false, Ordering::SeqCst);
+    let fallback = rt
+        .command(
+            light_binding(&rt, group),
+            "set_level",
+            &Args::from([("level".into(), json!(61))]),
+        )
+        .expect("fanout fallback");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        fallback
+            .iter()
+            .all(|event| !matches!(event, junod::runtime::Event::Http { .. })),
+        "a refused native request must not leak its I/O"
+    );
+    assert_eq!(level(&rt, one), json!(61));
+    assert_eq!(level(&rt, two), json!(61));
 }
 
 /// A room contains both the logical group binding and the physical member bindings. Bulk

@@ -140,6 +140,40 @@ export type Device = {
   bindings: Binding[];
 };
 
+export type NativeGroupZone = {
+  resource: string;
+  name: string;
+  members: string[];
+  exact_match: boolean;
+  controllable: boolean;
+  juno_owned: boolean;
+};
+
+export type NativeGroupLink = {
+  ownership: "external" | "juno";
+  bridge_id: string;
+  zone: string;
+  grouped_light: string;
+  name: string;
+  valid: boolean;
+};
+
+export type NativeGroupStatus = {
+  bridge_ready: boolean;
+  linked: NativeGroupLink | null;
+  zones: NativeGroupZone[];
+  problem: string | null;
+};
+
+export type NativeGroupResponse = {
+  ok?: boolean;
+  supported?: boolean;
+  disposition?: "unsupported" | "handled" | "queued" | "refused";
+  status?: NativeGroupStatus;
+  problem?: string | null;
+  error?: string;
+};
+
 /** A control connection a driver declares it needs — a relay, a contact, an IR emitter, a
  *  serial port — and the provider bindings that could satisfy it. `to` is the binding it is
  *  wired to now, null for a driver that cannot reach its hardware yet. */

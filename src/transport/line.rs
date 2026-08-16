@@ -72,7 +72,17 @@ impl Line {
                     let mut line = String::new();
                     match reader.read_line(&mut line) {
                         Ok(0) => break,
-                        Ok(_) => out.push_str(&line),
+                        Ok(_) => {
+                            out.push_str(&line);
+                            // The caller asked whether anything arrived, not to idle for the
+                            // whole listen window again after receiving it. Buffered lines remain
+                            // immediate; the short deadline only drains a packet split at the
+                            // socket boundary without adding visible latency to the event.
+                            reader
+                                .get_ref()
+                                .set_read_timeout(Some(Duration::from_millis(1)))
+                                .ok();
+                        }
                         Err(_) => break, // timeout: nothing more waiting
                     }
                 }
@@ -138,5 +148,32 @@ impl Write for Line {
             Line::Plain(stream) => stream.flush(),
             Line::Tls(tls) => tls.flush(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    #[test]
+    fn a_received_line_does_not_pay_the_quiet_socket_deadline_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"button\n").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+
+        let mut line = Line::connect("127.0.0.1", port).unwrap();
+        let started = Instant::now();
+        assert_eq!(line.read_available(Duration::from_millis(250)), "button\n");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "a complete push waited for the original read deadline"
+        );
+        server.join().unwrap();
     }
 }

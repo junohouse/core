@@ -18,7 +18,10 @@
 //! marks anything else as third-party. WASM is the answer for untrusted code, and this
 //! module's interface is already the one it will use.
 
-use super::host::{Args, DriverModule, HostCall, Instance, Request, Response, SetupStep};
+use super::host::{
+    Args, DriverModule, GroupRequest, GroupResponse, HostCall, Instance, Request, Response,
+    SetupStep,
+};
 use crate::driver::manifest::LocalId;
 use anyhow::{Context, Result, bail};
 use libloading::{Library, Symbol};
@@ -216,6 +219,16 @@ impl DriverModule for Plugin {
         });
         inst.scratch = response.scratch;
         response.calls
+    }
+
+    fn on_group(&self, inst: &mut Instance, request: &GroupRequest) -> GroupResponse {
+        let response = self.dispatch(&Request::OnGroup {
+            driver_id: self.driver_id.clone(),
+            request: request.clone(),
+            instance: inst.clone(),
+        });
+        inst.scratch = response.scratch;
+        response.group.unwrap_or_default()
     }
 
     fn on_node_command(

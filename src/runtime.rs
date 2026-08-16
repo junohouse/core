@@ -10,7 +10,10 @@
 
 use crate::driver::host::HttpRequest;
 use crate::driver::manifest::{LocalId, Manifest};
-use crate::driver::{Args, DeviceId, DriverModule, HostCall, Instance};
+use crate::driver::{
+    Args, DeviceId, DriverModule, GroupDisposition, GroupMember, GroupOperation, GroupRequest,
+    GroupResponse, HostCall, Instance,
+};
 use crate::house::project::{BindingId, Project};
 use driver_sdk::proxy::{CallError, ProxyRegistry, Resolved};
 use parking_lot::Mutex;
@@ -24,9 +27,9 @@ const MAX_DEPTH: u32 = 16;
 
 /// How many journalled changes to hold before the oldest are dropped.
 ///
-/// A controller drains this every 200 ms, so it never fills in practice. The bound exists for
-/// the cases with nobody draining — a test, a `--no-store` run — where an unbounded journal is
-/// a slow leak in the one process that must not have any.
+/// A controller drains this on every background pass, so it never fills in practice. The bound
+/// exists for the cases with nobody draining — a test, a `--no-store` run — where an unbounded
+/// journal is a slow leak in the one process that must not have any.
 const MAX_JOURNAL: usize = 10_000;
 
 /// Recent operational logs are intentionally bounded and live in core rather than the browser.
@@ -2832,6 +2835,164 @@ impl Runtime {
         Ok(())
     }
 
+    /// Ask the common bridge behind a logical group's members to manage or describe native
+    /// grouped control. Drivers that did not opt into `group_control` are indistinguishable from
+    /// an unsupported topology, which keeps this additive for every existing group.
+    pub fn group_native(
+        &mut self,
+        group: DeviceId,
+        operation: GroupOperation,
+    ) -> Result<(GroupResponse, Vec<Event>), String> {
+        if !self.is_group(group) {
+            return Err(format!("device {group} is not a group"));
+        }
+        let binding = self
+            .project
+            .bindings_of(group)
+            .next()
+            .map(|binding| binding.id)
+            .ok_or_else(|| format!("group {group} has no binding"))?;
+        let mut events = Vec::new();
+        let response = self
+            .invoke_native_group(binding, operation, 0, &mut events)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        Ok((response, events))
+    }
+
+    /// Build one bridge-level request only when every member binding is behind the same provider.
+    /// A mixed bridge, a direct light, or a legacy driver returns `None` and takes the established
+    /// fan-out path unchanged.
+    fn invoke_native_group(
+        &mut self,
+        binding: BindingId,
+        operation: GroupOperation,
+        depth: u32,
+        events: &mut Vec<Event>,
+    ) -> Result<Option<GroupResponse>, DispatchError> {
+        let Some(group_binding) = self.project.binding(binding).cloned() else {
+            return Err(DispatchError::UnknownBinding(binding));
+        };
+        if !self.is_group(group_binding.device) {
+            return Ok(None);
+        }
+        let proxy_type = group_binding.proxy_type;
+        let mut parent = None;
+        let mut members = Vec::new();
+        for device in self.members_of(group_binding.device) {
+            let Some(record) = self.project.device(device) else {
+                return Ok(None);
+            };
+            let Some(candidate_parent) = record.parent else {
+                return Ok(None);
+            };
+            if parent.is_some_and(|current| current != candidate_parent) {
+                return Ok(None);
+            }
+            parent = Some(candidate_parent);
+            let Some(member_binding) = self
+                .project
+                .bindings_of(device)
+                .find(|member| member.proxy_type == proxy_type)
+            else {
+                return Ok(None);
+            };
+            let Some(instance) = self.instances.get(&device).cloned() else {
+                return Ok(None);
+            };
+            members.push(GroupMember {
+                device,
+                proxy: member_binding.local,
+                instance,
+                state: self.state.get(&member_binding.id).cloned().unwrap_or_default(),
+            });
+        }
+        if members.is_empty() {
+            return Ok(None);
+        }
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let Some(provider) = self.project.device(parent) else {
+            return Ok(None);
+        };
+        let Some(loaded) = self.drivers.get(&provider.driver_id) else {
+            return Ok(None);
+        };
+        if !loaded.manifest.driver.group_control {
+            return Ok(None);
+        }
+        let module = loaded.module.clone();
+        let request = GroupRequest {
+            group: group_binding.device,
+            name: self
+                .project
+                .device(group_binding.device)
+                .map(|device| device.name.clone())
+                .unwrap_or_default(),
+            state: self.state.get(&binding).cloned().unwrap_or_default(),
+            members,
+            operation,
+        };
+        let member_devices: std::collections::BTreeSet<DeviceId> =
+            request.members.iter().map(|member| member.device).collect();
+        let Some(instance) = self.instances.get_mut(&parent) else {
+            return Err(DispatchError::NoDriver(parent));
+        };
+        let mut response = module.on_group(instance, &request);
+
+        // Unsupported/refused means "use the old path". Ignoring calls in that response keeps a
+        // buggy provider from both issuing a grouped request and triggering per-member fallback.
+        if !matches!(
+            response.disposition,
+            GroupDisposition::Handled | GroupDisposition::Queued
+        ) {
+            response.calls.clear();
+            response.members.clear();
+            return Ok(Some(response));
+        }
+
+        self.process(parent, std::mem::take(&mut response.calls), depth, events)?;
+        for mut member in std::mem::take(&mut response.members) {
+            if !member_devices.contains(&member.device) {
+                self.record_log(
+                    Some(parent),
+                    "warn",
+                    format!(
+                        "native group provider returned state for non-member device {}",
+                        member.device
+                    ),
+                );
+                continue;
+            }
+            if let Some(scratch) = member.scratch.take()
+                && let Some(instance) = self.instances.get_mut(&member.device)
+            {
+                instance.scratch = scratch;
+            }
+            let mut safe = Vec::new();
+            for call in member.calls {
+                if matches!(
+                    &call,
+                    HostCall::Notify { .. } | HostCall::SetState { .. } | HostCall::Log { .. }
+                ) {
+                    safe.push(call);
+                } else {
+                    self.record_log(
+                        Some(parent),
+                        "warn",
+                        format!(
+                            "native group provider attempted I/O through member device {}",
+                            member.device
+                        ),
+                    );
+                }
+            }
+            self.process(member.device, safe, depth, events)?;
+        }
+        Ok(Some(response))
+    }
+
     /// Work out what a group can do, from who is in it now.
     ///
     /// Called whenever membership changes and once on restore, because a contract computed from
@@ -3178,7 +3339,7 @@ impl Runtime {
 
     /// Start what should be running, stop what should not, and apply whatever arrived.
     ///
-    /// Called from the 200 ms loop. The adapter's own reader threads never touch `Runtime` —
+    /// Called from the background loop. The adapter's own reader threads never touch `Runtime` —
     /// they park frames on the inbox and return — so this is the only place adapter traffic
     /// becomes state, and it runs with the lock already held, exactly like every other tick.
     pub fn tick_adapters(&mut self) -> Vec<Event> {
@@ -3590,11 +3751,28 @@ impl Runtime {
                 .map_err(|e| DispatchError::Rejected(binding, e))?;
         }
 
-        // A group is not driven, it is fanned out. The members go through this same function,
-        // so each one is validated against its own contract, journalled with its own cause, and
-        // counted in the same event list — a group command is the members' commands, not a
-        // separate kind of thing anything downstream has to learn.
+        // Prefer one vendor-native group request when every member shares an opted-in bridge.
+        // Refusal includes stale/mismatched vendor membership, and deliberately falls through to
+        // the established per-member behavior so a Hue-side edit never makes the lights unusable.
         if self.is_group(device) {
+            if let Some(response) = self.invoke_native_group(
+                binding,
+                GroupOperation::Command {
+                    command: cmd.to_string(),
+                    args: args.clone(),
+                },
+                depth,
+                events,
+            )? && matches!(
+                response.disposition,
+                GroupDisposition::Handled | GroupDisposition::Queued
+            ) {
+                return Ok(());
+            }
+
+            // Otherwise fan out. Members go through this same function, so each one is validated
+            // against its own contract, journalled with its own cause, and counted in the same
+            // event list.
             let proxy_type = self
                 .project
                 .binding(binding)

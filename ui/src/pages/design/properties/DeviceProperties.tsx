@@ -14,6 +14,7 @@ import { AdapterTab } from "../AdapterTab";
 import { Controls } from "../controls/Controls";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
+import { NativeGroup } from "./NativeGroup";
 import { Row } from "./PropertyRow";
 import { Simulate } from "./Simulate";
 
@@ -155,6 +156,8 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 ))}
               </tbody>
             </table>
+
+            {device.is_group && <NativeGroup device={device} />}
 
             <div className="section">Context for the assistant</div>
             <p className="hint">

@@ -15,6 +15,7 @@ import type {
   WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
   WorkingMemory, SceneStep,
   Sighted, SystemStats, Agents, Person, AiHealth, VoicePosition,
+  NativeGroupResponse,
 } from "./types";
 import { enrolmentForm } from "../lib/people";
 
@@ -533,6 +534,16 @@ export const api = {
   /** Put one device in a group, or `null` to take it out. */
   setDeviceGroup: (device: number, group: number | null) =>
     post<{ ok?: boolean; error?: string }>("/device/group", { device, group }),
+
+  /** Optional vendor-native control behind an ordinary logical group. */
+  groupNative: (group: number) =>
+    json<NativeGroupResponse>(`/group/native?group=${encodeURIComponent(group)}`),
+
+  configureGroupNative: (
+    group: number,
+    mode: "existing" | "create" | "synchronize" | "detach",
+    resource?: string,
+  ) => post<NativeGroupResponse>("/group/native", { group, mode, resource }),
 
   setDeviceRoom: (device: number, room: string) =>
     post<{ ok?: boolean; error?: string }>("/device/room", { device, room }),

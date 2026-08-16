@@ -12,7 +12,9 @@
 //!
 //! Three entry points, because the callers want different things back:
 //!
-//! - [`Http::request`] is what a driver's `HostCall::Http` becomes.
+//! - [`Http::request`] is what a driver's `HostCall::Http` becomes. Its shared agent keeps LAN
+//!   connections warm, which matters for a group command that sends several requests to one
+//!   bridge.
 //! - [`Http::fetch_url`] is what the controller uses to reach the driver registry: verified,
 //!   redirects followed, and patient enough for a package over home broadband.
 //! - [`Http::fetch_binary`] is the third case — plain HTTP, kept as bytes, for LAN devices
@@ -118,11 +120,7 @@ impl Http {
         for (k, v) in &req.headers {
             build = build.header(k, v);
         }
-        // One connection per request, which is what this has always asked for. ureq honours a
-        // client-sent `connection: close` and would otherwise pool — worth having one day, but
-        // not as a silent change to how every driver talks to firmware nobody can test.
         let request = build
-            .header("connection", "close")
             .body(req.body.clone().unwrap_or_default())
             .map_err(|e| format!("`{url}` is not a usable request: {e}"))?;
 
@@ -311,6 +309,64 @@ fn dechunk_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_request(reader: &mut BufReader<TcpStream>) -> bool {
+        let mut saw_request = false;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return false,
+                Ok(_) if line == "\r\n" || line == "\n" => return saw_request,
+                Ok(_) => saw_request = true,
+            }
+        }
+    }
+
+    fn answer(reader: &mut BufReader<TcpStream>) {
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+            .unwrap();
+    }
+
+    #[test]
+    fn driver_requests_reuse_a_device_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut first = BufReader::new(stream);
+            assert!(read_request(&mut first));
+            answer(&mut first);
+
+            if read_request(&mut first) {
+                answer(&mut first);
+                return 1;
+            }
+
+            // Keep the failure readable instead of leaving the second client request waiting:
+            // if the first connection was closed, accept and answer the replacement too.
+            let (stream, _) = listener.accept().unwrap();
+            let mut second = BufReader::new(stream);
+            assert!(read_request(&mut second));
+            answer(&mut second);
+            2
+        });
+
+        let request = HttpRequest::new("GET", format!("http://127.0.0.1:{port}/state"));
+        assert_eq!(Http::request(&request).unwrap().body, "ok");
+        assert_eq!(Http::request(&request).unwrap().body, "ok");
+        assert_eq!(
+            server.join().unwrap(),
+            1,
+            "the second request opened another TCP connection"
+        );
+    }
 
     /// The HomeKit path this is now the only user of: an accessory's reply arrives decrypted
     /// and chunked, and a half-parsed JSON body reads as a device that answered nonsense.

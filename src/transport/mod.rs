@@ -52,7 +52,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// A button click is an edge, not durable state. Hue repeats the last edge when a stream is
 /// opened, so accepting an old one would rerun an automation after Core reconnects. Five seconds
-/// is deliberately far wider than the 200 ms transport cadence while still refusing a delayed
+/// is deliberately far wider than the transport cadence while still refusing a delayed
 /// physical action that the bridge has already carried out itself.
 const MAX_HUE_BUTTON_REPORT_AGE_SECONDS: i64 = 5;
 
@@ -770,6 +770,11 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     let mut args = Args::new();
                     args.insert("body".into(), parse_body(&response.body));
                     args.insert("status".into(), json!(response.status));
+                    // A bridge can have several requests in flight and response bodies are not
+                    // always self-identifying (a Hue create returns only a resource id). Echo the
+                    // request metadata so its driver can safely correlate asynchronous writes.
+                    args.insert("url".into(), json!(url));
+                    args.insert("method".into(), json!(method));
                     replies.push((device, "http_response", args));
                 }
                 Err(e) => problems.push(format!("{url}: {e}")),
@@ -951,6 +956,20 @@ fn also_behind(rt: &Runtime, device: DeviceId, note: &str) -> Vec<DeviceId> {
 /// launching all thirty CLIP requests together makes the bridge answer 429 to an arbitrary
 /// subset. Writes to one Hue bridge are paced in one worker and a throttled request is retried;
 /// unrelated devices and separate bridges remain parallel.
+const HUE_WRITE_INTERVAL: Duration = Duration::from_millis(110);
+
+/// How much longer one bridge's write budget needs before the next request may start.
+///
+/// The budget is start-to-start. Sleeping for the full interval *after* a response adds the
+/// bridge's response time to every group member even though that time already consumed the rate
+/// limit interval — three warm, quick writes still remain paced, while three slow TLS handshakes
+/// no longer pay an additional fixed delay between each one.
+fn hue_write_wait(last_started: Option<std::time::Instant>, now: std::time::Instant) -> Duration {
+    last_started
+        .map(|last| HUE_WRITE_INTERVAL.saturating_sub(now.saturating_duration_since(last)))
+        .unwrap_or_default()
+}
+
 fn fetch_all(
     requests: &[(DeviceId, &crate::driver::host::HttpRequest)],
 ) -> Vec<(DeviceId, Result<HttpResponse, String>, String, String)> {
@@ -979,18 +998,17 @@ fn fetch_all(
             .collect();
         running.extend(hue.into_values().map(|batch| {
             scope.spawn(move || {
-                let count = batch.len();
-                batch
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (device, request))| {
-                        let answer = fetch_one(device, request);
-                        if index + 1 < count {
-                            std::thread::sleep(Duration::from_millis(110));
-                        }
-                        answer
-                    })
-                    .collect()
+                let mut answers = Vec::with_capacity(batch.len());
+                let mut last_started = None;
+                for (device, request) in batch {
+                    let wait = hue_write_wait(last_started, std::time::Instant::now());
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                    last_started = Some(std::time::Instant::now());
+                    answers.push(fetch_one(device, request));
+                }
+                answers
             })
         }));
         running
@@ -1715,6 +1733,21 @@ mod stream_tests {
         assert_eq!(hue_button_notification("long_press"), Some("held"));
         assert_eq!(hue_button_notification("short_release"), None);
         assert_eq!(hue_button_notification("long_release"), None);
+    }
+
+    #[test]
+    fn a_slow_hue_response_consumes_the_write_interval() {
+        let started = std::time::Instant::now();
+        assert_eq!(hue_write_wait(Some(started), started), HUE_WRITE_INTERVAL);
+        assert_eq!(
+            hue_write_wait(Some(started), started + Duration::from_millis(45)),
+            Duration::from_millis(65)
+        );
+        assert_eq!(
+            hue_write_wait(Some(started), started + Duration::from_millis(150)),
+            Duration::ZERO,
+            "response time beyond the bridge interval must not earn another fixed sleep"
+        );
     }
 
     #[test]

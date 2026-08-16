@@ -175,6 +175,7 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
             api: 1,
             min_core: None,
             primary: false,
+            group_control: false,
             parent: None,
         },
         proxy: vec![ProxyDecl {
