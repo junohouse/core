@@ -89,9 +89,9 @@ impl Runtime {
                 Ok(self.lights(room, setting))
             }
             "dim_up" | "dim_down" => {
-                // A step, not a destination. Ten is the size of a notch on most keypads, and it
+                // A step, not a destination. Twenty is the size of a notch on most keypads: it
                 // takes a sensible number of presses to cross the range without any one of them
-                // being a jolt.
+                // being a jolt, and it is what webui's Dimmer/Brighter chips already send.
                 let step = args
                     .get("step")
                     .and_then(Value::as_u64)
@@ -452,10 +452,21 @@ impl Runtime {
             "Channel",
             &["app", "content_id", "content_kind"],
         ),
-        ("set_volume", "Set volume", &["percent"]),
+        // `level` and `mute`, not `percent` and `muted`. These two said the latter while
+        // `volume` below has always read the former, so anything that built a call from this
+        // list — the assistant, a voice turn, a keypad button on the connections canvas — sent
+        // an argument core did not look for and got the default instead: 30% for a volume
+        // nobody asked to be 30%, and `true` for a mute, which made unmuting from a keypad
+        // impossible. It failed silently in both directions, because a missing argument here is
+        // indistinguishable from one deliberately omitted.
+        //
+        // `level`/`mute` win because they are what the *contracts* say: `params.level` and
+        // `params.mute` in tv.toml and media_player.toml, which is what `volume` forwards to the
+        // device. Renaming those instead would have been three repos and a driver ABI.
+        ("set_volume", "Set volume", &["level"]),
         ("volume_up", "Volume up", &[]),
         ("volume_down", "Volume down", &[]),
-        ("set_mute", "Mute", &["muted"]),
+        ("set_mute", "Mute", &["mute"]),
     ];
 
     pub fn activate_scene(&mut self, scene: crate::house::scene::SceneId) -> Outcome {

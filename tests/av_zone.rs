@@ -45,7 +45,7 @@ runtime = "builtin"
 id = 1
 type = "av_zone"
 primary = true
-capabilities = { has_discrete_volume = true }
+capabilities = { has_discrete_volume = true, has_discrete_mute = true }
 "#;
 
 const SOURCE: &str = r#"
@@ -254,6 +254,54 @@ fn off_and_volume_are_delegated_too() {
     assert_eq!(seen[0].1.get("level"), Some(&json!(30)));
     assert_eq!(seen[1].0, "off");
     assert_eq!(h.rt.room_state(h.room).get("on"), Some(&json!(false)));
+}
+
+/// The argument names `Room::COMMANDS` publishes are the ones that actually do something.
+///
+/// They drifted, and nothing here noticed: `set_volume` advertised `percent` while every reader
+/// of it — this delegate path, `Runtime::volume`, and `params.level` in all three contracts —
+/// wanted `level`. `set_mute` advertised `muted` against `mute`. Anything that built a call from
+/// the published list therefore sent a name core does not look for and got the fallback instead:
+/// 30% for a volume nobody asked to be 30%, and `true` for a mute, which made unmuting from a
+/// keypad impossible. It failed silently both ways, because an argument that was dropped is
+/// indistinguishable from one deliberately left out.
+///
+/// So this asks `COMMANDS` what to send rather than hardcoding it, and both values are chosen to
+/// be the opposite of the fallback — a dropped argument cannot coincidentally pass.
+#[test]
+fn the_published_argument_names_are_the_ones_honoured() {
+    let published = |command: &str| -> String {
+        Runtime::COMMANDS
+            .iter()
+            .find(|(name, _, _)| *name == command)
+            .and_then(|(_, _, args)| args.first())
+            .unwrap_or_else(|| panic!("no `{command}` with arguments in COMMANDS"))
+            .to_string()
+    };
+
+    let mut h = house();
+
+    let mut vol = Args::new();
+    vol.insert(published("set_volume"), Value::from(55));
+    h.rt.room_command(h.room, "set_volume", &vol)
+        .expect("volume");
+
+    let mut mute = Args::new();
+    // `false` is the direction that was impossible while the name was wrong.
+    mute.insert(published("set_mute"), Value::from(false));
+    h.rt.room_command(h.room, "set_mute", &mute).expect("mute");
+
+    let seen = commands(&h);
+    assert_eq!(
+        seen[0].1.get("level"),
+        Some(&json!(55)),
+        "set_volume did not carry its level through: {seen:?}"
+    );
+    assert_eq!(
+        seen[1].1.get("mute"),
+        Some(&json!(false)),
+        "set_mute did not carry its flag through: {seen:?}"
+    );
 }
 
 /// Clearing the delegation gives the room back to the pathfinder, which is what makes this

@@ -6,7 +6,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { toast } from "sonner";
-import { api, type Automation, type Command, type Device, type Project, type Room } from "../../../api";
+import { api, type Automation, type Command, type Device, type Param, type Project, type Room } from "../../../api";
 import type { Gate } from "../../../lib/doc";
 import { draggedDevices } from "../../../lib/dragsel";
 import { clear } from "../../../lib/layout";
@@ -27,6 +27,30 @@ import { SocketPicker } from "./SocketPicker";
 import {
   socketOf, sourceLabel, type DeviceData, type RoomData, type Socket,
 } from "./sockets";
+
+/**
+ * What type each room-command argument is.
+ *
+ * `/room/commands` publishes argument *names* and nothing else, so a keypad button's editor has
+ * to decide here what control to draw for each. Device commands do not need this — their proxy
+ * contract carries real types — but a room command is core's own vocabulary and has none.
+ *
+ * It was previously inlined as `name === "level" || name === "percent" ? "u8" : "string"`, and
+ * the `percent` half of that was a workaround for core publishing an argument name its own
+ * handler did not read. That is fixed in core; what remains is that everything unlisted fell to
+ * `"string"` — so a Mute button offered a text field, sent `"true"` as a string, and core
+ * ignored it. Mute worked by coincidence, because ignoring the argument left the default `true`;
+ * **unmute was impossible from a keypad.**
+ *
+ * Keep in step with `Room::COMMANDS` in `core/src/house/room.rs`. An argument missing here is
+ * drawn as a text field rather than being lost, which is the right way round to fail.
+ */
+const ROOM_ARG_TYPE: Record<string, Param["type"]> = {
+  level: "u8",   // all_lights_on, set_volume — 0–100, drawn as a percentage
+  step: "u8",    // dim_up, dim_down
+  source: "u32", // watch, listen — a binding id
+  mute: "bool",  // set_mute
+};
 
 /** The wiring of the house, drawn.
  *
@@ -85,7 +109,7 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
       setRoomCommands(r.commands.map((c) => ({
         name: c.name, title: c.title, signature: `${c.name}(${c.args.join(", ")})`,
         params: c.args.map((name) => ({
-          name, type: name === "level" || name === "percent" ? "u8" as const : "string" as const,
+          name, type: ROOM_ARG_TYPE[name] ?? "string" as const,
           optional: true, min: null, max: null, values: [], doc: "",
         })),
       })));
