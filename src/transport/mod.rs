@@ -29,6 +29,7 @@ pub mod line;
 pub mod mqtt;
 pub mod sse;
 pub mod tls;
+pub mod wol;
 pub mod ws;
 
 pub use http::{Http, HttpResponse};
@@ -129,6 +130,10 @@ struct LineSpec {
     keepalive: bool,
     /// This connection carries framed bytes, not lines of text. See [`Io::send_and_hear`].
     binary: bool,
+    /// Fixed MQTT CONNECT credentials off the manifest — see
+    /// [`driver_sdk::manifest::TransportDecl::username`]. Ignored by every other kind of
+    /// connection [`LineSpec`] describes.
+    mqtt_auth: Option<(String, String)>,
 }
 
 /// How to wrap a held connection.
@@ -255,12 +260,14 @@ impl Io {
         };
         let keepalive = transport.is_some_and(|t| t.keepalive);
         let binary = transport.is_some_and(|t| t.binary);
+        let mqtt_auth = transport.and_then(|t| Some((t.username.clone()?, t.password.clone()?)));
         Ok(Some(LineSpec {
             host,
             port,
             secure,
             keepalive,
             binary,
+            mqtt_auth,
         }))
     }
 
@@ -383,7 +390,8 @@ impl Io {
                 Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
                 Secure::No => Line::connect(&spec.host, spec.port)?,
             };
-            let mut client = Mqtt::connect(line, client_id)?;
+            let auth = spec.mqtt_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+            let mut client = Mqtt::connect(line, client_id, auth)?;
             // Everything this device had asked for, asked for again. Without this a reconnect
             // leaves a panel connected and silent, which looks exactly like a quiet house.
             for topic in self.subscribed.get(&device).cloned().unwrap_or_default() {
@@ -692,6 +700,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         let mut requests: Vec<(DeviceId, &crate::driver::host::HttpRequest)> = Vec::new();
         let mut writes: Vec<(DeviceId, &[u8])> = Vec::new();
         let mut says: Vec<(DeviceId, &str, Option<&str>)> = Vec::new();
+        let mut wols: Vec<(DeviceId, &str)> = Vec::new();
         for event in &pending {
             match event {
                 Event::Http { device, request } => requests.push((*device, request)),
@@ -705,7 +714,18 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     topic,
                     payload,
                 } => says.push((*device, topic.as_str(), payload.as_deref())),
+                Event::Wol { device, mac } => wols.push((*device, mac.as_str())),
                 _ => {}
+            }
+        }
+
+        // No connection, no project lookup, no lock to hold — a magic packet needs only the MAC
+        // the driver already gave it. Fire-and-forget, like the broadcast itself: a WoL packet
+        // has no acknowledgement to wait for, so a lost one looks identical to a device that was
+        // already awake.
+        for (device, mac) in wols {
+            if let Err(e) = wol::send(mac) {
+                problems.push(format!("device {device}: {e}"));
             }
         }
 

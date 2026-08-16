@@ -60,6 +60,20 @@ pub struct Message {
     pub payload: String,
 }
 
+/// Split out from [`Mqtt::connect`] so the CONNECT it builds can be checked without a socket —
+/// what a broker did with it is [`Mqtt::connect`]'s job, but what was put on the wire is this
+/// function's alone.
+fn connect_packet(client_id: &str, auth: Option<(&str, &str)>) -> ConnectPacket {
+    let mut connect = ConnectPacket::new(client_id);
+    connect.set_clean_session(true);
+    connect.set_keep_alive(KEEPALIVE.as_secs() as u16);
+    if let Some((username, password)) = auth {
+        connect.set_user_name(Some(username.to_string()));
+        connect.set_password(Some(password.to_string()));
+    }
+    connect
+}
+
 fn encode(packet: &impl Encodable) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     packet
@@ -74,10 +88,12 @@ impl Mqtt {
     /// `client_id` matters more than it looks: a broker disconnects the existing session when a
     /// second client claims the same one, so two controllers — or one controller and the real
     /// device it is emulating — fight over the connection until somebody notices.
-    pub fn connect(mut line: Line, client_id: &str) -> Result<Mqtt, String> {
-        let mut connect = ConnectPacket::new(client_id);
-        connect.set_clean_session(true);
-        connect.set_keep_alive(KEEPALIVE.as_secs() as u16);
+    ///
+    /// `auth` is the manifest's fixed credentials, not a pairing secret — see
+    /// [`driver_sdk::manifest::TransportDecl::username`]. `None` sends a CONNECT with neither
+    /// flag set, which is what every broker before this one expected.
+    pub fn connect(mut line: Line, client_id: &str, auth: Option<(&str, &str)>) -> Result<Mqtt, String> {
+        let connect = connect_packet(client_id, auth);
         line.send(&encode(&connect)?)?;
 
         // The broker answers before anything else is allowed on the wire, so this is a read we
@@ -353,5 +369,37 @@ mod tests {
         assert_eq!(back.client_identifier(), "juno-test");
         assert_eq!(back.keep_alive(), 30);
         assert!(back.clean_session());
+    }
+
+    /// A Hisense TV's broker refuses an anonymous CONNECT outright — see
+    /// `drivers/hisense`. Get the username/password flags wrong and the symptom is
+    /// indistinguishable from a bad TLS handshake: the socket opens and nothing answers.
+    #[test]
+    fn credentials_set_both_flags_and_both_fields() {
+        let connect = connect_packet("juno-test", Some(("hisenseservice", "multimqttservice")));
+        let wire = encode(&connect).unwrap();
+        let mut cursor = Cursor::new(&wire[..]);
+        let VariablePacket::ConnectPacket(back) = VariablePacket::decode(&mut cursor).unwrap()
+        else {
+            panic!("a connect should decode as one");
+        };
+        assert_eq!(back.user_name(), Some("hisenseservice"));
+        assert_eq!(back.password(), Some("multimqttservice"));
+    }
+
+    /// The common case, re-asserted after the refactor that gave both a shared builder: no
+    /// auth requested must still mean no auth sent, not empty-string credentials a stricter
+    /// broker could reject differently than an absent flag.
+    #[test]
+    fn no_auth_sets_neither_flag() {
+        let connect = connect_packet("juno-test", None);
+        let wire = encode(&connect).unwrap();
+        let mut cursor = Cursor::new(&wire[..]);
+        let VariablePacket::ConnectPacket(back) = VariablePacket::decode(&mut cursor).unwrap()
+        else {
+            panic!("a connect should decode as one");
+        };
+        assert_eq!(back.user_name(), None);
+        assert_eq!(back.password(), None);
     }
 }

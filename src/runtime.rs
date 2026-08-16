@@ -245,6 +245,10 @@ pub enum Event {
         /// last line.
         payload: Option<String>,
     },
+    /// A Wake-on-LAN magic packet a driver wants broadcast. See
+    /// [`driver_sdk::HostCall::Wol`] — there is no connection behind this one, held or
+    /// otherwise, so it carries only what a broadcast needs and nothing to reconnect.
+    Wol { device: DeviceId, mac: String },
 }
 
 #[derive(Debug, PartialEq)]
@@ -3744,6 +3748,11 @@ impl Runtime {
                         topic,
                         payload: None,
                     };
+                    self.outbox.push(e.clone());
+                    events.push(e);
+                }
+                HostCall::Wol { mac } => {
+                    let e = Event::Wol { device, mac };
                     self.outbox.push(e.clone());
                     events.push(e);
                 }
