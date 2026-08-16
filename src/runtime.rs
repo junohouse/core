@@ -38,6 +38,11 @@ const MAX_LOGS: usize = 5_000;
 /// report must not turn into a second `clicked` automation, especially when it toggles a light.
 const MAX_SEEN_HUE_BUTTON_REPORTS: usize = 1_000;
 
+/// Notifications are things a person is meant to read, so they are bounded far tighter than
+/// logs. Nobody scrolls to the two-hundredth one; if they have piled up that deep, nothing is
+/// reading them and the oldest are worth less than the newest.
+const MAX_NOTIFICATIONS: usize = 200;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
     pub at: i64,
@@ -45,6 +50,33 @@ pub struct LogEntry {
     pub device: Option<DeviceId>,
     pub level: String,
     pub message: String,
+}
+
+/// Something the house wants to say to a person, held until they have seen it.
+///
+/// Deliberately not a log line and not a journal entry. A log is for whoever is debugging the
+/// controller; the journal is the record of what the house did. This is neither — it is a
+/// sentence addressed to somebody, and the thing that makes it different from both is that it
+/// can be *dismissed*. Nothing else in the runtime has a read receipt.
+///
+/// It is also deliberately not a delivery mechanism. Core holds the list and bumps the
+/// revision; whatever wants to put it on a phone, a television or a lock screen reads the list
+/// like every other view. That keeps the push transport — which is a certificate, a vendor and
+/// an outage — outside the runtime, where it can fail without taking the house with it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Notification {
+    pub id: u64,
+    pub at: i64,
+    /// What sort of thing this is, which is what tells a client whether it can offer an action.
+    /// `device_added` is the only one core raises itself; skills will bring their own.
+    pub kind: String,
+    /// Who it is about, when that is a device. The adopt prompt needs it: browsing a hub for
+    /// what is new is a call that takes the hub's device id and nothing else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
+    pub title: String,
+    pub body: String,
+    pub seen: bool,
 }
 
 /// Why something changed.
@@ -363,6 +395,14 @@ pub struct Runtime {
     journal: VecDeque<Journalled>,
     /// Recent driver, adapter, and wire diagnostics for the configurator's live Logs page.
     logs: VecDeque<LogEntry>,
+    /// Unread and recently-read messages for a person. See [`Notification`].
+    ///
+    /// ponytail: in memory, so a restart loses them. Acceptable because no notification is the
+    /// only copy of anything — a bulb that was offered is still sitting on the hub afterwards,
+    /// and browsing it finds the bulb again. Put them in the store when one of them becomes the
+    /// record of something rather than a nudge towards it.
+    notifications: VecDeque<Notification>,
+    next_notification: u64,
     /// The identities of recent Hue button reports, kept only to make reconnection replay safe.
     /// This is runtime state rather than project state: it is a delivery guard, not a record of
     /// what happened in the home.
@@ -559,6 +599,8 @@ impl Runtime {
             last_schedule_minute: None,
             journal: VecDeque::new(),
             logs: VecDeque::new(),
+            notifications: VecDeque::new(),
+            next_notification: 0,
             seen_hue_button_reports: std::collections::BTreeSet::new(),
             hue_button_report_order: VecDeque::new(),
             browse: BTreeMap::new(),
@@ -2426,6 +2468,78 @@ impl Runtime {
             .collect()
     }
 
+    /// Say something to whoever is home. Returns the id, or `None` if this is a repeat.
+    ///
+    /// The repeat check is not politeness, it is a correctness guard. A Hue bridge replays its
+    /// event stream when the socket reconnects, and a controller that comes up on a flaky
+    /// network reconnects several times — without this, one bulb somebody paired last week
+    /// arrives as a fresh prompt on every reconnect. It matches on kind, device and title
+    /// rather than on a timestamp, so the same offer is the same offer however long ago it
+    /// came. Dismissing it is what lets an identical one through again, which is right: a
+    /// person who cleared the prompt and then re-paired the bulb does want telling twice.
+    ///
+    /// See [`Runtime::seen_hue_button_reports`] for the same problem solved at the wire.
+    pub fn notify_user(
+        &mut self,
+        kind: impl Into<String>,
+        device: Option<DeviceId>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Option<u64> {
+        let (kind, title, body) = (kind.into(), title.into(), body.into());
+        if self
+            .notifications
+            .iter()
+            .any(|n| !n.seen && n.kind == kind && n.device == device && n.title == title)
+        {
+            return None;
+        }
+        if self.notifications.len() >= MAX_NOTIFICATIONS {
+            self.notifications.pop_front();
+        }
+        self.next_notification += 1;
+        let id = self.next_notification;
+        self.notifications.push_back(Notification {
+            id,
+            at: self.now(),
+            kind,
+            device,
+            title,
+            body,
+            seen: false,
+        });
+        self.bump_revision();
+        Some(id)
+    }
+
+    /// Newest first, because a notification list is read from the top and abandoned.
+    pub fn notifications(&self, include_seen: bool) -> Vec<Notification> {
+        self.notifications
+            .iter()
+            .rev()
+            .filter(|n| include_seen || !n.seen)
+            .cloned()
+            .collect()
+    }
+
+    /// Mark one read, or every one when `id` is `None`. False if there was no such notification.
+    ///
+    /// Marked rather than removed: a person who dismisses a prompt and then wonders what it
+    /// said has somewhere to look, and the ring drops it soon enough anyway.
+    pub fn dismiss_notification(&mut self, id: Option<u64>) -> bool {
+        let mut hit = false;
+        for n in self.notifications.iter_mut() {
+            if id.is_none_or(|wanted| n.id == wanted) && !n.seen {
+                n.seen = true;
+                hit = true;
+            }
+        }
+        if hit {
+            self.bump_revision();
+        }
+        hit
+    }
+
     fn bump_revision(&mut self) {
         self.revision += 1;
         if let Some(listener) = &self.revision_listener {
@@ -3865,6 +3979,31 @@ impl Runtime {
                 args: args.clone(),
             });
             return Ok(());
+        }
+
+        // A hub saying it has gained something. Not a device, and deliberately not made into one:
+        // a coordinator listing hardware is not consent to put it in somebody's house, and the
+        // same rule already governs adapter children — see `Runtime::pending`. So it becomes a
+        // prompt, and adopting it stays the wizard it already was.
+        //
+        // Keyed on the contract's notification name rather than on the driver, so a Lutron
+        // processor or a Zigbee coordinator declaring `device_added` gets this for nothing.
+        if name == "device_added" {
+            let hub = self.project.binding(binding).map(|b| b.device);
+            let hub_name = hub
+                .and_then(|d| self.project.device(d))
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "a hub".into());
+            let added = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("A new device");
+            self.notify_user(
+                "device_added",
+                hub,
+                format!("{added} was added to {hub_name}"),
+                format!("It is paired to {hub_name} but is not part of the house yet."),
+            );
         }
 
         events.push(Event::Notification {

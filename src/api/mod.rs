@@ -1237,6 +1237,27 @@ fn route(
             json!({ "entries": rt.lock().recent_logs(limit) })
         }
 
+        // What the house has to say to a person. Unread by default, because that is what a
+        // badge counts and what a phone or a television is asking for; `?all=1` is for a
+        // screen showing the history.
+        //
+        // There is no separate notification socket. This is a view like any other, so the
+        // existing `/events` revision already wakes every client that draws it — see the note
+        // above `events_route`. A push transport is a reader of this, not a second bus.
+        ("GET", "/notifications") => {
+            let all = param("all").is_some_and(|v| v == "1" || v == "true");
+            json!({ "notifications": rt.lock().notifications(all) })
+        }
+
+        // Read receipt. No id dismisses everything unread, which is the "clear all" a list
+        // needs and is otherwise a round trip per row.
+        ("POST", "/notifications/dismiss") => {
+            let id = serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|req| req.get("id").and_then(Value::as_u64));
+            json!({ "ok": rt.lock().dismiss_notification(id) })
+        }
+
         // Explicit management surface for durable assistant memory. Ordinary project/snapshot
         // responses expose only a count; audit conversation stays behind this deliberate read.
         ("GET", "/memories") => {
