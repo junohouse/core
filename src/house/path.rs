@@ -23,7 +23,7 @@
 
 use crate::driver::manifest::{ConnectionDecl, Direction, LocalId};
 use crate::driver::{Args, DeviceId};
-use crate::house::project::BindingId;
+use crate::house::project::{BindingId, Project};
 use crate::runtime::Runtime;
 use serde::Serialize;
 use serde_json::json;
@@ -221,6 +221,25 @@ fn fingerprint(rt: &Runtime) -> u64 {
     for device in &rt.project.devices {
         device.id.hash(&mut h);
         device.driver_id.hash(&mut h);
+        // The inputs a device reported having, which are the topology's own nodes — see
+        // `Project::connections`. Without this a television that answers with its real input
+        // list changes the graph and not the fingerprint, so the cache keeps serving the
+        // manifest's guess for as long as the controller stays up.
+        match &device.dynamic_connections {
+            None => 0u8.hash(&mut h),
+            Some(connections) => {
+                1u8.hash(&mut h);
+                connections.len().hash(&mut h);
+                for c in connections {
+                    c.id.hash(&mut h);
+                    c.proxy.hash(&mut h);
+                    c.class.hash(&mut h);
+                    // `dir` is the one field that decides whether a node is a provider or a
+                    // consumer, so it belongs here even though it rarely changes.
+                    matches!(c.dir, Direction::Provider).hash(&mut h);
+                }
+            }
+        }
     }
     rt.project.signal_links.len().hash(&mut h);
     for link in &rt.project.signal_links {
@@ -250,7 +269,11 @@ impl Topology {
             let Some(manifest) = rt.manifest_of(device.id) else {
                 continue;
             };
-            for c in &manifest.connection {
+            // What this unit actually has, not what its product line's manifest guessed — see
+            // `Project::connections`. Routing a room through a phantom fourth HDMI is exactly
+            // the failure that distinction exists to stop.
+            let connections = Project::connections(device, manifest);
+            for c in connections {
                 let node = (device.id, c.id);
                 base_cost.insert(node, cable_cost(&c.class));
                 carried.insert(node, signal.ok(&c.class));
@@ -266,13 +289,11 @@ impl Topology {
 
             // A device switches if some proxy of it says so. A TV with one input is still a
             // sink; a receiver crosspoints its inputs to its outputs.
-            let consumers: Vec<&ConnectionDecl> = manifest
-                .connection
+            let consumers: Vec<&ConnectionDecl> = connections
                 .iter()
                 .filter(|c| c.dir == Direction::Consumer && signal.ok(&c.class))
                 .collect();
-            let providers: Vec<&ConnectionDecl> = manifest
-                .connection
+            let providers: Vec<&ConnectionDecl> = connections
                 .iter()
                 .filter(|c| c.dir == Direction::Provider && signal.ok(&c.class))
                 .collect();

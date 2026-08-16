@@ -349,3 +349,49 @@ fn adding_a_receiver_re_solves_every_existing_route() {
     assert_eq!(names, ["Roku", "Living Room TV"]);
     assert_eq!(after.hops[1].input, Some(2), "now on the TV's HDMI 2");
 }
+
+/// A television that reports fewer inputs than its manifest declared must lose the phantom one
+/// — including from the cached topology, which is keyed on a fingerprint that has to notice.
+///
+/// The failure this prevents is a room routed through an HDMI port that does not exist: the
+/// manifest is written for a product line and describes no particular set, so the pathfinder
+/// would happily solve a path onto a jack nobody can plug into.
+#[test]
+fn a_reported_input_list_replaces_the_manifests_guess_and_reroutes() {
+    let mut r = rack();
+
+    // As declared: the cable from the receiver lands on the TV's HDMI 1, and HDMI 2 exists.
+    let plan = path::route(&r.rt, r.roku, r.room, Signal::Video).expect("a route exists");
+    assert_eq!(plan.hops[2].input, Some(1));
+
+    // Move the one cable onto HDMI 2, which the manifest declares. Still routes, because as
+    // far as anything knows this set has that jack.
+    for link in &mut r.rt.project.signal_links {
+        if link.to_device == r.tv {
+            link.to_connection = 2;
+        }
+    }
+    let plan = path::route(&r.rt, r.roku, r.room, Signal::Video)
+        .expect("HDMI 2 is in the manifest, so this routes before the TV says otherwise");
+    assert_eq!(plan.hops[2].input, Some(2));
+
+    let only_hdmi_1 = vec![junod::driver::manifest::ConnectionDecl {
+        id: 1,
+        proxy: 1,
+        dir: junod::driver::manifest::Direction::Consumer,
+        class: "HDMI".into(),
+        name: "HDMI 1".into(),
+    }];
+    r.rt.project
+        .devices
+        .iter_mut()
+        .find(|d| d.id == r.tv)
+        .expect("the TV is in the project")
+        .dynamic_connections = Some(only_hdmi_1);
+
+    assert!(
+        path::route(&r.rt, r.roku, r.room, Signal::Video).is_err(),
+        "the cable now lands on a jack this set does not have, and the cached topology must \
+         not still be answering from the manifest"
+    );
+}

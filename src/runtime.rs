@@ -4120,6 +4120,13 @@ impl Runtime {
                 // What this device has behind it, from a driver running in this process. The
                 // adapter path arrives at the same function — see `present_nodes`.
                 HostCall::Present { nodes } => self.present_nodes(device, nodes, events),
+                // The inputs this device turned out to have. Replaces the manifest's guess for
+                // this one unit — see `Device::dynamic_connections`.
+                HostCall::Connections { connections } => {
+                    if let Some(record) = self.project.device_mut(device) {
+                        record.dynamic_connections = Some(connections);
+                    }
+                }
                 // Re-aim at one of this device's nodes. A node nobody has adopted is not an
                 // error: it is in the offers list, and what it says is not state until somebody
                 // claims it.
