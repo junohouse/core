@@ -32,6 +32,57 @@ use std::collections::BTreeMap;
 
 pub type SceneId = u32;
 
+/// Whether Juno owns the scene document and may publish changes to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneAuthority {
+    #[default]
+    Juno,
+    /// Imported from a provider. Core keeps a static preview, but the provider resource remains
+    /// read-only and is recalled by id.
+    Borrowed,
+}
+
+/// Provider identity retained for an imported, read-only scene.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BorrowedScene {
+    pub controller: DeviceId,
+    pub resource: String,
+    #[serde(default)]
+    pub dynamic_palette: bool,
+}
+
+/// One CIE xy colour in a controller-run dynamic palette.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScenePaletteColor {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f64>,
+}
+
+/// A native effect for the light owning `binding`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneEffect {
+    pub binding: BindingId,
+    pub effect: String,
+}
+
+/// Behavior delegated to the bridge/lights. Core never animates this with repeated commands.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneAnimation {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub palette: Vec<ScenePaletteColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    #[serde(default)]
+    pub auto_dynamic: bool,
+    #[serde(default)]
+    pub effects: Vec<SceneEffect>,
+}
+
 /// One device, told one thing.
 ///
 /// # Two rules for anything composing these by hand
@@ -79,6 +130,13 @@ pub struct Scene {
     pub rooms: Vec<RoomId>,
     #[serde(default)]
     pub steps: Vec<SceneStep>,
+    /// Existing project files predate this field and are Juno-owned by definition.
+    #[serde(default)]
+    pub authority: SceneAuthority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrowed: Option<BorrowedScene>,
+    #[serde(default)]
+    pub animation: SceneAnimation,
 }
 
 /// One Core scene split into the controller-sized pieces a bridge adapter can eventually
@@ -192,7 +250,9 @@ impl Project {
         // stored before the sort existed (`open_space_of` answers in plan order, so an open-plan
         // capture stored [2, 1]) into the settled order rather than leaving it unmatchable.
         if let Some(existing) = self.scenes.iter_mut().find(|s| {
-            s.key == key && (s.rooms == rooms || s.rooms.iter().any(|r| rooms.contains(r)))
+            s.authority == SceneAuthority::Juno
+                && s.key == key
+                && (s.rooms == rooms || s.rooms.iter().any(|r| rooms.contains(r)))
         }) {
             existing.title = title.trim().to_string();
             existing.rooms = rooms;
@@ -206,6 +266,46 @@ impl Project {
             title: title.trim().to_string(),
             rooms,
             steps,
+            authority: SceneAuthority::Juno,
+            borrowed: None,
+            animation: SceneAnimation::default(),
+        });
+        id
+    }
+
+    /// Import a provider scene without ever granting Core authority to modify it.
+    pub fn put_borrowed_scene(
+        &mut self,
+        title: &str,
+        mut rooms: Vec<RoomId>,
+        steps: Vec<SceneStep>,
+        borrowed: BorrowedScene,
+    ) -> SceneId {
+        rooms.sort_unstable();
+        rooms.dedup();
+        if let Some(existing) = self.scenes.iter_mut().find(|scene| {
+            scene.authority == SceneAuthority::Borrowed
+                && scene.borrowed.as_ref().is_some_and(|source| {
+                    source.controller == borrowed.controller && source.resource == borrowed.resource
+                })
+        }) {
+            existing.title = title.trim().to_string();
+            existing.rooms = rooms;
+            existing.steps = steps;
+            existing.borrowed = Some(borrowed);
+            return existing.id;
+        }
+        let id = self.next_scene_id();
+        let resource_suffix: String = borrowed.resource.chars().take(8).collect();
+        self.scenes.push(Scene {
+            id,
+            key: format!("{}_hue_{}", scene_key(title), resource_suffix),
+            title: title.trim().to_string(),
+            rooms,
+            steps,
+            authority: SceneAuthority::Borrowed,
+            borrowed: Some(borrowed),
+            animation: SceneAnimation::default(),
         });
         id
     }
@@ -239,6 +339,9 @@ impl Project {
         let Some(scene) = self.scenes.iter_mut().find(|scene| scene.id == id) else {
             return Err(format!("no scene {id}"));
         };
+        if scene.authority == SceneAuthority::Borrowed {
+            return Err("borrowed provider scenes are read-only in Juno".into());
+        }
         scene.key = key;
         scene.title = title.trim().to_string();
         scene.rooms = rooms;
@@ -294,12 +397,16 @@ impl Project {
         SceneDeploymentPlan {
             scene: scene.id,
             title: scene.title.clone(),
-            write_mode: "plan_only",
+            write_mode: match scene.authority {
+                SceneAuthority::Borrowed => "borrowed_read_only",
+                SceneAuthority::Juno if scene.animation.enabled => "explicit_native",
+                SceneAuthority::Juno => "plan_only",
+            },
             targets: groups.into_values().collect(),
         }
     }
 
-    fn scene_controller(&self, device: DeviceId) -> DeviceId {
+    pub(crate) fn scene_controller(&self, device: DeviceId) -> DeviceId {
         let mut current = device;
         // A corrupt parent cycle must not turn opening the scene editor into an infinite loop.
         for _ in 0..self.devices.len() {
@@ -311,10 +418,16 @@ impl Project {
         current
     }
 
-    pub fn remove_scene(&mut self, id: SceneId) -> bool {
+    pub fn remove_scene(&mut self, id: SceneId) -> Result<bool, String> {
+        if self
+            .scene(id)
+            .is_some_and(|scene| scene.authority == SceneAuthority::Borrowed)
+        {
+            return Err("borrowed provider scenes cannot be deleted from Juno".into());
+        }
         let before = self.scenes.len();
         self.scenes.retain(|s| s.id != id);
-        self.scenes.len() != before
+        Ok(self.scenes.len() != before)
     }
 }
 
@@ -418,6 +531,9 @@ pub fn to_json(scene: &Scene) -> Value {
         "key": scene.key,
         "title": scene.title,
         "rooms": scene.rooms,
+        "authority": scene.authority,
+        "borrowed": scene.borrowed,
+        "animation": scene.animation,
         "steps": scene.steps.iter().map(|s| serde_json::json!({
             "binding": s.binding,
             "command": s.command,

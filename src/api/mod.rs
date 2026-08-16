@@ -43,8 +43,9 @@
 //!   GET  /group/native?group=.. native bridge group status; POST links/creates/synchronizes
 //!   GET  /export                the whole house as one file — carries live credentials
 //!   GET  /floorplan             the drawn plan; PUT /floorplan replaces it
-//!   GET  /scenes                Core scenes plus read-only per-controller deployment plans
-//!   POST /scene                 create/update {id?, title, rooms, steps}; /scene/capture keeps
+//!   GET  /scenes                Juno-owned and read-only borrowed provider scenes
+//!   POST /scene                 create/update {id?, title, rooms, steps, animation?}
+//!   POST /scene/native          status/synchronize/detach a Juno-owned native scene
 //!                               current state, /preview and /plan never send, /activate, /remove
 //!   GET  /floorplan/underlay    the scan being traced over, as bytes
 //!   POST /floorplan/underlay    a PNG or a JPEG, raw; sniffed, capped at 8 MB
@@ -311,7 +312,7 @@ mod memory_routing_tests {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct WrittenScene {
     /// Present when an editor is modifying one exact scene. Capture-style callers omit it and
     /// retain the convenient same-name replacement semantics of `Project::put_scene`.
@@ -321,6 +322,8 @@ struct WrittenScene {
     #[serde(default)]
     rooms: Vec<crate::house::project::RoomId>,
     steps: Vec<crate::house::scene::SceneStep>,
+    #[serde(default)]
+    animation: crate::house::scene::SceneAnimation,
 }
 
 fn validate_written_scene(rt: &Runtime, req: &WrittenScene) -> Result<(), String> {
@@ -329,6 +332,38 @@ fn validate_written_scene(rt: &Runtime, req: &WrittenScene) -> Result<(), String
     }
     if req.steps.is_empty() {
         return Err("a scene with no steps is not a scene".into());
+    }
+    if req.animation.palette.len() > 9 {
+        return Err("a Hue dynamic palette can contain at most 9 colours".into());
+    }
+    if req
+        .animation
+        .speed
+        .is_some_and(|speed| !(0.0..=1.0).contains(&speed))
+    {
+        return Err("scene animation speed must be between 0 and 1".into());
+    }
+    for color in &req.animation.palette {
+        if !(0.0..=1.0).contains(&color.x) || !(0.0..=1.0).contains(&color.y) {
+            return Err("scene palette x/y coordinates must be between 0 and 1".into());
+        }
+        if color
+            .brightness
+            .is_some_and(|brightness| !(0.0..=100.0).contains(&brightness))
+        {
+            return Err("scene palette brightness must be between 0 and 100".into());
+        }
+    }
+    for effect in &req.animation.effects {
+        if effect.effect.trim().is_empty() {
+            return Err("a scene effect needs a name".into());
+        }
+        if !req.steps.iter().any(|step| step.binding == effect.binding) {
+            return Err(format!(
+                "effect `{}` targets binding {}, which is not in the scene",
+                effect.effect, effect.binding
+            ));
+        }
     }
     for room in &req.rooms {
         if rt.project.room(*room).is_none() {
@@ -4139,24 +4174,30 @@ fn route(
             if let Err(error) = validate_written_scene(&rt, &req) {
                 return json!({ "error": error });
             }
+            let animation = req.animation.clone();
             let id = match req.id {
                 Some(id) => match rt
                     .project
-                    .update_scene(id, &req.title, req.rooms, req.steps)
+                    .update_scene(id, &req.title, req.rooms.clone(), req.steps.clone())
                 {
                     Ok(id) => id,
                     Err(error) => return json!({ "error": error }),
                 },
-                None => rt.project.put_scene(&req.title, req.rooms, req.steps),
+                None => rt
+                    .project
+                    .put_scene(&req.title, req.rooms.clone(), req.steps.clone()),
             };
+            if let Some(scene) = rt.project.scenes.iter_mut().find(|scene| scene.id == id) {
+                scene.animation = animation;
+            }
             let scene = rt.project.scene(id).expect("a scene just saved").clone();
             let deployment = rt.project.scene_deployment(&scene);
             json!({ "ok": true, "scene": id, "document": scene, "deployment": deployment })
         }
 
-        // Core is the scene authority. This list includes the outbound routing plan so an
-        // installer can see which bridge(s) a scene spans, but merely reading it never writes a
-        // native Hue/Lutron scene.
+        // Merely reading never writes a bridge. Each document says whether Core owns it or it is
+        // a read-only borrowed provider resource; only an explicit `/scene/native` synchronize
+        // may publish a Juno-owned one.
         ("GET", "/scenes") => {
             let rt = rt.lock();
             let scenes: Vec<Value> = rt
@@ -4170,7 +4211,11 @@ fn route(
                     })
                 })
                 .collect();
-            json!({ "scenes": scenes, "storage": "core", "bridge_writes": false })
+            json!({
+                "scenes": scenes,
+                "storage": "mixed",
+                "bridge_writes": "explicit_juno_owned_only",
+            })
         }
 
         // Simulate a saved scene or an unsaved editor draft against the world model. This uses
@@ -4200,6 +4245,9 @@ fn route(
                     title: req.title.trim().to_string(),
                     rooms: req.rooms,
                     steps: req.steps,
+                    authority: crate::house::scene::SceneAuthority::Juno,
+                    borrowed: None,
+                    animation: req.animation,
                 }
             };
             let deployment = rt.project.scene_deployment(&scene);
@@ -4255,9 +4303,39 @@ fn route(
                 return json!({ "error": "scene is required" });
             };
             let mut rt = rt.lock();
-            let outcome = rt.activate_scene(id as u32);
+            let mode = match req.get("mode").and_then(Value::as_str) {
+                Some("dynamic") => crate::driver::SceneRecall::Dynamic,
+                _ => crate::driver::SceneRecall::Static,
+            };
+            let outcome = rt.activate_scene_with_mode(id as u32, mode);
             json!({ "ok": outcome.problems.is_empty(),
                     "did": outcome.steps, "problems": outcome.problems })
+        }
+
+        ("POST", "/scene/native") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("scene").and_then(Value::as_u64) else {
+                return json!({ "error": "scene is required" });
+            };
+            let operation = match req.get("operation").and_then(Value::as_str) {
+                Some("synchronize") => crate::driver::SceneOperation::Synchronize,
+                Some("detach") => crate::driver::SceneOperation::Detach,
+                Some("status") | None => crate::driver::SceneOperation::Status,
+                Some(other) => return json!({ "error": format!("unknown operation `{other}`") }),
+            };
+            let mut rt = rt.lock();
+            match rt.scene_native(id as u32, operation) {
+                Ok((response, events)) => json!({
+                    "ok": matches!(response.disposition,
+                        crate::driver::GroupDisposition::Handled
+                            | crate::driver::GroupDisposition::Queued),
+                    "response": response,
+                    "events": events,
+                }),
+                Err(error) => json!({ "error": error }),
+            }
         }
 
         ("POST", "/scene/remove") => {
@@ -4269,8 +4347,9 @@ fn route(
             };
             let mut rt = rt.lock();
             match rt.project.remove_scene(id as u32) {
-                true => json!({ "ok": true }),
-                false => json!({ "error": format!("no scene {id}") }),
+                Ok(true) => json!({ "ok": true }),
+                Ok(false) => json!({ "error": format!("no scene {id}") }),
+                Err(error) => json!({ "error": error }),
             }
         }
 
@@ -5571,6 +5650,13 @@ fn project_json(rt: &Runtime) -> Value {
                 // and are shown there, so nobody edits a copy that is not the real one.
                 "properties": d.properties,
                 "inherited": rt.project.resolved_properties(d.id),
+                // Hue's startup light collection is the one-time effects_v2 capability scan.
+                // Expose only the non-secret values each bulb reported so the scene editor never
+                // offers an effect the light cannot run.
+                "hue_effects_v2": rt.instance(d.id)
+                    .and_then(|instance| instance.scratch.get("hue_effects_v2"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
                 // What the driver said it needs and nobody has answered. A device can reach the
                 // project before its setup does — skipped, or dropped in while the hardware is
                 // still in a box — and this is what the tree hangs its warning off.

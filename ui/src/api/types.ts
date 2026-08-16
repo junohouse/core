@@ -125,6 +125,8 @@ export type Device = {
   properties: Record<string, unknown>;
   /** Own properties plus anything inherited from a bridge. */
   inherited: Record<string, unknown>;
+  /** Values reported by Hue `effects_v2.status.effect_values` during the bridge startup scan. */
+  hue_effects_v2?: string[];
   /** What this device still needs before it can work — the driver's own names for the
    *  properties nobody has filled in. Empty means finished; anything here is a device that
    *  was added without being set up. */
@@ -591,6 +593,19 @@ export type Scene = {
   title: string;
   rooms: number[];
   steps: SceneStep[];
+  authority: "juno" | "borrowed";
+  borrowed?: {
+    controller: number;
+    resource: string;
+    dynamic_palette: boolean;
+  } | null;
+  animation: {
+    enabled: boolean;
+    palette: { x: number; y: number; brightness?: number }[];
+    speed?: number;
+    auto_dynamic: boolean;
+    effects: { binding: number; effect: string }[];
+  };
 };
 
 export type Project = {

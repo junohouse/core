@@ -7,7 +7,7 @@
 use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::{
     Args, DriverModule, GroupDisposition, GroupMemberCalls, GroupOperation, GroupRequest,
-    GroupResponse, HostCall, Instance,
+    GroupResponse, HostCall, Instance, SceneOperation, SceneRecall, SceneRequest, SceneResponse,
 };
 use junod::house::automation::Automation;
 use junod::runtime::Runtime;
@@ -40,6 +40,7 @@ manufacturer = "Test"
 version = "1.0.0"
 runtime = "builtin"
 group_control = true
+scene_control = true
 
 [[proxy]]
 id = 1
@@ -117,6 +118,24 @@ impl DriverModule for NativeGroupProvider {
                 "https://bridge.test/grouped_light/one",
             ))],
             members,
+            ..Default::default()
+        }
+    }
+
+    fn on_scene(&self, _inst: &mut Instance, request: &SceneRequest) -> SceneResponse {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(matches!(
+            request.operation,
+            SceneOperation::Recall {
+                mode: SceneRecall::Dynamic
+            }
+        ));
+        SceneResponse {
+            disposition: GroupDisposition::Handled,
+            calls: vec![HostCall::Http(driver_sdk::HttpRequest::new(
+                "PUT",
+                "https://bridge.test/scene/one",
+            ))],
             ..Default::default()
         }
     }
@@ -299,6 +318,51 @@ fn an_opted_in_common_bridge_replaces_fanout_and_refusal_restores_it() {
     );
     assert_eq!(level(&rt, one), json!(61));
     assert_eq!(level(&rt, two), json!(61));
+}
+
+#[test]
+fn a_dynamic_scene_is_one_controller_request_not_a_core_update_loop() {
+    let accept = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut rt = native_rt(accept, calls.clone());
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let bridge = rt
+        .add_device("test.group.bridge", "Bridge")
+        .expect("bridge device");
+    let one = add(&mut rt, kitchen, "test.group.light", "Can 1");
+    let two = add(&mut rt, kitchen, "test.group.light", "Can 2");
+    for member in [one, two] {
+        rt.set_parent(member, bridge).expect("member uses bridge");
+    }
+    let steps = [one, two]
+        .into_iter()
+        .map(|device| junod::house::scene::SceneStep {
+            binding: light_binding(&rt, device),
+            command: "set_level".into(),
+            args: Args::from([("level".into(), json!(35))]),
+        })
+        .collect();
+    let scene = rt.project.put_scene("Aurora", vec![kitchen], steps);
+    rt.project
+        .scenes
+        .iter_mut()
+        .find(|candidate| candidate.id == scene)
+        .unwrap()
+        .animation
+        .enabled = true;
+
+    let outcome = rt.activate_scene_with_mode(scene, SceneRecall::Dynamic);
+    assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        outcome
+            .events
+            .iter()
+            .filter(|event| matches!(event, junod::runtime::Event::Http { .. }))
+            .count(),
+        1,
+        "Core must emit one native recall and never animate with repeated REST updates"
+    );
 }
 
 /// A room contains both the logical group binding and the physical member bindings. Bulk

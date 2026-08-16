@@ -7,7 +7,9 @@
 //! Keypad and remote presses land here too, not on a device, which is what lets the same
 //! button mean the right thing in every room.
 
-use crate::driver::{Args, DeviceId};
+use crate::driver::{
+    Args, DeviceId, GroupDisposition, SceneOperation, SceneRecall,
+};
 use crate::house::path::{self, Plan, Signal};
 use crate::house::project::{BindingId, RoomId};
 use crate::runtime::{Event, Runtime};
@@ -103,8 +105,12 @@ impl Runtime {
                 let Some(name) = args.get("name").and_then(Value::as_str) else {
                     return Err("which scene?".into());
                 };
+                let mode = match args.get("mode").and_then(Value::as_str) {
+                    Some("dynamic") => SceneRecall::Dynamic,
+                    _ => SceneRecall::Static,
+                };
                 match self.project.scene_named(Some(room), name) {
-                    Some(id) => Ok(self.activate_scene(id)),
+                    Some(id) => Ok(self.activate_scene_with_mode(id, mode)),
                     None => {
                         let known = crate::house::scene::titles(&self.project, room);
                         Err(match known.is_empty() {
@@ -470,13 +476,55 @@ impl Runtime {
     ];
 
     pub fn activate_scene(&mut self, scene: crate::house::scene::SceneId) -> Outcome {
+        self.activate_scene_with_mode(scene, SceneRecall::Static)
+    }
+
+    pub fn activate_scene_with_mode(
+        &mut self,
+        scene: crate::house::scene::SceneId,
+        mode: SceneRecall,
+    ) -> Outcome {
         let mut outcome = Outcome::default();
-        let Some(steps) = self.project.scene(scene).map(|s| s.steps.clone()) else {
+        let Some(document) = self.project.scene(scene).cloned() else {
             outcome.problems.push(format!("no scene {scene}"));
             return outcome;
         };
 
-        for step in steps {
+        // Borrowed scenes always recall their untouched provider resource. Juno scenes opt into
+        // the same one-request path when native animation/effects are enabled. Core never tries
+        // to reproduce a dynamic palette with repeated REST commands.
+        if document.authority == crate::house::scene::SceneAuthority::Borrowed
+            || document.animation.enabled
+            || mode == SceneRecall::Dynamic
+        {
+            match self.scene_native(scene, SceneOperation::Recall { mode }) {
+                Ok((response, events))
+                    if matches!(
+                        response.disposition,
+                        GroupDisposition::Handled | GroupDisposition::Queued
+                    ) =>
+                {
+                    outcome.steps.push(format!(
+                        "{}: Hue {} recall",
+                        document.title,
+                        match mode {
+                            SceneRecall::Static => "static",
+                            SceneRecall::Dynamic => "dynamic",
+                        }
+                    ));
+                    outcome.events.extend(events);
+                }
+                Ok((response, _)) => outcome.problems.push(
+                    response
+                        .problem
+                        .unwrap_or_else(|| "the scene has no available native controller".into()),
+                ),
+                Err(problem) => outcome.problems.push(problem),
+            }
+            return outcome;
+        }
+
+        for step in document.steps {
             let Some(name) = self.project.binding(step.binding).map(|b| b.name.clone()) else {
                 continue;
             };

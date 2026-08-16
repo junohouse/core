@@ -2563,8 +2563,11 @@ fn scene_result(rt: &Runtime, scene: &crate::house::scene::Scene) -> Value {
         })).collect::<Vec<_>>(),
         "preview": preview,
         "deployment": rt.project.scene_deployment(scene),
-        "stored_on": "core",
-        "bridge_writes": false,
+        "authority": scene.authority,
+        "borrowed": scene.borrowed,
+        "animation": scene.animation,
+        "stored_on": if scene.borrowed.is_some() { "provider" } else { "core" },
+        "bridge_writes": scene.authority == crate::house::scene::SceneAuthority::Juno,
     })
 }
 
@@ -2717,8 +2720,11 @@ fn delete_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         .scene(id)
         .map(|scene| scene.title.clone())
         .unwrap_or_default();
-    rt.project.remove_scene(id);
-    json!({ "ok": true, "deleted": title })
+    match rt.project.remove_scene(id) {
+        Ok(true) => json!({ "ok": true, "deleted": title }),
+        Ok(false) => json!({ "error": format!("no scene {id}") }),
+        Err(error) => json!({ "error": error }),
+    }
 }
 
 fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {

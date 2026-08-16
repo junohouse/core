@@ -13,7 +13,7 @@ import type {
   AutomationVerification, LogEntry, Notification, Floorplan,
   AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
-  WorkingMemory, SceneStep,
+  WorkingMemory, Scene, SceneStep,
   Sighted, SystemStats, Agents, Person, AiHealth, VoicePosition,
   NativeGroupResponse,
 } from "./types";
@@ -603,12 +603,21 @@ export const api = {
    *  handed ids the drawing already knows. */
   saveScene: (title: string, rooms: number[],
               steps: SceneStep[],
-              id?: number) =>
-    post<{ ok?: boolean; scene?: number; error?: string }>("/scene", { id, title, rooms, steps }),
+              id?: number,
+              animation?: Scene["animation"]) =>
+    post<{ ok?: boolean; scene?: number; error?: string }>(
+      "/scene", { id, title, rooms, steps, animation }),
 
-  activateScene: (scene: number) =>
+  activateScene: (scene: number, mode: "static" | "dynamic" = "static") =>
     post<{ ok?: boolean; did?: string[]; problems?: string[]; error?: string }>(
-      "/scene/activate", { scene }),
+      "/scene/activate", { scene, mode }),
+
+  nativeScene: (scene: number, operation: "status" | "synchronize" | "detach") =>
+    post<{ ok?: boolean; response?: {
+      disposition: string;
+      status: Record<string, unknown>;
+      problem?: string;
+    }; error?: string }>("/scene/native", { scene, operation }),
 
   removeScene: (scene: number) =>
     post<{ ok?: boolean; error?: string }>("/scene/remove", { scene }),

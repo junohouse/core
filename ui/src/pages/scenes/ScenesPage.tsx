@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Lightbulb, Palette, Plus, Save, Trash2, X } from "lucide-react";
+import { Flame, Lightbulb, Palette, Play, Plus, Save, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Project, type Scene } from "../../api";
 import { useDialog } from "../../components/Dialogs";
@@ -23,7 +23,33 @@ type Draft = {
   rooms: number[];
   settings: Record<number, LightSetting>;
   preserved: ReturnType<typeof preservedSceneSteps>;
+  animation: Scene["animation"];
 };
+
+const EMPTY_ANIMATION: Scene["animation"] = {
+  enabled: false,
+  palette: [],
+  auto_dynamic: false,
+  effects: [],
+};
+
+const DYNAMIC_PALETTES: { name: string; colors: Scene["animation"]["palette"] }[] = [
+  { name: "Ember", colors: [
+    { x: 0.66, y: 0.32, brightness: 42 },
+    { x: 0.55, y: 0.4, brightness: 58 },
+    { x: 0.44, y: 0.43, brightness: 32 },
+  ] },
+  { name: "Ocean", colors: [
+    { x: 0.15, y: 0.09, brightness: 45 },
+    { x: 0.17, y: 0.32, brightness: 60 },
+    { x: 0.22, y: 0.46, brightness: 38 },
+  ] },
+  { name: "Aurora", colors: [
+    { x: 0.18, y: 0.12, brightness: 48 },
+    { x: 0.29, y: 0.15, brightness: 55 },
+    { x: 0.17, y: 0.52, brightness: 44 },
+  ] },
+];
 
 export function ScenesPage({ project, refresh }: { project: Project; refresh: () => void }) {
   const dialog = useDialog();
@@ -45,6 +71,7 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
       rooms,
       settings,
       preserved: preservedSceneSteps(project, scene),
+      animation: scene?.animation ?? { ...EMPTY_ANIMATION },
     };
   };
 
@@ -66,6 +93,7 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
   const sourceScene = draft?.id === undefined
     ? undefined
     : project.scenes.find((scene) => scene.id === draft.id);
+  const borrowed = sourceScene?.authority === "borrowed";
   const visibleSettings: Record<number, LightSetting> = draft ? { ...draft.settings } : {};
   if (draft) {
     for (const light of lights) {
@@ -77,6 +105,7 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
   const included = lights.filter((light) => visibleSettings[light.binding.id]?.included).length;
 
   function change(patch: Partial<Draft>) {
+    if (borrowed) return;
     setDraft((current) => current ? { ...current, ...patch } : current);
     setDirty(true);
   }
@@ -122,7 +151,9 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
     }
     setSaving(true);
     try {
-      const result = await api.saveScene(draft.title.trim(), draft.rooms, steps, draft.id);
+      const result = await api.saveScene(
+        draft.title.trim(), draft.rooms, steps, draft.id, draft.animation,
+      );
       if (result.error || result.scene === undefined) {
         toast.error(result.error ?? "The scene was not saved");
         return;
@@ -136,6 +167,30 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
     } finally {
       setSaving(false);
     }
+  }
+
+  async function recall(mode: "static" | "dynamic") {
+    if (!draft?.id) return;
+    const result = await api.activateScene(draft.id, mode);
+    if (!result.ok) {
+      toast.error(result.error ?? result.problems?.join("; ") ?? "Hue could not recall the scene");
+      return;
+    }
+    toast.success(`${draft.title} recalled ${mode === "dynamic" ? "dynamically" : "statically"}`);
+  }
+
+  async function publish() {
+    if (!draft?.id || borrowed) return;
+    if (dirty) {
+      toast.error("Save the scene before publishing it to Hue");
+      return;
+    }
+    const result = await api.nativeScene(draft.id, "synchronize");
+    if (!result.ok) {
+      toast.error(result.error ?? result.response?.problem ?? "Hue could not publish the scene");
+      return;
+    }
+    toast.success("Hue scene publish started");
   }
 
   async function remove() {
@@ -212,12 +267,14 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
                 <div className="scene-name-field">
                   <label htmlFor="scene-name">Scene name</label>
                   <input id="scene-name" value={draft.title} placeholder="For example, Relax"
+                         readOnly={borrowed}
                          autoFocus={draft.id === undefined}
                          onChange={(event) => change({ title: event.target.value })} />
                 </div>
                 {dirty && <span className="tag warn">Unsaved</span>}
+                {borrowed && <span className="tag">Hue · read-only</span>}
                 <div className="scene-actions">
-                  {draft.id !== undefined && (
+                  {draft.id !== undefined && !borrowed && (
                     <button className="act danger" aria-label="Delete scene" onClick={remove}>
                       <Trash2 size={14} /> <span>Delete</span>
                     </button>
@@ -230,22 +287,55 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
                   }}>
                     <X size={14} /> Cancel
                   </button>
-                  <button className="act primary" disabled={saving} onClick={save}>
-                    <Save size={14} /> {saving ? "Saving…" : "Save"}
-                  </button>
+                  {draft.id !== undefined && (
+                    <button className="act" onClick={() => void recall("static")}>
+                      <Play size={14} /> Static
+                    </button>
+                  )}
+                  {draft.id !== undefined && (
+                    <button className="act" disabled={borrowed
+                      ? !sourceScene?.borrowed?.dynamic_palette
+                      : !draft.animation.enabled}
+                            onClick={() => void recall("dynamic")}>
+                      <Sparkles size={14} /> Dynamic
+                    </button>
+                  )}
+                  {!borrowed && draft.id !== undefined && (
+                    <button className="act" disabled={dirty} onClick={() => void publish()}>
+                      <Upload size={14} /> Publish to Hue
+                    </button>
+                  )}
+                  {!borrowed && (
+                    <button className="act primary" disabled={saving} onClick={save}>
+                      <Save size={14} /> {saving ? "Saving…" : "Save"}
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {borrowed && (
+                <section className="scene-borrowed-note">
+                  <Sparkles size={18} />
+                  <div>
+                    <b>This scene stays owned by Hue.</b>
+                    <p>Juno recalls the original Hue resource directly and will never rename,
+                      edit, publish over, or delete it.</p>
+                  </div>
+                </section>
+              )}
 
               <section className="scene-scope">
                 <label>Rooms</label>
                 <div className="scene-room-chips">
                   <button className={draft.rooms.length === 0 ? "on" : ""}
+                          disabled={borrowed}
                           aria-pressed={draft.rooms.length === 0}
                           onClick={() => setRooms([])}>Whole house</button>
                   {project.rooms.map((room) => {
                     const on = draft.rooms.includes(room.id);
                     return (
                       <button key={room.id} className={on ? "on" : ""} aria-pressed={on}
+                              disabled={borrowed}
                               onClick={() => setRooms(on
                                 ? (draft.rooms.length === 1
                                   ? draft.rooms : draft.rooms.filter((id) => id !== room.id))
@@ -264,7 +354,7 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
                 </div>
                 <div className="scene-preset-row">
                   {COLOUR_PRESETS.map((preset) => (
-                    <button key={preset.id} disabled={included === 0} title={preset.hint}
+                    <button key={preset.id} disabled={borrowed || included === 0} title={preset.hint}
                             onClick={() => applyPreset(preset)}>
                       <i style={{ background: preset.kind === "white" && preset.kelvin
                         ? colourHex({ mode: "cct", kelvin: preset.kelvin })
@@ -275,6 +365,63 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
                 </div>
               </section>
 
+              {!borrowed && (
+                <section className="scene-dynamic">
+                  <div className="scene-dynamic-head">
+                    <div>
+                      <label className="scene-colour-toggle">
+                        <input type="checkbox" checked={draft.animation.enabled}
+                               onChange={(event) => change({ animation: {
+                                 ...draft.animation, enabled: event.target.checked,
+                               } })} />
+                        <span>Run this scene on the Hue bridge and lights</span>
+                      </label>
+                      <p>No Core REST animation loop is used.</p>
+                    </div>
+                    <Sparkles size={20} />
+                  </div>
+                  {draft.animation.enabled && (
+                    <div className="scene-dynamic-body">
+                      <div>
+                        <label>Dynamic palette</label>
+                        <div className="scene-preset-row">
+                          {DYNAMIC_PALETTES.map((palette) => (
+                            <button key={palette.name}
+                                    className={JSON.stringify(draft.animation.palette)
+                                      === JSON.stringify(palette.colors) ? "on" : ""}
+                                    onClick={() => change({ animation: {
+                                      ...draft.animation,
+                                      palette: palette.colors.map((color) => ({ ...color })),
+                                    } })}>
+                              <i style={{ background: `linear-gradient(135deg,
+                                hsl(${palette.name === "Ember" ? 22 : palette.name === "Ocean" ? 202 : 285} 80% 58%),
+                                hsl(${palette.name === "Ember" ? 48 : palette.name === "Ocean" ? 174 : 140} 75% 50%))` }} />
+                              {palette.name}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <label className="scene-speed">
+                        <span>Animation speed</span>
+                        <input type="range" min={0} max={1} step={0.05}
+                               value={draft.animation.speed ?? 0.5}
+                               onChange={(event) => change({ animation: {
+                                 ...draft.animation, speed: Number(event.target.value),
+                               } })} />
+                        <small>{Math.round((draft.animation.speed ?? 0.5) * 100)}%</small>
+                      </label>
+                      <label className="scene-colour-toggle">
+                        <input type="checkbox" checked={draft.animation.auto_dynamic}
+                               onChange={(event) => change({ animation: {
+                                 ...draft.animation, auto_dynamic: event.target.checked,
+                               } })} />
+                        <span>Start dynamically on an active Hue recall</span>
+                      </label>
+                    </div>
+                  )}
+                </section>
+              )}
+
               <div className="scene-lights">
                 {lights.map((light) => {
                   // A discovery or room-assignment event can add a light while this document is
@@ -284,6 +431,20 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
                   return (
                     <LightEditor key={light.binding.id} light={light} project={project}
                                  setting={setting}
+                                 readOnly={borrowed}
+                                 effect={draft.animation.effects.find(
+                                   (candidate) => candidate.binding === light.binding.id,
+                                 )?.effect}
+                                 onEffect={(effect) => change({ animation: {
+                                   ...draft.animation,
+                                   enabled: draft.animation.enabled || !!effect,
+                                   effects: [
+                                     ...draft.animation.effects.filter(
+                                       (candidate) => candidate.binding !== light.binding.id,
+                                     ),
+                                     ...(effect ? [{ binding: light.binding.id, effect }] : []),
+                                   ],
+                                 } })}
                                  onChange={(next) => setSetting(light.binding.id, next)} />
                   );
                 })}
@@ -310,10 +471,13 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
   );
 }
 
-function LightEditor({ light, setting, project, onChange }: {
+function LightEditor({ light, setting, project, readOnly, effect, onEffect, onChange }: {
   light: EditableLight;
   setting: LightSetting;
   project: Project;
+  readOnly: boolean;
+  effect?: string;
+  onEffect: (effect: string) => void;
   onChange: (setting: LightSetting) => void;
 }) {
   const supportsColour = light.colour || light.cct;
@@ -329,6 +493,7 @@ function LightEditor({ light, setting, project, onChange }: {
       <div className="scene-light-head">
         <label className="scene-include">
           <input type="checkbox" checked={setting.included}
+                 disabled={readOnly}
                  onChange={(event) => update({ included: event.target.checked })} />
           <span>
             <b>{light.binding.name}</b>
@@ -343,11 +508,11 @@ function LightEditor({ light, setting, project, onChange }: {
           <div className="scene-level-row">
             <label htmlFor={`scene-level-${light.binding.id}`}>Brightness</label>
             <input id={`scene-level-${light.binding.id}`} type="range" min={0} max={100}
-                   value={setting.level} disabled={!setting.included}
+                   value={setting.level} disabled={readOnly || !setting.included}
                    onChange={(event) => update({ level: Number(event.target.value) })} />
             <input type="number" min={0} max={100} value={setting.level}
                    aria-label={`${light.binding.name} brightness percent`}
-                   disabled={!setting.included}
+                   disabled={readOnly || !setting.included}
                    onChange={(event) => update({
                      level: Math.min(100, Math.max(0, Number(event.target.value) || 0)),
                    })} />
@@ -357,9 +522,11 @@ function LightEditor({ light, setting, project, onChange }: {
           <div className="scene-power-row">
             <label>Power</label>
             <div role="group" aria-label={`${light.binding.name} power`}>
-              <button className={setting.level === 0 ? "on" : ""} disabled={!setting.included}
+              <button className={setting.level === 0 ? "on" : ""}
+                      disabled={readOnly || !setting.included}
                       onClick={() => update({ level: 0 })}>Off</button>
-              <button className={setting.level > 0 ? "on" : ""} disabled={!setting.included}
+              <button className={setting.level > 0 ? "on" : ""}
+                      disabled={readOnly || !setting.included}
                       onClick={() => update({ level: 100 })}>On</button>
             </div>
           </div>
@@ -369,7 +536,7 @@ function LightEditor({ light, setting, project, onChange }: {
           <div className={`scene-colour${setting.level === 0 ? " unavailable" : ""}`}>
             <label className="scene-colour-toggle">
               <input type="checkbox" checked={setting.colourEnabled}
-                     disabled={!setting.included || setting.level === 0}
+                     disabled={readOnly || !setting.included || setting.level === 0}
                      onChange={(event) => update({ colourEnabled: event.target.checked })} />
               <span>Set colour in this scene</span>
             </label>
@@ -386,6 +553,22 @@ function LightEditor({ light, setting, project, onChange }: {
                              hue={light.colour} kelvin={light.kelvin} />
               </details>
             )}
+          </div>
+        )}
+
+        {(light.device.hue_effects_v2?.length ?? 0) > 0 && (
+          <div className="scene-effect-row">
+            <label htmlFor={`scene-effect-${light.binding.id}`}><Flame size={14} /> Hue effect</label>
+            <select id={`scene-effect-${light.binding.id}`} value={effect ?? ""}
+                    disabled={readOnly || !setting.included}
+                    onChange={(event) => onEffect(event.target.value)}>
+              <option value="">No effect</option>
+              {(light.device.hue_effects_v2 ?? []).filter(
+                (value) => value !== "no_effect",
+              ).map((value) => (
+                <option key={value} value={value}>{value.replaceAll("_", " ")}</option>
+              ))}
+            </select>
           </div>
         )}
       </div>

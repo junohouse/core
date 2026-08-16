@@ -1257,7 +1257,34 @@ impl Runtime {
             if steps.is_empty() {
                 continue;
             }
-            self.project.put_scene(&scene.title, rooms, steps);
+            if let Some(native) = &scene.native {
+                let mut controllers: Vec<crate::driver::DeviceId> = steps
+                    .iter()
+                    .filter_map(|step| self.project.binding(step.binding))
+                    .map(|binding| self.project.scene_controller(binding.device))
+                    .collect();
+                controllers.sort_unstable();
+                controllers.dedup();
+                let [controller] = controllers.as_slice() else {
+                    problems.push(format!(
+                        "{}: imported native scene does not resolve to one controller",
+                        scene.title
+                    ));
+                    continue;
+                };
+                self.project.put_borrowed_scene(
+                    &scene.title,
+                    rooms,
+                    steps,
+                    crate::house::scene::BorrowedScene {
+                        controller: *controller,
+                        resource: native.resource.clone(),
+                        dynamic_palette: native.dynamic_palette,
+                    },
+                );
+            } else {
+                self.project.put_scene(&scene.title, rooms, steps);
+            }
             made.push(scene.title.clone());
         }
         (made, problems)

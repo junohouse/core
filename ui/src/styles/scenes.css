@@ -36,7 +36,8 @@
 .scene-editor-head { display:flex; align-items:flex-end; gap:10px; margin-bottom:18px; }
 .scene-name-field { min-width:180px; max-width:460px; flex:1; }
 .scene-name-field input { width:100%; min-height:38px; font-size:16px; font-weight:600; }
-.scene-actions { display:flex; align-items:center; gap:7px; margin-left:auto; }
+.scene-actions { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap;
+  gap:7px; margin-left:auto; }
 .scene-actions .danger { color:var(--dim); }
 
 .scene-scope { margin-bottom:16px; }
@@ -58,6 +59,21 @@
 .scene-preset-row button { display:flex; align-items:center; gap:5px; background:var(--side); }
 .scene-preset-row button:disabled { opacity:.45; cursor:not-allowed; }
 .scene-preset-row i { width:12px; height:12px; border-radius:50%; border:1px solid #ffffff2f; }
+.scene-preset-row button.on { color:var(--text); border-color:var(--accent); background:#6ea8ff1f; }
+
+.scene-borrowed-note, .scene-dynamic { margin-bottom:16px; padding:12px 14px;
+  border:1px solid #6ea8ff55; border-radius:10px; background:#6ea8ff0c; }
+.scene-borrowed-note { display:flex; align-items:flex-start; gap:10px; }
+.scene-borrowed-note svg { flex:none; margin-top:1px; color:var(--accent); }
+.scene-borrowed-note p, .scene-dynamic p { margin:2px 0 0; color:var(--dim); font-size:11px; }
+.scene-dynamic-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.scene-dynamic-head > svg { color:var(--accent); }
+.scene-dynamic-body { display:grid; gap:13px; margin-top:12px; padding-top:12px;
+  border-top:1px solid var(--line); }
+.scene-speed { display:grid; grid-template-columns:auto minmax(120px,280px) 38px; align-items:center;
+  gap:10px; margin:0; }
+.scene-speed input { accent-color:var(--accent); }
+.scene-speed small { color:var(--dim); font-variant-numeric:tabular-nums; }
 
 .scene-lights { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(330px,100%),1fr));
   gap:12px; align-items:start; }
@@ -99,6 +115,10 @@
 .scene-colour summary small { font-size:10px; }
 .scene-colour details[open] summary { margin-bottom:12px; border-color:var(--accent); }
 .scene-colour .colourfield { max-width:260px; margin:0 auto 4px; }
+.scene-effect-row { display:flex; align-items:center; justify-content:space-between; gap:10px;
+  border-top:1px solid var(--line); padding-top:11px; }
+.scene-effect-row label { display:flex; align-items:center; gap:6px; margin:0; }
+.scene-effect-row select { max-width:150px; text-transform:capitalize; }
 .scene-no-lights { grid-column:1/-1; min-height:190px; display:grid; place-items:center;
   align-content:center; gap:6px; border:1px dashed var(--line); border-radius:10px; color:var(--dim); }
 .scene-no-lights p { margin:0; color:var(--text); }

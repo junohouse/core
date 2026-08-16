@@ -12,7 +12,8 @@ use crate::driver::host::HttpRequest;
 use crate::driver::manifest::{LocalId, Manifest};
 use crate::driver::{
     Args, DeviceId, DriverModule, GroupDisposition, GroupMember, GroupOperation, GroupRequest,
-    GroupResponse, HostCall, Instance,
+    GroupResponse, HostCall, Instance, SceneAction, SceneEffect, SceneMember, SceneOperation,
+    SceneOwnership, ScenePaletteColor, SceneRequest, SceneResponse,
 };
 use crate::house::project::{BindingId, Project};
 use driver_sdk::proxy::{CallError, ProxyRegistry, Resolved};
@@ -3012,6 +3013,187 @@ impl Runtime {
                     );
                 }
             }
+            self.process(member.device, safe, depth, events)?;
+        }
+        Ok(Some(response))
+    }
+
+    /// Ask the one controller behind a scene to publish, describe, detach, or recall it.
+    pub fn scene_native(
+        &mut self,
+        scene: crate::house::scene::SceneId,
+        operation: SceneOperation,
+    ) -> Result<(SceneResponse, Vec<Event>), String> {
+        if self.project.scene(scene).is_none() {
+            return Err(format!("no scene {scene}"));
+        }
+        let mut events = Vec::new();
+        let response = self
+            .invoke_native_scene(scene, operation, 0, &mut events)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        Ok((response, events))
+    }
+
+    /// Build a provider request only when every scene light resolves to one opted-in controller.
+    fn invoke_native_scene(
+        &mut self,
+        scene_id: crate::house::scene::SceneId,
+        operation: SceneOperation,
+        depth: u32,
+        events: &mut Vec<Event>,
+    ) -> Result<Option<SceneResponse>, DispatchError> {
+        use crate::house::scene::SceneAuthority;
+
+        let Some(scene) = self.project.scene(scene_id).cloned() else {
+            return Ok(None);
+        };
+        let mut actions: BTreeMap<(DeviceId, LocalId), Vec<SceneAction>> = BTreeMap::new();
+        for step in &scene.steps {
+            let Some(binding) = self.project.binding(step.binding) else {
+                continue;
+            };
+            actions
+                .entry((binding.device, binding.local))
+                .or_default()
+                .push(SceneAction {
+                    command: step.command.clone(),
+                    args: step.args.clone(),
+                });
+        }
+        if actions.is_empty() {
+            return Ok(None);
+        }
+
+        let mut members = Vec::new();
+        let mut controllers = Vec::new();
+        for ((device, proxy), actions) in actions {
+            let Some(instance) = self.instances.get(&device).cloned() else {
+                return Ok(None);
+            };
+            controllers.push(self.project.scene_controller(device));
+            members.push(SceneMember {
+                device,
+                proxy,
+                instance,
+                actions,
+            });
+        }
+        controllers.sort_unstable();
+        controllers.dedup();
+        let controller = match &scene.borrowed {
+            Some(source) => {
+                if controllers.iter().any(|candidate| *candidate != source.controller) {
+                    return Ok(None);
+                }
+                source.controller
+            }
+            None => {
+                let [controller] = controllers.as_slice() else {
+                    return Ok(None);
+                };
+                *controller
+            }
+        };
+        let Some(provider) = self.project.device(controller) else {
+            return Ok(None);
+        };
+        let Some(loaded) = self.drivers.get(&provider.driver_id) else {
+            return Ok(None);
+        };
+        if !loaded.manifest.driver.scene_control {
+            return Ok(None);
+        }
+        let module = loaded.module.clone();
+        let effects = scene
+            .animation
+            .effects
+            .iter()
+            .filter_map(|effect| {
+                let binding = self.project.binding(effect.binding)?;
+                Some(SceneEffect {
+                    device: binding.device,
+                    effect: effect.effect.clone(),
+                })
+            })
+            .collect();
+        let request = SceneRequest {
+            scene: scene.id,
+            name: scene.title.clone(),
+            ownership: match scene.authority {
+                SceneAuthority::Juno => SceneOwnership::Juno,
+                SceneAuthority::Borrowed => SceneOwnership::Borrowed,
+            },
+            resource: scene.borrowed.as_ref().map(|source| source.resource.clone()),
+            members,
+            animation: crate::driver::SceneAnimation {
+                enabled: scene.animation.enabled,
+                palette: scene
+                    .animation
+                    .palette
+                    .iter()
+                    .map(|color| ScenePaletteColor {
+                        x: color.x,
+                        y: color.y,
+                        brightness: color.brightness,
+                    })
+                    .collect(),
+                speed: scene.animation.speed,
+                auto_dynamic: scene.animation.auto_dynamic,
+                effects,
+            },
+            operation,
+        };
+        let member_devices: std::collections::BTreeSet<DeviceId> =
+            request.members.iter().map(|member| member.device).collect();
+        let Some(instance) = self.instances.get_mut(&controller) else {
+            return Err(DispatchError::NoDriver(controller));
+        };
+        let mut response = module.on_scene(instance, &request);
+        if !matches!(
+            response.disposition,
+            GroupDisposition::Handled | GroupDisposition::Queued
+        ) {
+            response.calls.clear();
+            response.members.clear();
+            return Ok(Some(response));
+        }
+
+        self.process(
+            controller,
+            std::mem::take(&mut response.calls),
+            depth,
+            events,
+        )?;
+        for mut member in std::mem::take(&mut response.members) {
+            if !member_devices.contains(&member.device) {
+                self.record_log(
+                    Some(controller),
+                    "warn",
+                    format!(
+                        "native scene provider returned state for non-member device {}",
+                        member.device
+                    ),
+                );
+                continue;
+            }
+            if let Some(scratch) = member.scratch.take()
+                && let Some(instance) = self.instances.get_mut(&member.device)
+            {
+                instance.scratch = scratch;
+            }
+            let safe: Vec<HostCall> = member
+                .calls
+                .into_iter()
+                .filter(|call| {
+                    matches!(
+                        call,
+                        HostCall::Notify { .. }
+                            | HostCall::SetState { .. }
+                            | HostCall::Log { .. }
+                    )
+                })
+                .collect();
             self.process(member.device, safe, depth, events)?;
         }
         Ok(Some(response))

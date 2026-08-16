@@ -579,6 +579,51 @@ fn a_written_scene_can_be_renamed_and_edited_by_id() {
     assert_eq!(scenes[0]["steps"][0]["args"]["level"], 18);
 }
 
+/// A Hue import is a borrowed handle, not a writable copy. Both mutation doors enforce that
+/// boundary, even when a caller bypasses the editor and posts directly to Core.
+#[test]
+fn a_borrowed_scene_cannot_be_edited_or_deleted() {
+    let (mut rt, lounge, lamp, _) = house();
+    let device = rt.project.binding(lamp).expect("lamp binding").device;
+    let id = rt.project.put_borrowed_scene(
+        "Hue Relax",
+        vec![lounge],
+        vec![junod::house::scene::SceneStep {
+            binding: lamp,
+            command: "set_level".into(),
+            args: Args::from([("level".into(), json!(35))]),
+        }],
+        junod::house::scene::BorrowedScene {
+            controller: device,
+            resource: "hue-scene-relax".into(),
+            dynamic_palette: true,
+        },
+    );
+    let port = start(rt);
+
+    let edited = post_scene(
+        port,
+        json!({
+            "id": id, "title": "Overwrite Hue", "rooms": [lounge],
+            "steps": [{ "binding": lamp, "command": "set_level", "args": { "level": 90 } }],
+        }),
+    );
+    assert!(edited["error"].as_str().unwrap().contains("read-only"));
+
+    let removed = request(
+        port,
+        "POST",
+        "/scene/remove",
+        Some(&json!({ "scene": id }).to_string()),
+    );
+    assert!(removed["error"].as_str().unwrap().contains("cannot be deleted"));
+
+    let scenes = saved_scenes(port);
+    assert_eq!(scenes.len(), 1);
+    assert_eq!(scenes[0]["authority"], "borrowed");
+    assert_eq!(scenes[0]["borrowed"]["resource"], "hue-scene-relax");
+}
+
 /// Preview and bridge translation are both read-only views over the Core scene. A direct light
 /// remains a command target today; bridge children are grouped under their physical controller
 /// for a future native-scene publisher.
@@ -827,6 +872,9 @@ fn re_saving_a_scene_stored_before_the_rooms_were_sorted_replaces_it() {
         title: "Evening".into(),
         rooms: vec![study, lounge],
         steps: Vec::new(),
+        authority: Default::default(),
+        borrowed: None,
+        animation: Default::default(),
     });
     let port = start(rt);
 

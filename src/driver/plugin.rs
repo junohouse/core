@@ -20,6 +20,7 @@
 
 use super::host::{
     Args, DriverModule, GroupRequest, GroupResponse, HostCall, Instance, Request, Response,
+    SceneRequest, SceneResponse,
     SetupStep,
 };
 use crate::driver::manifest::LocalId;
@@ -229,6 +230,16 @@ impl DriverModule for Plugin {
         });
         inst.scratch = response.scratch;
         response.group.unwrap_or_default()
+    }
+
+    fn on_scene(&self, inst: &mut Instance, request: &SceneRequest) -> SceneResponse {
+        let response = self.dispatch(&Request::OnScene {
+            driver_id: self.driver_id.clone(),
+            request: request.clone(),
+            instance: inst.clone(),
+        });
+        inst.scratch = response.scratch;
+        response.scene.unwrap_or_default()
     }
 
     fn on_node_command(
