@@ -30,6 +30,14 @@ pub struct ConversationTurn {
     pub room: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub person: String,
+    /// Which client originated the turn (`expo`, `webui`, `command_tester`, `voice`, …).
+    /// Old stored conversations predate provenance and deserialize as unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub surface: String,
+    /// The complete execution receipt is retained for the command tester/audit view. Prompt
+    /// projection deliberately ignores it; conversation continuity needs words, not tool traces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +63,8 @@ pub struct ConversationWrite {
     pub room: String,
     #[serde(default)]
     pub person: String,
+    #[serde(default)]
+    pub surface: String,
     #[serde(default)]
     pub tool_calls: Vec<Value>,
 }
@@ -149,12 +159,15 @@ impl Conversation {
         let reply = clean(&write.reply, 16_000, "reply", false)?;
         let room = clean(&write.room, 120, "room", false)?;
         let person = clean(&write.person, 120, "person", false)?;
+        let surface = clean(&write.surface, 80, "surface", false)?;
         self.turns.push(ConversationTurn {
             at: now,
             said: said.clone(),
             reply,
             room: room.clone(),
             person,
+            surface,
+            tool_calls: write.tool_calls.clone(),
         });
         self.updated_at = now;
         self.learn_references(&write.tool_calls, &said, &room, now);
@@ -289,6 +302,7 @@ mod tests {
                         reply: "x".repeat(300),
                         room: String::new(),
                         person: String::new(),
+                        surface: String::new(),
                         tool_calls: vec![],
                     },
                     index,
@@ -310,6 +324,7 @@ mod tests {
                 ConversationWrite {
                     conversation: "one".into(), said: "create it".into(), reply: "Done".into(),
                     room: "Kitchen".into(), person: String::new(),
+                    surface: "test".into(),
                     tool_calls: vec![json!({"name":"create_automation","arguments":{"name":"Night"},"result":{"ok":true,"automation":41}})],
                 }, 2,
             ).unwrap();
@@ -319,6 +334,7 @@ mod tests {
                 ConversationWrite {
                     conversation: "one".into(), said: "delete it".into(), reply: "Done".into(),
                     room: "Kitchen".into(), person: String::new(),
+                    surface: "test".into(),
                     tool_calls: vec![json!({"name":"delete_automation","arguments":{"automation":"41"},"result":{"ok":true,"removed":41}})],
                 }, 3,
             ).unwrap();

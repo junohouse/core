@@ -1,5 +1,13 @@
-import type { HouseSnapshot, HouseSnapshotDevice } from "../../api";
+import type { ContextGraph, ContextGraphNode, HouseSnapshot, HouseSnapshotDevice,
+  WorkingMemory } from "../../api";
 import type { AiTestScenario, TestCheck, TestExchange, TestExpectation } from "./model";
+
+type KnowledgeState = {
+  beforeMemories?: WorkingMemory[];
+  afterMemories?: WorkingMemory[];
+  beforeGraph?: ContextGraph;
+  afterGraph?: ContextGraph;
+};
 
 const room = (snapshot: HouseSnapshot, title: string) =>
   snapshot.rooms.find((candidate) => candidate.title === title);
@@ -18,20 +26,91 @@ const allFingerprint = (snapshot: HouseSnapshot) => JSON.stringify(snapshot.room
 
 export function evaluateExpectations(
   expected: TestExpectation[], before: HouseSnapshot, after: HouseSnapshot, exchanges: TestExchange[],
+  knowledge: KnowledgeState = {},
 ): TestCheck[] {
   const replies = exchanges.map(({ turn }) => turn.reply).filter(Boolean).join("\n");
-  return expected.map((condition) => evaluateOne(condition, before, after, exchanges, replies));
+  return expected.map((condition) =>
+    evaluateOne(condition, before, after, exchanges, replies, knowledge));
 }
 
 function evaluateOne(
   condition: TestExpectation, before: HouseSnapshot, after: HouseSnapshot,
-  exchanges: TestExchange[], replies: string,
+  exchanges: TestExchange[], replies: string, knowledge: KnowledgeState,
 ): TestCheck {
+  const calls = exchanges.flatMap(({ turn }) => turn.tool_calls);
+  if (condition.type === "tool_called" || condition.type === "tool_not_called") {
+    const matching = calls.filter((call) => call.name === condition.tool
+      && (!condition.arguments_contain || JSON.stringify(call.arguments).toLocaleLowerCase()
+        .includes(condition.arguments_contain.toLocaleLowerCase())));
+    const required = condition.type === "tool_called" ? condition.min_calls ?? 1 : 0;
+    const passed = condition.type === "tool_called" ? matching.length >= required : matching.length === 0;
+    return { passed,
+      label: `${condition.tool} ${condition.type === "tool_called" ? `is called${required > 1 ? ` at least ${required} times` : ""}` : "is not called"}${condition.arguments_contain ? ` with “${condition.arguments_contain}”` : ""}`,
+      detail: calls.length ? `${matching.length} matching call${matching.length === 1 ? "" : "s"}. Called: ${calls.map((call) => call.name).join(", ")}.` : "No Core tools were called." };
+  }
+  if (condition.type === "graph_schema") {
+    const schema = knowledge.afterGraph?.schema;
+    return { passed: schema === "juno.context_graph.v1", label: "Current context-graph schema",
+      detail: schema ? `Core returned ${schema}.` : "No context graph was captured." };
+  }
+  if (condition.type === "graph_relations") {
+    const relations = [...new Set((knowledge.afterGraph?.edges ?? []).map((edge) => edge.relation))];
+    const invalid = relations.filter((relation) => !["CONTAINS", "CONNECTS", "ABOUT"].includes(relation));
+    const passed = relations.includes("CONTAINS") && invalid.length === 0;
+    return { passed, label: "Only canonical graph relations",
+      detail: relations.length ? `Relations: ${relations.join(", ")}.` : "No graph edges were captured." };
+  }
+  if (condition.type === "graph_node") {
+    const node = graphNode(knowledge.afterGraph, condition.kind, condition.subject);
+    const value = node?.attributes?.[condition.field];
+    const passed = jsonText(value).includes(condition.contains.toLocaleLowerCase());
+    return { passed, label: `${condition.kind} ${condition.subject} · ${condition.field}`,
+      detail: node ? `${condition.field}: ${JSON.stringify(value ?? null)}.` : "No matching graph node was captured." };
+  }
+  if (condition.type === "memory_count") {
+    const beforeCount = knowledge.beforeMemories?.length;
+    const afterCount = knowledge.afterMemories?.length;
+    const delta = beforeCount == null || afterCount == null ? null : afterCount - beforeCount;
+    return { passed: delta === condition.delta,
+      label: `Memory count ${condition.delta < 0 ? "" : "+"}${condition.delta}`,
+      detail: delta == null ? "No memory snapshots were captured."
+        : `${beforeCount} before, ${afterCount} after (${delta < 0 ? "" : "+"}${delta}).` };
+  }
+  if (condition.type === "memory_absent") {
+    const found = (knowledge.afterMemories ?? []).filter((memory) =>
+      jsonText(memory).includes(condition.contains.toLocaleLowerCase()));
+    return { passed: found.length === 0, label: `No active memory containing “${condition.contains}”`,
+      detail: found.length ? `Found memory ${found.map((memory) => memory.id).join(", ")}.` : "No matching record or projection remains." };
+  }
+  if (condition.type === "memory") {
+    const target = graphNode(knowledge.afterGraph, condition.subject_kind, condition.subject);
+    const candidates = (knowledge.afterMemories ?? []).filter((memory) =>
+      memory.scope === condition.scope
+      && memorySubjectNode(memory) === target?.id
+      && (!condition.person || memory.person?.toLocaleLowerCase() === condition.person.toLocaleLowerCase()));
+    const record = candidates.find((memory) => {
+      // Prior values remain in audit evidence by design. An active-value oracle checks the
+      // structured record projected into the graph, not the historical conversation excerpt.
+      const text = jsonText({ ...memory, evidence: [] });
+      return condition.contains.every((part) => text.includes(part.toLocaleLowerCase()))
+        && !(condition.excludes ?? []).some((part) => text.includes(part.toLocaleLowerCase()));
+    });
+    const projected = Boolean(record && target && knowledge.afterGraph?.edges.some((edge) =>
+      edge.from === `memory:${record.id}` && edge.relation === "ABOUT" && edge.to === target.id));
+    const needsProjection = condition.projected !== false;
+    const passed = Boolean(record) && (!needsProjection || projected);
+    return { passed,
+      label: `${condition.scope} memory ABOUT ${condition.subject}`,
+      detail: !target ? "The canonical subject was not found in the context graph."
+        : !record ? `No matching structured record targets ${target.id}.`
+        : needsProjection && !projected ? `Memory ${record.id} exists but has no ABOUT edge to ${target.id}.`
+        : `Memory ${record.id} is projected ABOUT ${target.id}.` };
+  }
   if (condition.type === "scheduled_room_lights") {
     const wanted = condition.state === "on" ? "all_lights_on" : "all_lights_off";
     const min = condition.min_seconds ?? 1;
     const max = condition.max_seconds ?? 86_400;
-    const schedules = exchanges.flatMap(({ turn }) => turn.tool_calls)
+    const schedules = calls
       .filter((call) => call.name === "schedule_actions")
       .map((call) => ({ delay: Number(call.arguments.delay_seconds),
         actions: Array.isArray(call.arguments.actions) ? call.arguments.actions : [] }));
@@ -54,7 +133,7 @@ function evaluateOne(
     return { passed, label: "No device state changes", detail: passed ? "Snapshot is unchanged." : "At least one device changed." };
   }
   if (condition.type === "asks") {
-    const passed = /\?|\b(which|what room|where|did you mean|could you clarify)\b/i.test(replies);
+    const passed = /\?|\b(which|who|whose|what room|where|did you mean|do you mean|could you clarify|need to know)\b/i.test(replies);
     return { passed, label: "AI asks for clarification", detail: replies || "The AI returned no words." };
   }
   if (condition.type === "reply_contains" || condition.type === "reply_excludes") {
@@ -80,6 +159,40 @@ function evaluateOne(
     const changed = afterLights.filter((device) => beforeById.get(device.id) !== fingerprint(device));
     return { passed: changed.length === 0, label: `${condition.room} stays unchanged`,
       detail: changed.length ? `Changed: ${changed.map((device) => device.name).join(", ")}.` : "Every light kept its raw state." };
+  }
+  if (condition.type === "room_has_light_on") {
+    const tolerance = condition.tolerance ?? 3;
+    const active = afterLights.filter((device) => device.active);
+    const atLevel = condition.level == null ? active : active.filter((device) =>
+      Math.abs(rawLevel(device) - condition.level!) <= tolerance);
+    const passed = atLevel.length > 0;
+    return {
+      passed,
+      label: `${condition.room} has useful light${condition.level == null ? "" : ` near ${condition.level}%`}`,
+      detail: passed
+        ? `${atLevel.map((device) => device.name).join(", ")} ${atLevel.length === 1 ? "is" : "are"} on${condition.level == null ? "" : ` within ${tolerance}% of ${condition.level}%`}.`
+        : condition.level == null ? "No light in the room is on."
+        : `No active light is within ${tolerance}% of ${condition.level}%.`,
+    };
+  }
+  if (condition.type === "room_lights_dimmer") {
+    // For a follow-up such as “a little dimmer,” compare with the preceding turn. For a
+    // one-turn request, compare with the scenario's starting world.
+    const baseline = exchanges.length > 1 ? exchanges.at(-2)?.after ?? before : before;
+    const baselineLevels = new Map(lights(baseline, condition.room).map((device) =>
+      [device.id, rawLevel(device)]));
+    const reduced = afterLights.filter((device) => {
+      const prior = baselineLevels.get(device.id);
+      return prior != null && rawLevel(device) < prior;
+    });
+    const stillLit = afterLights.some((device) => device.active);
+    const passed = reduced.length > 0 && stillLit;
+    return {
+      passed,
+      label: `${condition.room} becomes softer without going dark`,
+      detail: passed ? `Dimmed: ${reduced.map((device) => device.name).join(", ")}.`
+        : !reduced.length ? "No light became dimmer." : "The room went completely dark.",
+    };
   }
   const expectedOn = condition.state === "on";
   const stateMisses = afterLights.filter((device) => device.active !== expectedOn);
@@ -110,5 +223,28 @@ export function snapshotChanges(before: HouseSnapshot, after: HouseSnapshot) {
 export function recheck(scenario: AiTestScenario, expected: TestExpectation[]) {
   if (!scenario.result || scenario.result.error) return { ...scenario, expected };
   return { ...scenario, expected, result: { ...scenario.result,
-    checks: evaluateExpectations(expected, scenario.result.before, scenario.result.after, scenario.result.exchanges) } };
+    checks: evaluateExpectations(expected, scenario.result.before, scenario.result.after,
+      scenario.result.exchanges, scenario.result) } };
+}
+
+function jsonText(value: unknown) {
+  return JSON.stringify(value ?? "").toLocaleLowerCase();
+}
+
+function graphNode(graph: ContextGraph | undefined, kind: string, subject: string): ContextGraphNode | undefined {
+  const wanted = subject.trim().toLocaleLowerCase();
+  return graph?.nodes.find((node) => {
+    if (node.kind !== kind) return false;
+    if (!wanted || kind === "house") return true;
+    const attributes = node.attributes ?? {};
+    const names = [node.id, attributes.name, attributes.title, attributes.key,
+      ...(Array.isArray(attributes.aliases) ? attributes.aliases : [])];
+    return names.some((name) => String(name ?? "").toLocaleLowerCase() === wanted);
+  });
+}
+
+function memorySubjectNode(memory: WorkingMemory) {
+  if (memory.subject.kind === "house") return "house";
+  if (memory.subject.kind === "person") return `person:${memory.subject.id.trim().toLocaleLowerCase()}`;
+  return `${memory.subject.kind}:${memory.subject.id}`;
 }

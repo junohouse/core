@@ -2184,6 +2184,11 @@ impl Runtime {
     /// Run every loaded device's `on_bind`. Serial ports get configured here.
     pub fn bind_all(&mut self) -> Result<Vec<Event>, DispatchError> {
         let mut events = Vec::new();
+        // A house is not a transaction. One bridge being offline at startup must not keep
+        // every device after it from binding — especially integrations whose own transports
+        // would otherwise never be opened. Preserve the first error for callers that care,
+        // but finish the pass so each independent device gets its chance to recover.
+        let mut first_error = None;
         for device in self
             .project
             .devices
@@ -2199,9 +2204,16 @@ impl Runtime {
                 continue;
             };
             let calls = module.on_bind(inst);
-            self.process(device, calls, 0, &mut events)?;
+            if let Err(error) = self.process(device, calls, 0, &mut events)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
-        Ok(events)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(events),
+        }
     }
 
     /// Re-bind every device whose poll interval has come due.
@@ -3505,6 +3517,23 @@ impl Runtime {
         node: &crate::driver::Node,
         room: crate::house::project::RoomId,
     ) -> Result<DeviceId, String> {
+        self.adopt_presented_node(driver_id, coord, node, Some(room), true)
+    }
+
+    /// Adopt an offered node, with control over whether its suggested room may create one.
+    ///
+    /// Manual adoption treats a commissioned system's room title as authoritative and may make
+    /// that room. Automatic adoption is deliberately narrower: it files an exact match, while a
+    /// mismatch stays unplaced for the installer to move. That keeps a Sonos player named
+    /// "Lounge TV" from manufacturing a second physical room beside "Living Room".
+    fn adopt_presented_node(
+        &mut self,
+        driver_id: &str,
+        coord: DeviceId,
+        node: &crate::driver::Node,
+        fallback: Option<crate::house::project::RoomId>,
+        create_suggested_room: bool,
+    ) -> Result<DeviceId, String> {
         if self.drivers.get(driver_id).is_none() {
             return Err(format!("driver `{driver_id}` is not loaded"));
         }
@@ -3521,7 +3550,24 @@ impl Runtime {
             .resolve(&node.capabilities)
             .map_err(|e| e.join("; "))?;
 
-        let target = self.room_named(&node.room, Some(room)).unwrap_or(room);
+        let suggested = node.room.trim();
+        let target = if create_suggested_room {
+            self.room_named(suggested, fallback)
+        } else if suggested.is_empty() {
+            fallback
+        } else {
+            self.project
+                .rooms
+                .iter()
+                .find(|room| {
+                    room.title.eq_ignore_ascii_case(suggested)
+                        || room
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.eq_ignore_ascii_case(suggested))
+                })
+                .map(|room| room.id)
+        };
 
         let (device, binding) = self
             .project
@@ -3544,7 +3590,9 @@ impl Runtime {
             Self::SETTINGS_PROPERTY,
             Value::from(node.settings.clone()),
         );
-        self.project.assign(target, binding);
+        if let Some(target) = target {
+            self.project.assign(target, binding);
+        }
 
         // An offered node already said whether the coordinator can reach it. Keep that answer
         // when it becomes a device: otherwise a newly added battery sensor reads "not reported
@@ -3859,11 +3907,12 @@ impl Runtime {
             // must still redraw the instant the Zigbee access point streams it in.
             self.touched();
 
-            // Some already-commissioned systems own an authoritative room inventory. Their
-            // manifest can opt into adopting that snapshot immediately: each node's current
-            // title is matched exactly to a Juno room (or creates it), so importing Sonos does
-            // not become a second room-by-room transcription exercise. Open mesh/radio drivers
-            // leave this false because hearing something is not consent to add it.
+            // Some already-commissioned systems own an authoritative device inventory. Their
+            // manifest can opt into adopting that snapshot immediately. A node whose current
+            // title matches a Juno room is filed there; a mismatch remains an ordinary unplaced
+            // device for the installer to move. In particular, a Sonos player named "Lounge TV"
+            // must not create a second physical room beside "Living Room". Open mesh/radio
+            // drivers leave this false because hearing something is not consent to add it.
             if auto_adopt {
                 let fallback = self.project.rooms.first().map(|room| room.id);
                 for node in automatic {
@@ -3879,10 +3928,9 @@ impl Runtime {
                         );
                         continue;
                     }
-                    // A non-empty node room wins inside `adopt_node`; zero is never used in that
-                    // case. An unnamed node only reaches here when a real fallback exists.
-                    let target = fallback.unwrap_or(0);
-                    if let Err(error) = self.adopt_node(&driver_id, coord, &node, target) {
+                    if let Err(error) =
+                        self.adopt_presented_node(&driver_id, coord, &node, fallback, false)
+                    {
                         self.record_log(
                             Some(coord),
                             "warn",
@@ -4377,6 +4425,12 @@ impl Runtime {
                 // What this device has behind it, from a driver running in this process. The
                 // adapter path arrives at the same function — see `present_nodes`.
                 HostCall::Present { nodes } => self.present_nodes(device, nodes, events),
+                // Provider-owned scenes found by an already-adopted controller. Resolving stable
+                // child properties here keeps Core ids out of the driver ABI and, critically,
+                // only creates read-only borrowed handles: this path has no provider write.
+                HostCall::BorrowedScenes { scenes } => {
+                    self.import_borrowed_scene_snapshots(device, scenes);
+                }
                 // The inputs this device turned out to have. Replaces the manifest's guess for
                 // this one unit — see `Device::dynamic_connections`.
                 HostCall::Connections { connections } => {
@@ -4415,26 +4469,109 @@ impl Runtime {
                         self.derive_state(binding, &key, events);
                     }
                 }
-                // Not implemented here yet.
-                //
-                // `BorrowedScenes` arrived in driver-sdk ahead of the core side — it is how a
-                // bridge hands over the scenes it already owns, read-only, for `Recall`. Whoever
-                // is building that will replace this; until then a driver emitting one gets a log
-                // rather than a panic, because a `todo!()` in the dispatch path takes the whole
-                // controller down over a feature nothing is using yet.
-                HostCall::BorrowedScenes { scenes } => {
-                    self.record_log(
-                        Some(device),
-                        "warn",
-                        &format!(
-                            "offered {} borrowed scene(s); core does not import them yet",
-                            scenes.len()
-                        ),
-                    );
-                }
             }
         }
         Ok(())
+    }
+
+    /// Reconcile provider scenes discovered by a controller that is already in the project.
+    ///
+    /// Setup imports refer to the candidate list being adopted. At runtime that list no longer
+    /// exists, so a snapshot refers to children by the stable properties the driver installed.
+    /// Matching is deliberately confined to this controller's children: a second Hue bridge may
+    /// use the same vendor-local id without being allowed to capture this one's scene.
+    fn import_borrowed_scene_snapshots(
+        &mut self,
+        controller: DeviceId,
+        scenes: Vec<crate::driver::BorrowedSceneSnapshot>,
+    ) {
+        let scene_control = self
+            .project
+            .device(controller)
+            .and_then(|device| self.drivers.get(&device.driver_id))
+            .is_some_and(|loaded| loaded.manifest.driver.scene_control);
+        if !scene_control {
+            self.record_log(
+                Some(controller),
+                "warn",
+                "driver attempted to import borrowed scenes without declaring scene_control",
+            );
+            return;
+        }
+
+        let children: Vec<DeviceId> = self.project.children_of(controller).map(|d| d.id).collect();
+        for snapshot in scenes {
+            if snapshot.title.trim().is_empty() || snapshot.resource.trim().is_empty() {
+                self.record_log(
+                    Some(controller),
+                    "warn",
+                    "driver offered a borrowed scene without a name or resource id",
+                );
+                continue;
+            }
+
+            let mut rooms = Vec::new();
+            let mut steps = Vec::new();
+            for offered in snapshot.steps {
+                if offered.properties.is_empty() {
+                    continue;
+                }
+                let matching: Vec<DeviceId> = children
+                    .iter()
+                    .copied()
+                    .filter(|child| {
+                        self.project.device(*child).is_some_and(|device| {
+                            offered
+                                .properties
+                                .iter()
+                                .all(|(name, value)| device.properties.get(name) == Some(value))
+                        })
+                    })
+                    .collect();
+                let [target] = matching.as_slice() else {
+                    self.record_log(
+                        Some(controller),
+                        "warn",
+                        format!(
+                            "borrowed scene `{}` could not resolve one installed child for {:?}",
+                            snapshot.title, offered.properties
+                        ),
+                    );
+                    continue;
+                };
+                let Some(binding) = self.project.binding_of(*target, offered.proxy) else {
+                    continue;
+                };
+                if let Some(room) = self.project.room_of(binding) {
+                    rooms.push(room);
+                }
+                steps.push(crate::house::scene::SceneStep {
+                    binding,
+                    command: offered.command,
+                    args: offered.args,
+                });
+            }
+            if steps.is_empty() {
+                continue;
+            }
+            rooms.sort_unstable();
+            rooms.dedup();
+            let borrowed = crate::house::scene::BorrowedScene {
+                controller,
+                resource: snapshot.resource,
+                dynamic_palette: snapshot.dynamic_palette,
+            };
+            let unchanged = self.project.scenes.iter().any(|scene| {
+                scene.authority == crate::house::scene::SceneAuthority::Borrowed
+                    && scene.title == snapshot.title.trim()
+                    && scene.rooms == rooms
+                    && scene.steps == steps
+                    && scene.borrowed.as_ref() == Some(&borrowed)
+            });
+            self.project
+                .put_borrowed_scene(&snapshot.title, rooms, steps, borrowed);
+            self.project_dirty |= !unchanged;
+        }
     }
 
     fn emit(

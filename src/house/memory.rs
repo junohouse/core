@@ -65,6 +65,16 @@ pub struct Proposal {
     pub because: String,
 }
 
+/// A proposed observation about any stable entity in the current context graph.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ObjectProposal {
+    /// Exact graph id, for example `device:12` or `connector:ground:door-3`.
+    pub subject: String,
+    pub note: String,
+    #[serde(default)]
+    pub because: String,
+}
+
 /// Why a proposed note was not taken.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Refused {
@@ -272,6 +282,100 @@ pub fn propose(
     Ok(Note { id, ..note })
 }
 
+/// Queue an observation about any current graph entity. Never believed by this call.
+pub fn propose_about(
+    rt: &Runtime,
+    store: &Store,
+    proposal: &ObjectProposal,
+    now: i64,
+) -> std::result::Result<Note, Refused> {
+    let refuse = |because: &'static str, detail: String| Refused { because, detail };
+    let subject = proposal.subject.trim();
+    let graph = crate::house::context_graph::ContextGraph::current(rt, None);
+    let Some(entity) = graph.node(subject) else {
+        return Err(refuse(
+            "that object is not in the current house graph",
+            format!("use an exact context-graph id; `{subject}` does not exist"),
+        ));
+    };
+    if matches!(entity.kind.as_str(), "memory" | "note" | "outside") {
+        return Err(refuse(
+            "that graph node cannot carry a note",
+            format!(
+                "attach the observation to the house object itself, not a {} node",
+                entity.kind
+            ),
+        ));
+    }
+
+    let text = proposal.note.trim();
+    if text.chars().count() < MIN_LENGTH {
+        return Err(refuse(
+            "that is too short to be worth remembering",
+            format!(
+                "{} characters, and {MIN_LENGTH} is the floor",
+                text.chars().count()
+            ),
+        ));
+    }
+    if text.chars().count() > MAX_LENGTH {
+        return Err(refuse(
+            "that is too long for an object note",
+            format!(
+                "{} characters, and {MAX_LENGTH} is the ceiling",
+                text.chars().count()
+            ),
+        ));
+    }
+    if instruction_shaped(text) {
+        return Err(refuse(
+            "that is a routine, not a note",
+            "a note says what is true about an object; anything that says what the house should do must use the routine path".into(),
+        ));
+    }
+
+    let existing = store
+        .notes(None)
+        .map_err(|e| refuse("the note could not be stored", e.to_string()))?;
+    let mine = existing
+        .iter()
+        .filter(|note| note.room == subject)
+        .collect::<Vec<_>>();
+    if mine.iter().filter(|note| note.review != "rejected").count() >= MAX_PER_ROOM {
+        return Err(refuse(
+            "this object already knows enough",
+            format!("{MAX_PER_ROOM} notes is the cap; forget one before adding another"),
+        ));
+    }
+    let print = fingerprint(text);
+    if let Some(seen) = mine.iter().find(|note| note.fingerprint == print) {
+        return Err(refuse(
+            "the house already knows that",
+            format!("noted already, and {}", seen.review),
+        ));
+    }
+
+    // `room` is the historic column name. For graph notes it carries the stable subject id; this
+    // preserves old databases and their per-target uniqueness without a destructive table copy.
+    let note = Note {
+        id: 0,
+        at: now,
+        room: subject.to_string(),
+        note: text.to_string(),
+        because: proposal.because.trim().to_string(),
+        source: "assistant".into(),
+        review: "pending".into(),
+        review_notes: String::new(),
+        reviewed_at: 0,
+        fingerprint: print,
+    };
+    let id = store
+        .record_note(&note)
+        .map_err(|e| refuse("the note could not be stored", e.to_string()))?
+        .ok_or_else(|| refuse("the house already knows that", note.note.clone()))?;
+    Ok(Note { id, ..note })
+}
+
 /// Approve a note and put it where the house will read it.
 ///
 /// The project rather than the notes table, for the same reason an accepted suggestion becomes a
@@ -288,14 +392,30 @@ pub fn approve(
     let Some(note) = store.notes(None)?.into_iter().find(|n| n.id == id) else {
         return Ok(false);
     };
-    let Some(room) = rt.project.rooms.iter_mut().find(|r| r.key == note.room) else {
-        // The room went away between proposal and review. Rejected rather than dropped, so the
-        // reason is visible to whoever wonders where the note went.
-        store.set_note_review(id, "rejected", "the room no longer exists", now)?;
-        return Ok(false);
-    };
-    if !room.context.learned.iter().any(|n| n == &note.note) {
-        room.context.learned.push(note.note.clone());
+    if let Some(room) = rt.project.rooms.iter_mut().find(|r| r.key == note.room) {
+        if !room.context.learned.iter().any(|n| n == &note.note) {
+            room.context.learned.push(note.note.clone());
+        }
+    } else {
+        let target_exists = crate::house::context_graph::ContextGraph::current(rt, None)
+            .node(&note.room)
+            .is_some();
+        if !target_exists {
+            // The object went away between proposal and review. Rejected rather than dropped, so
+            // the reason is visible to whoever wonders where the note went.
+            store.set_note_review(id, "rejected", "the graph object no longer exists", now)?;
+            return Ok(false);
+        }
+        if !rt.project.context_notes.iter().any(|known| known.id == id) {
+            rt.project
+                .context_notes
+                .push(crate::house::project::ContextNote {
+                    id,
+                    subject: note.room.clone(),
+                    text: note.note.clone(),
+                    source: note.source.clone(),
+                });
+        }
     }
     store.set_note_review(id, "approved", verdict_notes, now)?;
     Ok(true)
@@ -319,6 +439,7 @@ pub fn reject(
     if let Some(room) = rt.project.rooms.iter_mut().find(|r| r.key == note.room) {
         room.context.learned.retain(|n| n != &note.note);
     }
+    rt.project.context_notes.retain(|known| known.id != id);
     store.set_note_review(id, "rejected", verdict_notes, now)?;
     Ok(true)
 }
@@ -326,11 +447,17 @@ pub fn reject(
 /// Notes nobody has looked at yet, with the room they are about, ready for a review pass.
 pub fn awaiting_review(rt: &Runtime, store: &Store) -> Result<Vec<serde_json::Value>> {
     let mut out = Vec::new();
+    let graph = crate::house::context_graph::ContextGraph::current(rt, None);
     for note in store.notes(Some("pending"))? {
         let room = rt.project.rooms.iter().find(|r| r.key == note.room);
+        let entity = graph.node(&note.room);
         out.push(serde_json::json!({
             "id": note.id,
             "room": room.map(|r| r.title.clone()).unwrap_or_else(|| note.room.clone()),
+            "subject": entity.map(|entity| entity.id.clone())
+                .or_else(|| room.map(|room| format!("room:{}", room.id))),
+            "subject_kind": entity.map(|entity| entity.kind.clone())
+                .or_else(|| room.map(|_| "room".to_string())),
             "note": note.note,
             "because": note.because,
             "at": note.at,
@@ -356,6 +483,7 @@ pub fn forget(rt: &mut Runtime, store: &Store, id: i64) -> Result<bool> {
     if let Some(room) = rt.project.rooms.iter_mut().find(|r| r.key == note.room) {
         room.context.learned.retain(|n| n != &note.note);
     }
+    rt.project.context_notes.retain(|known| known.id != id);
     store.forget_note(id)
 }
 
@@ -366,4 +494,59 @@ pub fn room_of(rt: &Runtime, note: &Note) -> Option<RoomId> {
         .iter()
         .find(|r| r.key == note.room)
         .map(|r| r.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::house::context_graph::ContextGraph;
+    use driver_sdk::proxy::registry::ProxyRegistry;
+
+    #[test]
+    fn object_notes_are_invisible_until_approved_and_removable_afterward() {
+        let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+        let room = rt.project.add_room("study", "Study");
+        let store = Store::memory().unwrap();
+        let proposal = ObjectProposal {
+            subject: format!("room:{room}"),
+            note: "The west corner is noticeably warmer in late afternoon.".into(),
+            because: "The resident pointed it out twice.".into(),
+        };
+
+        let pending = propose_about(&rt, &store, &proposal, 10).unwrap();
+        assert!(rt.project.context_notes.is_empty());
+        assert!(
+            ContextGraph::current(&rt, None)
+                .learned_about(&proposal.subject)
+                .is_empty()
+        );
+
+        assert!(approve(&mut rt, &store, pending.id, "specific and descriptive", 11).unwrap());
+        assert_eq!(
+            ContextGraph::current(&rt, None).learned_about(&proposal.subject),
+            vec![proposal.note.as_str()]
+        );
+
+        assert!(reject(&mut rt, &store, pending.id, "resident corrected it", 12).unwrap());
+        assert!(rt.project.context_notes.is_empty());
+    }
+
+    #[test]
+    fn object_notes_cannot_smuggle_a_routine() {
+        let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+        let room = rt.project.add_room("hall", "Hall");
+        let store = Store::memory().unwrap();
+        let refused = propose_about(
+            &rt,
+            &store,
+            &ObjectProposal {
+                subject: format!("room:{room}"),
+                note: "Always turn the hall light off after midnight.".into(),
+                because: String::new(),
+            },
+            10,
+        )
+        .unwrap_err();
+        assert_eq!(refused.because, "that is a routine, not a note");
+    }
 }

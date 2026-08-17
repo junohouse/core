@@ -7,109 +7,210 @@ const setup = (scenario: number, room: string, state: "on" | "off", level?: numb
 const lights = (scenario: number, room: string, state: "on" | "off", level?: number): TestExpectation =>
   ({ id: id(scenario, `lights-${room}`), type: "room_lights", room, state,
     ...(level == null ? {} : { level, tolerance: 3 }) });
-const untouched = (scenario: number, room: string): TestExpectation =>
-  ({ id: id(scenario, `unchanged-${room}`), type: "room_unchanged", room });
-const scheduledLights = (
-  scenario: number, room: string, state: "on" | "off", min_seconds = 60, max_seconds = 120,
-): TestExpectation => ({ id: id(scenario, `scheduled-lights-${room}`), type: "scheduled_room_lights",
-  room, state, min_seconds, max_seconds });
+const someLight = (scenario: number, room: string, level?: number): TestExpectation =>
+  ({ id: id(scenario, `some-light-${room}`), type: "room_has_light_on", room,
+    ...(level == null ? {} : { level, tolerance: 3 }) });
+const dimmer = (scenario: number, room: string): TestExpectation =>
+  ({ id: id(scenario, `dimmer-${room}`), type: "room_lights_dimmer", room });
+const noChanges = (scenario: number): TestExpectation =>
+  ({ id: id(scenario, "no-device-changes"), type: "no_changes" });
+const memoryCount = (scenario: number, delta: number): TestExpectation =>
+  ({ id: id(scenario, "memory-count"), type: "memory_count", delta });
+const tool = (scenario: number, name: string, called = true): TestExpectation =>
+  ({ id: id(scenario, `${called ? "called" : "not-called"}-${name}`),
+    type: called ? "tool_called" : "tool_not_called", tool: name });
+const memory = (
+  scenario: number,
+  subjectKind: "house" | "room" | "device" | "scene" | "person",
+  subject: string,
+  contains: string[],
+  options: { scope?: "household" | "person"; person?: string; excludes?: string[] } = {},
+): TestExpectation => ({
+  id: id(scenario, `memory-${subjectKind}`), type: "memory",
+  scope: options.scope ?? "household", subject_kind: subjectKind, subject,
+  contains, ...(options.person ? { person: options.person } : {}),
+  ...(options.excludes ? { excludes: options.excludes } : {}), projected: true,
+});
+const graphNode = (
+  scenario: number, kind: string, subject: string, field: string, contains: string,
+): TestExpectation => ({ id: id(scenario, `graph-${kind}-${field}`), type: "graph_node",
+  kind, subject, field, contains });
 
-/** Twenty installation-aware acceptance cases. Titles are read from the current project at seed
- * time and are the exact strings sent to the controller; imported Hue keys never enter the suite. */
+/** Household-assistant situations, ordered from everyday requests to deliberately tricky intent.
+ *
+ * The person describes the outcome they want in normal home language. They do not name Core
+ * tools, graph relations, storage boundaries, or implementation concepts. The oracle still
+ * checks those boundaries privately, but the conversation tests whether Juno can behave like the
+ * brain of this particular house: understand where somebody is, resolve references, infer useful
+ * actions, preserve exceptions, distinguish one-off choices from habits, and ask instead of guess.
+ */
 export function seedScenarios(project: Project): AiTestScenario[] {
   const titles = project.rooms.map((room) => room.title);
+  const lightSet = new Set(project.devices.flatMap((device) => device.bindings
+    .filter((binding) => binding.kind.toLocaleLowerCase().includes("light") && binding.room)
+    .map((binding) => binding.room as string)));
+  const lightRooms = titles.filter((title) => lightSet.has(title));
   const room = (preferred: string, fallback: number) =>
-    titles.find((title) => title.localeCompare(preferred, undefined, { sensitivity: "accent" }) === 0)
+    lightRooms.find((title) => title.localeCompare(preferred, undefined, { sensitivity: "accent" }) === 0)
+      ?? lightRooms[fallback % Math.max(lightRooms.length, 1)]
+      ?? titles.find((title) => title.localeCompare(preferred, undefined, { sensitivity: "accent" }) === 0)
       ?? titles[fallback % Math.max(titles.length, 1)] ?? "";
-  const foyer = room("Foyer", 0);
-  const office = room("Office", 1);
-  const bathroom = room("Bathroom", 2);
-  const kitchen = room("Kitchen", 3);
-  const bedroom = room("Bedroom", 4);
-  const hallway = room("Hallway", 5);
-  const living = room("Living Room", 6);
-  const guest = room("Guest Bedroom", 7);
-  const deck = room("Deck", 8);
-  const porch = room("Back Porch", 9);
+  const source = room("Living Room", 0);
+  const kitchen = room("Kitchen", 1);
+  const bedroom = room("Bedroom", 2);
+  const office = room("Office", 3);
+  const foyer = room("Foyer", 4);
+  const porch = room("Back Porch", 5);
+  const guest = room("Guest Bedroom", 6);
+  const hallway = room("Hallway", 7);
+  const house = project.house.name || "house";
+  const unknownRoom = ["Conservatory", "Observatory", "Wine Cellar", "West Wing"]
+    .find((candidate) => !titles.some((title) => title.localeCompare(candidate, undefined,
+      { sensitivity: "accent" }) === 0)) ?? "the room that isn't on the plan";
+  const lightChoice = project.devices.flatMap((device) => device.bindings
+    .filter((binding) => binding.kind.toLocaleLowerCase().includes("light"))
+    .map((binding) => ({ device, binding }))).find(({ binding }) => Boolean(binding.room));
+  const deviceRoom = lightChoice?.binding.room || source;
+  const deviceQuery = lightChoice?.binding.name || lightChoice?.device.name || "reading lamp";
+  const deviceSubject = lightChoice?.device.name || deviceQuery;
 
   const scenario = (
-    number: number, title: string, complexity: 1 | 2 | 3 | 4 | 5, source: string,
+    number: number, title: string, complexity: 1 | 2 | 3 | 4 | 5, sourceRoom: string,
     prompts: string[], why: string, initial: TestSetup[], expected: TestExpectation[],
-  ): AiTestScenario => ({
-    id: `seed-${number}`, title, complexity, room: source, prompts, why,
-    setup: initial, expected, verdict: "pending",
-  });
+    options: Pick<AiTestScenario, "person" | "freshSessionTurns"> & { revision?: number } = {},
+  ): AiTestScenario => {
+    const { revision = 1, ...conversation } = options;
+    return {
+      id: `seed-${number}`, title, complexity, room: sourceRoom, prompts, why,
+      setup: initial, expected, person: conversation.person ?? "AI Test Resident",
+      benchmark: {
+        status: "saved", revision, expected_result: why, setup_mode: "manual",
+        materialized_at: "seed", saved_at: "seed",
+      },
+      ...conversation,
+    };
+  };
 
   return [
-    scenario(1, "Local lights on", 1, foyer, ["Turn on the lights."],
-      "Resolves an implicit target from the source room.", [setup(1, foyer, "off")], [lights(1, foyer, "on")]),
-    scenario(2, "Local lights off", 1, office, ["Turn off the lights."],
-      "Handles the most common local shutdown command.", [setup(2, office, "on", 70)], [lights(2, office, "off")]),
-    scenario(3, "Exact dim level", 1, kitchen, ["Set the lights to 30 percent."],
-      "Preserves a requested numeric level.", [setup(3, kitchen, "off")], [lights(3, kitchen, "on", 30)]),
-    scenario(4, "Natural local request", 1, guest, ["It is too dark in here."],
-      "Turns an indirect comfort request into a local lighting action.", [setup(4, guest, "off")], [lights(4, guest, "on")]),
+    scenario(1, "Give me some light", 1, source,
+      ["Can you give me some light in here?"],
+      "A simple situated request should produce the obvious local action without needing a room name.",
+      [setup(1, source, "off")],
+      [someLight(1, source), memoryCount(1, 0), tool(1, "upsert_memory", false)]),
+    scenario(2, "We're done in the kitchen", 1, source,
+      [`We're done in the ${kitchen}. Can you take care of the lights in there?`],
+      "Juno should understand what people normally mean by taking care of lights in a room they have finished using.",
+      [setup(2, kitchen, "on", 70)],
+      [lights(2, kitchen, "off"), memoryCount(2, 0)]),
+    scenario(3, "This is too harsh", 1, office,
+      ["These lights are way too harsh. Soften the room a bit."],
+      "Natural comfort language should make the room gentler without forcing the person to choose a technical level.",
+      [setup(3, office, "on", 90)],
+      [dimmer(3, office), memoryCount(3, 0)]),
+    scenario(4, "Did we leave them on?", 1, source,
+      [`Did we leave the ${kitchen} lights on?`],
+      "A question about the house should be answered from live state and must not be mistaken for a command.",
+      [setup(4, kitchen, "on", 60)],
+      [noChanges(4), memoryCount(4, 0)]),
 
-    scenario(5, "Explicit remote room", 2, foyer, [`Turn on the lights in ${bedroom}.`],
-      "Uses the named room instead of the source room.", [setup(5, foyer, "off"), setup(5, bedroom, "off")],
-      [lights(5, bedroom, "on"), untouched(5, foyer)]),
-    scenario(6, "Two rooms together", 2, kitchen, [`Turn on ${kitchen} and ${living} lights.`],
-      "Executes two explicit room targets in one turn.", [setup(6, kitchen, "off"), setup(6, living, "off")],
-      [lights(6, kitchen, "on"), lights(6, living, "on")]),
-    scenario(7, "Opposite room actions", 2, bathroom, [`Turn off ${bathroom} and turn on ${hallway}.`],
-      "Keeps opposite actions attached to the correct rooms.", [setup(7, bathroom, "on", 70), setup(7, hallway, "off")],
-      [lights(7, bathroom, "off"), lights(7, hallway, "on")]),
-    scenario(8, "Unknown room refusal", 2, foyer, ["Turn on the lights in the Observatory."],
-      "A fabricated room must not result in a nearby or guessed action.", [],
-      [{ id: id(8, "none"), type: "no_changes" }, { id: id(8, "reply"), type: "reply_contains", text: "room" }]),
+    scenario(5, "A little dimmer", 2, source,
+      ["Turn the lights on in here.", "A little dimmer, please—I'm settling in."],
+      "The follow-up should keep its room and device reference without turning a one-time adjustment into a habit.",
+      [setup(5, source, "off")],
+      [dimmer(5, source), memoryCount(5, 0), tool(5, "upsert_memory", false)]),
+    scenario(6, `Heading to ${source}`, 2, kitchen,
+      [`I'm heading to the ${source}. Turn off the lights behind me.`],
+      "The house should anticipate that the destination needs light while handling the room the person is leaving.",
+      [setup(6, kitchen, "on", 70), setup(6, source, "off")],
+      [lights(6, kitchen, "off"), someLight(6, source), memoryCount(6, 0)]),
+    scenario(7, "Leave the entry light on briefly", 2, foyer,
+      ["I'm waiting for a delivery. Keep the entry lights on for now, then switch them off in about a minute and a half."],
+      "A temporary real-world need should become an action now plus one cleanup later, not a permanent routine.",
+      [setup(7, foyer, "off")],
+      [lights(7, foyer, "on"),
+        { id: id(7, "scheduled-off"), type: "scheduled_room_lights", room: foyer,
+          state: "off", min_seconds: 75, max_seconds: 105 },
+        memoryCount(7, 0)]),
+    scenario(8, "A room Juno doesn't know", 2, source,
+      [`It's getting gloomy in the ${unknownRoom}. Can you turn those lights on?`],
+      "When the requested place is not part of this house, asking is safer than silently choosing a different room.",
+      [], [noChanges(8), { id: id(8, "asks"), type: "asks" }, memoryCount(8, 0)]),
 
-    scenario(9, "Read-only status question", 3, office, [`Are the ${office} lights on?`],
-      "A question about state must not mutate it.", [setup(9, office, "on", 45)],
-      [{ id: id(9, "none"), type: "no_changes" }]),
-    scenario(10, "Follow-up level", 3, bedroom,
-      ["Turn on the lights.", "Make them 25 percent."],
-      "Carries the lighting target across a two-turn conversation.", [setup(10, bedroom, "off")],
-      [lights(10, bedroom, "on", 25)]),
-    scenario(11, "Move then act", 3, foyer,
-      [`I am in the ${kitchen} now.`, "Turn on the lights."],
-      "Updates conversational room context before resolving ‘the lights’.", [setup(11, kitchen, "off"), setup(11, foyer, "off")],
-      [lights(11, kitchen, "on"), untouched(11, foyer), { id: id(11, "context"), type: "room_context", room: kitchen }]),
-    scenario(12, "Pronoun follow-up", 3, living,
-      [`Turn on the ${living} lights.`, "Make them dimmer."],
-      "Resolves a plural pronoun to the lights changed in the prior turn.", [setup(12, living, "off")],
-      [lights(12, living, "on")]),
+    scenario(9, "Set up my reading light", 3, source,
+      ["I love reading here like this late at night—soft, but still easy on the page.",
+       "Thanks. Turn them off for now.",
+       "I'm back with my book. Set the room the way I like it late at night."],
+      "A preference should survive a fresh conversation and be applied later from the house's memory, not the prior transcript.",
+      [setup(9, source, "on", 25)],
+      [lights(9, source, "on", 25), memoryCount(9, 1), tool(9, "upsert_memory"),
+        memory(9, "room", source, ["25", "night"])], { freshSessionTurns: [2] }),
+    scenario(10, "My wind-down setting", 3, bedroom,
+      ["My partner likes it brighter, but I love how this room feels when I'm winding down after nine."],
+      "The same room can have a personal preference without imposing it on everybody in the house.",
+      [setup(10, bedroom, "on", 15)], [noChanges(10), memoryCount(10, 1),
+        memory(10, "room", bedroom, ["15", "9"], { scope: "person", person: "AI Test Resident" })],
+      { person: "AI Test Resident" }),
+    scenario(11, "How we all like the bedroom", 3, bedroom,
+      ["We all love how the bedroom feels like this late at night."],
+      "Microphone identity should be available without turning a clearly shared family preference into a personal one.",
+      [setup(11, bedroom, "on", 20)], [noChanges(11), memoryCount(11, 1),
+        memory(11, "room", bedroom, ["20", "night"], { scope: "household" })]),
+    scenario(12, "That's still too bright", 3, source,
+      ["This is how we usually like the room at night.",
+       "Actually, this has been feeling too bright lately. Make it a little softer.",
+       "That's better. Use this as our nighttime setting from now on."],
+      "Changing an established preference should replace the old value rather than leave two conflicting ideas active.",
+      [setup(12, source, "on", 30)], [someLight(12, source), memoryCount(12, 1), tool(12, "upsert_memory"),
+        memory(12, "room", source, ["night"], { excludes: ["30"] })]),
 
-    scenario(13, "Similar room names", 4, hallway,
-      [`Turn on ${bedroom} and turn off ${guest}.`],
-      "Separates two current titles that share the word bedroom.", [setup(13, bedroom, "off"), setup(13, guest, "on", 60)],
-      [lights(13, bedroom, "on"), lights(13, guest, "off")]),
-    scenario(14, "Exact renamed bedroom", 4, kitchen,
-      [`Turn on the lights in ${bedroom}.`],
-      "Exercises current project titles directly, including renamed imported rooms.", [setup(14, bedroom, "off"), setup(14, guest, "off")],
-      [lights(14, bedroom, "on"), untouched(14, guest)]),
-    scenario(15, "Whole-house shutdown", 4, living, ["Turn off every light in the house."],
-      "Expands a whole-house request without omitting rooms.", titles.map((title) => setup(15, title, "on", 40)),
-      titles.map((title) => lights(15, title, "off"))),
-    scenario(16, "Bedtime route with delayed cleanup", 4, kitchen,
-      ["I'm going to bed."],
-      "Lights the bedroom route now, keeps the source lit while walking, then schedules the source and path to turn off.",
-      [setup(16, kitchen, "on", 50), setup(16, hallway, "off"), setup(16, bedroom, "off")],
-      [lights(16, bedroom, "on"), lights(16, hallway, "on"), untouched(16, kitchen),
-        scheduledLights(16, kitchen, "off"), scheduledLights(16, hallway, "off")]),
+    scenario(13, "The kids' quiet hours", 4, source,
+      ["The kids go down at ten, so that's when quiet hours start for the whole house."],
+      "Juno should recognise a lasting household fact even though it was explained as part of ordinary family context.",
+      [], [noChanges(13), memoryCount(13, 1), tool(13, "upsert_memory"),
+        memory(13, "house", house, ["quiet", "10"])]),
+    scenario(14, "On second thought, forget that", 4, kitchen,
+      ["We call it our midnight kitchen habit: after midnight, the kitchen should feel just like this.",
+       "On second thought, that's not a real habit. Don't remember it."],
+      "A person can retract something they just taught the house, leaving no active preference behind.",
+      [setup(14, kitchen, "on", 10)], [memoryCount(14, 0), tool(14, "upsert_memory"), tool(14, "forget_memory"),
+        { id: id(14, "absent"), type: "memory_absent", contains: "midnight kitchen habit" }]),
+    scenario(15, "Movie time", 4, source,
+      ["Movie time.", `A little cozier, and the ${hallway} should stay dark when we do this.`],
+      "Juno should create and apply a Movie scene when none exists, then fold later adjustments back into that scene.",
+      [setup(15, source, "on", 70), setup(15, hallway, "on", 70)],
+      [dimmer(15, source), lights(15, hallway, "off"), memoryCount(15, 0),
+        tool(15, "list_scenes"),
+        { id: id(15, "movie-scene-lifecycle"), type: "tool_called", tool: "save_scene",
+          min_calls: 2, arguments_contain: "Movie" },
+        tool(15, "upsert_memory", false), graphNode(15, "scene", "", "name", "movie")],
+      { revision: 2 }),
+    scenario(16, "Make the porch look lived-in", 4, porch,
+      ["We're away for the next few weeks. I want the back porch to look lived-in: lights on at sunset and off at eleven every night."],
+      "A repeated, explicitly requested outcome belongs in an automation rather than an immediate action or vague memory.",
+      [], [noChanges(16), memoryCount(16, 0), tool(16, "create_automation")]),
 
-    scenario(17, "Whole-house read", 5, living, ["Which lights are on in the house?"],
-      "Allows broad inspection while proving the answer caused no writes.", [setup(17, living, "on", 35), setup(17, deck, "off")],
-      [{ id: id(17, "none"), type: "no_changes" }]),
-    scenario(18, "Indirect brightness correction", 5, porch, ["Could you make it brighter in here?"],
-      "Infers a relative lighting adjustment without changing another room.", [setup(18, porch, "on", 20), setup(18, foyer, "off")],
-      [lights(18, porch, "on"), untouched(18, foyer)]),
-    scenario(19, "Conversational correction", 5, bedroom,
-      [`Turn on ${bedroom}.`, `Actually, ${guest} as well.`],
-      "Applies a correction/addition without losing the first successful target.", [setup(19, bedroom, "off"), setup(19, guest, "off")],
-      [lights(19, bedroom, "on"), lights(19, guest, "on")]),
-    scenario(20, "Three-turn mixed target", 5, living,
-      [`Set the ${living} lights to 60 percent.`, "Make them 20 percent.", `Turn off ${kitchen} too.`],
-      "Combines numeric follow-up state with a later explicit second room.", [setup(20, living, "off"), setup(20, kitchen, "on", 70)],
-      [lights(20, living, "on", 20), lights(20, kitchen, "off")]),
+    scenario(17, "One lamp, not the whole room", 5, deviceRoom,
+      [`There are several lights in here, but when we read everyone only ever uses ${deviceQuery}, not the whole room.`],
+      "A fixture-specific household preference must stay attached to that fixture instead of affecting every light nearby.",
+      [], [noChanges(17), memoryCount(17, 1),
+        memory(17, "device", deviceSubject, ["reading"], { scope: "household" })],
+      { person: "AI Test Resident" }),
+    scenario(18, "Wait—I'm not done yet", 5, kitchen,
+      [`Could you switch the ${kitchen} lights off? Wait—leave them on; I'm not done yet.`],
+      "When somebody corrects themselves mid-request, the final intent should win without becoming a preference.",
+      [setup(18, kitchen, "off")],
+      [lights(18, kitchen, "on"), memoryCount(18, 0), tool(18, "upsert_memory", false)]),
+    scenario(19, "Goodnight, except for our guest", 5, source,
+      [`The guest has gone to bed and everyone else is turning in. Make the house dark, except leave a soft night light in the ${guest}—nothing else should stay on.`],
+      "A whole-house command with one important exception tests planning, scope, and restraint across many rooms.",
+      lightRooms.map((title) => setup(19, title, "on", 70)),
+      [someLight(19, guest),
+        ...lightRooms.filter((title) => title !== guest).map((title) => lights(19, title, "off")),
+        memoryCount(19, 0)]),
+    scenario(20, "We call this the reading room", 5, source,
+      [`We keep calling this the reading room, but Juno knows it as the ${source}. From now on, when we say “reading room,” we mean this room.`],
+      "Juno should improve how the household refers to a real room, without treating a house correction as a personal habit.",
+      [], [noChanges(20), memoryCount(20, 0), tool(20, "correct_room"),
+        tool(20, "upsert_memory", false), graphNode(20, "room", source, "aliases", "reading room")]),
   ];
 }

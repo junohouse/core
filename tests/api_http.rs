@@ -379,6 +379,7 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
             "said": "Create a kitchen night rule",
             "reply": "Done.",
             "room": "Kitchen",
+            "surface": "expo",
             "tool_calls": [{
                 "name": "create_automation",
                 "arguments": {"name": "Kitchen Night"},
@@ -407,6 +408,20 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
     assert_eq!(context["references"][0]["kind"], "automation");
     assert_eq!(context["references"][0]["object_id"], "41");
 
+    // The management list is intentionally full-fidelity and cross-client. Prompt context above
+    // remains bounded words; the command tester gets provenance and the execution receipt.
+    let conversations = get_json(restarted, "/conversations");
+    assert_eq!(conversations["count"], 1, "{conversations}");
+    assert_eq!(conversations["conversations"][0]["id"], "installer-chat");
+    assert_eq!(
+        conversations["conversations"][0]["turns"][0]["surface"],
+        "expo"
+    );
+    assert_eq!(
+        conversations["conversations"][0]["turns"][0]["tool_calls"][0]["name"],
+        "create_automation"
+    );
+
     assert_eq!(
         post_json(
             restarted,
@@ -422,6 +437,153 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
             json!({"conversation": "installer-chat"}),
         )["stored_turns"],
         0
+    );
+}
+
+#[test]
+fn saved_benchmark_revisions_live_in_core_without_candidate_output() {
+    let store = Arc::new(Mutex::new(Store::memory().expect("benchmark store")));
+    let first = start_with(Some(Arc::clone(&store)));
+    let case = |revision: u64, expected_result: &str| {
+        json!({
+            "id": "foyer-cleanup",
+            "title": "Done in the foyer",
+            "complexity": 2,
+            "room": "Living Room",
+            "person": "AI Test Resident",
+            "prompts": ["We are done in the foyer."],
+            "why": "Understand indirect room intent.",
+            "setup": [{"id": "setup-1", "room": "Foyer", "state": "on", "level": 70}],
+            "expected": [{"id": "expected-1", "type": "room_lights", "room": "Foyer", "state": "off"}],
+            "benchmark": {
+                "status": "saved", "revision": revision,
+                "expected_result": expected_result, "setup_mode": "auditor"
+            },
+            "result": {"reply": "candidate output must not become ground truth"}
+        })
+    };
+    assert_eq!(
+        post_json(first, "/ai-benchmarks", json!({ "cases": [case(1, "Foyer off")] }))["ok"],
+        true
+    );
+    assert_eq!(
+        post_json(first, "/ai-benchmarks", json!({ "cases": [case(2, "Foyer off; Living Room unchanged")] }))["count"],
+        2
+    );
+
+    let restarted = start_with(Some(Arc::clone(&store)));
+    let saved = get_json(restarted, "/ai-benchmarks");
+    assert_eq!(saved["count"], 2, "{saved}");
+    assert!(saved["cases"][0].get("result").is_none(), "{saved}");
+    assert_eq!(saved["cases"][1]["benchmark"]["revision"], 2);
+
+    let mut draft = case(3, "This must not be admitted");
+    draft["benchmark"]["status"] = json!("draft");
+    assert!(post_json(restarted, "/ai-benchmarks", json!({ "cases": [draft] }))["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("draft")));
+    assert_eq!(get_json(restarted, "/ai-benchmarks")["count"], 2);
+}
+
+#[test]
+fn browser_ai_test_project_knowledge_is_restored_after_its_oracle_reads_it() {
+    let store = Arc::new(Mutex::new(Store::memory().unwrap()));
+    let server = start_with(Some(Arc::clone(&store)));
+    let original = get_json(server, "/house-settings");
+    let original_memories = get_json(server, "/memories");
+    let original_notes = get_json(server, "/notes");
+
+    assert_eq!(original["testing_mode"], false, "the test begins against a live house");
+    let begun = post_json(server, "/tests/project/begin", json!({}));
+    let token = begun["token"].as_str().expect("sandbox token");
+    assert_eq!(begun["testing_mode"], true, "the sandbox enters simulation itself");
+    assert_eq!(get_json(server, "/house-settings")["testing_mode"], true);
+
+    let memory = post_json(
+        server,
+        "/memory",
+        json!({
+            "scope": "household",
+            "subject": { "kind": "house" },
+            "kind": "fact",
+            "key": "test.sandbox",
+            "value": "temporary",
+            "summary": "Temporary browser test knowledge",
+            "applies_to": []
+        }),
+    );
+    assert_eq!(memory["ok"], true, "{memory}");
+    let note = post_json(
+        server,
+        "/context/notes/propose",
+        json!({
+            "subject": "house",
+            "note": "Temporary browser-test observation",
+            "because": "sandbox cleanup test"
+        }),
+    );
+    assert_eq!(note["ok"], true, "{note}");
+    let corrected = post_json(
+        server,
+        "/call",
+        json!({
+            "name": "correct_house",
+            "arguments": { "description": "Temporary test description" }
+        }),
+    );
+    assert_eq!(corrected["ok"], true, "{corrected}");
+    assert_eq!(
+        get_json(server, "/memories")["count"],
+        original_memories["count"].as_u64().unwrap() + 1
+    );
+    assert_eq!(
+        get_json(server, "/house-settings")["description"],
+        "Temporary test description"
+    );
+
+    let restored = post_json(server, "/tests/project/restore", json!({ "token": token }));
+    assert_eq!(restored["restored"], true, "{restored}");
+    assert_eq!(restored["testing_mode"], false, "the prior live state is restored");
+    assert_eq!(
+        get_json(server, "/memories")["count"],
+        original_memories["count"]
+    );
+    assert_eq!(
+        get_json(server, "/house-settings")["description"],
+        original["description"]
+    );
+    assert_eq!(
+        get_json(server, "/notes")["notes"].as_array().unwrap().len(),
+        original_notes["notes"].as_array().unwrap().len()
+    );
+
+    // A house whose installer deliberately left Testing Mode on stays there after an AI test.
+    assert_eq!(
+        post_json(server, "/testing-mode", json!({ "enabled": true }))["ok"],
+        true
+    );
+    let already_testing = post_json(server, "/tests/project/begin", json!({}));
+    let second_token = already_testing["token"].as_str().expect("second sandbox token");
+    let still_testing = post_json(
+        server,
+        "/tests/project/restore",
+        json!({ "token": second_token }),
+    );
+    assert_eq!(still_testing["testing_mode"], true);
+    assert_eq!(
+        post_json(server, "/testing-mode", json!({ "enabled": false }))["ok"],
+        true
+    );
+
+    // The restored copy, not the scenario's temporary facts, is what survives a restart.
+    let restarted = start_with(Some(store));
+    assert_eq!(
+        get_json(restarted, "/memories")["count"],
+        original_memories["count"]
+    );
+    assert_eq!(
+        get_json(restarted, "/house-settings")["description"],
+        original["description"]
     );
 }
 

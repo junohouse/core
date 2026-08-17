@@ -340,6 +340,40 @@ fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
     assert_eq!(rt.project.scenes[0].steps[0].args["level"], 18);
 }
 
+#[test]
+fn room_scene_activation_accepts_the_scene_noun_returned_by_scene_tools() {
+    let mut rt = house();
+    let room = rt.project.add_room("living_room", "Living Room");
+    let light = rt.project.bindings[0].id;
+    rt.project.assign(room, light);
+    let created = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({
+                "name": "Movie Time", "room": "Living Room",
+                "lights": [{ "device": "Hall Light", "room": "Living Room", "level": 12 }],
+            }),
+        },
+        &ai::Ctx::room_only(Some(room)),
+    );
+    assert_eq!(created["ok"], true, "{created}");
+
+    let activated = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "room_command".into(),
+            arguments: serde_json::json!({
+                "room": "Living Room", "command": "activate_scene",
+                "args": { "scene": "Movie Time" },
+            }),
+        },
+        &ai::Ctx::room_only(Some(room)),
+    );
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(rt.state_of(light).and_then(|state| state.get("level")), Some(&Value::from(12)));
+}
+
 /// Descriptions and schemas are prompt content on every single turn, so their shape is a
 /// budget question, not a style one.
 #[test]
@@ -1448,6 +1482,17 @@ fn active_memory_enters_the_prompt_but_audit_conversation_does_not() {
     assert!(prompt.contains("Use 20 percent lighting at night"));
     assert!(prompt.contains("memory:"));
     assert!(!prompt.contains("private audit sentence"));
+}
+
+#[test]
+fn microphone_identity_is_part_of_both_model_views() {
+    let rt = runtime();
+    let local = ai::system_prompt_for(&rt, None, None, Some("Sam"));
+    let house = ai::house_prompt_for(&rt, None, None, Some("Sam"));
+    assert!(local.contains("microphone recognised the speaker as Sam"));
+    assert!(house.contains("microphone recognised the speaker as Sam"));
+    assert!(ai::system_prompt_for(&rt, None, None, None)
+        .contains("microphone did not recognise the speaker"));
 }
 
 #[test]

@@ -5,8 +5,9 @@
 //! client cannot make for us:
 //!
 //! - **Which certificates to trust.** A LAN device presents one it issued to itself, so a bare
-//!   IP is talked to by an agent that does not verify; anything with a hostname is verified
-//!   against the public roots. See [`super::tls`] for why that is the only workable reading.
+//!   IP or Tailscale MagicDNS device name is talked to by an agent that does not verify;
+//!   other hostnames are verified against the public roots. See [`super::tls`] for why that
+//!   is the only workable reading.
 //! - **What is not actually HTTP.** A `hap://` pseudo-URL means HomeKit, and is handed to
 //!   [`super::hap`] rather than put on the wire.
 //!
@@ -393,14 +394,19 @@ mod tests {
     }
 
     /// The one decision this module still makes for itself, and the one that would be quiet
-    /// and dangerous if it went the wrong way: a hostname must never reach the agent that
-    /// accepts any certificate.
+    /// and dangerous if it went the wrong way: only device addresses may reach the agent that
+    /// accepts a self-signed certificate. Tailscale MagicDNS names are private device routes;
+    /// ordinary public hostnames are not.
     #[test]
-    fn only_a_bare_ip_gets_the_unverified_agent() {
+    fn only_a_device_address_gets_the_unverified_agent() {
         assert!(std::ptr::eq(device("192.168.1.4"), device("10.0.0.9")));
+        assert!(std::ptr::eq(
+            device("hue-proxy.example-tailnet.ts.net"),
+            device("192.168.1.4")
+        ));
         assert!(std::ptr::eq(device("api.ecobee.com"), device("github.com")));
         assert!(!std::ptr::eq(
-            device("192.168.1.4"),
+            device("hue-proxy.example-tailnet.ts.net"),
             device("api.ecobee.com")
         ));
     }

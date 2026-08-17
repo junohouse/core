@@ -148,6 +148,27 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
               <tbody>
                 <Row label="Name" value={device.name}
                      onSave={(v) => api.renameDevice(device.id, v).then(refresh)} />
+                {!isBridge && (
+                  <tr>
+                    <td className="k">Room</td>
+                    <td className="v">
+                      <select value={room?.id ?? ""}
+                              onChange={async (e) => {
+                                const target = project.rooms.find(
+                                  (candidate) => candidate.id === Number(e.target.value),
+                                );
+                                if (!target) return;
+                                const result = await api.setDeviceRoom(device.id, target.title);
+                                if (result.error) toast.error(result.error); else refresh();
+                              }}>
+                        {!room && <option value="" disabled>Not in a room</option>}
+                        {project.rooms.map((candidate) => (
+                          <option key={candidate.id} value={candidate.id}>{candidate.title}</option>
+                        ))}
+                      </select>
+                    </td>
+                  </tr>
+                )}
                 {own.map((k) => (
                   <Row key={k} label={k}
                        value={String(device.properties[k] ?? "")}

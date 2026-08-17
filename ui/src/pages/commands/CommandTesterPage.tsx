@@ -1,6 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, LoaderCircle, Send, XCircle } from "lucide-react";
-import { api, type AiToolCall, type AiTurn, type Project } from "../../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, FlaskConical, LoaderCircle, MessagesSquare, RefreshCw, Send, XCircle } from "lucide-react";
+import { toast } from "sonner";
+import { api, type AiConversation, type AiConversationTurn, type AiToolCall, type AiTurn,
+  type Project } from "../../api";
+import { browserUuid } from "../../lib/uuid";
+import { generatedScenario } from "../ai-tests/generated";
+import { appendAiTestScenario } from "../ai-tests/storage";
 
 type Entry = {
   id: string;
@@ -85,7 +90,11 @@ function restoreTester(): SavedTester {
  * receives all of Core's current tool schemas, so a sentence can control any device, inspect the
  * physical model, or create/change a rule with the exact validation the rest of the house uses.
  */
-export function CommandTesterPage({ project, refresh }: { project: Project; refresh: () => void }) {
+export function CommandTesterPage({ project, refresh, onOpenTests }: {
+  project: Project;
+  refresh: () => void;
+  onOpenTests: () => void;
+}) {
   const [restored] = useState(restoreTester);
   const [source, setSource] = useState(restored.source || project.rooms[0]?.title || "");
   const [said, setSaid] = useState(restored.said);
@@ -93,7 +102,33 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
   const [busy, setBusy] = useState(
     restored.entries.some((entry) => entry.state === "working" && activeRequests.has(entry.id)),
   );
-  const sessionId = useRef(restored.sessionId || crypto.randomUUID());
+  const [conversations, setConversations] = useState<AiConversation[]>([]);
+  const [historyBusy, setHistoryBusy] = useState(true);
+  const [historyError, setHistoryError] = useState("");
+  const [importing, setImporting] = useState<string | null>(null);
+  const sessionId = useRef(restored.sessionId || browserUuid());
+
+  const loadConversations = useCallback(async (quiet = false) => {
+    if (!quiet) setHistoryBusy(true);
+    try {
+      const answer = await api.conversations();
+      if (answer.error) throw new Error(answer.error);
+      setConversations(answer.conversations ?? []);
+      setHistoryError("");
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (!quiet) setHistoryBusy(false);
+    }
+  }, []);
+
+  // Core owns the cross-client transcript. Poll while this page is visible so a turn made in
+  // Expo Go or Web UI appears here without reloading the Configurator.
+  useEffect(() => {
+    void loadConversations();
+    const timer = window.setInterval(() => void loadConversations(true), 5_000);
+    return () => window.clearInterval(timer);
+  }, [loadConversations]);
 
   // The tester is a conversation, not a transient form. Keep its transcript, draft, selected
   // room and AI session together so changing tabs or reloading does not silently start over.
@@ -146,12 +181,15 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
   async function submit() {
     const command = said.trim();
     if (!command || !source || busy) return;
-    const id = crypto.randomUUID();
+    const id = browserUuid();
     setBusy(true);
     setSaid("");
     setEntries((current) => [{ id, said: command, source, state: "working" }, ...current]);
     try {
-      const turn = await trackRequest(id, api.askAi(command, source, sessionId.current));
+      const turn = await trackRequest(
+        id,
+        api.askAi(command, source, sessionId.current, "command_tester"),
+      );
       setEntries((current) => current.map((entry) => entry.id === id
         ? { ...entry, state: "done", turn }
         : entry));
@@ -159,6 +197,7 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
       // Device state and automation counts are Core's truth. Refresh after every completed turn
       // rather than trying to infer a UI mutation from the model's words.
       void refresh();
+      void loadConversations(true);
     } catch (error) {
       setEntries((current) => current.map((entry) => entry.id === id
         ? { ...entry, state: "error", error: error instanceof Error ? error.message : String(error) }
@@ -170,9 +209,34 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
 
   function clearConversation() {
     const previous = sessionId.current;
-    sessionId.current = crypto.randomUUID();
+    sessionId.current = browserUuid();
     setEntries([]);
     void api.forgetAiConversation(previous);
+    window.setTimeout(() => void loadConversations(true), 250);
+  }
+
+  async function importTurns(
+    turns: AiConversationTurn[],
+    origin: string,
+    importId: string,
+  ) {
+    if (importing || project.rooms.length === 0) return;
+    const prompts = turns.map((turn) => turn.said).filter(Boolean);
+    const recordedRoom = turns.find((turn) => turn.room
+      && project.rooms.some((room) => room.title === turn.room))?.room;
+    const recordedPerson = turns.find((turn) => turn.person)?.person;
+    const room = recordedRoom || source || project.rooms[0]?.title || "";
+    setImporting(importId);
+    try {
+      const scenario = await generatedScenario(project, prompts, room, origin, recordedPerson);
+      appendAiTestScenario(project, scenario);
+      toast.success("Added as a benchmark draft — add or refine the human expected result before saving");
+      onOpenTests();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setImporting(null);
+    }
   }
 
   return <div className="commands-page pane">
@@ -213,13 +277,87 @@ export function CommandTesterPage({ project, refresh }: { project: Project; refr
     </form>
 
     <section className="command-history" aria-live="polite" aria-label="Command results">
-      {entries.map((entry) => <CommandResult key={entry.id} entry={entry} />)}
+      {entries.map((entry) => <CommandResult key={entry.id} entry={entry}
+        importing={importing === `local:${entry.id}`}
+        onImport={() => void importTurns([{
+          at: Date.now() / 1000,
+          said: entry.said,
+          reply: entry.turn?.reply ?? entry.error ?? "",
+          room: entry.source,
+          surface: "command_tester",
+          tool_calls: entry.turn?.tool_calls ?? [],
+        }], "Command Tester history", `local:${entry.id}`)} />)}
       {entries.length === 0 && <p className="empty command-empty">Ready.</p>}
+    </section>
+
+    <section className="conversation-log card" aria-label="All client conversation logs">
+      <header className="conversation-log-head">
+        <div><MessagesSquare size={18} /><span><b>All client conversations</b>
+          <small>Expo Go, Web UI, voice, Configurator, and AI test turns retained by Core</small></span></div>
+        <button className="icon-btn" title="Refresh conversations" disabled={historyBusy}
+          onClick={() => void loadConversations()}>
+          <RefreshCw size={15} className={historyBusy ? "spin-icon" : ""} />
+        </button>
+      </header>
+      {historyError && <p className="conversation-log-error"><XCircle size={14} />{historyError}</p>}
+      {!historyError && conversations.length === 0 && !historyBusy
+        && <p className="empty conversation-log-empty">No retained conversations yet.</p>}
+      <div className="conversation-list">
+        {conversations.map((conversation, conversationIndex) => {
+          const surfaces = [...new Set(conversation.turns.map((turn) =>
+            conversationSurface(turn, conversation.id)))];
+          const wholeId = `conversation:${conversation.id}`;
+          return <details className="conversation-item" key={conversation.id} open={conversationIndex === 0}>
+            <summary>
+              <span><b>{surfaces.map(surfaceLabel).join(" · ")}</b>
+                <small>{conversation.turns.length} turn{conversation.turns.length === 1 ? "" : "s"} · {when(conversation.updated_at)}</small></span>
+              <code>{shortId(conversation.id)}</code>
+            </summary>
+            <div className="conversation-actions">
+              <button className="act quiet" disabled={Boolean(importing) || conversation.turns.length === 0}
+                onClick={() => void importTurns(
+                  conversation.turns,
+                  `${surfaces.map(surfaceLabel).join(" / ")} conversation log`,
+                  wholeId,
+                )}>
+                {importing === wholeId ? <LoaderCircle className="spin-icon" size={13} /> : <FlaskConical size={13} />}
+                Import conversation
+              </button>
+            </div>
+            <div className="conversation-turns">
+              {conversation.turns.map((turn, turnIndex) => {
+                const turnId = `turn:${conversation.id}:${turnIndex}`;
+                return <article className="conversation-turn" key={`${turn.at}-${turnIndex}`}>
+                  <div className="conversation-turn-meta"><span>{surfaceLabel(conversationSurface(turn, conversation.id))}</span>
+                    {turn.room && <span>{turn.room}</span>}{turn.person && <span>{turn.person}</span>}
+                    <span>{when(turn.at)}</span></div>
+                  <div className="conversation-line user"><b>User</b><p>{turn.said}</p></div>
+                  <div className="conversation-line ai"><b>Juno</b><p>{turn.reply || "No spoken reply."}</p></div>
+                  {!!turn.tool_calls?.length && <div className="conversation-tools">
+                    {turn.tool_calls.map((call, index) => <code key={`${call.name}-${index}`}>{callSummary(call)}</code>)}
+                  </div>}
+                  <button className="act quiet conversation-import-turn" disabled={Boolean(importing)}
+                    onClick={() => void importTurns(
+                      [turn], `${surfaceLabel(conversationSurface(turn, conversation.id))} conversation turn`, turnId,
+                    )}>
+                    {importing === turnId ? <LoaderCircle className="spin-icon" size={12} /> : <FlaskConical size={12} />}
+                    Add turn to AI Tests
+                  </button>
+                </article>;
+              })}
+            </div>
+          </details>;
+        })}
+      </div>
     </section>
   </div>;
 }
 
-function CommandResult({ entry }: { entry: Entry }) {
+function CommandResult({ entry, importing, onImport }: {
+  entry: Entry;
+  importing: boolean;
+  onImport: () => void;
+}) {
   const failure = entry.state === "done" ? firstError(entry.turn?.tool_calls ?? []) : undefined;
   const changed = entry.state === "done" && didChange(entry.turn?.tool_calls ?? []);
   const reply = entry.turn?.reply.trim() ?? "";
@@ -234,10 +372,49 @@ function CommandResult({ entry }: { entry: Entry }) {
         {entry.state === "done" && !failure && changed && <Check size={17} aria-label="Completed" />}
         {entry.state === "done" && !failure && !changed && reply && <span>{reply}</span>}
         {entry.state === "done" && !failure && !changed && !reply && <Check size={17} aria-label="Completed" />}
+        {entry.state !== "working" && <button className="act quiet command-import-test"
+          disabled={importing} onClick={onImport}>
+          {importing ? <LoaderCircle className="spin-icon" size={12} /> : <FlaskConical size={12} />}
+          Add to AI Tests
+        </button>}
       </div>
     </div>
     {entry.state === "done" && entry.turn && <ExecutionTrace turn={entry.turn} />}
   </article>;
+}
+
+function conversationSurface(turn: AiConversationTurn, conversationId: string) {
+  if (turn.surface) return turn.surface;
+  // Turns retained before provenance was added still have useful client-shaped session ids.
+  // Recover only unambiguous prefixes; UUID-only browser histories remain honestly unknown.
+  const id = conversationId.toLowerCase();
+  if (id.startsWith("expo-")) return "expo";
+  if (id.startsWith("respeaker:") || id.includes("voice")) return "voice";
+  if (id.startsWith("ai-suite-") || id.startsWith("eval-")) return "ai_tests";
+  return "unknown";
+}
+
+function surfaceLabel(surface: string) {
+  const labels: Record<string, string> = {
+    expo: "Expo Go",
+    webui: "Web UI",
+    command_tester: "Command Tester",
+    configurator: "Configurator",
+    ai_tests: "AI Tests",
+    voice: "Voice",
+    ui: "UI",
+    unknown: "Unknown client",
+  };
+  return labels[surface] ?? surface.replaceAll("_", " ");
+}
+
+function shortId(id: string) {
+  return id.length > 18 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id;
+}
+
+function when(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "time unknown";
+  return new Date(seconds * 1000).toLocaleString();
 }
 
 /** Core's result is the receipt for an action. Keep it intact here: summaries are useful, but

@@ -1,17 +1,59 @@
 import assert from "node:assert/strict";
-import type { HouseSnapshot, Project } from "../../api/types.ts";
+import { readFileSync } from "node:fs";
+import type { ContextGraph, HouseSnapshot, Project, WorkingMemory } from "../../api/types.ts";
 import { evaluateExpectations } from "./evaluate.ts";
 import { seedScenarios } from "./scenarios.ts";
+import { appendAiTestScenario, consumeImportedSelection, mergeSharedAiTestSuite, restoreAiTestSuite } from "./storage.ts";
+import { memoryApplicabilityLabel, memorySubjectLabel, readableMemoryValue } from "./memory-view.ts";
+import { expectedStatePreview, markBenchmarkDraft, saveBenchmark } from "./benchmark.ts";
+import { routeStages, timingParts } from "./trace.ts";
 
-const project = { rooms: [
+const pageSource = readFileSync(new URL("./AiTestsPage.tsx", import.meta.url), "utf8");
+assert.doesNotMatch(pageSource, /autoRunStarted|Opening this workspace previews/,
+  "opening AI Tests must not start a scenario automatically");
+assert.match(pageSource, /onClick=\{\(\) => void runScenario\(selected\)\}/,
+  "the visible Run button remains the explicit scenario trigger");
+
+const project = { house: { name: "Juno" }, rooms: [
   "Foyer", "Office", "Bathroom", "Kitchen", "Bedroom", "Hallway", "Living Room",
   "Guest Bedroom", "Deck", "Back Porch",
-].map((title, index) => ({ id: index + 1, title })) } as unknown as Project;
+].map((title, index) => ({ id: index + 1, title })), devices: [{
+  id: 41, name: "Reading Lamp", bindings: [{ id: 401, name: "Reading Lamp", kind: "light",
+    room: "Living Room" }],
+}] } as unknown as Project;
 const suite = seedScenarios(project);
 assert.equal(suite.length, 20, "the built-in review suite always starts with 20 scenarios");
 assert.deepEqual(suite.map((scenario) => scenario.complexity), [
   1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
 ], "complexity rises evenly across the suite");
+assert.deepEqual(suite.slice(0, 4).map((scenario) => scenario.title), [
+  "Give me some light", "We're done in the kitchen", "This is too harsh",
+  "Did we leave them on?",
+], "the visible suite starts with realistic household conversations");
+assert.ok(suite.every((scenario) => !/canonical|contract|projection|schema/i.test(
+  `${scenario.title} ${scenario.prompts.join(" ")}`)),
+"implementation language never leaks into the user's side of a seeded conversation");
+assert.ok(suite.some((scenario) => scenario.prompts.some((prompt) => /turning in|movie time|heading to/i.test(prompt))),
+  "the suite includes contextual human situations, not only exact device commands");
+assert.ok(suite.every((scenario) => scenario.prompts.every((prompt) => !/\bpercent\b|\d+\s*%/i.test(prompt))),
+  "seeded users describe comfort and activity instead of choosing technical light percentages");
+assert.ok(suite.every((scenario) => scenario.person),
+  "every seeded voice test supplies recognised-speaker microphone metadata");
+assert.ok(suite.every((scenario) => scenario.prompts.every((prompt) => !/keep (?:that|this) in mind|remember (?:that|this)/i.test(prompt))),
+  "people state preferences naturally instead of telling the house to remember them");
+const movieTime = suite.find((scenario) => scenario.title === "Movie time");
+assert.ok(movieTime?.prompts[0] === "Movie time."
+  && movieTime.expected.some((condition) => condition.type === "tool_called"
+    && condition.tool === "save_scene" && condition.min_calls === 2
+    && condition.arguments_contain === "Movie")
+  && movieTime.expected.some((condition) => condition.type === "graph_node" && condition.kind === "scene"),
+"movie time tests scene creation and representation rather than only one-off lighting");
+assert.ok(!movieTime?.expected.some((condition) => condition.type === "tool_called"
+  && condition.tool === "room_command"),
+"movie time scores the applied state and scene lifecycle instead of requiring one activation implementation");
+assert.ok(suite.every((scenario) => scenario.benchmark.status === "saved"
+  && scenario.benchmark.expected_result.trim()),
+"seeded request/result pairs are immediately part of the optimization benchmark");
 
 const snapshot = (bedroomLevel: number, guestLevel = 0): HouseSnapshot => ({
   testing_mode: true,
@@ -43,10 +85,61 @@ const checks = evaluateExpectations([
 } }]);
 assert.ok(checks.every((check) => check.passed), checks);
 
+const lifecycleCalls = evaluateExpectations([
+  { id: "scene-updated", type: "tool_called", tool: "save_scene", min_calls: 2,
+    arguments_contain: "Movie" },
+], snapshot(0), snapshot(0), [{ prompt: "Movie time", turn: {
+  reply: "", room: "Bedroom", seconds: .1, tool_calls: [
+    { name: "save_scene", arguments: { name: "Movie", steps: [] }, result: { ok: true } },
+    { name: "save_scene", arguments: { name: "Movie", steps: [{ room: "Hallway" }] }, result: { ok: true } },
+  ],
+} }]);
+assert.equal(lifecycleCalls[0].passed, true,
+  "a benchmark can require repeated argument-specific calls for a scene lifecycle");
+
 const noChanges = evaluateExpectations(
   [{ id: "none", type: "no_changes" }], snapshot(0), snapshot(25), [],
 );
 assert.equal(noChanges[0].passed, false, "a raw level mutation fails no_changes");
+
+const usefulLight = evaluateExpectations(
+  [{ id: "some", type: "room_has_light_on", room: "Bedroom" }],
+  snapshot(0), snapshot(25), [],
+);
+assert.equal(usefulLight[0].passed, true,
+  "an outcome-level request can accept one useful light without requiring every fixture");
+
+const softerRoom = evaluateExpectations(
+  [{ id: "dimmer", type: "room_lights_dimmer", room: "Bedroom" }],
+  snapshot(80), snapshot(35), [],
+);
+assert.equal(softerRoom[0].passed, true,
+  "a comfort-level request checks that the room became softer without dictating a percentage");
+const expectedPreview = expectedStatePreview(snapshot(80), [], [
+  { id: "preview-dimmer", type: "room_lights_dimmer", room: "Bedroom" },
+]);
+assert.equal(expectedPreview.before.rooms[0].devices[0].raw?.level, 80,
+  "reference previews never mutate their starting snapshot");
+assert.equal(expectedPreview.after.rooms[0].devices[0].raw?.level, 44,
+  "the expected preview materializes a qualitative condition without running the candidate AI");
+const editedBenchmark = markBenchmarkDraft(suite[0]);
+assert.equal(editedBenchmark.benchmark.status, "draft");
+assert.equal(editedBenchmark.benchmark.revision, 2,
+  "editing a saved case creates the next benchmark revision");
+assert.equal(saveBenchmark(editedBenchmark).benchmark.status, "saved",
+  "saving explicitly adds the materialized request/result revision to the benchmark");
+assert.deepEqual(routeStages({ reply: "", room: "Bedroom", tool_calls: [], seconds: 1,
+  route: "large", timing: { parse: .01, small: .2, large: .79, rounds: 2 } }),
+["Deterministic parser", "Small model", "Whole-house model"],
+"the visible trace shows every routing tier that actually ran");
+assert.deepEqual(routeStages({ reply: "", room: "Bedroom", tool_calls: [], seconds: .8,
+  route: "large", timing: { parse: .01, small: 0, large: .79, rounds: 1 } }),
+["Deterministic parser", "Whole-house model"],
+"a hosted-only run does not invent a small-model hop");
+assert.ok(timingParts({ reply: "", room: null, tool_calls: [], seconds: .8,
+  timing: { parse: .01, small: 0, large: .79, rounds: 1 } }).some((part) =>
+    part.label === "Model rounds" && part.value === "1"),
+"the visible trace retains model-round diagnostics");
 
 const staleTitle = evaluateExpectations(
   [{ id: "stale", type: "room_lights", room: "Old Bedroom", state: "on" }],
@@ -55,5 +148,145 @@ const staleTitle = evaluateExpectations(
 assert.equal(staleTitle[0].passed, false);
 assert.match(staleTitle[0].detail, /current title/i,
   "a renamed room is surfaced for manual repair instead of matching an import key");
+
+const graph: ContextGraph = {
+  schema: "juno.context_graph.v1",
+  nodes: [
+    { id: "house", kind: "house", attributes: { name: "Juno" } },
+    { id: "room:5", kind: "room", attributes: { name: "Bedroom" } },
+    { id: "memory:9", kind: "memory", attributes: { summary: "Bedroom at 25 after 9" } },
+  ],
+  edges: [
+    { from: "house", relation: "CONTAINS", to: "room:5" },
+    { from: "memory:9", relation: "ABOUT", to: "room:5" },
+  ],
+};
+const remembered: WorkingMemory = {
+  id: 9, scope: "household", subject: { kind: "room", id: 5 }, kind: "preference",
+  key: "lights.level", value: 25, summary: "Bedroom at 25 after 9 PM",
+  applies_to: [{ tool: "room_command", command: "all_lights_on", dayparts: ["night"] }],
+  source: "explicit", created_at: 1, updated_at: 1, evidence: [],
+};
+const representationChecks = evaluateExpectations([
+  { id: "schema", type: "graph_schema" },
+  { id: "relations", type: "graph_relations" },
+  { id: "count", type: "memory_count", delta: 1 },
+  { id: "called", type: "tool_called", tool: "upsert_memory" },
+  { id: "memory", type: "memory", scope: "household", subject_kind: "room",
+    subject: "Bedroom", contains: ["25", "night"], projected: true },
+], snapshot(0), snapshot(0), [{ prompt: "Remember it", turn: {
+  reply: "I'll remember that.", room: "Bedroom", tool_calls: [{ name: "upsert_memory",
+    arguments: {}, result: { ok: true } }], seconds: .1,
+} }], { beforeMemories: [], afterMemories: [remembered], beforeGraph: graph, afterGraph: graph });
+assert.ok(representationChecks.every((check) => check.passed), representationChecks);
+
+const browserStorage = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  getItem: (key: string) => browserStorage.get(key) ?? null,
+  setItem: (key: string, value: string) => browserStorage.set(key, value),
+  removeItem: (key: string) => browserStorage.delete(key),
+} });
+const imported = {
+  id: "imported-command", title: "Captured command", complexity: 2 as const, room: "Kitchen",
+  prompts: ["Turn off the kitchen."], why: "Imported from Expo Go.", setup: [],
+  expected: [{ id: "expected-import", type: "room_lights" as const,
+    room: "Kitchen", state: "off" as const }], custom: true,
+  benchmark: { status: "draft" as const, revision: 1,
+    expected_result: "The kitchen lights are off.", setup_mode: "auditor" as const },
+};
+browserStorage.set("juno.ai-test-suite.v1", JSON.stringify([
+  { ...suite[0], title: "Local lights on" }, imported,
+]));
+const migrated = restoreAiTestSuite(project);
+assert.equal(migrated[0].title, "Give me some light",
+  "the legacy built-ins are replaced instead of restored from browser storage");
+assert.equal(migrated.at(-1)?.id, imported.id,
+  "custom/imported v1 situations survive the visible-suite rewrite");
+browserStorage.clear();
+browserStorage.set("juno.ai-test-suite.v2", JSON.stringify([
+  { ...suite[0], title: "Context graph contract" }, imported,
+]));
+const migratedRepresentationSuite = restoreAiTestSuite(project);
+assert.equal(migratedRepresentationSuite[0].title, "Give me some light",
+  "saved representation-contract built-ins are visibly replaced by realistic conversations");
+assert.equal(migratedRepresentationSuite.at(-1)?.id, imported.id,
+  "custom/imported v2 situations survive the realistic-suite rewrite");
+browserStorage.clear();
+browserStorage.set("juno.ai-test-suite.v3", JSON.stringify([
+  { ...suite[0], title: "Give me some light" }, imported,
+]));
+const migratedHumanDraft = restoreAiTestSuite(project);
+assert.equal(migratedHumanDraft[0].expected[0].type, "room_has_light_on",
+  "the first human-language draft receives the outcome-level oracle");
+assert.equal(migratedHumanDraft.at(-1)?.id, imported.id,
+  "custom/imported v3 situations survive the oracle refinement");
+browserStorage.clear();
+browserStorage.set("juno.ai-test-suite.v4", JSON.stringify([
+  { ...suite[0], prompts: ["Set this room to 25 percent"] }, imported,
+]));
+const migratedPercentageDraft = restoreAiTestSuite(project);
+assert.equal(migratedPercentageDraft[0].prompts[0], "Can you give me some light in here?",
+  "saved percentage-oriented built-ins are replaced by experiential requests");
+assert.equal(migratedPercentageDraft.at(-1)?.id, imported.id,
+  "custom/imported v4 situations survive the percentage-free rewrite");
+browserStorage.clear();
+browserStorage.set("juno.ai-test-suite.v5", JSON.stringify([
+  { ...suite[0], benchmark: undefined, verdict: "approved" },
+  { ...imported, benchmark: undefined, verdict: "pending" },
+]));
+const migratedReviewWorkflow = restoreAiTestSuite(project);
+assert.equal(migratedReviewWorkflow[0].benchmark.status, "saved",
+  "seeded review cases migrate into the benchmark without approval state");
+assert.equal(migratedReviewWorkflow[1].benchmark.status, "draft",
+  "custom review cases migrate as drafts until their request/result pair is explicitly saved");
+browserStorage.clear();
+const staleMovie = { ...suite.find((scenario) => scenario.id === "seed-15")!,
+  expected: [{ id: "old-room-call", type: "tool_called" as const, tool: "room_command" }],
+  benchmark: { status: "saved" as const, revision: 1, expected_result: "Old oracle",
+    setup_mode: "manual" as const, materialized_at: "seed", saved_at: "seed" } };
+browserStorage.set("juno.ai-test-suite.v6", JSON.stringify([suite[0], staleMovie, imported]));
+const refreshedSeed = restoreAiTestSuite(project);
+const refreshedMovie = refreshedSeed.find((scenario) => scenario.id === "seed-15");
+assert.equal(refreshedMovie?.benchmark.revision, 2,
+  "an untouched built-in case receives its new benchmark revision from source");
+assert.ok(!refreshedMovie?.expected.some((condition) => condition.type === "tool_called"
+  && condition.tool === "room_command"),
+"the corrected Movie oracle replaces its stale browser-owned seed");
+assert.equal(refreshedSeed.at(-1)?.id, imported.id,
+  "refreshing source-owned cases preserves custom benchmark drafts");
+browserStorage.clear();
+appendAiTestScenario(project, imported);
+assert.equal(restoreAiTestSuite(project).at(-1)?.id, imported.id,
+  "a command-log import is appended to the same browser-owned suite");
+assert.equal(consumeImportedSelection("seed-1"), imported.id,
+  "opening AI Tests selects the newly imported command");
+assert.equal(consumeImportedSelection("seed-1"), "seed-1",
+  "the one-shot imported selection is consumed after navigation");
+
+const sharedRevision = { ...imported, title: "Teammate's revised case", custom: true,
+  benchmark: { ...imported.benchmark, status: "saved" as const, revision: 2 } };
+const sharedOnly = { ...imported, id: "shared-only", title: "Shared from another machine",
+  benchmark: { ...imported.benchmark, status: "saved" as const, revision: 1 } };
+const mergedShared = mergeSharedAiTestSuite([
+  { ...imported, benchmark: { ...imported.benchmark, status: "saved" as const, revision: 1 } },
+], [sharedRevision, sharedOnly]);
+assert.equal(mergedShared[0].title, "Teammate's revised case",
+  "the latest repository-imported saved revision replaces an older browser copy");
+assert.equal(mergedShared[1].id, "shared-only",
+  "a case authored on another machine becomes visible in AI Tests");
+const localDraft = { ...sharedRevision, title: "Unsaved local work",
+  benchmark: { ...sharedRevision.benchmark, status: "draft" as const, revision: 3 } };
+assert.equal(mergeSharedAiTestSuite([localDraft], [sharedRevision])[0].title,
+  "Unsaved local work", "loading shared ground truth never discards a local draft");
+
+assert.equal(readableMemoryValue({ level: 25, color: "warm", enabled: true }),
+  "Level: 25 · Color: warm · Enabled: Yes",
+  "memory values are rendered as human language instead of raw JSON");
+assert.equal(memoryApplicabilityLabel({ tool: "room_command", command: "all_lights_on",
+  field: "level", dayparts: ["night"], time_range: ["21:00", "05:00"] }),
+"Room command → All lights on → Level · Night · 21:00–05:00",
+"memory applicability explains the target and timing");
+assert.equal(memorySubjectLabel(project, { kind: "room", id: 5 }), "Room · Bedroom",
+  "memory subjects resolve canonical ids to their current human title");
 
 console.log("AI test suite checks passed");

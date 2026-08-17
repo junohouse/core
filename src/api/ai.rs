@@ -1009,6 +1009,15 @@ fn plan_line(rt: &Runtime, r: &crate::house::project::Room) -> Option<String> {
 /// This is the whole context-budget strategy in one function — everything the model needs to
 /// act in this room, and nothing about the rest of the house.
 pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
+    let context_graph = crate::house::context_graph::ContextGraph::current(rt, None);
+    room_digest_from(rt, room, &context_graph)
+}
+
+fn room_digest_from(
+    rt: &Runtime,
+    room: RoomId,
+    context_graph: &crate::house::context_graph::ContextGraph,
+) -> String {
     let Some(r) = rt.project.room(room) else {
         return String::new();
     };
@@ -1032,6 +1041,9 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
     for note in &r.context.learned {
         let _ = writeln!(out, "- {note} (noticed)");
     }
+    for note in context_graph.learned_about(&format!("room:{}", r.id)) {
+        let _ = writeln!(out, "- {note} (noticed)");
+    }
     for (k, v) in &r.context.facts {
         let _ = writeln!(out, "- {k}: {v}");
     }
@@ -1040,6 +1052,11 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
     // a floor and a doorway into the next room, and "is the kitchen next to the dining room" is
     // a question about the house rather than about what is plugged into it.
     if let Some(line) = plan_line(rt, r) {
+        let _ = writeln!(out, "{line}");
+    }
+    if let Some(line) =
+        crate::house::context_graph::room_sightline_digest_from(rt, context_graph, room)
+    {
         let _ = writeln!(out, "{line}");
     }
 
@@ -1176,6 +1193,18 @@ pub fn room_digest(rt: &Runtime, room: RoomId) -> String {
                     .facts
                     .iter()
                     .map(|(key, value)| format!("{key}: {value}")),
+            );
+            context.extend(
+                context_graph
+                    .learned_about(&format!("device:{}", device.id))
+                    .into_iter()
+                    .map(|note| format!("{note} (noticed)")),
+            );
+            context.extend(
+                context_graph
+                    .learned_about(&format!("binding:{b}"))
+                    .into_iter()
+                    .map(|note| format!("{note} (noticed)")),
             );
             if !context.is_empty() {
                 let _ = writeln!(out, "    About this item: {}", context.join("; "));
@@ -1766,6 +1795,18 @@ pub const TOOLS: &[Tool] = &[
               "required": ["room", "note"] })
         },
         run: remember_about_room,
+    },
+    Tool {
+        name: "remember_about_object",
+        description: "Propose one short descriptive observation about a house-graph object: a fixture, binding, connector, furnishing, floor, room, scene, or the house. Use a canonical name or an exact graph id. This never stores instructions, and nothing is added to model context until review approves it.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "subject": { "type": "string", "description": "Canonical room/device name or exact graph id such as device:12 or connector:ground:door-3." },
+                "note": { "type": "string", "description": "One short sentence describing the object." },
+                "because": { "type": "string", "description": "What makes you think so. Read by whoever reviews it." } },
+              "required": ["subject", "note"] })
+        },
+        run: remember_about_object,
     },
     Tool {
         name: "upsert_memory",
@@ -2752,6 +2793,21 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
 
     let mut call_args = nested_args(a);
 
+    // Scene ids/names are called `scene` everywhere else on the AI surface (`save_scene`,
+    // `delete_scene`, scene results). Models therefore occasionally carry that same noun into
+    // room_command even though the underlying room command predates those tools and calls it
+    // `name`. Both spellings identify exactly the same already-resolved scene; normalising the
+    // alias here keeps a valid activation from failing with the especially unhelpful “which
+    // scene?” after the model has just listed it.
+    if command == "activate_scene" && !call_args.contains_key("name") {
+        if let Some(scene) = call_args
+            .remove("scene")
+            .or_else(|| a.get("scene").cloned())
+        {
+            call_args.insert("name".into(), scene);
+        }
+    }
+
     // `watch`/`listen` name a source in words; the room engine works in bindings.
     if let Some(Value::String(said)) = call_args.get("source").cloned() {
         match resolve_device(rt, &said, Some(room)) {
@@ -3526,6 +3582,54 @@ fn remember_about_room(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     }
 }
 
+fn remember_about_object(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(store) = cx.store else {
+        return json!({ "error": "this house is not keeping notes" });
+    };
+    let (Some(subject), Some(note)) = (str_arg(a, "subject"), str_arg(a, "note")) else {
+        return json!({ "error": "which object, and what about it?" });
+    };
+    let graph = crate::house::context_graph::ContextGraph::current(rt, cx.person.as_deref());
+    let subject = if graph.node(&subject).is_some() {
+        subject
+    } else if subject.eq_ignore_ascii_case("house")
+        || subject.eq_ignore_ascii_case(&rt.project.settings.name)
+    {
+        "house".into()
+    } else if let Ok(room) = resolve_room(&rt.project, &subject) {
+        format!("room:{room}")
+    } else if let Ok(binding) = resolve_device_exactly(rt, &subject) {
+        match rt.project.binding(binding) {
+            Some(binding) => format!("device:{}", binding.device),
+            None => return json!({ "error": "that object no longer exists" }),
+        }
+    } else {
+        return json!({
+            "error": "that object is not in the current house graph",
+            "detail": "use a canonical room/device name or the exact id from /context/graph",
+        });
+    };
+    let proposal = crate::house::memory::ObjectProposal {
+        subject,
+        note,
+        because: str_arg(a, "because").unwrap_or_default(),
+    };
+    match crate::house::memory::propose_about(
+        rt,
+        store,
+        &proposal,
+        crate::house::automation::unix_now(),
+    ) {
+        Ok(stored) => json!({
+            "ok": true,
+            "note": stored.id,
+            "about": stored.room,
+            "status": "written down, and waiting to be reviewed before the house believes it",
+        }),
+        Err(refused) => json!({ "error": refused.because, "detail": refused.detail }),
+    }
+}
+
 fn memory_subject(
     rt: &Runtime,
     a: &Value,
@@ -4214,7 +4318,12 @@ const TRUTH: &str = "TRUTH\n\
          you can do here, because nobody finds out until they walk in.\n";
 
 const SPATIAL_GUIDANCE: &str = "SPATIAL CONTEXT\n\
-         When a question depends on layout, sight, coverage, a barrier, an open plan, stairs, \
+         The current room card already includes sight-open rooms and potentially visible lights \
+         with live state, derived from the floor plan. Use that initial context directly for a \
+         deictic request such as \"turn off that light over there\": when exactly one potentially \
+         visible light is on, that is the target; when several are on, ask one short clarifying \
+         question. Do not call a tool merely to rediscover this supplied sightline context.\n\
+         For other questions that depend on exact layout, coverage, a barrier, stairs, \
          or which light or sensor affects a place, call get_world_model before answering. It is \
          a reading, not a command. Read it as a scene graph: containment and connector relations \
          are authoritative; live_state is current; configured_reaches is maximum geometry; \
@@ -4263,6 +4372,18 @@ const AUTOMATION_GUARDRAIL: &str = "AUTOMATION PROPOSALS\n\
          behavior, but it remains a reviewed scene or automation rather than hidden policy.\n\
          \n";
 
+const SCENE_GUIDANCE: &str = "SCENES\n\
+         Short household moments such as 'movie time', 'dinner time', 'reading time', or 'wind \
+         down' are scene intent, not requests for people to configure individual fixtures. Read \
+         list_scenes first. If a matching scene exists, activate it. If none exists, create a \
+         sensibly named scene with save_scene from the current room, activity, time, recognised \
+         speaker and house context, then activate it immediately. The person should never have \
+         to choose percentages or explain that this is a scene.\n\
+         If they adjust the result — 'cozier', 'leave the hall dark', 'more light by the sofa' — \
+         update that same scene with save_scene and apply the revised scene. This is a canonical \
+         scene edit, not a one-off workaround and not a memory. Preserve unrelated scene steps.\n\
+         \n";
+
 const MEMORY_GUIDANCE: &str = "MEMORY\n\
          When the person corrects a name, room, house \
          description, scene or automation, update that canonical object with the corresponding \
@@ -4270,16 +4391,24 @@ const MEMORY_GUIDANCE: &str = "MEMORY\n\
          control request or contextual follow-up is not memory: 'turn off the kitchen too', 'make \
          them 20 percent', and similar turns derive their meaning from this conversation and must \
          never be saved. Do not infer a preference merely because the person corrected an action.\n\
-         Only call upsert_memory for a lasting fact or preference with no canonical field when the \
-         wording establishes that it should remain true, such as remember, I prefer, usually, or \
-         always. The summary must be short and standalone, and still make sense if the current room \
+         Only call upsert_memory for a lasting fact or preference with no canonical field when \
+         ordinary language establishes that it remains true: 'I love it like this for reading', \
+         'this feels right when I wind down', 'usually', 'always', or a family routine. Do not make \
+         somebody say 'remember' or 'keep that in mind'. The summary must be short and standalone, \
+         and still make sense if the current room \
          and transcript disappear. Store compact semantic data, never a command, exact action \
          sequence, tool calls, or conversation excerpt. Example: Sam prefers warm bedroom lighting \
          at 20 percent after 9 PM. Current device state is telemetry, not memory.\n\
-         Household is the default scope. Use personal only when the person says for me/when I, \
-         contrasts people, or otherwise makes the preference personal and a recognised person is \
-         present. Successful learning is silent; only say something if saving failed. Memory is \
+         Household is the default scope. Use personal when first-person language, a contrast with \
+         somebody else, or the activity clearly makes the preference personal and the microphone \
+         supplied a recognised person. Never ask a recognised speaker to state their name. \
+         Successful learning is silent; only say something if saving failed. Memory is \
          context, never permission to bypass a command's validation or safety boundary.\n\
+         For an inferred descriptive quirk of a physical graph object that has no canonical \
+         field, use remember_about_object instead of upsert_memory. It attaches an ABOUT note to \
+         that room, fixture, connector, furnishing, floor, scene, or house and waits for review; \
+         pending prose is never prompt context. A direct correction to a house, room, or device \
+         description still uses the canonical correction tool.\n\
          Treat canonical edits and memory as mutually exclusive by default. A scene's lights, \
          name, or rooms live only in the scene; an automation's trigger, conditions, actions, \
          timing, enabled state, or name live only in the automation. The reason given for one of \
@@ -4410,6 +4539,7 @@ pub fn system_prompt_for(
     p.push_str(GOAL_ORIENTED_GUIDANCE);
     p.push_str(SPATIAL_GUIDANCE);
     p.push_str(AUTOMATION_GUARDRAIL);
+    p.push_str(SCENE_GUIDANCE);
     p.push_str(MEMORY_GUIDANCE);
     p.push_str(TRUTH);
     // Volatile from here down, so everything above stays byte-identical between turns and
@@ -4439,6 +4569,11 @@ pub fn system_prompt_for(
             "\nYou are speaking in this room:\n{}",
             room_digest(rt, room)
         );
+    }
+    if let Some(person) = person.filter(|person| !person.trim().is_empty()) {
+        let _ = write!(p, "\nThe microphone recognised the speaker as {person}.");
+    } else {
+        p.push_str("\nThe microphone did not recognise the speaker.");
     }
     p.push_str(&memory_digest(rt, current_room, person, false));
     p
@@ -4484,6 +4619,7 @@ pub fn house_prompt_for(
     p.push_str(GOAL_ORIENTED_GUIDANCE);
     p.push_str(SPATIAL_GUIDANCE);
     p.push_str(AUTOMATION_GUARDRAIL);
+    p.push_str(SCENE_GUIDANCE);
     p.push_str(MEMORY_GUIDANCE);
     p.push_str(TRUTH);
 
@@ -4535,6 +4671,11 @@ pub fn house_prompt_for(
             .unwrap_or("somewhere");
         let _ = write!(p, "\nYou are being spoken to in the {title}.");
     }
+    if let Some(person) = person.filter(|person| !person.trim().is_empty()) {
+        let _ = write!(p, "\nThe microphone recognised the speaker as {person}.");
+    } else {
+        p.push_str("\nThe microphone did not recognise the speaker.");
+    }
 
     // The whole house, room by room. Long — and affordable, which is the only reason this tier
     // exists. A request that needed escalating is usually one whose answer is in a room nobody
@@ -4543,8 +4684,14 @@ pub fn house_prompt_for(
     if rt.project.rooms.is_empty() {
         p.push_str("Nothing has been set up yet. Say so rather than pretending otherwise.\n");
     }
+    let context_graph = crate::house::context_graph::ContextGraph::current(rt, person);
     for r in &rt.project.rooms {
-        let _ = write!(p, "\n{}\n{}", r.title, room_digest(rt, r.id));
+        let _ = write!(
+            p,
+            "\n{}\n{}",
+            r.title,
+            room_digest_from(rt, r.id, &context_graph)
+        );
     }
     // Devices nobody has put in a room. Invisible to the local tier, which reads one room card,
     // and the commonest reason a request about a real device cannot be met.
