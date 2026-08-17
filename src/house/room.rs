@@ -1080,6 +1080,32 @@ impl Runtime {
                 .cloned()
                 .unwrap_or_default();
 
+            // Nothing reported, and this box named a platform: a set that *can* launch an app and
+            // has no local way to say which it has. A VIZIO is the case — SmartCast takes
+            // `/app/launch` all day and its app list lives in VIZIO's cloud, so left to the
+            // device this room would offer an empty rail beside a television full of apps.
+            //
+            // Weaker than a reported list and deliberately second to it: this says "a set like
+            // this can run these", not "this box has these". An app it does not have will fail at
+            // the television rather than here, which is the honest place for it to fail — and any
+            // box that answers for itself is believed instead, every time.
+            let reported = if reported.is_empty() {
+                let device = self.project.binding(player.binding).map(|b| b.device);
+                match device
+                    .and_then(|d| self.manifest_of(d))
+                    .and_then(|m| m.driver.app_platform.clone())
+                {
+                    Some(platform) => self
+                        .app_catalog()
+                        .on_platform(&platform)
+                        .map(|a| Value::from(a.name.clone()))
+                        .collect(),
+                    None => reported,
+                }
+            } else {
+                reported
+            };
+
             for (index, entry) in reported.iter().enumerate() {
                 let Some(spelling) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;

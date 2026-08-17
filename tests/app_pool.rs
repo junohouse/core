@@ -564,3 +564,66 @@ fn nothing_is_added_where_it_was_not_asked_for() {
         launched.2
     );
 }
+
+/// A set that can launch apps but cannot list them still fills a room's rail.
+///
+/// The VIZIO case. SmartCast takes `PUT /app/launch` all day and keeps its app list in VIZIO's
+/// cloud, so the box will never answer `apps_changed`. Left to the device the room would show an
+/// empty rail beside a television full of apps; the catalog knows what a set like this can run.
+#[test]
+fn a_set_that_cannot_list_its_apps_is_offered_the_catalogs() {
+    const CANNOT_LIST: &str = r#"
+[driver]
+id = "test.mute"
+name = "Silent Set"
+version = "1.0.0"
+runtime = "wasm"
+app_platform = "vizio"
+
+[[proxy]]
+id = 1
+type = "media_player"
+primary = true
+capabilities = { has_apps = true }
+"#;
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
+    rt.load_driver(
+        Manifest::parse(CANNOT_LIST).unwrap(),
+        Arc::new(Spy {
+            who: "silent".into(),
+            seen: Arc::clone(&seen),
+        }),
+    )
+    .unwrap();
+
+    let room = rt.project.add_room("den", "Den");
+    let d = rt.add_device("test.mute", "Silent Set").unwrap();
+    let b = rt.project.binding_of(d, 1).unwrap();
+    rt.project.assign(room, b);
+
+    let apps = rt.room_apps(room);
+    let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+    assert!(
+        names.contains(&"Netflix") && names.contains(&"Prime Video"),
+        "the catalog's VIZIO column should have filled the rail: {names:?}"
+    );
+    assert!(
+        !names.contains(&"BBC iPlayer"),
+        "and only what that platform can actually run — nobody has a VIZIO id for iPlayer"
+    );
+
+    // And launching one sends the payload VIZIO's own file publishes, untouched.
+    rt.room_command(
+        room,
+        "launch_app",
+        &Args::from([("app".to_string(), json!("Netflix"))]),
+    )
+    .unwrap();
+    let call = seen.lock().first().cloned().expect("something was launched");
+    assert_eq!(
+        call.2.get("launch_id"),
+        Some(&json!(r#"{"NAME_SPACE":3,"APP_ID":"1","MESSAGE":null}"#)),
+        "the payload is opaque and goes through whole — MESSAGE is load-bearing on some apps"
+    );
+}
