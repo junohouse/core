@@ -38,6 +38,61 @@ enum LightSetting {
     Level(u8),
 }
 
+/// One media player a room could use, and whether anything else is using it.
+///
+/// The unit of a media *pool*: a rack of four Apple TVs is four of these in every room's list,
+/// and which one a request lands on is decided per request rather than wired in. See
+/// [`Runtime::room_players`].
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolPlayer {
+    pub binding: BindingId,
+    pub name: String,
+    pub device: DeviceId,
+    /// Bound to this room, rather than reached through the wiring from somewhere else.
+    pub here: bool,
+    /// Which signal solves a route from here to the room. `None` when the player is in the room
+    /// and there is nothing to route.
+    pub signal: Option<Signal>,
+    /// Another room is on a path through this device right now. Playing something on it would
+    /// take it away from whoever is watching.
+    pub busy: bool,
+    /// This is the player the room is currently on. At most one is, and none is until somebody
+    /// has asked for something — an idle rack is idle, not playing to everywhere at once.
+    pub feeding: bool,
+    /// What it has in the foreground, if it says.
+    ///
+    /// Here rather than left to be read off the binding, because a player in a rack is in no
+    /// room — so a screen drawing this room's devices has no state for it at all, and a channel
+    /// rail with nothing marked as playing is a rail that looks broken.
+    pub app: Option<String>,
+}
+
+/// Which player has an app, and where it sits in that player's own list.
+///
+/// The index is what artwork is fetched by — `/artwork?binding=..&i=..` — so it has to travel
+/// with the player rather than being looked up again later.
+#[derive(Debug, Clone, Serialize)]
+pub struct On {
+    pub player: BindingId,
+    pub index: usize,
+}
+
+/// One app a room can play, however many boxes in the pool happen to have it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomApp {
+    /// The catalog's name for it, or the device's own where the catalog has never heard of it.
+    pub name: String,
+    /// The catalog's stable id, when it is a service the catalog knows.
+    pub slug: Option<String>,
+    /// One device's spelling of it, kept so another device's different spelling can be matched
+    /// against this entry. Not for showing to anybody — that is `name`.
+    #[serde(skip)]
+    reported: String,
+    pub on: Vec<On>,
+    /// At least one player that has it is free. False means it is here but currently spoken for.
+    pub available: bool,
+}
+
 impl Runtime {
     /// Current room state: `on`, `video_source`, `audio_source`, `volume`, `mute`.
     pub fn room_state(&self, room: RoomId) -> Args {
@@ -923,15 +978,152 @@ impl Runtime {
             })
     }
 
-    /// Put something on in a room without knowing which box plays it.
+    /// Every media player this room could actually play something on.
+    ///
+    /// Not the same list as "the players in this room". A rack with four Apple TVs behind a
+    /// matrix has none of them in any room, and every one of them can reach every screen in the
+    /// house — which is the whole reason somebody wired it that way. A pool of players is what
+    /// distributed video *is*, and a room asking for Netflix should be handed a free one rather
+    /// than the one whose name somebody happens to know.
+    ///
+    /// Reachability is the pathfinder's answer, not a guess: a player is in a room's pool if it
+    /// is bound to the room, or if a signal from it solves a route to that room's sink.
+    pub fn room_players(&self, room: RoomId) -> Vec<PoolPlayer> {
+        let here: Vec<BindingId> = self
+            .project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default();
+        let in_use = self.devices_in_use_elsewhere(room);
+        let state = self.room_state(room);
+        let selected: Vec<BindingId> = ["video_source", "audio_source"]
+            .iter()
+            .filter_map(|k| state.get(*k).and_then(Value::as_u64))
+            .map(|b| b as BindingId)
+            .collect();
+
+        let is_player = |me: &Self, b: BindingId| {
+            me.project
+                .binding(b)
+                .is_some_and(|x| x.proxy_type == "media_player")
+        };
+
+        let mut pool: Vec<PoolPlayer> = Vec::new();
+        for binding in &self.project.bindings {
+            let b = binding.id;
+            if !is_player(self, b) {
+                continue;
+            }
+            // A player in the room needs no route: it is plugged into the television in front of
+            // the person asking. Anything else has to prove it can get there.
+            let signal = if here.contains(&b) {
+                None
+            } else {
+                // Video first, because a video route implies its audio and a room's `watch` is
+                // what most of these are for. An audio-only player — a streamer feeding a
+                // distributed audio matrix — is still in the pool, reached the other way.
+                match [Signal::Video, Signal::Audio]
+                    .into_iter()
+                    .find(|s| path::route(self, binding.device, room, *s).is_ok())
+                {
+                    Some(s) => Some(s),
+                    None => continue,
+                }
+            };
+            pool.push(PoolPlayer {
+                binding: b,
+                name: binding.name.clone(),
+                device: binding.device,
+                here: signal.is_none(),
+                signal,
+                busy: in_use.contains(&binding.device),
+                feeding: selected.contains(&b),
+                app: self
+                    .state_of(b)
+                    .and_then(|s| s.get("app"))
+                    .and_then(Value::as_str)
+                    .map(|a| self.app_catalog().canonical(a)),
+            });
+        }
+
+        // Stable, and in the order a person would expect to be offered them: what is free before
+        // what is not, what is in the room before what is down the hall, and then by id so the
+        // same house answers the same way twice. Every screen in the house polls this.
+        pool.sort_by_key(|p| (p.busy, !p.here, p.binding));
+        pool
+    }
+
+    /// What this room can play, as one app per service rather than one per box.
+    ///
+    /// The point of the whole catalog. Four boxes with Netflix on them are one `Netflix` here,
+    /// under the name the catalog gives it — so a screen offers "Netflix" and not "the Roku's
+    /// Netflix" beside "the Apple TV's Netflix", and nobody is asked a question about which
+    /// television's copy of an app they meant.
+    ///
+    /// Order is stable: first appearance walking the pool, which is itself stably ordered. A rail
+    /// of channel artwork that reshuffles between polls is unusable.
+    pub fn room_apps(&self, room: RoomId) -> Vec<RoomApp> {
+        let catalog = self.app_catalog();
+        let mut out: Vec<RoomApp> = Vec::new();
+
+        for player in self.room_players(room) {
+            if !self
+                .contract_of(player.binding)
+                .is_some_and(|c| c.supports("launch_app"))
+            {
+                continue;
+            }
+            let reported = self
+                .state_of(player.binding)
+                .and_then(|s| s.get("apps"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            for (index, entry) in reported.iter().enumerate() {
+                let Some(spelling) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                match out.iter_mut().find(|a| catalog.same(&a.reported, spelling)) {
+                    Some(app) => {
+                        app.on.push(On {
+                            player: player.binding,
+                            index,
+                        });
+                        app.available |= !player.busy;
+                    }
+                    None => out.push(RoomApp {
+                        name: catalog.canonical(spelling),
+                        slug: catalog.find(spelling).map(|a| a.slug.clone()),
+                        // Kept so a second box's different spelling can be matched against this
+                        // entry — `same` compares what devices said, and the canonical name is
+                        // not always one of those spellings.
+                        reported: spelling.to_string(),
+                        on: vec![On {
+                            player: player.binding,
+                            index,
+                        }],
+                        available: !player.busy,
+                    }),
+                }
+            }
+        }
+        out
+    }
+
+    /// Put something on in a room without knowing — or caring — which box plays it.
     ///
     /// "Netflix in the bedroom" is a room-level thought, and making it a room-level command
     /// is the difference between one call and a look-up followed by a device name. The
     /// assistant reaches for this shape on its own; the surface may as well have it.
     ///
     /// `content_id` carries it further: "play Severance in the den" is the same one call, with
-    /// the title resolved to whatever the service calls it. Which box it lands on then matters
-    /// in a way it did not before — see the choice below.
+    /// the title resolved to whatever the service calls it.
+    ///
+    /// Which box it lands on is [`Self::room_players`]'s pool, scored below. On a rack of four
+    /// Apple TVs that means the second person to ask for something gets a different one, instead
+    /// of both of them fighting over whichever was listed first — and a player that is not
+    /// already feeding this room is routed to it before it is asked to play anything.
     fn launch_app(&mut self, room: RoomId, args: &Args) -> Result<Outcome, String> {
         let app = args
             .get("app")
@@ -947,72 +1139,117 @@ impl Runtime {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        let bindings: Vec<BindingId> = self
-            .project
-            .room(room)
-            .map(|r| r.bindings.clone())
-            .unwrap_or_default();
+        let candidates: Vec<PoolPlayer> = self
+            .room_players(room)
+            .into_iter()
+            .filter(|p| {
+                self.contract_of(p.binding)
+                    .is_some_and(|c| c.supports("launch_app"))
+            })
+            .collect();
 
-        let can_launch = |me: &Self, b: BindingId| {
-            me.project
-                .binding(b)
-                .is_some_and(|x| x.proxy_type == "media_player")
-                && me.contract_of(b).is_some_and(|c| c.supports("launch_app"))
+        // What makes one player in the pool better than another, most important first. Every
+        // term is a correctness rule rather than a preference:
+        //
+        // - **Free.** Stealing the box another room is watching is the failure pooling exists to
+        //   prevent, and it is the one a person notices immediately — from another room.
+        // - **Has the app.** A box that never reported this app will refuse, or open something
+        //   else. A box that reported nothing at all is not penalised: plenty of players cannot
+        //   list what they have, and treating silence as "does not have it" would rule out every
+        //   one of them.
+        // - **Can deep link**, when a title was asked for. Landing a `content_id` on a box that
+        //   ignores it opens the app's home screen and reports success — which reads as working
+        //   right up until somebody looks at the television.
+        // - **In the room.** A box already wired to this screen needs no matrix switched, so it
+        //   is both faster and less to go wrong. Last, because a free box down the hall beats
+        //   interrupting the one in here.
+        let catalog_has = |me: &Self, p: &PoolPlayer| {
+            let listed = me
+                .state_of(p.binding)
+                .and_then(|s| s.get("apps"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if listed.is_empty() {
+                return true;
+            }
+            listed
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| me.app_catalog().same(s, &app))
+        };
+        let deep = |me: &Self, p: &PoolPlayer| {
+            content_id.is_none()
+                || me
+                    .contract_of(p.binding)
+                    .is_some_and(|c| c.cap("has_deep_link").as_bool() == Some(true))
         };
 
-        // ponytail: first player that can do it. A room with two boxes needs the person to
-        // say which, and that is a device_command — not a guess made here.
-        //
-        // With one exception, and it is not a preference but a correctness rule: asking for a
-        // *title* and landing on a box that ignores `content_id` opens the app on its home
-        // screen and reports success. A room with an Apple TV and a games console both showing
-        // Netflix would do that half the time, at random, depending on binding order. So when a
-        // title was asked for, a player that says it can deep link wins — and if none can, the
-        // fallback below still runs and the driver says what it actually did.
-        let target = bindings
-            .iter()
-            .copied()
-            .find(|b| {
-                content_id.is_some()
-                    && can_launch(self, *b)
-                    && self
-                        .contract_of(*b)
-                        .is_some_and(|c| c.cap("has_deep_link").as_bool() == Some(true))
-            })
-            .or_else(|| bindings.iter().copied().find(|b| can_launch(self, *b)))
-            .ok_or_else(|| {
-                // A dead end that names the way out. The assistant asked the wrong room —
-                // usually the room the conversation was about rather than the room with the
-                // television in it — and this is what lets it fix that in one more call
-                // instead of giving up mid-sentence.
-                let elsewhere: Vec<&str> = self
-                    .project
-                    .rooms
-                    .iter()
-                    .filter(|r| {
-                        r.bindings.iter().any(|b| {
-                            self.project
-                                .binding(*b)
-                                .is_some_and(|x| x.proxy_type == "media_player")
-                        })
-                    })
-                    .map(|r| r.title.as_str())
-                    .collect();
-                if elsewhere.is_empty() {
-                    "nothing in this house can play that".to_string()
-                } else {
-                    format!(
-                        "nothing in this room can play that. Rooms that can: {}",
-                        elsewhere.join(", ")
-                    )
-                }
-            })?;
+        let mut best: Option<&PoolPlayer> = None;
+        let mut best_score = None;
+        for p in &candidates {
+            let score = (!p.busy, catalog_has(self, p), deep(self, p), p.here);
+            if best_score.is_none_or(|b| score > b) {
+                best_score = Some(score);
+                best = Some(p);
+            }
+        }
 
-        let name = self
-            .project
-            .binding(target)
-            .map(|b| b.name.clone())
-            .unwrap_or_default();
+        let Some(chosen) = best.cloned() else {
+            // A dead end that names the way out. The assistant asked the wrong room — usually
+            // the room the conversation was about rather than the room with the television in
+            // it — and this is what lets it fix that in one more call instead of giving up
+            // mid-sentence.
+            let elsewhere: Vec<String> = self
+                .project
+                .rooms
+                .iter()
+                .map(|r| r.id)
+                .filter(|r| *r != room && !self.room_players(*r).is_empty())
+                .filter_map(|r| self.project.room(r).map(|r| r.title.clone()))
+                .collect();
+            return Err(if elsewhere.is_empty() {
+                "nothing in this house can play that".to_string()
+            } else {
+                format!(
+                    "nothing in this room can play that. Rooms that can: {}",
+                    elsewhere.join(", ")
+                )
+            });
+        };
+
+        let mut outcome = Outcome::default();
+
+        // Every player in the pool is already in use. Still played, because the person asking is
+        // standing in this room and it is their house — but said out loud, because the thing that
+        // just happened is visible in another room and this is the only warning anybody gets.
+        if chosen.busy {
+            outcome.problems.push(format!(
+                "{} was playing somewhere else — every player is in use",
+                chosen.name
+            ));
+        }
+
+        // A box in the rack is no use to this room until the signal gets here. Doing this first
+        // and separately, rather than letting the launch imply it, is what makes the failure
+        // legible: a matrix that refused is a different problem from an app that would not open.
+        if let Some(signal) = chosen.signal
+            && self.room_state(room).get(match signal {
+                Signal::Video => "video_source",
+                Signal::Audio => "audio_source",
+            }) != Some(&json!(chosen.binding))
+        {
+            let mut route = Args::new();
+            route.insert("source".into(), json!(chosen.binding));
+            let routed = self.select_source(room, &route, signal)?;
+            outcome.steps.extend(routed.steps);
+            outcome.events.extend(routed.events);
+            outcome.problems.extend(routed.problems);
+            outcome.volume = routed.volume.or(outcome.volume);
+        }
+
+        let target = chosen.binding;
+        let name = chosen.name.clone();
         let mut call = Args::new();
         call.insert("app".into(), Value::from(app.clone()));
         if let Some(id) = &content_id {
@@ -1032,11 +1269,11 @@ impl Runtime {
         };
 
         match self.command(target, "launch_app", &call) {
-            Ok(events) => Ok(Outcome {
-                steps: vec![format!("{name}: {what}")],
-                events,
-                ..Outcome::default()
-            }),
+            Ok(events) => {
+                outcome.steps.push(format!("{name}: {what}"));
+                outcome.events.extend(events);
+                Ok(outcome)
+            }
             Err(e) => Err(e.to_string()),
         }
     }

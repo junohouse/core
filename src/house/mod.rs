@@ -7,6 +7,7 @@
 //! - [`project`] — devices, wiring, and which room each is in
 //! - [`room`] — the unit of intent: "watch the Roku" is a request to a room, not a device
 //! - [`path`] — AV pathfinding, so nobody programs a button sequence by hand
+//! - [`apps`] — which box's "Prime Video" is the same service as which, and how each opens it
 //! - [`automation`] — rules, in one format three different authors can write
 //! - [`backtest`] — what a routine would have done, replayed against history
 //! - [`insight`] — reading history back as rules the household already follows by hand
@@ -17,6 +18,7 @@
 //! - [`bundle`] — a whole house as one file, credentials included
 //! - [`store`] — persistence, three SQLite files, deliberately
 
+pub mod apps;
 pub mod automation;
 pub mod backtest;
 pub mod bundle;

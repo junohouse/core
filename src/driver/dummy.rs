@@ -178,6 +178,9 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
             group_control: false,
             scene_control: false,
             parent: None,
+            // A simulated box has no platform to launch an app on: whatever `apps` it reports is
+            // its own contract-generated list, and a catalog id for it would name nothing.
+            app_platform: None,
         },
         proxy: vec![ProxyDecl {
             id: 1,

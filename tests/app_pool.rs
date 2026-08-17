@@ -1,0 +1,566 @@
+//! A rack of streamers, shared by every room — and a room that asks for Netflix, not for a box.
+//!
+//! ```text
+//!   Apple TV 1 ─┐
+//!   Apple TV 2 ─┼─▶ [Matrix] ─┬──▶ Den TV
+//!   Apple TV 3 ─┘             └──▶ Snug TV
+//! ```
+//!
+//! Two things are being checked, and they are the two halves of the same idea. That the room
+//! offers **one** Netflix rather than one per box, under a name that is nobody's dialect. And
+//! that asking for it twice from two rooms lands on two different players, instead of the second
+//! request taking the television away from the first.
+
+use driver_sdk::proxy::ProxyRegistry;
+use junod::driver::manifest::{LocalId, Manifest};
+use junod::driver::{Args, DriverModule, HostCall, Instance};
+use junod::house::project::{RoomId, SignalLink};
+use junod::runtime::Runtime;
+use parking_lot::Mutex;
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct Spy {
+    who: String,
+    seen: Arc<Mutex<Vec<(String, String, Args)>>>,
+}
+
+impl DriverModule for Spy {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        self.seen
+            .lock()
+            .push((self.who.clone(), cmd.to_string(), args.clone()));
+        match cmd {
+            "on" | "off" => {
+                let mut a = Args::new();
+                a.insert("on".into(), json!(cmd == "on"));
+                vec![HostCall::notify(proxy, "power_changed", a)]
+            }
+            // Deliberately no echo for `set_input`: a matrix answers `route_changed` and a
+            // television answers `input_changed`, and one spy standing in for both would have to
+            // know which it is. Nothing here reads the echo — the tests watch what was *asked*.
+            _ => Vec::new(),
+        }
+    }
+
+    /// A report arriving from the device. `deliver` hands it to the driver rather than writing
+    /// it straight to state — a real driver decodes a frame here — so a stand-in has to pass it
+    /// back out for it to land.
+    fn on_event(
+        &self,
+        _inst: &mut Instance,
+        _proxy: LocalId,
+        note: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        vec![HostCall::notify(1, note, args.clone())]
+    }
+}
+
+/// A streamer: one HDMI out, launches apps, deep links.
+const PLAYER: &str = r#"
+[driver]
+id = "test.player"
+name = "Streamer"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_player"
+primary = true
+capabilities = { has_apps = true, has_deep_link = true, is_video_source = true, is_audio_source = true }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+"#;
+
+/// Three in, two out. The rack.
+const MATRIX: &str = r#"
+[driver]
+id = "test.matrix"
+name = "Matrix"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "av_switch"
+primary = true
+capabilities = { video_consumer_count = 3, video_provider_count = 2 }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "In 1"
+
+[[connection]]
+id = 2
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "In 2"
+
+[[connection]]
+id = 3
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "In 3"
+
+[[connection]]
+id = 10
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "Out 1"
+
+[[connection]]
+id = 11
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "Out 2"
+"#;
+
+const TV: &str = r#"
+[driver]
+id = "test.tv"
+name = "TV"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "tv"
+primary = true
+capabilities = { has_discrete_power = true, has_discrete_input = true, has_volume = true }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 1"
+"#;
+
+struct House {
+    rt: Runtime,
+    den: RoomId,
+    snug: RoomId,
+    players: Vec<u32>,
+    seen: Arc<Mutex<Vec<(String, String, Args)>>>,
+}
+
+/// Three streamers in a rack, a matrix, and two rooms with a television each. Not one player is
+/// bound to a room — which is exactly how a rack is installed, and exactly the arrangement that
+/// used to leave a room with nothing it could play.
+fn house() -> House {
+    rack_of(3)
+}
+
+fn rack_of(streamers: u32) -> House {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
+    let spy = |who: &str| {
+        Arc::new(Spy {
+            who: who.to_string(),
+            seen: Arc::clone(&seen),
+        })
+    };
+
+    for (src, who) in [(PLAYER, "player"), (MATRIX, "matrix"), (TV, "tv")] {
+        rt.load_driver(Manifest::parse(src).unwrap(), spy(who))
+            .unwrap();
+    }
+
+    let matrix = rt.add_device("test.matrix", "Rack Matrix").unwrap();
+    let mut players = Vec::new();
+    for i in 1..=streamers {
+        let d = rt.add_device("test.player", &format!("Apple TV {i}")).unwrap();
+        rt.project.link_signal(SignalLink {
+            from_device: d,
+            from_connection: 1,
+            to_device: matrix,
+            to_connection: i,
+        });
+        players.push(rt.project.binding_of(d, 1).unwrap());
+    }
+
+    let mut room = |rt: &mut Runtime, key: &str, title: &str, out: u32| {
+        let tv = rt.add_device("test.tv", &format!("{title} TV")).unwrap();
+        rt.project.link_signal(SignalLink {
+            from_device: matrix,
+            from_connection: out,
+            to_device: tv,
+            to_connection: 1,
+        });
+        let id = rt.project.add_room(key, title);
+        let b = rt.project.binding_of(tv, 1).unwrap();
+        rt.project.assign(id, b);
+        if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == id) {
+            // Both sinks are the television. Watching implies hearing, so `select_source` solves
+            // audio too — a room with no audio sink reports that as a problem on every launch,
+            // which would drown out the one these tests are looking for.
+            r.video_sink = Some(b);
+            r.audio_sink = Some(b);
+        }
+        id
+    };
+    let den = room(&mut rt, "den", "Den", 10);
+    let snug = room(&mut rt, "snug", "Snug", 11);
+
+    House {
+        rt,
+        den,
+        snug,
+        players,
+        seen,
+    }
+}
+
+/// Each box's own spelling of the app list. Deliberately three different ones for the same two
+/// services, which is what the real world hands you.
+fn report_apps(h: &mut House, player: usize, apps: &[&str]) {
+    let device = h.rt.project.binding(h.players[player]).unwrap().device;
+    h.rt.deliver(
+        device,
+        "apps_changed",
+        &[("apps".to_string(), json!(apps))].into_iter().collect(),
+    )
+    .unwrap();
+}
+
+/// A room with no player bound to it still has a pool, because the wiring says so.
+#[test]
+fn the_pool_is_what_can_reach_the_room_not_what_is_bound_to_it() {
+    let h = house();
+    let pool = h.rt.room_players(h.den);
+
+    assert_eq!(pool.len(), 3, "all three rack players reach the Den");
+    assert!(
+        pool.iter().all(|p| !p.here),
+        "none of them is bound to the room — they are in a rack"
+    );
+    assert!(pool.iter().all(|p| !p.busy), "nothing is playing yet");
+    // Stable order, so a rail of channel artwork does not reshuffle between polls.
+    let again = h.rt.room_players(h.den);
+    assert_eq!(
+        pool.iter().map(|p| p.binding).collect::<Vec<_>>(),
+        again.iter().map(|p| p.binding).collect::<Vec<_>>()
+    );
+}
+
+/// Three boxes, three spellings, one Netflix.
+#[test]
+fn one_app_per_service_not_one_per_box() {
+    let mut h = house();
+    report_apps(&mut h, 0, &["Netflix", "Amazon Instant Video"]);
+    report_apps(&mut h, 1, &["netflix", "Prime Video"]);
+    report_apps(&mut h, 2, &["Netflix", "amazon prime"]);
+
+    let apps = h.rt.room_apps(h.den);
+    let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["Netflix", "Prime Video"],
+        "three boxes' spellings should collapse to two services, under the catalog's names"
+    );
+
+    let netflix = &apps[0];
+    assert_eq!(netflix.on.len(), 3, "every box can play it");
+    assert_eq!(netflix.slug.as_deref(), Some("netflix"));
+    assert!(netflix.available);
+
+    // The artwork index is per player, not shared: `Prime Video` is entry 1 on each of these.
+    let prime = &apps[1];
+    assert!(prime.on.iter().all(|o| o.index == 1));
+    assert_eq!(prime.on.len(), 3);
+}
+
+/// An app the catalog has never seen keeps the device's own name rather than vanishing, and is
+/// still merged with the same app on another box.
+#[test]
+fn an_uncatalogued_app_is_still_offered_and_still_merged() {
+    let mut h = house();
+    report_apps(&mut h, 0, &["Church Of The Sofa"]);
+    report_apps(&mut h, 1, &["church of the sofa"]);
+
+    let apps = h.rt.room_apps(h.den);
+    assert_eq!(apps.len(), 1, "the two spellings are one app: {apps:?}");
+    assert_eq!(apps[0].name, "Church Of The Sofa");
+    assert_eq!(apps[0].slug, None, "the catalog has never heard of it");
+    assert_eq!(apps[0].on.len(), 2);
+}
+
+/// The whole point of a pool. Two rooms ask for the same thing and get two different boxes.
+#[test]
+fn two_rooms_asking_for_netflix_get_two_different_players() {
+    let mut h = house();
+    for i in 0..3 {
+        report_apps(&mut h, i, &["Netflix"]);
+    }
+    let args = Args::from([("app".to_string(), json!("Netflix"))]);
+
+    h.rt.room_command(h.den, "launch_app", &args)
+        .expect("the Den plays it");
+    h.rt.room_command(h.snug, "launch_app", &args)
+        .expect("the Snug plays it too");
+
+    let launched: Vec<String> = h
+        .seen
+        .lock()
+        .iter()
+        .filter(|(_, cmd, _)| cmd == "launch_app")
+        .map(|(who, _, _)| who.clone())
+        .collect();
+    assert_eq!(launched.len(), 2, "one launch per room: {launched:?}");
+
+    let den_source = h.rt.room_state(h.den).get("video_source").cloned();
+    let snug_source = h.rt.room_state(h.snug).get("video_source").cloned();
+    assert!(den_source.is_some(), "the Den was routed a player");
+    assert_ne!(
+        den_source, snug_source,
+        "the second room must not be handed the box the first is watching"
+    );
+
+    // And the first room is still watching: the matrix was told to send it a different input,
+    // not to move the one it already had.
+    let pool = h.rt.room_players(h.snug);
+    let busy: Vec<&str> = pool
+        .iter()
+        .filter(|p| p.busy)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(busy.len(), 1, "exactly one player is spoken for: {busy:?}");
+}
+
+/// A box that never listed the app is not the one to send it to.
+#[test]
+fn a_player_that_has_the_app_beats_one_that_does_not() {
+    let mut h = house();
+    report_apps(&mut h, 0, &["Hulu"]);
+    report_apps(&mut h, 1, &["Hulu"]);
+    report_apps(&mut h, 2, &["Netflix"]);
+
+    h.rt.room_command(
+        h.den,
+        "launch_app",
+        &Args::from([("app".to_string(), json!("Netflix"))]),
+    )
+    .expect("the Den plays it");
+
+    let source = h.rt.room_state(h.den).get("video_source").cloned();
+    assert_eq!(
+        source,
+        Some(json!(h.players[2])),
+        "the only box with Netflix on it should have been picked, not the first in the rack"
+    );
+}
+
+/// A free player wins over a busy one even when the busy one is the only box known to have the
+/// app, because a box that listed nothing has not said it *lacks* it.
+///
+/// Plenty of players cannot enumerate what they have installed, and treating silence as "does
+/// not have it" would rule every one of them out of every pool. Interrupting another room is the
+/// visible failure; guessing that the identical box beside it also has Netflix is not.
+#[test]
+fn silence_is_not_taken_as_missing_the_app() {
+    let mut h = house();
+    report_apps(&mut h, 0, &["Netflix"]);
+    let args = Args::from([("app".to_string(), json!("Netflix"))]);
+
+    h.rt.room_command(h.snug, "launch_app", &args).unwrap();
+    h.rt.room_command(h.den, "launch_app", &args).unwrap();
+
+    assert_ne!(
+        h.rt.room_state(h.den).get("video_source"),
+        Some(&json!(h.players[0])),
+        "the Snug is watching that one; a silent box that is free is the better answer"
+    );
+}
+
+/// When the pool is genuinely down to one and it is in use, it still plays — and says so,
+/// because what just happened is visible in a room the person asking is not standing in.
+#[test]
+fn the_last_player_is_taken_but_not_quietly() {
+    let mut h = rack_of(1);
+    report_apps(&mut h, 0, &["Netflix"]);
+    let args = Args::from([("app".to_string(), json!("Netflix"))]);
+
+    h.rt.room_command(h.snug, "launch_app", &args).unwrap();
+    let out = h
+        .rt
+        .room_command(h.den, "launch_app", &args)
+        .expect("the Den still gets it");
+
+    assert!(
+        out.problems.iter().any(|p| p.contains("in use")),
+        "taking somebody else's player has to be said out loud: {:?}",
+        out.problems
+    );
+    assert!(
+        out.steps.iter().any(|s| s.contains("Netflix")),
+        "and it still played: {:?}",
+        out.steps
+    );
+}
+
+/// Routing happens before the launch, or the app opens on a box nothing is watching.
+#[test]
+fn a_rack_player_is_routed_to_the_room_before_it_is_asked_to_play() {
+    let mut h = house();
+    report_apps(&mut h, 0, &["Netflix"]);
+
+    h.rt.room_command(
+        h.den,
+        "launch_app",
+        &Args::from([("app".to_string(), json!("Netflix"))]),
+    )
+    .unwrap();
+
+    let seen = h.seen.lock().clone();
+    let matrix_at = seen
+        .iter()
+        .position(|(who, cmd, _)| who == "matrix" && cmd == "set_input")
+        .expect("the matrix was switched");
+    let launch_at = seen
+        .iter()
+        .position(|(_, cmd, _)| cmd == "launch_app")
+        .expect("something was launched");
+    assert!(
+        matrix_at < launch_at,
+        "the signal has to arrive before the app opens: {seen:?}"
+    );
+}
+
+/// A player already feeding the room is not re-routed. Switching an input that is already on the
+/// right one is a black screen on some matrices, and a wasted second on the rest.
+#[test]
+fn asking_twice_does_not_switch_the_matrix_again() {
+    let mut h = house();
+    report_apps(&mut h, 0, &["Netflix", "Hulu"]);
+
+    let netflix = Args::from([("app".to_string(), json!("Netflix"))]);
+    let hulu = Args::from([("app".to_string(), json!("Hulu"))]);
+    h.rt.room_command(h.den, "launch_app", &netflix).unwrap();
+    let before = h
+        .seen
+        .lock()
+        .iter()
+        .filter(|(who, cmd, _)| who == "matrix" && cmd == "set_input")
+        .count();
+    h.rt.room_command(h.den, "launch_app", &hulu).unwrap();
+    let after = h
+        .seen
+        .lock()
+        .iter()
+        .filter(|(who, cmd, _)| who == "matrix" && cmd == "set_input")
+        .count();
+
+    assert_eq!(
+        before, after,
+        "the same player was already feeding the room; nothing needed switching"
+    );
+}
+
+/// A driver that asked for a platform is handed the string that platform uses.
+///
+/// The other half of the catalog. Merging names lets a room offer one Netflix; this is what lets
+/// a box that cannot list its own apps actually open one — and it means a wrong channel number is
+/// a pull request against junohouse/apps rather than a driver rebuild in every house.
+#[test]
+fn a_driver_that_names_its_platform_is_handed_the_launch_string() {
+    const ROKU_ISH: &str = r#"
+[driver]
+id = "test.rokuish"
+name = "Boxish"
+version = "1.0.0"
+runtime = "wasm"
+app_platform = "roku"
+
+[[proxy]]
+id = 1
+type = "media_player"
+primary = true
+capabilities = { has_apps = true }
+"#;
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
+    rt.load_driver(
+        Manifest::parse(ROKU_ISH).unwrap(),
+        Arc::new(Spy {
+            who: "boxish".into(),
+            seen: Arc::clone(&seen),
+        }),
+    )
+    .unwrap();
+
+    let room = rt.project.add_room("den", "Den");
+    let d = rt.add_device("test.rokuish", "Boxish").unwrap();
+    let b = rt.project.binding_of(d, 1).unwrap();
+    rt.project.assign(room, b);
+
+    // Asked for under a spelling that is not the catalog's own name, and not this platform's.
+    rt.room_command(
+        room,
+        "launch_app",
+        &Args::from([("app".to_string(), json!("amazon instant video"))]),
+    )
+    .unwrap();
+
+    let call = seen.lock().first().cloned().expect("something was launched");
+    assert_eq!(call.1, "launch_app");
+    assert_eq!(
+        call.2.get("launch_id"),
+        Some(&json!("13")),
+        "an old Fire TV's spelling still has to resolve to Roku's channel number: {:?}",
+        call.2
+    );
+    assert_eq!(
+        call.2.get("app"),
+        Some(&json!("amazon instant video")),
+        "the name asked for is passed through untouched — the driver matches it against its own \
+         list, and rewriting it here would break a box whose spelling is the odd one out"
+    );
+}
+
+/// A driver that named no platform gets nothing extra, and a caller's own id is left alone.
+#[test]
+fn nothing_is_added_where_it_was_not_asked_for() {
+    let mut h = rack_of(1);
+    report_apps(&mut h, 0, &["Netflix"]);
+
+    h.rt.room_command(
+        h.den,
+        "launch_app",
+        &Args::from([("app".to_string(), json!("Netflix"))]),
+    )
+    .unwrap();
+
+    let launched = h
+        .seen
+        .lock()
+        .iter()
+        .find(|(_, cmd, _)| cmd == "launch_app")
+        .cloned()
+        .expect("something was launched");
+    assert!(
+        launched.2.get("launch_id").is_none(),
+        "this driver declared no app_platform, so there is no column to read: {:?}",
+        launched.2
+    );
+}

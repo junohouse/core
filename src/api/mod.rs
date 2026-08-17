@@ -886,6 +886,7 @@ fn adapter_event_loop(rt: Arc<Mutex<Runtime>>, wake: Arc<(Mutex<bool>, parking_l
 struct Housekeeping {
     last_prune: Option<std::time::Instant>,
     last_mine: Option<std::time::Instant>,
+    last_apps: Option<std::time::Instant>,
 }
 
 impl Housekeeping {
@@ -902,11 +903,47 @@ impl Housekeeping {
             .unwrap_or(90)
     }
 
+    /// Pick up corrections to the app catalog: once at start, once a day after.
+    ///
+    /// On its own thread, and that is the whole reason this is not three lines inline. Everything
+    /// else here is local work with the locks released; a fetch is a socket to the internet, and
+    /// a controller whose broadband is down would otherwise spend that connection's whole timeout
+    /// inside the housekeeping loop — which is the loop that pumps the wire, so a wall switch
+    /// would go dead for as long as it took DNS to give up. Ahead of the store guard because a
+    /// controller with no store still has rooms and screens.
+    ///
+    /// The stamp is taken before the thread starts rather than after it finishes, so a fetch that
+    /// hangs cannot cause a second one to be launched beside it every tick.
+    ///
+    /// A failure is silent by design. Not being able to reach the internet is the ordinary state
+    /// of plenty of controllers, and the copy compiled in is a perfectly good answer — logging a
+    /// warning a day about it would only teach people to ignore the log.
+    fn refresh_app_catalog(&mut self, rt: &Arc<Mutex<Runtime>>) {
+        let due = self
+            .last_apps
+            .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(24 * 3600));
+        if !due {
+            return;
+        }
+        self.last_apps = Some(std::time::Instant::now());
+
+        let rt = Arc::clone(rt);
+        std::thread::spawn(move || {
+            if let Ok(catalog) = crate::house::apps::Catalog::fetch() {
+                let n = catalog.len();
+                rt.lock().set_app_catalog(catalog);
+                println!("apps: catalog refreshed, {n} services");
+            }
+        });
+    }
+
     fn run(
         &mut self,
         rt: &Arc<Mutex<Runtime>>,
         store: Option<&Arc<Mutex<crate::house::store::Store>>>,
     ) {
+        self.refresh_app_catalog(rt);
+
         let Some(store) = store else {
             // Nothing to write to. Drop what has accumulated rather than growing a queue for a
             // reader that does not exist.
@@ -5505,6 +5542,15 @@ fn snapshot(rt: &Runtime) -> Value {
                 "title": r.title,
                 "aliases": r.aliases,
                 "devices": devices,
+                // What this room can play, merged across every player that can reach it —
+                // including the ones in a rack that are in no room at all. `devices` above is
+                // what is *in* the room, which on a distributed-video house is a television and
+                // nothing else, so a screen drawing channels from it would draw none.
+                //
+                // One entry per service rather than per box: see `Runtime::room_apps`.
+                "apps": rt.room_apps(r.id),
+                // And which players those entries refer to, so a screen can say what is free.
+                "players": rt.room_players(r.id),
             })
         })
         .collect();

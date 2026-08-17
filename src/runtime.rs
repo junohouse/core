@@ -535,6 +535,14 @@ pub struct Runtime {
     /// Per-binding scratch for simulated toggles and other stateful contract behavior. Kept
     /// apart from real driver instances so a test cannot change a pairing token or driver cache.
     simulation_instances: BTreeMap<BindingId, Instance>,
+    /// Which of several boxes' `Prime Video` are the same service, and how each platform opens
+    /// one. See [`crate::house::apps`].
+    ///
+    /// Starts as the copy compiled in and is replaced by the published one when the housekeeping
+    /// loop manages to fetch it. In memory only: it is derived from a file on the internet, so
+    /// persisting it would be a cache of a cache, and the compiled-in copy is already the
+    /// offline answer.
+    app_catalog: crate::house::apps::Catalog,
 }
 
 #[derive(Clone)]
@@ -641,7 +649,22 @@ impl Runtime {
             group_contracts: BTreeMap::new(),
             testing: None,
             simulation_instances: BTreeMap::new(),
+            app_catalog: crate::house::apps::Catalog::bundled(),
         }
+    }
+
+    /// Which apps are the same service across boxes, and how each platform launches one.
+    pub fn app_catalog(&self) -> &crate::house::apps::Catalog {
+        &self.app_catalog
+    }
+
+    /// Take a freshly fetched catalog. Refused if it is empty, because an empty one would
+    /// un-merge every room's app list — a controller keeps the copy it has instead.
+    pub fn set_app_catalog(&mut self, catalog: crate::house::apps::Catalog) {
+        if catalog.is_empty() {
+            return;
+        }
+        self.app_catalog = catalog;
     }
 
     /// True when commands and reports are isolated from physical drivers and bridges.
@@ -3923,6 +3946,28 @@ impl Runtime {
         Ok(events)
     }
 
+    /// `args` plus `launch_id`, when this is a `launch_app` at a device that asked for one.
+    ///
+    /// `None` means nothing was added, so the caller keeps the arguments it already had rather
+    /// than paying for a clone on every command in the house.
+    ///
+    /// A driver only gets this if its manifest declares `[driver] app_platform`, because a box
+    /// that reports its own installed apps already knows better than any table — see
+    /// [`crate::house::apps`]. An explicit `launch_id` from the caller is left alone: somebody
+    /// testing a channel number by hand is the one case where the table should not win.
+    fn launch_id_for(&self, device: DeviceId, cmd: &str, args: &Args) -> Option<Args> {
+        if cmd != "launch_app" || args.contains_key("launch_id") {
+            return None;
+        }
+        let platform = self.manifest_of(device)?.driver.app_platform.as_deref()?;
+        let app = args.get("app").and_then(|a| a.as_str())?;
+        let id = self.app_catalog.launch_id(app, platform)?;
+
+        let mut out = args.clone();
+        out.insert("launch_id".into(), serde_json::Value::from(id));
+        Some(out)
+    }
+
     fn dispatch(
         &mut self,
         binding: BindingId,
@@ -3942,6 +3987,12 @@ impl Runtime {
                 .ok_or(DispatchError::UnknownBinding(binding))?;
             (b.device, b.local)
         };
+
+        // Hand a launch the string its own platform uses for that app. Done here rather than in
+        // the room command because every path arrives here — a keypad, a rule, the assistant, an
+        // installer poking one device — and a driver that needs the id needs it from all of them.
+        let enriched = self.launch_id_for(device, cmd, args);
+        let args = enriched.as_ref().unwrap_or(args);
 
         // Gate: does this device actually support this command, with these arguments?
         {
