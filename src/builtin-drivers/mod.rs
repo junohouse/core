@@ -6,6 +6,10 @@
 //!
 //! - [`group`] — a light group has no hardware at all. It exists because core fans a command out
 //!   to members, and a device with no driver behind it has no contract.
+//! - [`navigator`] — a screen is placed, not driven. It finds core and draws the house by itself;
+//!   what it cannot know is *which room it is in*, and putting a device in a room is how that is
+//!   said everywhere else in Juno. Built in because a fresh house should not have to download a
+//!   driver before it can assign the screen already showing on the television.
 //! - [`voice`] — the voice path is core's own: core is what tells a speaker where to send its
 //!   audio. A house cannot be set up by talking to it if the driver that adopts the microphone has
 //!   to be downloaded first, and certifying a driver against a protocol core itself defines is a
@@ -21,6 +25,7 @@
 //! here declaring `mdns` is scanned for exactly as a package's would be.
 
 pub mod group;
+pub mod navigator;
 pub mod voice;
 
 /// Load every built-in, before the house is read back.
@@ -29,6 +34,7 @@ pub mod voice;
 /// missing, and a saved house names these, so they have to be in place first.
 pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
     group::load(rt)?;
+    navigator::load(rt)?;
     voice::load(rt)?;
     Ok(())
 }

@@ -4364,6 +4364,23 @@ impl Runtime {
                         self.derive_state(binding, &key, events);
                     }
                 }
+                // Not implemented here yet.
+                //
+                // `BorrowedScenes` arrived in driver-sdk ahead of the core side — it is how a
+                // bridge hands over the scenes it already owns, read-only, for `Recall`. Whoever
+                // is building that will replace this; until then a driver emitting one gets a log
+                // rather than a panic, because a `todo!()` in the dispatch path takes the whole
+                // controller down over a feature nothing is using yet.
+                HostCall::BorrowedScenes { scenes } => {
+                    self.record_log(
+                        Some(device),
+                        "warn",
+                        &format!(
+                            "offered {} borrowed scene(s); core does not import them yet",
+                            scenes.len()
+                        ),
+                    );
+                }
             }
         }
         Ok(())
