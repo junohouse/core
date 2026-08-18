@@ -142,16 +142,37 @@ pub fn check(manifest: &Manifest, proxies: &ProxyRegistry) -> Vec<Finding> {
                 // These are all worth the same generic check below; nothing kind-specific yet.
             }
 
-            // A keypad reports `repeat` only while a key is being held down, so a driver claiming one
-            // without the other has described half a gesture: rules would get a stream of ticks
-            // with no `held` to start on and no `released` to stop on, which is precisely the shape
-            // a hold-to-dim rule needs and cannot build.
-            "keypad" if flag("has_repeat") && !flag("has_hold") => {
+            // A keypad or remote reports `repeat` only while a key is being held down, so a driver
+            // claiming one without the other has described half a gesture: rules would get a stream
+            // of ticks with no `held` to start on and no `released` to stop on, which is precisely
+            // the shape a hold-to-dim rule needs and cannot build.
+            //
+            // `remote` is here for the same reason and not by generalisation: its `hold`/`release`
+            // actions are what a consumer turns into `media_player::hold`, so a remote that only
+            // repeats produces volume steps where somebody asked for a ramp.
+            "keypad" | "remote" if flag("has_repeat") && !flag("has_hold") => {
                 finding(
                     "reports repeats while a button is held but never says a hold began or \
                      ended, so a hold-to-dim rule has nothing to start or stop on",
                     "add `has_hold = true` if the device distinguishes a long press — it almost \
                      certainly does if it sends repeats at all",
+                    "likely",
+                );
+            }
+
+            // Every entry in `remote`'s command vocabulary is gated on one of these, so a remote
+            // that declares none of them resolves to an empty vocabulary: it installs cleanly, the
+            // tile looks right, and no button it ever sends can be routed. The same invisible
+            // failure as a sensor arriving without a `kind`.
+            "remote"
+                if !["has_transport", "has_dpad", "has_numeric", "has_channel", "has_volume",
+                     "has_dimming", "has_power", "has_menu"]
+                    .iter()
+                    .any(|f| flag(f)) =>
+            {
+                finding(
+                    "declares no command groups, so every entry in the remote vocabulary is gated                      off and nothing it sends can be routed to a room",
+                    "set the `has_*` flags for the keys the hardware actually has — a remote with                      none of them is indistinguishable from one that is broken",
                     "likely",
                 );
             }
