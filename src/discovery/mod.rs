@@ -684,7 +684,7 @@ fn advertise_with_txt(
     port: u16,
     txt: &[(&str, String)],
 ) -> Result<Advert, String> {
-    let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| format!("mDNS: {e}"))?;
+    let daemon = mdns::shared_daemon()?;
     // Trailing dot or not is the sort of thing that silently advertises nothing.
     let ty = if ty.ends_with(".local.") {
         ty.to_string()
@@ -695,9 +695,8 @@ fn advertise_with_txt(
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    let service =
-        mdns_sd::ServiceInfo::new(&ty, name, &format!("{name}.local."), (), port, props)
-            .map_err(|e| format!("mDNS: {e}"))?
+    let service = mdns_sd::ServiceInfo::new(&ty, name, &format!("{name}.local."), (), port, props)
+        .map_err(|e| format!("mDNS: {e}"))?
         // Fills in this host's addresses, which is the whole point — a driver cannot know
         // which interface a controller will be reached on.
         .enable_addr_auto();
@@ -715,7 +714,6 @@ pub struct Advert {
 impl Drop for Advert {
     fn drop(&mut self) {
         let _ = self.daemon.unregister(&self.full);
-        let _ = self.daemon.shutdown();
     }
 }
 

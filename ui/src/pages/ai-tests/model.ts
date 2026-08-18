@@ -1,6 +1,15 @@
-import type { AiTurn, HouseSnapshot } from "../../api";
+import type { AiTurn, ContextGraph, HouseSnapshot, WorkingMemory } from "../../api";
+import { browserUuid } from "../../lib/uuid";
 
-export type TestVerdict = "pending" | "approved" | "denied";
+export type BenchmarkDefinition = {
+  status: "draft" | "saved";
+  revision: number;
+  /** Human-authored ground truth. The reference agent materializes this into `expected`. */
+  expected_result: string;
+  setup_mode: "auditor" | "manual";
+  materialized_at?: string;
+  saved_at?: string;
+};
 
 export type TestSetup = {
   id: string;
@@ -11,13 +20,26 @@ export type TestSetup = {
 
 export type TestExpectation =
   | { id: string; type: "room_lights"; room: string; state: "on" | "off"; level?: number; tolerance?: number }
+  | { id: string; type: "room_has_light_on"; room: string; level?: number; tolerance?: number }
+  | { id: string; type: "room_lights_dimmer"; room: string }
   | { id: string; type: "scheduled_room_lights"; room: string; state: "on" | "off"; min_seconds?: number; max_seconds?: number }
   | { id: string; type: "room_unchanged"; room: string }
   | { id: string; type: "no_changes" }
   | { id: string; type: "asks" }
   | { id: string; type: "reply_contains"; text: string }
   | { id: string; type: "reply_excludes"; text: string }
-  | { id: string; type: "room_context"; room: string };
+  | { id: string; type: "room_context"; room: string }
+  | { id: string; type: "tool_called"; tool: string; min_calls?: number; arguments_contain?: string }
+  | { id: string; type: "tool_not_called"; tool: string; arguments_contain?: string }
+  | { id: string; type: "memory_count"; delta: number }
+  | { id: string; type: "memory_absent"; contains: string }
+  | { id: string; type: "memory"; scope: "household" | "person";
+      subject_kind: "house" | "room" | "device" | "scene" | "person"; subject: string;
+      contains: string[]; excludes?: string[]; person?: string; projected?: boolean }
+  | { id: string; type: "graph_schema" }
+  | { id: string; type: "graph_relations" }
+  | { id: string; type: "graph_node"; kind: string; subject: string;
+      field: string; contains: string };
 
 export type TestCheck = { passed: boolean; label: string; detail: string };
 
@@ -30,6 +52,10 @@ export type TestRun = {
   before: HouseSnapshot;
   after: HouseSnapshot;
   exchanges: TestExchange[];
+  beforeMemories?: WorkingMemory[];
+  afterMemories?: WorkingMemory[];
+  beforeGraph?: ContextGraph;
+  afterGraph?: ContextGraph;
   checks: TestCheck[];
   error?: string;
 };
@@ -40,12 +66,16 @@ export type AiTestScenario = {
   complexity: 1 | 2 | 3 | 4 | 5;
   room: string;
   prompts: string[];
+  /** Zero-based turns that begin a fresh conversation, proving knowledge came from Core rather
+   * than the immediately preceding chat transcript. */
+  freshSessionTurns?: number[];
   why: string;
   setup: TestSetup[];
   expected: TestExpectation[];
-  verdict: TestVerdict;
+  benchmark: BenchmarkDefinition;
   result?: TestRun;
   custom?: boolean;
+  person?: string;
 };
 
-export const uid = (prefix: string) => `${prefix}-${crypto.randomUUID()}`;
+export const uid = (prefix: string) => `${prefix}-${browserUuid()}`;

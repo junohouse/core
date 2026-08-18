@@ -6,8 +6,9 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::{
-    Args, DriverModule, GroupDisposition, GroupMemberCalls, GroupOperation, GroupRequest,
-    GroupResponse, HostCall, Instance, SceneOperation, SceneRecall, SceneRequest, SceneResponse,
+    Args, BorrowedSceneSnapshot, BorrowedSceneStep, DriverModule, GroupDisposition,
+    GroupMemberCalls, GroupOperation, GroupRequest, GroupResponse, HostCall, Instance,
+    SceneOperation, SceneRecall, SceneRequest, SceneResponse,
 };
 use junod::house::automation::Automation;
 use junod::runtime::Runtime;
@@ -69,6 +70,38 @@ capabilities = { dimmer = true }
 struct NativeGroupProvider {
     accept: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
+}
+
+struct BorrowedSceneProvider;
+
+impl DriverModule for BorrowedSceneProvider {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: u32,
+        _command: &str,
+        _args: &Args,
+    ) -> Vec<HostCall> {
+        Vec::new()
+    }
+
+    fn on_bind(&self, _inst: &mut Instance) -> Vec<HostCall> {
+        vec![HostCall::BorrowedScenes {
+            scenes: vec![BorrowedSceneSnapshot {
+                title: "Provider Relax".into(),
+                resource: "provider-scene-relax".into(),
+                dynamic_palette: true,
+                steps: vec![BorrowedSceneStep {
+                    properties: [("Remote id".into(), json!("light-one"))]
+                        .into_iter()
+                        .collect(),
+                    proxy: 1,
+                    command: "set_level".into(),
+                    args: Args::from([("level".into(), json!(37))]),
+                }],
+            }],
+        }]
+    }
 }
 
 impl DriverModule for NativeGroupProvider {
@@ -180,6 +213,55 @@ fn native_rt(accept: Arc<AtomicBool>, calls: Arc<AtomicUsize>) -> Runtime {
     )
     .expect("child light loads");
     rt
+}
+
+#[test]
+fn an_adopted_controller_imports_runtime_scenes_as_read_only_borrowed_handles() {
+    let mut rt = rt();
+    let bridge_manifest =
+        junod::driver::manifest::Manifest::parse(GROUP_BRIDGE).expect("bridge parses");
+    rt.load_driver(bridge_manifest, Arc::new(BorrowedSceneProvider))
+        .expect("bridge loads");
+    let light_manifest =
+        junod::driver::manifest::Manifest::parse(GROUP_LIGHT).expect("light parses");
+    let contract = rt.proxies.get("light").expect("a light contract").clone();
+    rt.load_driver(
+        light_manifest,
+        Arc::new(junod::driver::dummy::Dummy::new(
+            "Native Group Light".into(),
+            contract,
+            1,
+        )),
+    )
+    .expect("child light loads");
+
+    let room = rt.project.add_room("lounge", "Lounge");
+    let bridge = rt
+        .add_device("test.group.bridge", "Bridge")
+        .expect("bridge adds");
+    let light = add(&mut rt, room, "test.group.light", "Lamp");
+    rt.set_parent(light, bridge).expect("light joins bridge");
+    rt.set_property(light, "Remote id", json!("light-one"));
+
+    rt.bind_device(bridge).expect("bridge rebind imports inventory");
+    rt.bind_device(bridge)
+        .expect("a repeated snapshot is idempotent");
+
+    assert_eq!(rt.project.scenes.len(), 1);
+    let scene = &rt.project.scenes[0];
+    assert_eq!(scene.authority, junod::house::scene::SceneAuthority::Borrowed);
+    assert_eq!(scene.title, "Provider Relax");
+    assert_eq!(scene.rooms, vec![room]);
+    assert_eq!(scene.steps[0].binding, light_binding(&rt, light));
+    assert_eq!(scene.steps[0].args.get("level"), Some(&json!(37)));
+    assert_eq!(
+        scene.borrowed.as_ref(),
+        Some(&junod::house::scene::BorrowedScene {
+            controller: bridge,
+            resource: "provider-scene-relax".into(),
+            dynamic_palette: true,
+        })
+    );
 }
 
 /// A device of `driver`, in `room`, called `name`. Returns its device id.

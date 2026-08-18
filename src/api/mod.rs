@@ -22,6 +22,7 @@
 //!   POST /geocode/address      resolve one U.S. address through the Census Bureau
 //!   GET  /rooms                 every room, with aliases
 //!   GET  /room?name=...         the room digest — what the model reads
+//!   GET  /context/graph         current nodes plus only CONTAINS, CONNECTS and ABOUT edges
 //!   GET  /tools                 tool definitions, OpenAI function-calling shape
 //!   GET  /prompt?room=...       the system prompt for a room
 //!        &scope=house           the whole-house prompt, for the frontier tier
@@ -29,6 +30,9 @@
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
 //!   POST /conversation/context  durable, relevance-bounded prompt history and live references
 //!   POST /conversation/turn     append one exchange; /forget deliberately removes the thread
+//!   GET  /conversations         full retained transcripts for the management command tester
+//!   POST /tests/project/begin   snapshot knowledge and enter simulation for one browser AI test
+//!   POST /tests/project/restore restore that snapshot and the prior live/testing operating mode
 //!   POST /mcp                   Model Context Protocol, via the `rmcp` SDK
 //!
 //!   -- what the house has worked out, and the gate in front of it --
@@ -36,7 +40,8 @@
 //!   GET  /suggestions/unreviewed  waiting for review, with the house, unmet requests and regrets
 //!   POST /suggestions/review    a verdict; /propose takes a routine plus a checkable claim
 //!   GET  /moment                whether now is a good time to say something unprompted
-//!   GET  /notes                 prose about rooms; /unreviewed, /propose, /review, /forget
+//!   GET  /notes                 review-gated prose; /context/notes/propose targets graph objects
+//!                               and /unreviewed, /review, /forget share the same gate
 //!   GET  /automations/regrets   rules the household keeps undoing, with the shape of it
 //!   GET  /drivers/check         whether a driver declared itself sensibly
 //!   GET  /project               everything the configurator draws
@@ -450,10 +455,25 @@ pub(crate) struct App {
     /// Work too slow to answer inside a request — see [`job`].
     pub(crate) jobs: Arc<job::Jobs>,
     pub(crate) store: Option<Arc<Mutex<crate::house::store::Store>>>,
+    /// One browser AI scenario may temporarily edit canonical context and memory. Beginning the
+    /// sandbox enters whole-house simulation when necessary; restoring it returns both project
+    /// knowledge and the previous live/testing state, so a test never reaches physical I/O or
+    /// becomes household knowledge.
+    pub(crate) test_project: Arc<Mutex<Option<ProjectTestSandbox>>>,
     /// Latest revision of the house. Runtime writes this at the same instant it commits a
     /// state change; every held SSE connection awaits it rather than probing the runtime.
     pub(crate) revisions: tokio::sync::watch::Sender<u64>,
 }
+
+#[derive(Clone)]
+pub(crate) struct ProjectTestSandbox {
+    token: String,
+    project: crate::house::project::Project,
+    note_ids: std::collections::BTreeSet<i64>,
+    was_testing: bool,
+}
+
+static NEXT_PROJECT_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 async fn serve_async(
     rt: Arc<Mutex<Runtime>>,
@@ -481,6 +501,7 @@ async fn serve_async(
         renders: Arc::new(Mutex::new(Renders::default())),
         jobs: Arc::new(job::Jobs::default()),
         store: store.clone(),
+        test_project: Arc::new(Mutex::new(None)),
         revisions,
     };
 
@@ -638,6 +659,7 @@ async fn json_route(
             &app.survey,
             &app.jobs,
             app.store.as_ref(),
+            &app.test_project,
             &method,
             &path,
             &param,
@@ -1208,11 +1230,75 @@ fn setup_job(
     json!({ "ok": true, "job": started })
 }
 
+fn benchmark_case(value: &Value) -> Result<Value, String> {
+    let Some(object) = value.as_object() else {
+        return Err("every benchmark case must be an object".into());
+    };
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if id.is_empty() || id.chars().count() > 200 {
+        return Err("every benchmark case needs an id of at most 200 characters".into());
+    }
+    let prompts = object.get("prompts").and_then(Value::as_array);
+    if !prompts.is_some_and(|turns| {
+        !turns.is_empty()
+            && turns.len() <= 20
+            && turns
+                .iter()
+                .all(|turn| turn.as_str().is_some_and(|text| !text.trim().is_empty()))
+    }) {
+        return Err(format!("benchmark {id} needs 1 to 20 non-empty user turns"));
+    }
+    if !object
+        .get("expected")
+        .and_then(Value::as_array)
+        .is_some_and(|expected| !expected.is_empty() && expected.len() <= 30)
+    {
+        return Err(format!("benchmark {id} needs 1 to 30 expected conditions"));
+    }
+    let Some(benchmark) = object.get("benchmark").and_then(Value::as_object) else {
+        return Err(format!("benchmark {id} has no benchmark definition"));
+    };
+    if benchmark.get("status").and_then(Value::as_str) != Some("saved") {
+        return Err(format!("benchmark {id} is still a draft"));
+    }
+    if !benchmark
+        .get("revision")
+        .and_then(Value::as_u64)
+        .is_some_and(|revision| revision > 0)
+    {
+        return Err(format!("benchmark {id} needs a positive revision"));
+    }
+    if !benchmark
+        .get("expected_result")
+        .and_then(Value::as_str)
+        .is_some_and(|expected| !expected.trim().is_empty() && expected.chars().count() <= 4_000)
+    {
+        return Err(format!(
+            "benchmark {id} needs a human-authored expected result"
+        ));
+    }
+    if !matches!(
+        benchmark.get("setup_mode").and_then(Value::as_str),
+        Some("auditor" | "manual")
+    ) {
+        return Err(format!("benchmark {id} has an invalid starting-state mode"));
+    }
+    let mut clean = object.clone();
+    clean.remove("result");
+    clean.remove("verdict");
+    Ok(Value::Object(clean))
+}
+
 fn route(
     rt: &Arc<Mutex<Runtime>>,
     survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     jobs: &Arc<job::Jobs>,
     store: Option<&Arc<Mutex<crate::house::store::Store>>>,
+    test_project: &Arc<Mutex<Option<ProjectTestSandbox>>>,
     method: &str,
     path: &str,
     param: &dyn Fn(&str) -> Option<String>,
@@ -1343,6 +1429,11 @@ fn route(
             rt.project.settings = settings;
             rt.project.position = position;
             if let Some(enabled) = testing_mode {
+                if !enabled && test_project.lock().is_some() {
+                    return json!({
+                        "error": "an AI test is still inspecting isolated project knowledge"
+                    });
+                }
                 rt.set_testing_mode(enabled);
             }
             house_settings_json(&rt)
@@ -1355,9 +1446,93 @@ fn route(
             let Some(enabled) = req.get("enabled").and_then(Value::as_bool) else {
                 return json!({ "error": "enabled must be true or false" });
             };
+            if !enabled && test_project.lock().is_some() {
+                return json!({
+                    "error": "an AI test is still inspecting isolated project knowledge"
+                });
+            }
             let mut rt = rt.lock();
             rt.set_testing_mode(enabled);
             json!({ "ok": true, "testing_mode": rt.testing_mode() })
+        }
+
+        ("POST", "/tests/project/begin") => {
+            // Inspect the operational note store before switching modes, so any read failure can
+            // refuse the run without leaving physical bridges disconnected.
+            let note_ids = match store {
+                Some(store) => match store.lock().notes(None) {
+                    Ok(notes) => notes.into_iter().map(|note| note.id).collect(),
+                    Err(error) => {
+                        return json!({ "error": format!("could not snapshot notes: {error}") });
+                    }
+                },
+                None => Default::default(),
+            };
+            // Runtime then sandbox is the same lock order used by the Testing Mode routes.
+            let mut rt = rt.lock();
+            let mut active = test_project.lock();
+            if active.is_some() {
+                return json!({ "error": "another AI test already owns the project sandbox" });
+            }
+            let was_testing = rt.testing_mode();
+            let project = rt.project.clone();
+            if !was_testing {
+                rt.set_testing_mode(true);
+            }
+            let sequence = NEXT_PROJECT_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let token = format!(
+                "ai-test-{}-{sequence}",
+                crate::house::automation::unix_now()
+            );
+            *active = Some(ProjectTestSandbox {
+                token: token.clone(),
+                project,
+                note_ids,
+                was_testing,
+            });
+            json!({ "ok": true, "token": token, "testing_mode": true })
+        }
+
+        ("POST", "/tests/project/restore") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(token) = req.get("token").and_then(Value::as_str) else {
+                return json!({ "error": "sandbox token is required" });
+            };
+            let mut rt = rt.lock();
+            let sandbox = {
+                let mut active = test_project.lock();
+                match active.as_ref() {
+                    Some(sandbox) if sandbox.token == token => {}
+                    Some(_) => return json!({ "error": "that AI test does not own the sandbox" }),
+                    None => return json!({ "error": "there is no active AI test sandbox" }),
+                }
+                active.take().expect("checked above")
+            };
+            rt.project = sandbox.project;
+            if !sandbox.was_testing {
+                rt.set_testing_mode(false);
+            }
+            let testing_mode = rt.testing_mode();
+            drop(rt);
+            if let Some(store) = store {
+                let store = store.lock();
+                let notes = match store.notes(None) {
+                    Ok(notes) => notes,
+                    Err(error) => {
+                        return json!({ "error": format!("could not inspect test notes: {error}") });
+                    }
+                };
+                for note in notes {
+                    if !sandbox.note_ids.contains(&note.id)
+                        && let Err(error) = store.forget_note(note.id)
+                    {
+                        return json!({ "error": format!("could not remove test note {}: {error}", note.id) });
+                    }
+                }
+            }
+            json!({ "ok": true, "restored": true, "testing_mode": testing_mode })
         }
 
         // A bounded, newest-first live diagnostic trail. It lives in Runtime so this works for
@@ -1388,6 +1563,89 @@ fn route(
                 .ok()
                 .and_then(|req| req.get("id").and_then(Value::as_u64));
             json!({ "ok": rt.lock().dismiss_notification(id) })
+        }
+
+        // Ground-truth request/result pairs are controller data, not browser preferences. Keep
+        // every saved revision and deliberately omit candidate-run output so an optimizer can
+        // read stable benchmark cases without accidentally treating a model answer as truth.
+        ("GET", "/ai-benchmarks") => {
+            let Some(store) = store else {
+                return json!({ "error": "benchmark storage is unavailable" });
+            };
+            match store.lock().meta("ai_benchmarks_v1") {
+                Ok(value) => {
+                    let cases: Vec<Value> = value
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    json!({ "cases": cases, "count": cases.len() })
+                }
+                Err(error) => json!({ "error": format!("could not read benchmarks: {error}") }),
+            }
+        }
+
+        ("POST", "/ai-benchmarks") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(incoming) = req.get("cases").and_then(Value::as_array) else {
+                return json!({ "error": "cases must be an array" });
+            };
+            if incoming.len() > 500 {
+                return json!({ "error": "at most 500 benchmark cases may be saved at once" });
+            }
+            let mut clean = Vec::with_capacity(incoming.len());
+            for case in incoming {
+                match benchmark_case(case) {
+                    Ok(case) => clean.push(case),
+                    Err(error) => return json!({ "error": error }),
+                }
+            }
+            let Some(store) = store else {
+                return json!({ "error": "benchmark storage is unavailable" });
+            };
+            let store = store.lock();
+            let mut saved: Vec<Value> = match store.meta("ai_benchmarks_v1") {
+                Ok(value) => value
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default(),
+                Err(error) => {
+                    return json!({ "error": format!("could not read benchmarks: {error}") });
+                }
+            };
+            for case in clean {
+                let id = case["id"].as_str().unwrap_or_default();
+                let revision = case["benchmark"]["revision"].as_u64().unwrap_or_default();
+                if let Some(existing) = saved.iter_mut().find(|candidate| {
+                    candidate["id"].as_str() == Some(id)
+                        && candidate["benchmark"]["revision"].as_u64() == Some(revision)
+                }) {
+                    *existing = case;
+                } else {
+                    saved.push(case);
+                }
+            }
+            saved.sort_by(|left, right| {
+                left["id"]
+                    .as_str()
+                    .cmp(&right["id"].as_str())
+                    .then_with(|| {
+                        left["benchmark"]["revision"]
+                            .as_u64()
+                            .cmp(&right["benchmark"]["revision"].as_u64())
+                    })
+            });
+            match serde_json::to_string(&saved)
+                .map_err(|error| error.to_string())
+                .and_then(|encoded| {
+                    store
+                        .set_meta("ai_benchmarks_v1", &encoded)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(()) => json!({ "ok": true, "count": saved.len() }),
+                Err(error) => json!({ "error": format!("could not save benchmarks: {error}") }),
+            }
         }
 
         // Explicit management surface for durable assistant memory. Ordinary project/snapshot
@@ -1617,6 +1875,13 @@ fn route(
             )
         }
 
+        ("GET", "/context/graph") => {
+            let rt = rt.lock();
+            let graph =
+                crate::house::context_graph::ContextGraph::current(&rt, param("person").as_deref());
+            serde_json::to_value(graph).unwrap_or_else(|e| json!({ "error": e.to_string() }))
+        }
+
         ("GET", "/prompt") => {
             let rt = rt.lock();
             let room = param("room").and_then(|r| ai::resolve_room(&rt.project, &r).ok());
@@ -1663,6 +1928,19 @@ fn route(
 
         // Full conversations have an explicit lifecycle, not a clock-based expiry. The model sees
         // a relevance/recency projection whose size is bounded by its prompt budget.
+        ("GET", "/conversations") => {
+            let Some(store) = store else {
+                return json!({ "error": "conversation storage is unavailable" });
+            };
+            match store.lock().conversations() {
+                Ok(conversations) => json!({
+                    "conversations": conversations,
+                    "count": conversations.len(),
+                }),
+                Err(error) => json!({ "error": format!("could not list conversations: {error}") }),
+            }
+        }
+
         ("POST", "/conversation/context") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -2390,6 +2668,28 @@ fn route(
             }
         }
 
+        ("POST", "/context/notes/propose") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let Ok(proposal) = serde_json::from_slice::<crate::house::memory::ObjectProposal>(body)
+            else {
+                return json!({ "error": "a note needs a graph subject and something to remember" });
+            };
+            let (rt, store) = (rt.lock(), store.lock());
+            let now = crate::house::automation::unix_now();
+            match crate::house::memory::propose_about(&rt, &store, &proposal, now) {
+                Ok(note) => json!({
+                    "ok": true,
+                    "note": note.id,
+                    "remembered": note.note,
+                    "about": note.room,
+                    "next": "waiting for review — nothing reads it until then",
+                }),
+                Err(refused) => json!({ "error": refused.because, "detail": refused.detail }),
+            }
+        }
+
         ("GET", "/notes") => {
             let Some(store) = store else {
                 return json!({ "error": "no store" });
@@ -2397,23 +2697,32 @@ fn route(
             let (rt, store) = (rt.lock(), store.lock());
             let review = param("review");
             match store.notes(review.as_deref()) {
-                Ok(list) => json!({
-                    "notes": list.iter().map(|n| {
-                        let room = rt.project.rooms.iter().find(|r| r.key == n.room);
-                        json!({
-                            "id": n.id,
-                            "room": room.map(|r| r.title.clone()).unwrap_or_else(|| n.room.clone()),
-                            "note": n.note,
-                            "because": n.because,
-                            "review": n.review,
-                            "review_notes": n.review_notes,
-                            "at": n.at,
-                            // Whether the house is actually reading it, which is not the same as
-                            // whether it was approved: a room can be edited by hand afterwards.
-                            "in_use": room.is_some_and(|r| r.context.learned.contains(&n.note)),
-                        })
-                    }).collect::<Vec<_>>()
-                }),
+                Ok(list) => {
+                    let graph = crate::house::context_graph::ContextGraph::current(&rt, None);
+                    json!({
+                        "notes": list.iter().map(|n| {
+                            let room = rt.project.rooms.iter().find(|r| r.key == n.room);
+                            let entity = graph.node(&n.room);
+                            json!({
+                                "id": n.id,
+                                "room": room.map(|r| r.title.clone()).unwrap_or_else(|| n.room.clone()),
+                                "subject": entity.map(|entity| entity.id.clone())
+                                    .or_else(|| room.map(|room| format!("room:{}", room.id))),
+                                "subject_kind": entity.map(|entity| entity.kind.clone())
+                                    .or_else(|| room.map(|_| "room".to_string())),
+                                "note": n.note,
+                                "because": n.because,
+                                "review": n.review,
+                                "review_notes": n.review_notes,
+                                "at": n.at,
+                                // Whether the house is actually reading it, which is not the same as
+                                // whether it was approved: a room can be edited by hand afterwards.
+                                "in_use": room.is_some_and(|r| r.context.learned.contains(&n.note))
+                                    || rt.project.context_notes.iter().any(|known| known.id == n.id),
+                            })
+                        }).collect::<Vec<_>>()
+                    })
+                }
                 Err(e) => json!({ "error": e.to_string() }),
             }
         }

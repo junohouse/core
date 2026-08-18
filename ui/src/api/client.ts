@@ -11,8 +11,8 @@ import type {
   DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Notification, Floorplan,
-  AiTurn, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
-  WorldModel, HouseSnapshot, AiTestExpectationRevision, AiTestScenarioGeneration,
+  AiTurn, AiConversation, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
+  WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
   Sighted, SystemStats, Agents, Person, AiHealth, VoicePosition,
   NativeGroupResponse,
@@ -48,14 +48,20 @@ function voiceBase(): string {
   return (selected || `http://${window.location.hostname}:7100`).replace(/\/+$/, "");
 }
 
-async function askAi(said: string, room: string, sessionId: string): Promise<AiTurn> {
+async function askAi(
+  said: string,
+  room: string,
+  sessionId: string,
+  surface = "configurator",
+  person?: string,
+): Promise<AiTurn> {
   const path = `${aiBase()}/ask`;
   let response: Response;
   try {
     response = await fetch(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ said, room, sessionId, minimal: true }),
+      body: JSON.stringify({ said, room, sessionId, surface, person, minimal: true }),
     });
   } catch (error) {
     throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
@@ -212,25 +218,51 @@ async function reviseSuggestionWithAi(
   return body;
 }
 
-async function reviseAiTestExpectations(
+async function auditAiTestScenario(
   scenario: Record<string, unknown>,
   request: string,
-  available: { rooms: string[]; devices: { name: string; room: string | null; kind: string }[] },
-): Promise<AiTestExpectationRevision> {
+  context: Record<string, unknown>,
+): Promise<AiTestScenarioRevision> {
   const path = `${aiBase()}/tests/revise`;
   let response: Response;
   try {
     response = await fetch(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ scenario, request, available }),
+      body: JSON.stringify({ scenario, request, context }),
     });
   } catch (error) {
     throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
   }
-  const body = await response.json().catch(() => ({})) as AiTestExpectationRevision;
+  const body = await response.json().catch(() => ({})) as AiTestScenarioRevision;
   if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
+}
+
+async function materializeAiTestScenario(
+  scenario: Record<string, unknown>,
+  expectedResult: string,
+  setupMode: "auditor" | "manual",
+  context: Record<string, unknown>,
+): Promise<AiTestScenarioRevision> {
+  const path = `${aiBase()}/tests/materialize`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scenario, expected_result: expectedResult, setup_mode: setupMode, context }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const body = await response.json().catch(() => ({})) as AiTestScenarioRevision;
+  if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
+  return body;
+}
+
+async function saveAiBenchmarkCases(cases: Record<string, unknown>[]) {
+  return post<{ ok?: boolean; count?: number; error?: string }>("/ai-benchmarks", { cases });
 }
 
 async function generateAiTestScenario(
@@ -384,6 +416,22 @@ export const api = {
    * tool validation; it only talks to the AI server's `POST /ask` front door. */
   askAi,
   forgetAiConversation,
+  conversations: () => json<{ conversations: AiConversation[]; count: number; error?: string }>(
+    "/conversations",
+  ),
+  contextGraph: (person?: string) => json<ContextGraph>(
+    `/context/graph${person ? `?person=${encodeURIComponent(person)}` : ""}`,
+  ),
+  beginAiTestProject: () => post<{ ok?: boolean; token?: string; testing_mode?: boolean; error?: string }>(
+    "/tests/project/begin", {},
+  ),
+  restoreAiTestProject: (token: string) => post<{ ok?: boolean; restored?: boolean; testing_mode?: boolean; error?: string }>(
+    "/tests/project/restore", { token },
+  ),
+  aiBenchmarks: () => json<{ cases: Record<string, unknown>[]; count: number; error?: string }>(
+    "/ai-benchmarks",
+  ),
+  saveAiBenchmarkCases,
 
   /** Ask the accuracy tier to inspect and simulate the completed installation. Its only write
    * is a pending proposal queue; accepting one remains a separate installer action. */
@@ -393,9 +441,13 @@ export const api = {
    * tools, and Core keeps the verified result staged until a separate approval. */
   reviseSuggestionWithAi,
 
-  /** Revise only an evaluation oracle. This endpoint exposes no Core control tools and never
-   * runs the scenario; the returned conditions remain editable and require human review. */
-  reviseAiTestExpectations,
+  /** Give the isolated test auditor the whole house/test context. It may replace any scenario
+   * field, but receives no Core control tools and cannot execute the situation. */
+  auditAiTestScenario,
+
+  /** Materialize human-authored ground truth into a previewable benchmark oracle. The reference
+   * agent has whole-house read context but no candidate-AI or controller tools. */
+  materializeAiTestScenario,
 
   /** Author editable scenario metadata from only the person's prompt and selected source room.
    * The auxiliary model receives no controller tools and cannot execute the situation. */

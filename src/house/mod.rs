@@ -24,6 +24,7 @@ pub mod backtest;
 pub mod bundle;
 pub mod clock;
 pub mod command;
+pub mod context_graph;
 pub mod conversation;
 pub mod insight;
 pub mod memory;

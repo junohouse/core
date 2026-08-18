@@ -334,6 +334,44 @@ export type AiTurn = {
   /** Older running AI servers omit this; current cascade servers identify the winning tier. */
   route?: "nlp" | "small" | "large" | string;
   timing?: { parse?: number; small?: number; large?: number; rounds?: number };
+  /** Observable routing diagnostics. These explain which execution path was selected without
+   * exposing or pretending to expose a model's private chain-of-thought. */
+  tier?: string;
+  escalated?: boolean;
+  escalation_reason?: string;
+};
+
+/** A full Core-retained transcript. Unlike prompt history this management shape is not truncated;
+ * it is what lets the command tester inspect and turn any client conversation into a test. */
+export type AiConversationTurn = {
+  at: number;
+  said: string;
+  reply: string;
+  room?: string;
+  person?: string;
+  surface?: string;
+  tool_calls?: AiToolCall[];
+};
+
+export type AiConversation = {
+  id: string;
+  created_at: number;
+  updated_at: number;
+  turns: AiConversationTurn[];
+  references: { kind: string; object_id: string; name: string; action: string;
+    room?: string; said?: string; updated_at: number }[];
+};
+
+export type ContextGraphNode = {
+  id: string;
+  kind: string;
+  attributes?: Record<string, unknown>;
+};
+
+export type ContextGraph = {
+  schema: "juno.context_graph.v1" | string;
+  nodes: ContextGraphNode[];
+  edges: { from: string; relation: "CONTAINS" | "CONNECTS" | "ABOUT" | string; to: string }[];
 };
 
 /** One binding in Core's live/simulated dashboard snapshot. The AI test runner compares the
@@ -363,8 +401,9 @@ export type HouseSnapshot = {
   testing_mode: boolean;
 };
 
-export type AiTestExpectationRevision = {
-  expected?: Record<string, unknown>[];
+export type AiTestScenarioRevision = {
+  ok?: boolean;
+  scenario?: Record<string, unknown>;
   summary?: string;
   route?: string;
   seconds?: number;

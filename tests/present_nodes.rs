@@ -271,7 +271,7 @@ fn a_node_action_reaches_the_parent_and_names_the_node() {
 }
 
 #[test]
-fn a_commissioned_system_can_auto_adopt_its_room_inventory() {
+fn auto_adoption_places_exact_room_matches_and_leaves_mismatches_unplaced() {
     let manifest = MANIFEST.replace(
         "[children]\nproxies = [\"sensor\", \"security_partition\"]",
         "[children]\nproxies = [\"sensor\", \"security_partition\"]\nauto_adopt = true",
@@ -292,11 +292,44 @@ fn a_commissioned_system_can_auto_adopt_its_room_inventory() {
             .count(),
         3
     );
+    let hall = rt
+        .project
+        .rooms
+        .iter()
+        .find(|room| room.title == "Hall")
+        .unwrap();
+    let matched_children = rt
+        .project
+        .devices
+        .iter()
+        .filter(|device| device.parent == Some(panel) && device.name != "Downstairs")
+        .filter(|device| {
+            rt.project
+                .bindings_of(device.id)
+                .all(|binding| hall.bindings.contains(&binding.id))
+        })
+        .count();
+    assert_eq!(
+        matched_children, 2,
+        "the two nodes whose room exactly matches Hall should be filed there"
+    );
+
+    let partition = rt
+        .project
+        .devices
+        .iter()
+        .find(|device| device.name == "Downstairs")
+        .expect("the mismatched node is still adopted as a device");
+    let partition_binding = rt.project.bindings_of(partition.id).next().unwrap().id;
     assert!(
-        rt.project
+        rt.project.room_of(partition_binding).is_none(),
+        "a mismatched room name should leave the device ready for the installer to place"
+    );
+    assert!(
+        !rt.project
             .rooms
             .iter()
             .any(|room| room.title == "Downstairs"),
-        "a current room title reported by the commissioned system should be adopted exactly"
+        "auto-adoption must not manufacture a room from a foreign system's unmatched name"
     );
 }

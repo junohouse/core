@@ -32,10 +32,10 @@ pub use driver_sdk::host;
 pub use adapter::{Adapter, Adapters, Handles, Node, RemoteModule, Up};
 pub use declarative::Declarative;
 pub use host::{
-    Args, DeviceId, DriverModule, GroupDisposition, GroupMember, GroupMemberCalls, GroupOperation,
-    GroupRequest, GroupResponse, HostCall, Instance, SceneAction, SceneAnimation, SceneEffect,
-    SceneMember, SceneOperation, SceneOwnership, ScenePaletteColor, SceneRecall, SceneRequest,
-    SceneResponse,
+    Args, BorrowedSceneSnapshot, BorrowedSceneStep, DeviceId, DriverModule, GroupDisposition,
+    GroupMember, GroupMemberCalls, GroupOperation, GroupRequest, GroupResponse, HostCall, Instance,
+    SceneAction, SceneAnimation, SceneEffect, SceneMember, SceneOperation, SceneOwnership,
+    ScenePaletteColor, SceneRecall, SceneRequest, SceneResponse,
 };
 pub use package::{Available, Package};
 pub use plugin::Plugin;

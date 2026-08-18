@@ -172,7 +172,7 @@ export default function App() {
             ? <ScenesPage project={project} refresh={refresh} />
             : view === "ai"
             ? <AiConfigurationPage project={project} refresh={refresh} page={aiView}
-                setPage={setAiView} enterTesting={() => toggleTesting(true)} />
+                setPage={setAiView} />
             : view === "people"
             ? <PeoplePage />
             : view === "network"

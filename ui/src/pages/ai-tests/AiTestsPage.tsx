@@ -1,61 +1,68 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, CheckCircle2, LoaderCircle, Pencil, Play, Plus, RotateCcw, Sparkles, Trash2, X, XCircle } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, CheckCircle2, Database, LoaderCircle, Pencil, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { api, type HouseSnapshot, type Project, type WorldModel } from "../../api";
+import { browserUuid } from "../../lib/uuid";
 import { evaluateExpectations, recheck } from "./evaluate";
 import type { AiTestScenario, TestExchange, TestExpectation, TestSetup } from "./model";
 import { uid } from "./model";
+import { normaliseAuditedScenario } from "./generated";
 import { seedScenarios } from "./scenarios";
+import { consumeImportedSelection, mergeSharedAiTestSuite, restoreAiTestSuite, saveAiTestSuite } from "./storage";
 import { WorldDiff } from "./WorldDiff";
+import { TestMemoryViewer } from "./TestMemoryViewer";
+import { expectedStatePreview, markBenchmarkDraft, saveBenchmark } from "./benchmark";
+import { AiTraceViewer } from "./AiTraceViewer";
 
-const STORAGE_KEY = "juno.ai-test-suite.v1";
-
-function restore(project: Project): AiTestScenario[] {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as unknown;
-    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((item) => item && typeof item === "object")) {
-      const saved = parsed as AiTestScenario[];
-      const delayedRoute = seedScenarios(project).find((scenario) => scenario.id === "seed-16");
-      // Preserve review decisions and custom situations, but replace the one old built-in whose
-      // immediate source shutdown became unsafe once the controller learned walking delays.
-      return saved.map((scenario) => scenario.id === "seed-16" && scenario.title === "Moving between rooms" && delayedRoute
-        ? delayedRoute : scenario);
-    }
-  } catch {
-    // A corrupt local review file should not take the whole Configurator down.
-  }
-  return seedScenarios(project);
-}
-
-export function AiTestsPage({ project, refresh, enterTesting }: {
+export function AiTestsPage({ project, refresh }: {
   project: Project;
   refresh: () => Promise<void> | void;
-  enterTesting: () => Promise<void> | void;
 }) {
-  const [initial] = useState(() => restore(project));
+  const [initial] = useState(() => restoreAiTestSuite(project));
   const [scenarios, setScenarios] = useState(initial);
-  const [selectedId, setSelectedId] = useState(initial[0]?.id ?? "");
+  const [selectedId, setSelectedId] = useState(() =>
+    consumeImportedSelection(initial[0]?.id ?? ""));
   const [running, setRunning] = useState<string | null>(null);
   const [world, setWorld] = useState<WorldModel | null>(null);
   const [editing, setEditing] = useState(false);
   const [creating, setCreating] = useState(false);
   const [aiRequest, setAiRequest] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
-  const autoRunStarted = useRef(false);
+  const [sharedLoaded, setSharedLoaded] = useState(false);
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(scenarios));
+      saveAiTestSuite(scenarios);
     } catch {
       // Storage quotas/private mode should not stop a run that is already visible.
     }
   }, [scenarios]);
+  useEffect(() => {
+    let active = true;
+    void api.aiBenchmarks().then((answer) => {
+      if (answer.error) throw new Error(answer.error);
+      if (active) setScenarios((current) => mergeSharedAiTestSuite(current, answer.cases));
+    }).catch((error) => {
+      toast.error(`Could not load the shared benchmark: ${String(error)}`);
+    }).finally(() => {
+      if (active) setSharedLoaded(true);
+    });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!sharedLoaded) return;
+    const cases = scenarios.filter((scenario) => scenario.benchmark.status === "saved")
+      .map(({ result: _candidateRun, ...scenario }) =>
+        JSON.parse(JSON.stringify(scenario)) as Record<string, unknown>);
+    void api.saveAiBenchmarkCases(cases).then((saved) => {
+      if (saved.error) throw new Error(saved.error);
+    }).catch((error) => toast.error(`Could not persist the benchmark in Core: ${String(error)}`));
+  }, [scenarios, sharedLoaded]);
   useEffect(() => { void api.world().then(setWorld).catch(() => setWorld(null)); }, []);
 
   const selected = scenarios.find((scenario) => scenario.id === selectedId) ?? scenarios[0];
-  const approved = scenarios.filter((scenario) => scenario.verdict === "approved").length;
-  const denied = scenarios.filter((scenario) => scenario.verdict === "denied").length;
-  const completed = approved + denied;
+  const saved = scenarios.filter((scenario) => scenario.benchmark.status === "saved").length;
+  const drafts = scenarios.length - saved;
   const passed = selected?.result && !selected.result.error
     && selected.result.checks.length > 0 && selected.result.checks.every((check) => check.passed);
   const visibleChecks = selected?.result && !selected.result.error && selected.result.checks.length
@@ -63,33 +70,37 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
     : selected?.expected.map((condition) => ({ passed: false,
       label: expectationLabel(condition), detail: selected.result?.error ? "Run did not complete." : "Not run yet." })) ?? [];
 
-  // Opening this workspace is an instruction to preview the selected case. Never cross the
-  // physical boundary automatically: if Testing Mode is off, the safety card remains the only
-  // next step. Once it is on, run exactly once for this page mount (StrictMode mounts included).
-  useEffect(() => {
-    if (autoRunStarted.current || !project.testing_mode || !selected) return;
-    autoRunStarted.current = true;
-    void runScenario(selected);
-    // `runScenario` intentionally belongs to this render: page-load means the selected scenario
-    // as it exists now, not every later edit or sidebar selection.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project.testing_mode, selected?.id]);
-
   function replace(next: AiTestScenario) {
     setScenarios((current) => current.map((scenario) => scenario.id === next.id ? next : scenario));
   }
 
   async function runScenario(scenario: AiTestScenario) {
-    if (!project.testing_mode) {
-      toast.error("Enter Testing Mode before running an AI scenario.");
-      return;
-    }
     setRunning(scenario.id);
     window.dispatchEvent(new CustomEvent("juno:ai-test-running", { detail: true }));
     let before: HouseSnapshot = { rooms: [], testing_mode: true };
     const exchanges: TestExchange[] = [];
-    const sessionId = crypto.randomUUID();
+    const sessionIds = [browserUuid()];
+    let sessionId = sessionIds[0];
+    let sandboxToken = "";
+    let beforeMemories = [] as Awaited<ReturnType<typeof api.memories>>["memories"];
+    let afterMemories = [] as Awaited<ReturnType<typeof api.memories>>["memories"];
+    let beforeGraph = undefined as Awaited<ReturnType<typeof api.contextGraph>> | undefined;
+    let afterGraph = undefined as Awaited<ReturnType<typeof api.contextGraph>> | undefined;
+    async function restoreSandbox() {
+      if (!sandboxToken) return;
+      const token = sandboxToken;
+      const restored = await api.restoreAiTestProject(token);
+      if (restored.error || !restored.restored) {
+        throw new Error(restored.error || "Core did not restore the AI test project sandbox");
+      }
+      sandboxToken = "";
+    }
     try {
+      const sandbox = await api.beginAiTestProject();
+      if (sandbox.error || !sandbox.token) {
+        throw new Error(sandbox.error || "Core did not create an AI test project sandbox");
+      }
+      sandboxToken = sandbox.token;
       before = await api.snapshot();
       for (const condition of scenario.setup) {
         const safety = await api.snapshot();
@@ -101,34 +112,51 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
         }, condition.room);
         if (result.error) throw new Error(String(result.error));
       }
-      before = await api.snapshot();
+      [before, { memories: beforeMemories }, beforeGraph] = await Promise.all([
+        api.snapshot(), api.memories(), api.contextGraph(scenario.person),
+      ]);
       let currentRoom = scenario.room;
       let after = before;
-      for (const prompt of scenario.prompts) {
+      for (const [turnIndex, prompt] of scenario.prompts.entries()) {
+        if (scenario.freshSessionTurns?.includes(turnIndex)) {
+          sessionId = browserUuid();
+          sessionIds.push(sessionId);
+        }
         const safety = await api.snapshot();
         if (!safety.testing_mode) throw new Error("Testing Mode ended; the scenario was stopped before its next AI turn.");
-        const turn = await api.askAi(prompt, currentRoom, sessionId);
+        const turn = await api.askAi(prompt, currentRoom, sessionId, "ai_tests", scenario.person);
         after = await api.snapshot();
         exchanges.push({ prompt, turn, after });
         if (turn.room) currentRoom = turn.room;
       }
-      if (scenario.prompts.length === 0) after = await api.snapshot();
-      const checks = evaluateExpectations(scenario.expected, before, after, exchanges);
-      replace({ ...scenario, verdict: "pending", result: {
-        ranAt: new Date().toISOString(), before, after, exchanges, checks,
+      [after, { memories: afterMemories }, afterGraph] = await Promise.all([
+        api.snapshot(), api.memories(), api.contextGraph(scenario.person),
+      ]);
+      const knowledge = { beforeMemories, afterMemories, beforeGraph, afterGraph };
+      const checks = evaluateExpectations(scenario.expected, before, after, exchanges, knowledge);
+      await restoreSandbox();
+      replace({ ...scenario, result: {
+        ranAt: new Date().toISOString(), before, after, exchanges, checks, ...knowledge,
       } });
       toast.success(checks.length > 0 && checks.every((check) => check.passed)
         ? "Scenario matched every expected condition" : "Run complete — review the differences");
       void refresh();
     } catch (error) {
+      let cleanup = "";
+      try {
+        await restoreSandbox();
+      } catch (restoreError) {
+        cleanup = ` Project cleanup also failed: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+      }
       const after = await api.snapshot().catch(() => before);
-      replace({ ...scenario, verdict: "pending", result: {
+      replace({ ...scenario, result: {
         ranAt: new Date().toISOString(), before, after, exchanges, checks: [],
-        error: error instanceof Error ? error.message : String(error),
+        beforeMemories, afterMemories, beforeGraph, afterGraph,
+        error: `${error instanceof Error ? error.message : String(error)}${cleanup}`,
       } });
-      toast.error(error instanceof Error ? error.message : String(error));
+      toast.error(`${error instanceof Error ? error.message : String(error)}${cleanup}`);
     } finally {
-      void api.forgetAiConversation(sessionId);
+      for (const id of sessionIds) void api.forgetAiConversation(id);
       window.dispatchEvent(new CustomEvent("juno:ai-test-running", { detail: false }));
       setRunning(null);
     }
@@ -138,19 +166,24 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
     if (!selected || !aiRequest.trim() || aiBusy) return;
     setAiBusy(true);
     try {
-      const available = {
-        rooms: project.rooms.map((room) => room.title),
-        devices: project.devices.flatMap((device) => device.bindings.map((binding) => ({
-          name: binding.name, room: binding.room, kind: binding.kind,
-        }))),
+      const [contextGraph, { memories }, snapshot, houseWorld, { people }] = await Promise.all([
+        api.contextGraph(selected.person), api.memories(), api.snapshot(), api.world(), api.people(),
+      ]);
+      const context = {
+        project,
+        context_graph: contextGraph,
+        memories,
+        snapshot,
+        world: houseWorld,
+        people,
+        microphone: { room: selected.room, recognised_person: selected.person ?? null },
       };
-      const response = await api.reviseAiTestExpectations(
-        JSON.parse(JSON.stringify(selected)) as Record<string, unknown>, aiRequest.trim(), available,
+      const response = await api.auditAiTestScenario(
+        JSON.parse(JSON.stringify(selected)) as Record<string, unknown>, aiRequest.trim(), context,
       );
-      const expected = normaliseExpected(response.expected, selected.room);
-      replace({ ...recheck(selected, expected), verdict: "pending" });
+      replace(markBenchmarkDraft(normaliseAuditedScenario(response.scenario, selected, project)));
       setAiRequest("");
-      toast.success(response.summary || "Expected result updated");
+      toast.success(response.summary || "Auditor updated the test");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -159,12 +192,12 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
   }
 
   function resetSuite() {
-    if (!window.confirm("Replace this browser’s suite and review decisions with the 20 current project scenarios?")) return;
+    if (!window.confirm("Replace this browser’s benchmark set with the 20 current project scenarios?")) return;
     const next = seedScenarios(project);
     setScenarios(next);
     setSelectedId(next[0]?.id ?? "");
     setEditing(false);
-    toast.success("Restored 20 current-title scenarios");
+    toast.success("Restored 20 benchmark scenarios");
   }
 
   function removeScenario() {
@@ -175,47 +208,55 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
     setSelectedId(next[Math.min(index, next.length - 1)]?.id ?? "");
   }
 
+  function saveSelectedBenchmark() {
+    if (!selected?.prompts.length || !selected.expected.length
+      || !selected.benchmark.expected_result.trim()) {
+      return toast.error("A benchmark needs user input and a materialized expected result");
+    }
+    replace(saveBenchmark(selected));
+    toast.success(`Saved revision ${selected.benchmark.revision} to the benchmark`);
+  }
+
   return <div className="ai-tests-page">
     <aside className="ai-tests-sidebar">
       <div className="ai-tests-sidebar-head">
-        <div><b>AI controller suite</b><span>{completed} of {scenarios.length} reviewed</span></div>
+        <div><b>AI benchmark</b><span>{saved} saved case{saved === 1 ? "" : "s"}</span></div>
         <button className="icon-btn" title="Add situation" onClick={() => setCreating(true)}><Plus size={17} /></button>
       </div>
-      <div className="ai-tests-progress" aria-label={`${completed} of ${scenarios.length} reviewed`}>
-        <i style={{ width: `${scenarios.length ? completed / scenarios.length * 100 : 0}%` }} />
+      <div className="ai-tests-progress" aria-label={`${saved} of ${scenarios.length} saved to the benchmark`}>
+        <i style={{ width: `${scenarios.length ? saved / scenarios.length * 100 : 0}%` }} />
       </div>
-      <div className="ai-tests-totals"><span className="approved">{approved} approved</span><span className="denied">{denied} denied</span></div>
+      <div className="ai-tests-totals"><span className="saved">{saved} benchmark</span><span>{drafts} draft{drafts === 1 ? "" : "s"}</span></div>
       <nav className="ai-test-list" aria-label="AI test scenarios">
         {scenarios.map((scenario, index) => {
           const autoPassed = scenario.result && !scenario.result.error && scenario.result.checks.length > 0
             && scenario.result.checks.every((check) => check.passed);
-          return <button key={scenario.id} className={`${selected?.id === scenario.id ? "on" : ""} ${scenario.verdict}`}
+          return <button key={scenario.id} className={`${selected?.id === scenario.id ? "on" : ""} ${scenario.benchmark.status}`}
             onClick={() => { setSelectedId(scenario.id); setCreating(false); setEditing(false); }}>
             <i>{index + 1}</i><span><b>{scenario.title}</b><small>Complexity {scenario.complexity}</small></span>
-            {scenario.verdict === "approved" ? <CheckCircle2 size={15} />
-              : scenario.verdict === "denied" ? <XCircle size={15} />
-              : scenario.result ? autoPassed ? <Check size={15} /> : <X size={15} /> : null}
+            {scenario.result ? autoPassed ? <Check size={15} /> : <X size={15} />
+              : scenario.benchmark.status === "saved" ? <Database size={14} /> : <Pencil size={14} />}
           </button>;
         })}
       </nav>
-      <button className="ai-tests-reset" onClick={resetSuite}><RotateCcw size={13} /> Reset seeded suite</button>
+      <button className="ai-tests-reset" onClick={resetSuite}><RotateCcw size={13} /> Reset benchmark</button>
     </aside>
 
     <main className="ai-tests-main">
       {creating ? <NewScenario project={project} onCancel={() => setCreating(false)} onCreate={(scenario) => {
         setScenarios((current) => [...current, scenario]);
-        setSelectedId(scenario.id); setCreating(false); setEditing(true);
+        setSelectedId(scenario.id); setCreating(false); setEditing(false);
       }} /> : selected ? <>
         <header className="ai-test-head">
           <div>
-            <div className="ai-test-kicker"><span>Complexity {selected.complexity}</span><span>{selected.prompts.length} turn{selected.prompts.length === 1 ? "" : "s"}</span>{selected.custom && <span>Custom</span>}</div>
+            <div className="ai-test-kicker"><span>Complexity {selected.complexity}</span><span>{selected.prompts.length} turn{selected.prompts.length === 1 ? "" : "s"}</span><span>{selected.benchmark.status === "saved" ? `Benchmark r${selected.benchmark.revision}` : `Draft r${selected.benchmark.revision}`}</span><span>Isolated simulation</span>{selected.custom && <span>Custom</span>}</div>
             <h1>{selected.title}</h1>
             <p>{selected.why}</p>
           </div>
           <div className="ai-test-head-actions">
             {selected.custom && <button className="icon-btn" title="Remove custom situation" onClick={removeScenario}><Trash2 size={16} /></button>}
             <button className={`act quiet${editing ? " on" : ""}`} onClick={() => setEditing((value) => !value)}><Pencil size={14} /> Edit</button>
-            <button className="act primary" disabled={Boolean(running) || !project.testing_mode}
+            <button className="act primary" disabled={Boolean(running)}
               onClick={() => void runScenario(selected)}>
               {running === selected.id ? <LoaderCircle className="spin-icon" size={15} /> : <Play size={15} />}
               {running === selected.id ? "Running" : selected.result ? "Run again" : "Run scenario"}
@@ -223,18 +264,13 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
           </div>
         </header>
 
-        {!project.testing_mode && <div className="ai-test-safety card">
-          <div><b>Testing Mode is required</b><p>Physical bridges will be disconnected and every configured binding simulated before a scenario can run.</p></div>
-          <button className="act primary" onClick={() => void enterTesting()}>Enter Testing Mode</button>
-        </div>}
-
         {editing && <ScenarioEditor scenario={selected} rooms={project.rooms.map((room) => room.title)}
-          onChange={(next, expectationOnly) => replace(expectationOnly
-            ? { ...recheck(next, next.expected), verdict: "pending" }
-            : { ...next, verdict: "pending", result: undefined })} />}
+          onChange={(next, expectationOnly) => replace(markBenchmarkDraft(expectationOnly
+            ? recheck(next, next.expected)
+            : { ...next, result: undefined }))} />}
 
         <section className="ai-test-conversation card">
-          <div className="ai-test-section-head"><b>Conversation</b><span>Source room · {selected.room}</span></div>
+          <div className="ai-test-section-head"><b>Conversation</b><span>Microphone · {selected.room} · {selected.person || "Unrecognised speaker"}</span></div>
           {selected.prompts.map((prompt, index) => {
             const exchange = selected.result?.exchanges[index];
             return <div className="ai-test-exchange" key={`${index}-${prompt}`}>
@@ -248,14 +284,24 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
           {selected.result?.error && <p className="ai-test-run-error"><XCircle size={15} />{selected.result.error}</p>}
         </section>
 
+        {selected.result?.exchanges.length ? <AiTraceViewer
+          exchanges={selected.result.exchanges}
+          microphoneRoom={selected.room}
+          person={selected.person} /> : null}
+
         {selected.result && <WorldDiff project={project} world={world}
           before={selected.result.before} after={selected.result.after}
           exchanges={selected.result.exchanges} />}
+
+        {selected.result?.beforeMemories && selected.result.afterMemories && <TestMemoryViewer
+          project={project} before={selected.result.beforeMemories}
+          after={selected.result.afterMemories} exchanges={selected.result.exchanges} />}
 
         <section className="ai-test-oracle card">
           <div className="ai-test-section-head"><b>Expected result</b>
             {selected.result && !selected.result.error && <span className={passed ? "pass" : "fail"}>{passed ? "All conditions matched" : "Needs review"}</span>}
           </div>
+          <p className="ai-test-ground-truth">{selected.benchmark.expected_result}</p>
           <div className="ai-test-checks">
             {visibleChecks.map((check, index) =>
                 <div key={index} className={`ai-test-check${selected.result && !selected.result.error ? check.passed ? " pass" : " fail" : ""}`}>
@@ -263,22 +309,30 @@ export function AiTestsPage({ project, refresh, enterTesting }: {
                   <span><b>{check.label}</b><small>{check.detail}</small></span>
                 </div>)}
           </div>
+        </section>
+
+        <section className="ai-test-auditor card">
+          <div className="ai-test-section-head"><b>Test auditor</b><span>Top-down editor</span></div>
           <div className="ai-test-ai-edit">
             <Sparkles size={16} />
             <textarea rows={2} value={aiRequest} onChange={(event) => setAiRequest(event.target.value)}
-              placeholder={`Ask AI to change the oracle, e.g. “Require ${selected.room} at 40% and leave the kitchen unchanged.”`} />
+              placeholder="Ask the auditor to change anything about this test—its situation, microphone context, setup, prompts, or expected outcome." />
             <button className="act" disabled={aiBusy || !aiRequest.trim()} onClick={() => void reviseWithAi()}>
-              {aiBusy ? <LoaderCircle className="spin-icon" size={14} /> : <Sparkles size={14} />} Change expected result
+              {aiBusy ? <LoaderCircle className="spin-icon" size={14} /> : <Sparkles size={14} />} Ask auditor
             </button>
           </div>
-          <p className="ai-test-ai-note">This AI action can only return test conditions. It has no controller tools and cannot run or change the house.</p>
+          <p className="ai-test-ai-note">The auditor sees the complete test, house graph, state, memories, scenes, automations, people, and microphone context. It may rewrite any part of the test, but has no controller tools and cannot run or change the house.</p>
         </section>
 
-        <footer className={`ai-test-review ${selected.verdict}`}>
-          <div><b>{selected.verdict === "approved" ? "Approved" : selected.verdict === "denied" ? "Denied" : "Review this AI output"}</b>
-            <span>{selected.result ? `Last run ${new Date(selected.result.ranAt).toLocaleString()}` : "Run the scenario before deciding."}</span></div>
-          <button className="act deny" disabled={!selected.result || Boolean(running)} onClick={() => replace({ ...selected, verdict: "denied" })}><XCircle size={16} /> Deny</button>
-          <button className="act approve" disabled={!selected.result || Boolean(running)} onClick={() => replace({ ...selected, verdict: "approved" })}><CheckCircle2 size={16} /> Approve</button>
+        <footer className={`ai-test-benchmark-bar ${selected.benchmark.status}`}>
+          <Database size={17} />
+          <div><b>{selected.benchmark.status === "saved" ? "Saved benchmark case" : "Draft benchmark revision"}</b>
+            <span>{selected.benchmark.status === "saved"
+              ? `Request + expected result · revision ${selected.benchmark.revision}. Candidate runs are scored separately.`
+              : "Save this materialized request + result pair to include it in backend optimization."}</span></div>
+          {selected.benchmark.status === "draft"
+            ? <button className="act primary" disabled={Boolean(running)} onClick={saveSelectedBenchmark}><Save size={15} /> Save to benchmark</button>
+            : <span className="ai-test-saved"><CheckCircle2 size={15} /> In benchmark</span>}
         </footer>
       </> : <p className="empty">Add a situation to begin.</p>}
     </main>
@@ -300,7 +354,13 @@ function ScenarioEditor({ scenario, rooms, onChange }: {
       <label>Complexity<select value={scenario.complexity} onChange={(event) => patch({ complexity: Number(event.target.value) as AiTestScenario["complexity"] })}>
         {[1, 2, 3, 4, 5].map((value) => <option key={value}>{value}</option>)}</select></label>
       <label>Source room<RoomSelect rooms={rooms} value={scenario.room} onChange={(room) => patch({ room })} /></label>
+      <label>Microphone speaker<input value={scenario.person ?? ""} placeholder="Unrecognised"
+        onChange={(event) => patch({ person: event.target.value.trim() || undefined })} /></label>
       <label className="wide">Purpose<input value={scenario.why} onChange={(event) => patch({ why: event.target.value })} /></label>
+      <label className="wide">Human-authored expected result<textarea rows={3}
+        value={scenario.benchmark.expected_result}
+        onChange={(event) => patch({ benchmark: { ...scenario.benchmark,
+          expected_result: event.target.value } })} /></label>
       <label className="wide">Conversation · one prompt per line<textarea rows={3} value={scenario.prompts.join("\n")}
         onChange={(event) => patch({ prompts: event.target.value.split("\n").map((line) => line.trim()).filter(Boolean) })} /></label>
     </div>
@@ -329,27 +389,44 @@ function ExpectedRow({ item, rooms, onChange, onRemove }: {
 }) {
   function changeType(type: TestExpectation["type"]) {
     if (type === "room_lights") onChange({ type, room: rooms[0] ?? "", state: "on" } as Partial<TestExpectation>);
+    else if (type === "room_has_light_on") onChange({ type, room: rooms[0] ?? "" } as Partial<TestExpectation>);
+    else if (type === "room_lights_dimmer") onChange({ type, room: rooms[0] ?? "" } as Partial<TestExpectation>);
     else if (type === "scheduled_room_lights") onChange({ type, room: rooms[0] ?? "", state: "off",
       min_seconds: 60, max_seconds: 120 } as Partial<TestExpectation>);
     else if (type === "room_unchanged" || type === "room_context") onChange({ type, room: rooms[0] ?? "" } as Partial<TestExpectation>);
     else if (type === "reply_contains" || type === "reply_excludes") onChange({ type, text: "" } as Partial<TestExpectation>);
+    else if (type === "tool_called" || type === "tool_not_called") onChange({ type, tool: "upsert_memory" } as Partial<TestExpectation>);
+    else if (type === "memory_count") onChange({ type, delta: 0 } as Partial<TestExpectation>);
+    else if (type === "memory_absent") onChange({ type, contains: "" } as Partial<TestExpectation>);
+    else if (type === "memory") onChange({ type, scope: "household", subject_kind: "house",
+      subject: "", contains: [], projected: true } as Partial<TestExpectation>);
+    else if (type === "graph_node") onChange({ type, kind: "room", subject: rooms[0] ?? "",
+      field: "description", contains: "" } as Partial<TestExpectation>);
     else onChange({ type } as Partial<TestExpectation>);
   }
   return <div className="ai-test-condition-row expected">
     <select value={item.type} onChange={(event) => changeType(event.target.value as TestExpectation["type"])}>
-      <option value="room_lights">room lights</option><option value="room_unchanged">room unchanged</option>
+      <option value="room_lights">all room lights</option><option value="room_has_light_on">some useful light</option><option value="room_lights_dimmer">room becomes dimmer</option><option value="room_unchanged">room unchanged</option>
       <option value="scheduled_room_lights">scheduled room lights</option>
       <option value="no_changes">no device changes</option><option value="asks">asks a question</option>
       <option value="reply_contains">reply includes</option><option value="reply_excludes">reply excludes</option>
       <option value="room_context">conversation room</option>
+      <option value="tool_called">tool is called</option><option value="tool_not_called">tool is not called</option>
+      <option value="memory_count">memory count change</option><option value="memory">structured memory</option>
+      <option value="memory_absent">memory absent</option><option value="graph_schema">context graph schema</option>
+      <option value="graph_relations">context graph relations</option><option value="graph_node">context graph field</option>
     </select>
-    {(item.type === "room_lights" || item.type === "scheduled_room_lights" || item.type === "room_unchanged" || item.type === "room_context") &&
+    {(item.type === "room_lights" || item.type === "room_has_light_on" || item.type === "room_lights_dimmer" || item.type === "scheduled_room_lights" || item.type === "room_unchanged" || item.type === "room_context") &&
       <RoomSelect rooms={rooms} value={item.room} onChange={(room) => onChange({ room } as Partial<TestExpectation>)} />}
     {item.type === "room_lights" && <>
       <select value={item.state} onChange={(event) => onChange({ state: event.target.value as "on" | "off" })}><option value="on">on</option><option value="off">off</option></select>
       <input type="number" min="0" max="100" aria-label="Expected level, blank for any" placeholder="any %" value={item.level ?? ""}
         onChange={(event) => onChange({ level: event.target.value === "" ? undefined : Number(event.target.value) })} />
     </>}
+    {item.type === "room_has_light_on" && <input type="number" min="0" max="100" aria-label="Optional useful light level"
+      placeholder="any level" value={item.level ?? ""} onChange={(event) => onChange({
+        level: event.target.value === "" ? undefined : Number(event.target.value),
+      } as Partial<TestExpectation>)} />}
     {item.type === "scheduled_room_lights" && <>
       <select value={item.state} onChange={(event) => onChange({ state: event.target.value as "on" | "off" })}><option value="on">on</option><option value="off">off</option></select>
       <input type="number" min="1" max="86400" aria-label="Minimum delay in seconds" value={item.min_seconds ?? 60}
@@ -359,6 +436,42 @@ function ExpectedRow({ item, rooms, onChange, onRemove }: {
     </>}
     {(item.type === "reply_contains" || item.type === "reply_excludes") && <input value={item.text}
       placeholder="words" onChange={(event) => onChange({ text: event.target.value } as Partial<TestExpectation>)} />}
+    {(item.type === "tool_called" || item.type === "tool_not_called") && <input value={item.tool}
+      placeholder="Core tool" onChange={(event) => onChange({ tool: event.target.value } as Partial<TestExpectation>)} />}
+    {(item.type === "tool_called" || item.type === "tool_not_called") && <input
+      value={item.arguments_contain ?? ""} placeholder="arguments contain"
+      onChange={(event) => onChange({ arguments_contain: event.target.value.trim() || undefined } as Partial<TestExpectation>)} />}
+    {item.type === "tool_called" && <input type="number" min="1" max="20" aria-label="Minimum matching calls"
+      value={item.min_calls ?? 1} onChange={(event) => onChange({ min_calls: Number(event.target.value) } as Partial<TestExpectation>)} />}
+    {item.type === "memory_count" && <input type="number" value={item.delta} aria-label="Memory count change"
+      onChange={(event) => onChange({ delta: Number(event.target.value) } as Partial<TestExpectation>)} />}
+    {item.type === "memory_absent" && <input value={item.contains} placeholder="record text"
+      onChange={(event) => onChange({ contains: event.target.value } as Partial<TestExpectation>)} />}
+    {item.type === "memory" && <>
+      <select value={item.scope} onChange={(event) => onChange({ scope: event.target.value as "household" | "person" } as Partial<TestExpectation>)}>
+        <option value="household">household</option><option value="person">person</option>
+      </select>
+      <select value={item.subject_kind} onChange={(event) => onChange({ subject_kind: event.target.value as typeof item.subject_kind } as Partial<TestExpectation>)}>
+        <option value="house">house</option><option value="room">room</option><option value="device">device</option>
+        <option value="scene">scene</option><option value="person">person</option>
+      </select>
+      {item.subject_kind === "room"
+        ? <RoomSelect rooms={rooms} value={item.subject} onChange={(subject) => onChange({ subject } as Partial<TestExpectation>)} />
+        : <input value={item.subject} placeholder="subject" onChange={(event) => onChange({ subject: event.target.value } as Partial<TestExpectation>)} />}
+      <input value={item.contains.join(", ")} placeholder="record contains"
+        onChange={(event) => onChange({ contains: event.target.value.split(",").map((part) => part.trim()).filter(Boolean) } as Partial<TestExpectation>)} />
+    </>}
+    {item.type === "graph_node" && <>
+      <select value={item.kind} onChange={(event) => onChange({ kind: event.target.value } as Partial<TestExpectation>)}>
+        <option value="house">house</option><option value="room">room</option><option value="device">device</option>
+        <option value="scene">scene</option><option value="binding">binding</option><option value="furniture">furniture</option>
+      </select>
+      {item.kind === "room"
+        ? <RoomSelect rooms={rooms} value={item.subject} onChange={(subject) => onChange({ subject } as Partial<TestExpectation>)} />
+        : <input value={item.subject} placeholder="subject" onChange={(event) => onChange({ subject: event.target.value } as Partial<TestExpectation>)} />}
+      <input value={item.field} placeholder="field" onChange={(event) => onChange({ field: event.target.value } as Partial<TestExpectation>)} />
+      <input value={item.contains} placeholder="contains" onChange={(event) => onChange({ contains: event.target.value } as Partial<TestExpectation>)} />
+    </>}
     <button className="icon-btn" title="Remove expected condition" onClick={onRemove}><X size={14} /></button>
   </div>;
 }
@@ -376,55 +489,150 @@ function NewScenario({ project, onCancel, onCreate }: {
 }) {
   const first = project.rooms[0]?.title ?? "";
   const [source, setSource] = useState(first);
-  const [prompt, setPrompt] = useState("");
+  const [person, setPerson] = useState("AI Test Resident");
+  const [prompts, setPrompts] = useState("");
+  const [expectedResult, setExpectedResult] = useState("");
+  const [setupMode, setSetupMode] = useState<"auditor" | "manual">("auditor");
+  const [manualSetup, setManualSetup] = useState<TestSetup[]>([]);
+  const [materialized, setMaterialized] = useState<{
+    scenario: AiTestScenario; snapshot: HouseSnapshot; world: WorldModel | null; summary: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
-  async function create() {
-    const said = prompt.trim();
-    if (!source || !said || busy) return;
+
+  function change<T>(setter: (value: T) => void, value: T) {
+    setter(value);
+    setMaterialized(null);
+  }
+
+  function updateManualSetup(id: string, update: Partial<TestSetup>) {
+    change(setManualSetup, manualSetup.map((item) => item.id === id ? { ...item, ...update } : item));
+  }
+
+  async function materialize() {
+    const authoredPrompts = prompts.split("\n").map((prompt) => prompt.trim()).filter(Boolean);
+    const desired = expectedResult.trim();
+    if (!source || !authoredPrompts.length || !desired || busy) return;
     setBusy(true);
     try {
-      const available = {
-        rooms: project.rooms.map((room) => room.title),
-        devices: project.devices.flatMap((device) => device.bindings.map((binding) => ({
-          name: binding.name, room: binding.room, kind: binding.kind,
-        }))),
+      const [contextGraph, { memories }, snapshot, houseWorld, { people }] = await Promise.all([
+        api.contextGraph(person || undefined), api.memories(), api.snapshot(), api.world(), api.people(),
+      ]);
+      const draft: AiTestScenario = {
+        id: uid("scenario"), title: "New benchmark case", complexity: 3, room: source,
+        prompts: authoredPrompts, why: "Human-authored benchmark case.",
+        setup: setupMode === "manual" ? manualSetup : [],
+        expected: [{ id: uid("expected"), type: "no_changes" }],
+        custom: true, person: person.trim() || undefined,
+        benchmark: {
+          status: "draft", revision: 1, expected_result: desired, setup_mode: setupMode,
+        },
       };
-      const generated = await api.generateAiTestScenario(said, source, available);
-      if (!generated.title?.trim() || !generated.purpose?.trim()) {
-        throw new Error("AI returned an incomplete situation");
-      }
-      const complexity = Math.max(1, Math.min(5, Math.round(generated.complexity ?? 3))) as AiTestScenario["complexity"];
-      const setup: TestSetup[] = (generated.setup ?? []).map((item) => ({
-        id: uid("setup"), room: item.room || source, state: item.state === "on" ? "on" : "off",
-        ...(item.state === "on" && typeof item.level === "number" ? { level: item.level } : {}),
-      }));
-      onCreate({
-        id: uid("scenario"), title: generated.title.trim(), complexity, room: source,
-        prompts: [said], why: generated.purpose.trim(), custom: true, verdict: "pending", setup,
-        expected: normaliseExpected(generated.expected, source),
-      });
-      toast.success("Situation generated — review or edit it before running");
+      const context = {
+        project, context_graph: contextGraph, memories, snapshot, world: houseWorld, people,
+        microphone: { room: source, recognised_person: person.trim() || null },
+      };
+      const response = await api.materializeAiTestScenario(
+        JSON.parse(JSON.stringify(draft)) as Record<string, unknown>, desired, setupMode, context,
+      );
+      const scenario = normaliseAuditedScenario(response.scenario, draft, project);
+      scenario.benchmark = {
+        status: "draft", revision: 1, expected_result: desired, setup_mode: setupMode,
+        materialized_at: new Date().toISOString(),
+      };
+      setMaterialized({ scenario, snapshot, world: houseWorld, summary: response.summary || "Expected result materialized" });
+      toast.success("Expected result materialized — inspect the preview before saving");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
   }
+
+  function save() {
+    if (!materialized) return;
+    onCreate(saveBenchmark(materialized.scenario));
+    toast.success("Request + expected result saved to the benchmark");
+  }
+
   return <section className="ai-test-new card">
-    <div className="ai-test-section-head"><b>Add a situation</b><button className="icon-btn" onClick={onCancel}><X size={16} /></button></div>
+    <div className="ai-test-section-head"><b>New benchmark case</b><button className="icon-btn" onClick={onCancel}><X size={16} /></button></div>
     <div className="ai-test-editor-grid">
-      <label>Source room<RoomSelect rooms={project.rooms.map((room) => room.title)} value={source} onChange={setSource} /></label>
-      <label className="wide">User prompt<textarea autoFocus rows={5} value={prompt}
-        placeholder="e.g. I’m going to bed."
-        onChange={(event) => setPrompt(event.target.value)} /></label>
+      <label>Microphone room<RoomSelect rooms={project.rooms.map((room) => room.title)} value={source}
+        onChange={(value) => change(setSource, value)} /></label>
+      <label>Recognised speaker<input value={person} placeholder="Unrecognised"
+        onChange={(event) => change(setPerson, event.target.value)} /></label>
+      <label className="wide">User input · one turn per line<textarea autoFocus rows={4} value={prompts}
+        placeholder={"Movie time.\nA little cozier, and keep the hallway dark when we do this."}
+        onChange={(event) => change(setPrompts, event.target.value)} /></label>
+      <label className="wide">Expected result<textarea rows={4} value={expectedResult}
+        placeholder="A reusable Movie scene is created and activated. The follow-up updates that scene, and the hallway stays dark."
+        onChange={(event) => change(setExpectedResult, event.target.value)} /></label>
     </div>
-    <p className="hint">An isolated auxiliary AI will generate the title, purpose, complexity, starting world, and expected results. You can edit all of them afterward.</p>
+    <fieldset className="ai-test-setup-choice">
+      <legend>Starting situation</legend>
+      <label className={setupMode === "auditor" ? "on" : ""}><input type="radio" name="setup-mode"
+        checked={setupMode === "auditor"} onChange={() => change(setSetupMode, "auditor")} />
+        <span><b>Let the auditor choose</b><small>Recommended · chooses the minimum state needed to make success and failure observable.</small></span></label>
+      <label className={setupMode === "manual" ? "on" : ""}><input type="radio" name="setup-mode"
+        checked={setupMode === "manual"} onChange={() => change(setSetupMode, "manual")} />
+        <span><b>Set it manually</b><small>The materializer must preserve these starting conditions exactly.</small></span></label>
+    </fieldset>
+    {setupMode === "manual" && <div className="ai-test-edit-block ai-test-manual-setup"><b>Manual starting world</b>
+      {manualSetup.map((item) => <div className="ai-test-condition-row" key={item.id}>
+        <RoomSelect rooms={project.rooms.map((room) => room.title)} value={item.room}
+          onChange={(room) => updateManualSetup(item.id, { room })} />
+        <select value={item.state} onChange={(event) => updateManualSetup(item.id,
+          { state: event.target.value as TestSetup["state"] })}>
+          <option value="off">lights off</option><option value="on">lights on</option>
+        </select>
+        {item.state === "on" && <input type="number" min="1" max="100" aria-label="Starting level"
+          value={item.level ?? 70} onChange={(event) => updateManualSetup(item.id,
+            { level: Number(event.target.value) })} />}
+        <button className="icon-btn" title="Remove starting condition"
+          onClick={() => change(setManualSetup, manualSetup.filter((candidate) => candidate.id !== item.id))}><X size={14} /></button>
+      </div>)}
+      <button className="act quiet" onClick={() => change(setManualSetup, [...manualSetup,
+        { id: uid("setup"), room: source, state: "off" }])}><Plus size={13} /> Add starting condition</button>
+    </div>}
+    <p className="hint">The reference agent sees the whole house but cannot call the candidate AI or control anything. It converts your expected result into flexible benchmark conditions and a hypothetical preview.</p>
     <div className="ai-test-new-actions"><button className="act quiet" disabled={busy} onClick={onCancel}>Cancel</button>
-      <button className="act primary" disabled={busy || !source || !prompt.trim()} onClick={() => void create()}>
+      <button className="act primary" disabled={busy || !source || !prompts.trim() || !expectedResult.trim()} onClick={() => void materialize()}>
         {busy ? <LoaderCircle className="spin-icon" size={14} /> : <Sparkles size={14} />}
-        {busy ? "Generating" : "Generate situation"}
+        {busy ? "Materializing" : materialized ? "Materialize again" : "Materialize expected result"}
       </button></div>
+    {materialized && <MaterializedBenchmarkPreview project={project} materialized={materialized} onSave={save} />}
   </section>;
+}
+
+function MaterializedBenchmarkPreview({ project, materialized, onSave }: {
+  project: Project;
+  materialized: { scenario: AiTestScenario; snapshot: HouseSnapshot; world: WorldModel | null; summary: string };
+  onSave: () => void;
+}) {
+  const { scenario, snapshot, world, summary } = materialized;
+  const preview = expectedStatePreview(snapshot, scenario.setup, scenario.expected);
+  const exchange: TestExchange = {
+    prompt: scenario.benchmark.expected_result,
+    turn: { reply: "Reference expectation", room: scenario.room, tool_calls: [], seconds: 0 },
+    after: preview.after,
+  };
+  return <div className="ai-test-materialized">
+    <div className="ai-test-materialized-head"><div><Sparkles size={16} /><span><b>{scenario.title}</b><small>{summary}</small></span></div>
+      <span>Complexity {scenario.complexity}</span></div>
+    <p>{scenario.why}</p>
+    <div className="ai-test-preview-setup"><b>Starting world · {scenario.benchmark.setup_mode === "auditor" ? "auditor chosen" : "manual"}</b>
+      {scenario.setup.length ? scenario.setup.map((condition) => <span key={condition.id}>{condition.room} · lights {condition.state}{condition.level == null ? "" : ` at ${condition.level}%`}</span>)
+        : <span>No starting device overrides</span>}
+    </div>
+    <div className="ai-test-preview-oracle"><b>Materialized expected result</b>
+      <p>{scenario.benchmark.expected_result}</p>
+      {scenario.expected.map((condition) => <span key={condition.id}><CheckCircle2 size={14} />{expectationLabel(condition)}</span>)}
+    </div>
+    <div className="ai-test-preview-world-label"><b>Hypothetical state preview</b><span>Flexible constraints remain flexible; this is not a candidate-AI run.</span></div>
+    <WorldDiff project={project} world={world} before={preview.before} after={preview.after} exchanges={[exchange]} />
+    <div className="ai-test-materialized-save"><span><Database size={16} /> Saving creates benchmark revision 1. Future candidate runs are stored and scored separately.</span>
+      <button className="act primary" onClick={onSave}><Save size={15} /> Save to benchmark</button></div>
+  </div>;
 }
 
 function actionSummary(calls: { name: string; arguments: Record<string, unknown> }[]) {
@@ -434,31 +642,23 @@ function actionSummary(calls: { name: string; arguments: Record<string, unknown>
 
 function expectationLabel(condition: TestExpectation) {
   if (condition.type === "room_lights") return `${condition.room} lights ${condition.state}${condition.level == null ? "" : ` at ${condition.level}%`}`;
+  if (condition.type === "room_has_light_on") return `${condition.room} has some light on${condition.level == null ? "" : ` near ${condition.level}%`}`;
+  if (condition.type === "room_lights_dimmer") return `${condition.room} becomes softer without going dark`;
   if (condition.type === "scheduled_room_lights") return `${condition.room} lights scheduled ${condition.state} in ${condition.min_seconds ?? 1}–${condition.max_seconds ?? 86400}s`;
   if (condition.type === "room_unchanged") return `${condition.room} stays unchanged`;
   if (condition.type === "no_changes") return "No device state changes";
   if (condition.type === "asks") return "AI asks for clarification";
   if (condition.type === "room_context") return `Conversation ends in ${condition.room}`;
+  if (condition.type === "tool_called" || condition.type === "tool_not_called") {
+    const count = condition.type === "tool_called" && (condition.min_calls ?? 1) > 1
+      ? ` at least ${condition.min_calls} times` : "";
+    return `${condition.tool} ${condition.type === "tool_called" ? `is called${count}` : "is not called"}${condition.arguments_contain ? ` with “${condition.arguments_contain}”` : ""}`;
+  }
+  if (condition.type === "memory_count") return `Memory count ${condition.delta < 0 ? "" : "+"}${condition.delta}`;
+  if (condition.type === "memory_absent") return `No active memory containing “${condition.contains}”`;
+  if (condition.type === "memory") return `${condition.scope} memory ABOUT ${condition.subject || condition.subject_kind}`;
+  if (condition.type === "graph_schema") return "Context graph uses juno.context_graph.v1";
+  if (condition.type === "graph_relations") return "Only CONTAINS, CONNECTS, and ABOUT relations";
+  if (condition.type === "graph_node") return `${condition.kind} ${condition.subject || "node"} · ${condition.field} includes “${condition.contains}”`;
   return `Reply ${condition.type === "reply_contains" ? "includes" : "excludes"} “${condition.text}”`;
-}
-
-function normaliseExpected(value: Record<string, unknown>[] | undefined, fallbackRoom: string): TestExpectation[] {
-  if (!Array.isArray(value) || !value.length) throw new Error("AI returned no expected conditions");
-  const allowed = new Set(["room_lights", "scheduled_room_lights", "room_unchanged", "no_changes", "asks", "reply_contains", "reply_excludes", "room_context"]);
-  return value.map((row) => {
-    const type = String(row.type ?? "");
-    if (!allowed.has(type)) throw new Error(`AI returned an unsupported condition: ${type || "empty"}`);
-    const id = uid("expected");
-    if (type === "room_lights") return { id, type, room: String(row.room || fallbackRoom),
-      state: row.state === "off" ? "off" : "on",
-      ...(typeof row.level === "number" ? { level: Math.max(0, Math.min(100, row.level)) } : {}),
-      ...(typeof row.tolerance === "number" ? { tolerance: Math.max(0, Math.min(20, row.tolerance)) } : {}) };
-    if (type === "scheduled_room_lights") return { id, type, room: String(row.room || fallbackRoom),
-      state: row.state === "on" ? "on" : "off",
-      ...(typeof row.min_seconds === "number" ? { min_seconds: Math.max(1, Math.min(86400, row.min_seconds)) } : {}),
-      ...(typeof row.max_seconds === "number" ? { max_seconds: Math.max(1, Math.min(86400, row.max_seconds)) } : {}) };
-    if (type === "room_unchanged" || type === "room_context") return { id, type, room: String(row.room || fallbackRoom) } as TestExpectation;
-    if (type === "reply_contains" || type === "reply_excludes") return { id, type, text: String(row.text ?? "") };
-    return { id, type } as TestExpectation;
-  });
 }

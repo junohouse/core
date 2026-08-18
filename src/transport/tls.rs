@@ -4,7 +4,9 @@
 //! both present self-signed certificates issued to themselves; no public CA has ever heard of
 //! them. Verifying against webpki roots would reject every bridge on earth, so a device on
 //! your own network is accepted on the strength of the pairing secret it gave you, not its
-//! certificate. Anything on the internet is verified normally.
+//! certificate. Tailscale MagicDNS device names receive the same treatment: they identify a
+//! node inside the paired tailnet, even when that node is proxying a LAN device. Anything else
+//! on the internet is verified normally.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -25,11 +27,12 @@ const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
 /// Two verification modes, and the distinction matters:
 ///
 /// - **Public hosts** are verified against webpki roots, as anything on the internet must be.
-/// - **A device on your own LAN** presents a certificate it issued to itself. Hue bridges and
+/// - **A device on your own LAN or tailnet** presents a certificate it issued to itself. Hue bridges and
 ///   Caséta LEAP bridges both do; no CA has ever signed one. Rejecting them would mean
-///   rejecting every bridge that exists, so for a bare IP address we accept the certificate
-///   and rely on the pairing secret — the application key, the client certificate — to say
-///   who we are talking to. That is the same trade every Hue and Lutron integration makes.
+///   rejecting every bridge that exists, so for a bare IP address or a Tailscale MagicDNS
+///   device name we accept the certificate and rely on the pairing secret — the application
+///   key, the client certificate — to say who we are talking to. That is the same trade every
+///   Hue and Lutron integration makes.
 pub struct Tls {
     /// Either direction. `rustls::Connection` is the enum over both, and both work with
     /// `rustls::Stream`, so holding it here is what lets `Line` — and everything above it —
@@ -42,8 +45,8 @@ pub struct Tls {
     socket: TcpStream,
 }
 
-/// Accepts any certificate. Only ever used for a literal IP on the local network — see the
-/// note on [`Tls`]. Never used for a hostname.
+/// Accepts any certificate. Only ever used for a literal device IP or a Tailscale MagicDNS
+/// device name — see the note on [`Tls`].
 #[derive(Debug)]
 struct AcceptLocalDevice(rustls::crypto::CryptoProvider);
 
@@ -92,12 +95,14 @@ impl rustls::client::danger::ServerCertVerifier for AcceptLocalDevice {
     }
 }
 
-/// A bare IPv4/IPv6 literal is a device on this network, not a public host.
+/// A bare IPv4/IPv6 literal or Tailscale MagicDNS name is a paired-network device, not a
+/// public service.
 ///
 /// The same question [`super::http`] asks to pick which agent a URL goes out on, so it lives
 /// here with the rest of the certificate policy rather than being decided twice.
 pub(crate) fn is_local_device(host: &str) -> bool {
-    host.parse::<std::net::IpAddr>().is_ok()
+    let host = host.trim_end_matches('.');
+    host.parse::<std::net::IpAddr>().is_ok() || host.ends_with(".ts.net")
 }
 
 pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {

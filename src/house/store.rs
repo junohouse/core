@@ -73,17 +73,16 @@ pub struct Intent {
     pub detail: String,
 }
 
-/// Something the house has been told, or would like to be told, about one of its rooms.
+/// Something the house has been told, or would like to be told, about one context-graph object.
 ///
-/// Note what is *not* here: any field a rule could be built from. A note is prose about a room —
-/// "this is a through-route to the kitchen", "the window here faces west so it is bright until
-/// late" — and it earns its keep by making everything downstream reason better: the review pass, the
-/// suggestions, the assistant's own answers. It cannot switch anything on.
+/// Note what is *not* here: any field a rule could be built from. A note is prose such as "this
+/// room is a through-route" or "this shade catches on the left". It earns its keep by making
+/// downstream reasoning better, but cannot switch anything on.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Note {
     pub id: i64,
     pub at: i64,
-    /// The room's stable key.
+    /// Historic column name: a legacy room's stable key, or a context-graph subject id.
     pub room: String,
     pub note: String,
     /// Why the assistant believes it. Weighed by a reviewer; never presented as fact.
@@ -266,7 +265,7 @@ impl Store {
                  review_notes TEXT NOT NULL DEFAULT '',
                  reviewed_at  INTEGER NOT NULL DEFAULT 0);
 
-             -- Things the assistant has worked out about a room and would like to remember.
+             -- Things the assistant has worked out about a graph object and would like to remember.
              --
              -- Prose, and therefore the one channel in this system where a model could smuggle
              -- behaviour past the verification a routine gets: \"always turn the hall light off
@@ -280,8 +279,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS notes (
                  id     INTEGER PRIMARY KEY,
                  at     INTEGER NOT NULL,
-                 -- The room's stable key, not its id: an id is a counter, and a note that
-                 -- survives a room being renamed should not survive it being replaced.
+                 -- Historic name: a legacy room's stable key or a current graph subject id.
                  room   TEXT NOT NULL,
                  note   TEXT NOT NULL,
                  -- Why the assistant thinks so, for a reviewer to weigh. Never shown as fact.
@@ -295,7 +293,7 @@ impl Store {
                  review_notes TEXT NOT NULL DEFAULT '',
                  reviewed_at  INTEGER NOT NULL DEFAULT 0,
                  -- Normalised text, so the same thought arriving twice is recognised rather than
-                 -- accumulating. Unique per room.
+                 -- accumulating. Unique per target.
                  fingerprint TEXT NOT NULL,
                  UNIQUE (room, fingerprint));
 
@@ -615,6 +613,24 @@ impl Store {
             .optional()?;
         doc.map(|document| serde_json::from_str(&document).map_err(Into::into))
             .transpose()
+    }
+
+    /// Every retained assistant conversation, newest first.
+    ///
+    /// This is an explicit management read used by the command tester. Prompt construction still
+    /// reads one named conversation through [`Self::conversation`], so listing cannot accidentally
+    /// turn every client's transcript into context for another client.
+    pub fn conversations(&self) -> Result<Vec<crate::house::conversation::Conversation>> {
+        let mut statement = self
+            .config
+            .prepare("SELECT doc FROM conversations ORDER BY updated DESC, id ASC")?;
+        let documents = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        documents
+            .into_iter()
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .collect()
     }
 
     pub fn save_conversation(
@@ -1222,7 +1238,7 @@ impl Store {
 
     // -- what the house has been told about itself -------------------------------------------
 
-    /// Write a proposed note. Returns its id, or `None` if this room already has that thought.
+    /// Write a proposed note. Returns its id, or `None` if this target already has that thought.
     ///
     /// The duplicate case is not an error. An assistant that works out the same true thing twice
     /// has not done anything wrong — it just has nothing new to say, and the caller should treat

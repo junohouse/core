@@ -11,13 +11,11 @@ export function AiConfigurationPage({
   refresh,
   page,
   setPage,
-  enterTesting,
 }: {
   project: Project;
   refresh: () => void;
   page: AiConfigurationView;
   setPage: (page: AiConfigurationView) => void;
-  enterTesting: () => Promise<void>;
 }) {
   return <section className="ai-configuration">
     <nav className="ai-configuration-nav" aria-label="AI configuration pages">
@@ -36,9 +34,9 @@ export function AiConfigurationPage({
     </nav>
     <div className="ai-configuration-content">
       {page === "commands"
-        ? <CommandTesterPage project={project} refresh={refresh} />
+        ? <CommandTesterPage project={project} refresh={refresh} onOpenTests={() => setPage("tests")} />
         : page === "tests"
-        ? <AiTestsPage project={project} refresh={refresh} enterTesting={enterTesting} />
+        ? <AiTestsPage project={project} refresh={refresh} />
         : <MemoryPage project={project} refresh={refresh} />}
     </div>
   </section>;

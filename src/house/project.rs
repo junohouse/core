@@ -105,6 +105,26 @@ pub struct ItemContext {
     pub facts: BTreeMap<String, Value>,
 }
 
+/// Approved prose attached to any entity in the house context graph.
+///
+/// Rooms retain their older `RoomContext::learned` field for archive compatibility. Everything
+/// else uses this common attachment: a fixture, doorway, sofa, floor, or the house itself can be
+/// described without adding another note field to every physical-model type. `subject` is the
+/// stable graph id (`device:12`, `connector:ground:door-3`, and so on), never a display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextNote {
+    /// The proposal id in `config.db`, so review and forgetting can remove exactly this note.
+    pub id: i64,
+    pub subject: String,
+    pub text: String,
+    #[serde(default = "assistant_source")]
+    pub source: String,
+}
+
+fn assistant_source() -> String {
+    "assistant".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {
     pub id: BindingId,
@@ -303,6 +323,11 @@ pub struct Project {
     /// remain attached as audit evidence and are never mixed into ordinary prompt history.
     #[serde(default)]
     pub memories: Vec<crate::house::working_memory::WorkingMemory>,
+    /// Review-approved observations attached to graph entities that do not have a legacy
+    /// `learned` field. Pending/rejected prose remains in the notes review table and is never
+    /// exposed as current context.
+    #[serde(default)]
+    pub context_notes: Vec<ContextNote>,
     /// Where the house is, for the rules that are really about daylight.
     ///
     /// One position for the whole project rather than one per room: a house does not span a
