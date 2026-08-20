@@ -119,10 +119,15 @@ export function DiscoveryPanel({
       const r = await api.installFromRegistry(c.driver_id, beta ? "beta" : "stable");
       if (r.error) toast.error(`${c.name}: ${r.error}`);
       else {
-        toast.success(`Installed ${(r.installed ?? [c.driver_id]).join(", ")}`);
+        const installed = r.installed ?? [c.driver_id];
+        toast.success(`Installed ${installed.join(", ")}`);
         refresh();
         await read();
-        onAdd?.(c.driver_id, at);
+        // The id the catalog offered, or failing that whatever the package actually
+        // registered. A package can carry several drivers and the one the catalog listed is
+        // not always the one core ends up holding — and when the lookup misses, nothing
+        // opens and the press reads as having done nothing at all.
+        onAdd?.(installed.includes(c.driver_id) ? c.driver_id : installed[0], at);
       }
     } catch (e) {
       setErr(String(e));

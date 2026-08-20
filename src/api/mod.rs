@@ -3156,7 +3156,12 @@ fn route(
                     };
                     out.push(json!({
                         "driver_id": e.id, "name": e.name, "manufacturer": e.manufacturer,
-                        "proxies": e.proxies, "version": release.version, "parent": null,
+                        // The index carries this exactly so a catalog can show a product the
+                        // way it is actually installed — see `catalog::Entry::parent`. Nulling
+                        // it here meant a Hue bridge's ten devices arrived as ten siblings of
+                        // the bridge rather than as what comes with it, and a reader had to
+                        // guess the hierarchy back out of the id prefixes.
+                        "proxies": e.proxies, "version": release.version, "parent": e.parent,
                         "devices": 0, "where": "remote", "repo": e.repo,
                         "size": release.size,
                     }));

@@ -16,7 +16,7 @@ const drivers = [
   { id: "roku.player", name: "Roku" },
   { id: "roku.tv", name: "Roku TV" },
 ];
-const grouped = byVendor(drivers, (d) => d.id, (d) => d.name);
+const grouped = byVendor(drivers, (d) => d.id, (d) => [d.name]);
 
 assert.deepEqual(
   grouped.map((g) => [g.label, g.entries.length]),
@@ -36,5 +36,17 @@ assert.equal(withoutPrefix("Roku", "Roku"), "Roku");
 assert.equal(withoutPrefix("Ecobee Thermostat", "Philips Hue"), "Ecobee Thermostat");
 assert.equal(withoutPrefix("Screenshot", "Screen"), "Screenshot");
 assert.equal(withoutPrefix("Denon AVR", ""), "Denon AVR");
+
+// A vendor whose single root brings its family with it: the label is what the whole family
+// agrees on, not the root's own name — the bulbs under a bridge should not repeat `Philips
+// Hue`, and they cannot be asked to drop `Philips Hue Bridge` because that is not their prefix.
+const withKids = byVendor(
+  [{ id: "signify.hue.bridge", names: ["Philips Hue Bridge", "Philips Hue Color Bulb",
+                                       "Philips Hue Motion Sensor"] }],
+  (d) => d.id,
+  (d) => d.names,
+);
+assert.equal(withKids[0].label, "Philips Hue");
+assert.equal(withoutPrefix("Philips Hue Color Bulb", withKids[0].label), "Color Bulb");
 
 console.log("vendor grouping ok");

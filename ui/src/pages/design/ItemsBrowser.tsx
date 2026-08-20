@@ -227,7 +227,11 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
     // One row per vendor rather than per driver. A Hue bridge brings eleven of them, and they
     // sat between the Ecobee ones and the Lutron ones as eleven equal rows — a flat inventory
     // where the list is really a handful of products.
-    return byVendor(entries, (e) => e.driver.driver_id, (e) => e.driver.name);
+    return byVendor(
+      entries,
+      (e) => e.driver.driver_id,
+      (e) => [e.driver.name, ...e.children.map((c) => c.name)],
+    );
   }, [shown, catalog]);
 
 
@@ -268,7 +272,11 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
             {tree.map((group) => {
               // A vendor with one product is left where it is: a heading over a single row is
               // a level of nesting that hides something rather than organising it.
-              if (group.entries.length === 1) return driverRow(group.entries[0], 0);
+              // One product: no heading, and the row keeps its whole name because nothing
+              // above it is saying half of it. Its children still lose the family prefix.
+              if (group.entries.length === 1) {
+                return driverRow(group.entries[0], 0, undefined, group.label);
+              }
               const open = expandAll || openDrivers.has(`vendor:${group.vendor}`);
               return (
                 <div key={`vendor:${group.vendor}`}>
@@ -284,7 +292,8 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
                     <span className="tw-label">{group.label}</span>
                     <span className="tw-meta">{group.entries.length}</span>
                   </div>
-                  {open && group.entries.map((entry) => driverRow(entry, 1, group.label))}
+                  {open && group.entries.map((entry) =>
+                    driverRow(entry, 1, group.label, group.label))}
                 </div>
               );
             })}
@@ -298,10 +307,15 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   );
 
   /** One driver and whatever comes with it, at `depth` inside its vendor's group. */
+  /** `under` is the heading this row sits beneath, if any; `family` is the product name its
+   *  children sit beneath, which is the heading when there is one and this row's own name when
+   *  it is the root — a bridge at the top level still says "Philips Hue" for the bulbs under
+   *  it, and they should not repeat it. */
   function driverRow(
     entry: { key: string; driver: CatalogDriver; children: CatalogDriver[] },
     depth: number,
     under?: string,
+    family?: string,
   ) {
               const open = expandAll || openDrivers.has(entry.key);
               const { driver: d, children } = entry;
@@ -318,7 +332,7 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
                   {open && children.map((c) => (
                     <DriverRow key={c.driver_id} d={c} picked={picked} setPicked={setPicked}
                                project={project} onMenu={onMenu} child depth={depth + 1}
-                               under={under} />
+                               under={family ?? under} />
                   ))}
                 </div>
               );

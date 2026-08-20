@@ -164,6 +164,8 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .spin { width:9px; height:9px; border:1.5px solid #ffffff55; border-top-color:#fff;
         border-radius:50%; display:inline-block; margin-right:6px; vertical-align:-1px;
         animation:spin .7s linear infinite; }
+/* Alone in a button, there is no word to sit before. */
+.spin:only-child { margin-right:0; }
 @keyframes spin { to { transform:rotate(360deg); } }
 
 /* Present for screen readers, absent on screen. Radix requires a description; a fabricated

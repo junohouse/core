@@ -435,7 +435,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                         // controller before `refresh` has come back, and refusing then would
                         // mean "not installed" about the thing just installed.
                         let driver = project.drivers.find((d) => d.driver_id === driverId);
-                        if (!driver) {
+                        // Installed a moment ago and `refresh` has not come back: read again,
+                        // and give the controller a beat to finish loading the package rather
+                        // than reporting "not installed" about the thing just installed. The
+                        // failure this replaces was silent — the press did nothing visible.
+                        for (let tries = 0; !driver && tries < 5; tries++) {
+                          if (tries) await new Promise((r) => setTimeout(r, 200));
                           driver = (await api.project()).drivers
                             .find((d) => d.driver_id === driverId);
                         }
@@ -443,7 +448,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                         // where it lives, and the first room in the list is a guess dressed up
                         // as an answer.
                         if (driver) setWizard({ driver, room: "", foundAt });
-                        else setErr(`${driverId} is not installed on this controller.`);
+                        else {
+                          // Said out loud. A wizard that does not open is indistinguishable
+                          // from a button that does nothing.
+                          setErr(`${driverId} is not installed on this controller.`);
+                          toast.error(`${driverId} did not load — its setup cannot open.`);
+                        }
                       }} />
         <div className="toolbar">
           <Tip text={selectedRoom ? "Add to the selected room"

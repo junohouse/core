@@ -195,7 +195,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             <div className="wiz-foot">
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy} onClick={() => advance({})}>
-                {step.continue_label || "Continue"}
+                {busy ? <><i className="spin" />Working…</> : (step.continue_label || "Continue")}
               </button>
             </div>
           </>
@@ -241,7 +241,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             <div className="wiz-foot">
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy} onClick={() => advance(form)}>
-                Continue
+                {busy ? <><i className="spin" />Working…</> : "Continue"}
               </button>
             </div>
           </>
@@ -337,7 +337,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                       onClick={() => advance({
                         chosen: step.options.filter((_, i) => picked.has(i)),
                       })}>
-                Add {picked.size || ""} selected
+                {busy ? <><i className="spin" />Working…</> : `Add ${picked.size || ""} selected`}
               </button>
             </div>
           </>
@@ -383,7 +383,9 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy || step.devices.length === 0}
                       onClick={adopt}>
-                {room ? `Add to ${room}` : "Add unplaced"}
+                {busy
+                  ? <><i className="spin" />Adding…</>
+                  : (room ? `Add to ${room}` : "Add unplaced")}
               </button>
             </div>
           </>
@@ -454,7 +456,9 @@ function PickTable({ step, busy, onPick }: {
               ))}
               <td style={{ textAlign: "right" }}>
                 <button className="act primary" disabled={busy}
-                        onClick={() => onPick(r.value)}>Use</button>
+                        onClick={() => onPick(r.value)}>
+                  {busy ? <i className="spin" /> : "Use"}
+                </button>
               </td>
             </tr>
           ))}

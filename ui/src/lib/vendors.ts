@@ -39,7 +39,11 @@ export type Grouped<T> = { vendor: string; label: string; entries: T[] };
 export function byVendor<T>(
   entries: T[],
   idOf: (entry: T) => string,
-  nameOf: (entry: T) => string,
+  // Every name the entry brings, not just its own: a Hue bridge arrives with ten devices
+  // nested under it, and the family name is what all eleven agree on. Asking only the top-level
+  // rows would give `Philips Hue Bridge` for a vendor whose one root is a bridge — the whole
+  // row's name, which is the wrong thing to take off the front of the bulbs beneath it.
+  namesOf: (entry: T) => string[],
 ): Grouped<T>[] {
   const groups = new Map<string, T[]>();
   for (const entry of entries) {
@@ -50,7 +54,11 @@ export function byVendor<T>(
   return [...groups.entries()]
     .map(([vendor, list]) => ({
       vendor,
-      label: list.length > 1 ? sharedName(list.map(nameOf)) : nameOf(list[0]),
+      // Always what the vendor's names agree on, even for a group of one: the label is both the
+      // heading (when there is one) and the prefix its children should stop repeating, and for
+      // a lone bridge those are different things — `Philips Hue Bridge` is the row, `Philips
+      // Hue` is what the bulbs under it should not say again.
+      label: sharedName(list.flatMap(namesOf)),
       entries: list,
     }))
     .sort((a, b) => a.label.localeCompare(b.label));
