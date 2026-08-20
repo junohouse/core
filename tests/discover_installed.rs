@@ -568,3 +568,67 @@ fn nothing_is_announced_about_a_device_already_in_the_project() {
     let mut cache = SurveyCache::default();
     assert_eq!(cache.newly_actionable(&[bridge], &Default::default()).len(), 1);
 }
+
+/// A Roku answers `roku:ecp`, not mDNS. Seeding only the mDNS list meant it got no seed at
+/// all — core ran a fresh five-second search, and the driver then asked which result was meant.
+#[test]
+fn a_seed_lands_under_the_protocol_that_found_it() {
+    use junod::discovery::survey::{Sighting, SurveyCache};
+
+    let at = |via: &str, address: &str| Sighting {
+        name: "40in Hisense Roku TV".into(),
+        address: address.into(),
+        via: via.into(),
+        service: "roku:ecp".into(),
+        port: 8060,
+        installed: Some("roku.player".into()),
+        candidates: Vec::new(),
+        announced: Default::default(),
+    };
+
+    let mut cache = SurveyCache::default();
+    cache.merge(vec![at("ssdp", "192.168.1.157"), at("mdns", "192.168.1.174")]);
+
+    let roku = cache.seed_for("192.168.1.157").expect("the row that was pressed");
+    assert_eq!(roku["ssdp_candidates"][0]["address"], "192.168.1.157");
+    assert_eq!(roku["mdns_candidates"].as_array().map(Vec::len), Some(0));
+
+    let hue = cache.seed_for("192.168.1.174").expect("and the other way round");
+    assert_eq!(hue["mdns_candidates"][0]["address"], "192.168.1.174");
+    assert_eq!(hue["ssdp_candidates"].as_array().map(Vec::len), Some(0));
+}
+
+/// Deleting a device puts it back in front of somebody: it is on the network and nothing is
+/// driving it. Without this, the prompt it was given an hour ago suppressed it for good.
+#[test]
+fn removing_a_device_makes_it_offerable_again() {
+    use junod::discovery::survey::{Sighting, SurveyCache};
+
+    let bridge = Sighting {
+        name: "Hue Bridge - 6010C6".into(),
+        address: "192.168.1.174".into(),
+        via: "mdns".into(),
+        service: "_hue._tcp".into(),
+        port: 443,
+        installed: Some("signify.hue.bridge".into()),
+        candidates: Vec::new(),
+        announced: Default::default(),
+    };
+    let here: std::collections::BTreeSet<String> =
+        ["192.168.1.174".to_string()].into_iter().collect();
+
+    let mut cache = SurveyCache::default();
+    // Announced once while it was not in the project.
+    assert_eq!(cache.newly_actionable(&[bridge.clone()], &Default::default()).len(), 1);
+    // Added: nothing more to say, and the scan records that it is in the project.
+    cache.forget_removed(&here);
+    assert!(cache.newly_actionable(&[bridge.clone()], &here).is_empty());
+
+    // Deleted. It should be offered again rather than remembered as already announced.
+    assert_eq!(cache.forget_removed(&Default::default()), vec!["192.168.1.174".to_string()]);
+    assert_eq!(
+        cache.newly_actionable(&[bridge], &Default::default()).len(),
+        1,
+        "on the network, nothing driving it — that is something to discover",
+    );
+}

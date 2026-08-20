@@ -283,6 +283,14 @@ pub struct SurveyCache {
     /// is not noise — and persisting it means a table nobody reads.
     #[serde(skip)]
     pub announced_addresses: std::collections::BTreeSet<String>,
+    /// Which addresses the project reached something at, as of the last scan.
+    ///
+    /// Kept so the *next* scan can tell "still added" from "just removed". A device somebody
+    /// deletes has to become offerable again — it is on the network and nothing is driving it,
+    /// which is the definition of something to discover — and `announced_addresses` would
+    /// otherwise remember it forever.
+    #[serde(skip)]
+    pub was_in_project: std::collections::BTreeSet<String>,
     /// The catalog the last scan matched against, and when it was fetched.
     ///
     /// Kept because scanning is now continuous: refetching the index on every scan would turn
@@ -318,6 +326,26 @@ impl SurveyCache {
     /// addressed to a person — every laptop on the network advertises something. *New*: the
     /// scan runs every couple of minutes forever, so anything that fires per scan fires
     /// eleven thousand times a fortnight.
+    /// Forget having announced anything that has just left the project.
+    ///
+    /// Returns the addresses that were dropped, which is what makes a removed device offerable
+    /// again rather than silently suppressed by a prompt it was given an hour ago.
+    pub fn forget_removed(
+        &mut self,
+        in_project: &std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        let gone: Vec<String> = self
+            .was_in_project
+            .difference(in_project)
+            .cloned()
+            .collect();
+        for address in &gone {
+            self.announced_addresses.remove(address);
+        }
+        self.was_in_project = in_project.clone();
+        gone
+    }
+
     pub fn newly_actionable(
         &mut self,
         found: &[Sighting],
@@ -383,22 +411,35 @@ impl SurveyCache {
     /// already carries and what every driver's flow already reads. Nothing new to support on
     /// the driver side; a flow that ignores the seed simply searches as it did before.
     pub fn seed_for(&self, address: &str) -> Option<serde_json::Value> {
-        let sighting = self
-            .found
-            .iter()
-            .find(|s| s.address == address && s.via == "mdns")?;
+        let sighting = self.found.iter().find(|s| s.address == address)?;
+
+        // Under the key for the protocol that found it. A driver reads the list its own
+        // hardware answers on — a Roku's flow works from `ssdp_candidates` and a Hue bridge's
+        // from `mdns_candidates` — and this only ever filled in the mDNS one. So a Roku, which
+        // is found by answering `roku:ecp`, got no seed at all: core fell back to a fresh
+        // five-second search, and the driver then asked which of the results was meant.
+        let candidate = serde_json::json!({
+            "name": sighting.name,
+            "service": sighting.service,
+            "address": sighting.address,
+            "port": sighting.port,
+            "txt": sighting.announced,
+        });
+        let empty = serde_json::json!([]);
+        let (mdns, ssdp) = match sighting.via.as_str() {
+            "mdns" => (serde_json::json!([candidate]), empty),
+            // `probe` answered a TCP knock the driver's own manifest described, which is the
+            // same thing it would have found by searching — so it goes in beside SSDP rather
+            // than nowhere.
+            "ssdp" | "sddp" | "probe" => (empty, serde_json::json!([candidate])),
+            _ => return None,
+        };
         Some(serde_json::json!({
             // Which device, so the flow does not open by asking a person to confirm the row
             // they just pressed — see the `Pick` arm of `discovery::drive`.
             "chosen_address": sighting.address,
-            "mdns_candidates": [{
-                "name": sighting.name,
-                "service": sighting.service,
-                "address": sighting.address,
-                "port": sighting.port,
-                "txt": sighting.announced,
-            }],
-            "ssdp_candidates": [],
+            "mdns_candidates": mdns,
+            "ssdp_candidates": ssdp,
         }))
     }
 

@@ -39,7 +39,6 @@ export function DiscoveryPanel({
 }) {
   const [found, setFound] = useState<Sighting[] | null>(null);
   const [scanning, setScanning] = useState(false);
-  const [beta, setBeta] = useState(false);
   const [installing, setInstalling] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -58,7 +57,7 @@ export function DiscoveryPanel({
   // this pane draws immediately whether or not anything has been found yet.
   async function read() {
     try {
-      const r = await api.discover(beta ? "beta" : "stable");
+      const r = await api.discover();
       setFound(r.found);
       setScanning(r.scanning);
       setAge(r.age_secs);
@@ -93,12 +92,12 @@ export function DiscoveryPanel({
       if (polling.current) window.clearTimeout(polling.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [beta]);
+  }, []);
 
   async function scan() {
     setErr(null); setMsg(null);
     try {
-      await api.rescan(beta ? "beta" : "stable");
+      await api.rescan();
       setScanning(true);
       read();
     } catch (e) {
@@ -116,7 +115,7 @@ export function DiscoveryPanel({
   async function install(c: DriverCandidate, at: string) {
     setErr(null); setMsg(null); setInstalling(c.driver_id);
     try {
-      const r = await api.installFromRegistry(c.driver_id, beta ? "beta" : "stable");
+      const r = await api.installFromRegistry(c.driver_id);
       if (r.error) toast.error(`${c.name}: ${r.error}`);
       else {
         const installed = r.installed ?? [c.driver_id];
@@ -163,8 +162,9 @@ export function DiscoveryPanel({
           )}
         </div>
         <div className="chips">
-          <button className={beta ? "on" : ""} aria-pressed={beta}
-                  onClick={() => setBeta(!beta)}>Beta builds</button>
+          {/* No channel switch. Which catalog a controller follows is how it was started —
+              `--channel` — and a pane that asked separately could search one the house is not
+              on. */}
           {found && <span className="sub" style={{ alignSelf: "center" }}>
             {/* Both numbers, because they answer different questions: whether the scan is
                 working at all, and whether any of it is something you can add. */}

@@ -3109,7 +3109,12 @@ fn route(
             // configurator loading is enough to fill the pane.
             if cache.finished_at.is_none() && !cache.scanning {
                 drop(cache);
-                start_scan(rt, survey, param("channel").as_deref() == Some("beta"));
+                start_scan(
+                    rt,
+                    survey,
+                    crate::driver::catalog::Channel::asked_for(param("channel").as_deref())
+                        == crate::driver::catalog::Channel::Beta,
+                );
                 out = json!({ "found": [], "scanning": true, "age_secs": null });
             }
             out
@@ -3122,11 +3127,7 @@ fn route(
         // Merged here rather than in the browser so "installed" means what the controller
         // says it means.
         ("GET", "/catalog") => {
-            let channel = if param("channel").as_deref() == Some("beta") {
-                crate::driver::catalog::Channel::Beta
-            } else {
-                crate::driver::catalog::Channel::Stable
-            };
+            let channel = crate::driver::catalog::Channel::asked_for(param("channel").as_deref());
             let index = crate::driver::catalog::fetch_index(&channel.url()).ok();
             let rt = rt.lock();
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
@@ -3173,11 +3174,12 @@ fn route(
 
         // Ask again now.
         ("POST", "/discover/scan") => {
-            let beta = serde_json::from_slice::<Value>(body)
-                .ok()
-                .and_then(|v| v.get("channel").and_then(Value::as_str).map(str::to_string))
-                .as_deref()
-                == Some("beta");
+            let beta = crate::driver::catalog::Channel::asked_for(
+                serde_json::from_slice::<Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("channel").and_then(Value::as_str).map(str::to_string))
+                    .as_deref(),
+            ) == crate::driver::catalog::Channel::Beta;
             let started = start_scan(rt, survey, beta);
             json!({ "ok": true, "scanning": true, "started": started })
         }
@@ -3192,11 +3194,9 @@ fn route(
             let Some(driver_id) = req.get("driver_id").and_then(Value::as_str) else {
                 return json!({ "error": "driver_id is required" });
             };
-            let channel = if req.get("channel").and_then(Value::as_str) == Some("beta") {
-                crate::driver::catalog::Channel::Beta
-            } else {
-                crate::driver::catalog::Channel::Stable
-            };
+            let channel = crate::driver::catalog::Channel::asked_for(
+                req.get("channel").and_then(Value::as_str),
+            );
             // Core never waits. Fetching a package crosses the internet twice and can take
             // minutes over a bad link, so this starts the work and answers with its id —
             // whoever asked watches `/events` like they watch everything else.
@@ -5478,6 +5478,9 @@ fn start_scan_with(
 
         let (announce, changed) = {
             let mut cache = survey.lock();
+            // Anything deleted since the last scan is on the network with nothing driving it,
+            // which is the definition of something to discover. Offer it again.
+            cache.forget_removed(&in_project);
             let announce = cache
                 .newly_actionable(&found, &in_project)
                 .iter()

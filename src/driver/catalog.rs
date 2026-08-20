@@ -92,6 +92,20 @@ impl Channel {
         BETA.store(self == Channel::Beta, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// What a request meant, or what this controller follows when it did not say.
+    ///
+    /// Asking is the exception. A controller is started on a channel and everything it does
+    /// should follow it — a pane that had to remember to send `?channel=beta` on every call
+    /// was one missed call away from searching a catalog the house is not on, which on a
+    /// registry whose stable channel is empty means finding nothing.
+    pub fn asked_for(named: Option<&str>) -> Self {
+        match named {
+            Some("beta") => Channel::Beta,
+            Some("stable") => Channel::Stable,
+            _ => Channel::configured(),
+        }
+    }
+
     pub fn configured() -> Self {
         match BETA.load(std::sync::atomic::Ordering::Relaxed) {
             true => Channel::Beta,
