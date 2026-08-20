@@ -481,6 +481,13 @@ export type Driver = {
   parent: string | null;
   devices: number;
   readme: string | null;
+  /** The driver repository's commit this build came from, when it is known. Empty for a
+   *  sideload or a hand-built package — and then whether it is current is unanswerable. */
+  commit?: string;
+  /** What the catalog is currently offering for it. Empty when the registry was unreachable. */
+  latest_commit?: string;
+  /** Anything the linter said about it, so the pane can badge a driver that will not behave. */
+  findings?: { proxy: string; says: string; fix: string; confidence: string }[];
 };
 
 export type Automation = {

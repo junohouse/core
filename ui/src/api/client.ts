@@ -8,7 +8,7 @@
 import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
-  DeviceWiring, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
+  DeviceWiring, Driver, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Notification, Floorplan,
   AiTurn, AiConversation, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
@@ -542,6 +542,9 @@ export const api = {
 
   installDriver: (path: string) =>
     post<Record<string, unknown>>("/drivers/install", { path, origin: "sideloaded" }),
+
+  /** Everything installed, with what the catalog is offering for each — see `GET /drivers`. */
+  installedDrivers: () => json<{ drivers: Driver[] }>("/drivers"),
 
   removeDriver: (driver_id: string) =>
     post<Record<string, unknown>>("/drivers/remove", { driver_id }),

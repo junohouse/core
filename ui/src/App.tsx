@@ -6,6 +6,7 @@ import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
 import { Notifications, ADOPT_FROM_HUB_EVENT, SHOW_DISCOVERY_EVENT } from "./components/Notifications";
 import { SystemDesign } from "./pages/design/SystemDesign";
+import { DriversPage } from "./pages/drivers/DriversPage";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
 import { LogsPage } from "./pages/logs/LogsPage";
 import { HouseSettingsPage } from "./pages/settings/HouseSettingsPage";
@@ -20,7 +21,8 @@ import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simul
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
-type View = "design" | "world" | "scenes" | "automations" | "ai" | "people" | "network" | "logs" | "settings";
+type View = "design" | "world" | "scenes" | "automations" | "ai" | "people" | "network"
+  | "drivers" | "logs" | "settings";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
@@ -33,6 +35,9 @@ const VIEWS: { id: View; label: string }[] = [
   // calling them devices next to a System Design tab full of actual devices is how somebody
   // looks for their dimmer in here.
   { id: "network", label: "Network" },
+  // What the controller has, and which build — see `DriversPage`. Next to Network because both
+  // are about the machinery rather than about the house.
+  { id: "drivers", label: "Drivers" },
   { id: "logs", label: "Logs" },
   { id: "settings", label: "House Settings" },
 ];
@@ -189,6 +194,8 @@ export default function App() {
             ? <PeoplePage />
             : view === "network"
             ? <NetworkPage />
+            : view === "drivers"
+            ? <DriversPage />
             : view === "logs"
             ? <LogsPage project={project} />
             : <HouseSettingsPage project={project} refresh={refresh} />}
