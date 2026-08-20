@@ -51,6 +51,31 @@ pub struct Sighting {
     pub announced: BTreeMap<String, String>,
 }
 
+/// Whether a name reads as something a person chose.
+///
+/// Not a guess at meaning — just whether it is an identifier wearing a name's clothes. A device
+/// advertises the same hardware under several services and names them inconsistently: `Living
+/// Room` over AirPlay, `V505-H9-5a8aae4d0515af67d4f8a711ee2f17d6` over Chromecast,
+/// `d9900a93-bbb6-5ac7-9466-a21a1adc6608` over Spotify Connect. All three are the name of that
+/// service instance; only one is what somebody called the television.
+///
+/// A long unbroken run of hex is the tell, and it is the only test here: anything cleverer
+/// would start having opinions about languages it cannot read.
+fn named_well(name: &str) -> bool {
+    let mut hex = 0usize;
+    for c in name.chars() {
+        if c.is_ascii_hexdigit() {
+            hex += 1;
+            if hex >= 12 {
+                return false;
+            }
+        } else {
+            hex = 0;
+        }
+    }
+    true
+}
+
 /// What to call a package holding more than one driver.
 ///
 /// The words the names start with, which for a package is its product: `Roku TV` beside
@@ -575,11 +600,14 @@ impl Runtime {
             // header is a version banner: the Roku above was `Roku/15.3.4 UPnP/1.0 Roku/15.`
             // where mDNS had `40in Hisense Roku TV`.
             //
-            // The first one only. A television advertises several services and they are not
-            // equally well named — taking each in turn left that same Roku called
-            // `d9900a93-bbb6-5ac7-9466-a21a1adc6608`, which is what its Spotify Connect
-            // instance is called and nothing a person would recognize.
-            if sighting.via == "mdns" && kept.via != "mdns" && named.insert(kept.address.clone()) {
+            // Which mDNS name matters, because a television advertises several services and
+            // they are not equally well named. The same VIZIO is `Living Room` over AirPlay and
+            // `V505-H9-5a8aae4d0515af67d4f8a711ee2f17d6` over Chromecast, and a Roku is
+            // `d9900a93-bbb6-5ac7-9466-a21a1adc6608` over Spotify Connect — so taking whichever
+            // answered first put an identifier on screen. See `named_well`.
+            let upgrade = sighting.via == "mdns"
+                && (kept.via != "mdns" || (!named_well(&kept.name) && named_well(&sighting.name)));
+            if upgrade && (named.insert(kept.address.clone()) || named_well(&sighting.name)) {
                 kept.name = sighting.name;
             }
             for candidate in sighting.candidates {

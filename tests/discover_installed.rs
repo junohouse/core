@@ -490,3 +490,36 @@ fn adopting_a_device_withdraws_the_prompt_that_offered_it() {
         rt.notifications(false),
     );
 }
+
+/// One television, three services, three different names for it.
+///
+/// A VIZIO is `Living Room` over AirPlay and `V505-H9-5a8aae4d0515af67d4f8a711ee2f17d6` over
+/// Chromecast. Taking whichever answered first put the second one on screen.
+#[test]
+fn the_name_kept_is_the_one_a_person_chose() {
+    let rt = rt();
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+
+    let at = |service: &str, name: &str| junod::discovery::mdns::Found {
+        name: format!("{name}.{service}.local."),
+        service: service.into(),
+        address: "192.168.1.175".into(),
+        port: 8009,
+        txt: Default::default(),
+    };
+
+    // Chromecast first, so the naive "first one wins" would take it.
+    let seen = rt.describe_scan(
+        &empty,
+        junod::discovery::survey::RawScan {
+            mdns: vec![
+                at("_googlecast._tcp", "V505-H9-5a8aae4d0515af67d4f8a711ee2f17d6"),
+                at("_airplay._tcp", "Living Room"),
+            ],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(seen.len(), 1, "one television");
+    assert_eq!(seen[0].name, "Living Room");
+}
