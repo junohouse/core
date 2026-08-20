@@ -1,6 +1,11 @@
-//! Real LAN discovery for the drivers that declare an mDNS service type in their manifest —
-//! mostly bridges, since a bridge is the one thing worth finding automatically. Nobody should
-//! have to type an IP for hardware that is already announcing itself over multicast DNS.
+//! Real LAN discovery — mostly bridges, since a bridge is the one thing worth finding
+//! automatically. Nobody should have to type an IP for hardware that is already announcing
+//! itself over multicast DNS.
+//!
+//! Two questions, in order: *what is out there* (the DNS-SD meta-query — see
+//! [`service_types`]) and then *who is answering to it*. Asking only about the service types
+//! somebody already declared is what made a fresh controller with an empty catalog report an
+//! empty network.
 //!
 //! A silent scan (mDNS blocked, wrong VLAN, the device just isn't there) is not an error —
 //! the setup flow already knows how to fall back to asking for an address by hand.
@@ -47,8 +52,125 @@ pub struct Found {
     pub txt: BTreeMap<String, String>,
 }
 
-/// Browse every declared service type for a bounded window and return whatever answered.
+/// How long to spend asking what service types exist before browsing them.
+///
+/// Short because a PTR answer to the meta-query comes out of every responder's cache
+/// immediately — it is not a resolve, and nothing has to be woken up to answer it.
+pub const META_WINDOW: Duration = Duration::from_millis(1200);
+
+/// The DNS-SD meta-query. Every conforming responder answers it with the service types it
+/// advertises, which is how a controller finds out what is out there without being told first.
+const META_QUERY: &str = "_services._dns-sd._udp";
+
+/// A ceiling on how many types one browse round will chase.
+///
+/// ponytail: a flat cap, not a priority order. A home LAN advertises a dozen types; anything
+/// answering with hundreds is a campus network or something wrong, and browsing all of them
+/// would turn a four-second survey into a minute of queries. Sort the declared types first if
+/// this ever bites.
+const MAX_TYPES: usize = 64;
+
+/// Every service type anything on this network is currently advertising.
+///
+/// Without this a survey can only ask about types somebody already told core about — the
+/// installed manifests and the registry index — so a controller with no drivers yet and an
+/// empty or unreachable catalog browses for *nothing* and reports an empty network while a Hue
+/// bridge is shouting `_hue._tcp` at it. That is the exact case the survey exists to fix, and
+/// it was the common case rather than the corner one: a catalog is empty until somebody
+/// publishes to it, and a driver written for one job never appears in one at all.
+///
+/// SDDP has always listened to everything and let the matching decide. This is the same
+/// bargain for mDNS.
+pub fn service_types(window: Duration) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(types) = bonjour_service_types(window) {
+        return types;
+    }
+
+    let Ok(daemon) = shared_daemon() else {
+        return Vec::new();
+    };
+    let full = format!("{META_QUERY}.local.");
+    let Ok(receiver) = daemon.browse(&full) else {
+        return Vec::new();
+    };
+
+    let mut types = Vec::new();
+    let deadline = Instant::now() + window;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        // The answer to a meta-query is a PTR whose alias is a service type rather than an
+        // instance, which arrives as the same event as an ordinary browse hit.
+        match receiver.recv_timeout(left) {
+            Ok(mdns_sd::ServiceEvent::ServiceFound(_, alias)) => types.push(alias),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = daemon.stop_browse(&full);
+    clean_types(types)
+}
+
+/// Trim `_hue._tcp.local.` to `_hue._tcp`, drop anything that is not a service type, dedupe.
+fn clean_types(types: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = types
+        .into_iter()
+        .map(|ty| {
+            ty.trim_end_matches('.')
+                .trim_end_matches(".local")
+                .to_string()
+        })
+        .filter(|ty| ty.ends_with("._tcp") || ty.ends_with("._udp"))
+        // Browsing the meta-query for the meta-query answers itself forever.
+        .filter(|ty| ty != META_QUERY)
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_TYPES);
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn bonjour_service_types(window: Duration) -> Option<Vec<String>> {
+    let mut child = Command::new("/usr/bin/dns-sd")
+        .args(["-B", META_QUERY, "local."])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    std::thread::sleep(window);
+    let _ = child.kill();
+    let output = child.wait_with_output().ok()?;
+    Some(parse_bonjour_types(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// `dns-sd -B` prints one line per type, with the domain and the type split across the last
+/// two columns: `... Add 3 14 . _tcp.local. _hue`.
+#[cfg(target_os = "macos")]
+fn parse_bonjour_types(listing: &str) -> Vec<String> {
+    clean_types(
+        listing
+            .lines()
+            .filter_map(|line| {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                // "A/R" is the header row, "Rmv" is a type going away.
+                match fields.as_slice() {
+                    [_, "Add", _, _, _, domain, name] => Some(format!("{name}.{domain}")),
+                    _ => None,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Browse exactly these service types for a bounded window and return whatever answered.
+///
+/// Deliberately only what was asked for. Callers who want to know what is on the network at
+/// all ask [`service_types`] first and pass the answer in — see [`super::survey::scan`], which
+/// is the one caller that wants everything. The others are looking something specific up (an
+/// adapter's coordinator, the AI server) and take the first hit, so a function that quietly
+/// returned the whole network would hand them somebody else's television.
 pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
+
     // macOS's Local Network privacy gate applies to a launchd agent's raw multicast socket even
     // after the interactive app that installed it was allowed. Bonjour's system resolver is the
     // platform-owned path through that gate, and is also the one `dns-sd` itself uses. Keeping
@@ -157,32 +279,59 @@ fn bonjour_scan(service_types: &[String], window: Duration) -> Option<Vec<Found>
         ));
     }
 
+    let hosts = records
+        .iter()
+        .filter_map(|record| record.txt.get("__host").cloned())
+        .collect::<std::collections::BTreeSet<_>>();
+    let addresses = bonjour_ipv4(&hosts);
     for record in &mut records {
         if let Some(host) = record.txt.remove("__host") {
-            record.address = bonjour_ipv4(&host).unwrap_or_default();
+            record.address = addresses.get(&host).cloned().unwrap_or_default();
         }
     }
     records.retain(|record| !record.address.is_empty());
     Some(records)
 }
 
+/// Resolve every host at once.
+///
+/// One `dns-sd -G` per host and a single wait, not a wait each. Serially this was a second per
+/// host, which was invisible while the survey only asked about service types somebody had
+/// declared — two or three hosts — and became fifteen seconds the moment it started asking the
+/// network what it was advertising.
 #[cfg(target_os = "macos")]
-fn bonjour_ipv4(host: &str) -> Option<String> {
-    let mut child = Command::new("/usr/bin/dns-sd")
-        .args(["-G", "v4", host])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+fn bonjour_ipv4(hosts: &std::collections::BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut lookups = Vec::new();
+    for host in hosts {
+        if let Ok(child) = Command::new("/usr/bin/dns-sd")
+            .args(["-G", "v4", host])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            lookups.push((host.clone(), child));
+        }
+    }
     // Responses normally come from mDNSResponder's cache immediately. A second leaves room for
-    // a fresh A query without turning four discovered services into a long serial wait.
-    std::thread::sleep(Duration::from_secs(1));
-    let _ = child.kill();
-    let output = child.wait_with_output().ok()?;
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .find_map(|word| word.parse::<std::net::Ipv4Addr>().ok())
-        .map(|address| address.to_string())
+    // a fresh A query.
+    if !lookups.is_empty() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    let mut out = BTreeMap::new();
+    for (host, mut child) in lookups {
+        let _ = child.kill();
+        let Ok(output) = child.wait_with_output() else {
+            continue;
+        };
+        if let Some(address) = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .find_map(|word| word.parse::<std::net::Ipv4Addr>().ok())
+        {
+            out.insert(host, address.to_string());
+        }
+    }
+    out
 }
 
 /// Parse the stable zone-file form emitted by Apple's `dns-sd -Z`.
@@ -286,6 +435,25 @@ Hue\032Bridge\032-\0324D64A8._hue._tcp TXT "bridgeid=001788fffe4d64a8" "modelid=
         assert_eq!(found[0].port, 443);
         assert_eq!(found[0].txt["__host"], "0017884d64a8.local.");
         assert_eq!(found[0].txt["bridgeid"], "001788fffe4d64a8");
+    }
+
+    /// The listing a controller with no drivers and an empty catalog has to work from.
+    #[test]
+    fn apple_browse_listing_yields_service_types() {
+        let listing = "\
+Browsing for _services._dns-sd._udp.local.
+Timestamp     A/R    Flags  if Domain               Service Type         Instance Name
+ 1:42:58.417  Add        3  14 .                    _tcp.local.          _hue
+ 1:42:58.417  Add        3  14 .                    _tcp.local.          _googlecast
+ 1:42:58.417  Add        3   1 .                    _tcp.local.          _hue
+ 1:42:58.417  Rmv        3  14 .                    _tcp.local.          _gone
+ 1:42:58.417  Add        2  14 .                    _udp.local.          _asquic
+";
+        assert_eq!(
+            parse_bonjour_types(listing),
+            ["_asquic._udp", "_googlecast._tcp", "_hue._tcp"],
+            "one row per type, the header and the withdrawal dropped",
+        );
     }
 }
 

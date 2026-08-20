@@ -46,6 +46,26 @@ pub struct Sighting {
     pub announced: BTreeMap<String, String>,
 }
 
+/// What to call an mDNS hit on screen.
+///
+/// `Hue Bridge - 6010C6._hue._tcp.local.` is the instance's identity and has to stay whole
+/// everywhere it is matched or deduped on; the part before the service type is the bit the
+/// owner named, and the only bit worth putting in a sentence addressed to them.
+fn instance_name(fullname: &str, service: &str) -> String {
+    fullname
+        .strip_suffix(&format!(".{service}.local."))
+        .unwrap_or(fullname)
+        .to_string()
+}
+
+impl Sighting {
+    /// Whether there is something to press. Installed means Add, a candidate means Install;
+    /// neither means a row that says what answered and nothing more.
+    pub fn actionable(&self) -> bool {
+        self.installed.is_some() || !self.candidates.is_empty()
+    }
+}
+
 /// A driver the catalog says would claim this device, and what installing it would mean.
 #[derive(Debug, Clone, Serialize)]
 pub struct Candidate {
@@ -73,21 +93,42 @@ pub struct RawScan {
 }
 
 /// Listen, and knock. Holds no lock and touches no shared state, which is the point.
+///
+/// The three listens run at once, which is what makes [`WINDOW`] the wait rather than three
+/// times it. They were struct fields for a while, which reads as parallel and is not: each
+/// one sat out its own full window in turn, so the comment on `WINDOW` promising otherwise
+/// was describing something nothing did.
 pub fn scan(
     mdns_types: &[String],
     ssdp_targets: &[String],
     probes: &[super::probe::Want],
 ) -> RawScan {
-    RawScan {
-        mdns: super::mdns::scan(mdns_types, WINDOW),
+    std::thread::scope(|s| {
+        // The only caller that wants the whole network. Ask what is being advertised, then
+        // browse that together with what the manifests and the catalog declared — a responder
+        // that missed the meta-query still answers a direct browse, and the declared types
+        // cost one PTR query each.
+        let mdns = s.spawn(|| {
+            let mut types = super::mdns::service_types(super::mdns::META_WINDOW);
+            types.extend(mdns_types.iter().cloned());
+            types.sort();
+            types.dedup();
+            super::mdns::scan(&types, WINDOW)
+        });
         // SDDP takes no targets: devices announce themselves and we listen to everything,
         // then let each driver's rules decide what it claims.
-        sddp: super::sddp::scan(WINDOW),
-        ssdp: super::ssdp::scan(ssdp_targets, WINDOW),
-        // Last, and only for drivers that are installed — see `probe`. Everything above is
-        // listening to what was already being said; this one talks.
-        probed: super::probe::scan(probes),
-    }
+        let sddp = s.spawn(|| super::sddp::scan(WINDOW));
+        let ssdp = s.spawn(|| super::ssdp::scan(ssdp_targets, WINDOW));
+        // Only for drivers that are installed — see `probe`. The others are listening to what
+        // was already being said; this one talks, so it is the one with a consent rule.
+        let probed = s.spawn(|| super::probe::scan(probes));
+        RawScan {
+            mdns: mdns.join().unwrap_or_default(),
+            sddp: sddp.join().unwrap_or_default(),
+            ssdp: ssdp.join().unwrap_or_default(),
+            probed: probed.join().unwrap_or_default(),
+        }
+    })
 }
 
 /// The last scan, and whether one is running.
@@ -102,9 +143,103 @@ pub struct SurveyCache {
     pub scanning: bool,
     #[serde(skip)]
     pub finished_at: Option<std::time::Instant>,
+    /// When each address last answered, for ageing rows out — see [`SurveyCache::merge`].
+    #[serde(skip)]
+    pub seen_at: BTreeMap<String, std::time::Instant>,
+    /// Addresses somebody has already been told about, so the scan that runs every couple of
+    /// minutes does not announce the same bridge every couple of minutes.
+    ///
+    /// Deliberately not the notification list's own repeat check, which only holds while the
+    /// notification is unread: dismissing "your Hue bridge is on the network" has to mean it,
+    /// and the next scan must not bring it straight back.
+    ///
+    /// ponytail: in memory, so a restart re-announces what is on the network. That is the
+    /// right side to err on — a controller that has just come up telling you what it can see
+    /// is not noise — and persisting it means a table nobody reads.
+    #[serde(skip)]
+    pub announced_addresses: std::collections::BTreeSet<String>,
+    /// The catalog the last scan matched against, and when it was fetched.
+    ///
+    /// Kept because scanning is now continuous: refetching the index on every scan would turn
+    /// a background survey into a request to the registry every two minutes, from every house,
+    /// for a file that changes when somebody publishes a driver. A person pressing Scan gets a
+    /// fresh one.
+    #[serde(skip)]
+    pub catalog: Option<(std::time::Instant, Index)>,
 }
 
+/// How long a fetched catalog is good for on a background scan.
+pub const CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// How long an address can stay silent before it stops being listed.
+///
+/// Several scans rather than one, because missing a single window is normal — see
+/// [`SurveyCache::merge`].
+pub const GONE: Duration = Duration::from_secs(3 * 120);
+
+/// How often to look, once the controller is up.
+///
+/// Discovery is not a page somebody visits, it is how the house notices a bridge that was
+/// plugged in while nobody was looking at a screen. Two minutes is under the time it takes to
+/// get a device out of its box and back to a laptop, and it is four seconds of listening — the
+/// scan holds no lock and the listening is passive.
+pub const EVERY: Duration = Duration::from_secs(120);
+
 impl SurveyCache {
+    /// What is worth telling somebody about, and marking it told.
+    ///
+    /// Two filters, and both are the difference between a bell somebody reads and one they
+    /// turn off. *Actionable*: a sighting nothing can drive is a row on a pane, not a sentence
+    /// addressed to a person — every laptop on the network advertises something. *New*: the
+    /// scan runs every couple of minutes forever, so anything that fires per scan fires
+    /// eleven thousand times a fortnight.
+    pub fn newly_actionable(&mut self, found: &[Sighting]) -> Vec<Sighting> {
+        found
+            .iter()
+            .filter(|s| s.actionable())
+            .filter(|s| self.announced_addresses.insert(s.address.clone()))
+            .cloned()
+            .collect()
+    }
+
+    /// Fold a scan into what is already known. Returns whether a screen showing this is now
+    /// out of date.
+    ///
+    /// Replacing the list wholesale was the obvious thing and the wrong one: one four-second
+    /// window is a sample, not a census. Measured over three background scans on a quiet
+    /// house, two of them came back with a different set — a responder that was busy is simply
+    /// missing from that window — so rows appeared and vanished every two minutes, and the
+    /// revision bumped to tell every screen in the house about it both times. Somebody
+    /// reaching for Install on a bridge that disappears under the cursor is the whole reason
+    /// this is a merge and not an assignment.
+    ///
+    /// Ageing out rather than keeping forever, because a bridge that has been unplugged has to
+    /// stop being offered: [`GONE`] is several scans' grace, so it takes sustained silence
+    /// rather than one unlucky window.
+    pub fn merge(&mut self, found: Vec<Sighting>) -> bool {
+        let before = serde_json::to_vec(&self.found).ok();
+        let now = std::time::Instant::now();
+
+        let mut kept = std::mem::take(&mut self.found);
+        for sighting in found {
+            self.seen_at.insert(sighting.address.clone(), now);
+            match kept.iter_mut().find(|k| k.address == sighting.address) {
+                // Replaced rather than merged field by field: the new one is what the network
+                // just said, and a driver installed since the last scan changes what it says.
+                Some(previous) => *previous = sighting,
+                None => kept.push(sighting),
+            }
+        }
+
+        self.seen_at.retain(|_, at| at.elapsed() < GONE);
+        kept.retain(|s| self.seen_at.contains_key(&s.address));
+        // A stable order, so the pane does not reshuffle itself under somebody reading it.
+        kept.sort_by(|a, b| a.address.cmp(&b.address));
+        self.found = kept;
+
+        before != serde_json::to_vec(&self.found).ok()
+    }
+
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "found": self.found,
@@ -178,16 +313,13 @@ impl Runtime {
                 mac: f.txt.get("id").cloned(),
                 ..Default::default()
             };
+            let name = instance_name(&f.name, &f.service);
             out.push(self.describe(
                 index,
                 core_version.as_ref(),
                 &seen,
                 Sighting {
-                    name: if f.name.is_empty() {
-                        f.address.clone()
-                    } else {
-                        f.name
-                    },
+                    name: if name.is_empty() { f.address.clone() } else { name },
                     address: f.address,
                     via: "mdns".into(),
                     service: f.service,
@@ -292,10 +424,22 @@ impl Runtime {
             });
         }
 
-        // One physical device can answer twice — a Roku speaks SSDP and mDNS both. Collapsing
-        // on address keeps it one row on screen, which is what a person expects to see.
-        out.sort_by(|a, b| a.address.cmp(&b.address).then(a.via.cmp(&b.via)));
-        out.dedup_by(|a, b| a.address == b.address && a.candidates == b.candidates);
+        // One physical device answers several times — a Roku speaks SSDP and mDNS both, and a
+        // Hue bridge advertises `_hap._tcp` beside its own `_hue._tcp`. Collapsing on address
+        // keeps it one row on screen, which is what a person expects to see.
+        //
+        // The row kept is the one somebody can act on. That became load-bearing when the mDNS
+        // meta-query started turning up every service type a device advertises rather than only
+        // the declared ones: the bridge arrived twice, once claimed by its driver and once as
+        // an unclaimed "Philips Hue HomeKit", and which of the two survived was whichever
+        // service type happened to sort first.
+        out.sort_by(|a, b| {
+            a.address
+                .cmp(&b.address)
+                .then(b.actionable().cmp(&a.actionable()))
+                .then(a.via.cmp(&b.via))
+        });
+        out.dedup_by(|a, b| a.address == b.address);
         out
     }
 

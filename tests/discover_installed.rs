@@ -101,3 +101,112 @@ fn a_service_no_installed_driver_declared_is_not_claimed() {
         "nothing declared this, so nothing claims it"
     );
 }
+
+/// The bell must ring for a bridge, once, and never for a laptop.
+///
+/// Both halves matter: the scan repeats every couple of minutes forever, so a notification
+/// that fires per scan fires thousands of times a week, and a notification for every
+/// `_companion-link` on the network is one nobody reads by the time the bridge arrives.
+#[test]
+fn only_new_and_actionable_sightings_are_announced() {
+    use junod::discovery::survey::{Sighting, SurveyCache};
+
+    let sighting = |address: &str, installed: Option<&str>| Sighting {
+        name: address.to_string(),
+        address: address.to_string(),
+        via: "mdns".into(),
+        service: "_test-finder._tcp".into(),
+        installed: installed.map(str::to_string),
+        candidates: Vec::new(),
+        announced: Default::default(),
+    };
+
+    let found = vec![
+        sighting("192.168.1.50", Some("test.finder")),
+        // Something answered and nothing claims it. A row on the pane; not a sentence.
+        sighting("192.168.1.51", None),
+    ];
+
+    let mut cache = SurveyCache::default();
+    let first = cache.newly_actionable(&found);
+    assert_eq!(
+        first.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(),
+        ["192.168.1.50"],
+        "the one something can drive, and only that one",
+    );
+
+    assert!(
+        cache.newly_actionable(&found).is_empty(),
+        "the next scan finds the same bridge and must say nothing",
+    );
+}
+
+/// A Hue bridge advertises `_hap._tcp` beside its own `_hue._tcp`, so the meta-query finds it
+/// twice. One device is one row, and the row that survives has to be the one with a button on
+/// it — otherwise a bridge whose driver is installed is listed as an unclaimed HomeKit
+/// accessory and the Add button is nowhere.
+#[test]
+fn a_device_answering_under_two_service_types_collapses_to_the_actionable_row() {
+    let rt = rt();
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+
+    let at = |service: &str, instance: &str| junod::discovery::mdns::Found {
+        name: format!("{instance}.{service}.local."),
+        service: service.into(),
+        address: "192.168.1.174".into(),
+        port: 443,
+        txt: Default::default(),
+    };
+
+    let raw = junod::discovery::survey::RawScan {
+        // `_hap` sorts before `_test-finder`, so without the ranking this is the row that wins.
+        mdns: vec![
+            at("_hap._tcp", "Philips Hue HomeKit"),
+            at("_test-finder._tcp", "Hue Bridge - 6010C6"),
+        ],
+        ..Default::default()
+    };
+
+    let seen = rt.describe_scan(&empty, raw);
+    assert_eq!(seen.len(), 1, "one bridge, one row");
+    assert_eq!(seen[0].installed.as_deref(), Some("test.finder"));
+    assert_eq!(
+        seen[0].name, "Hue Bridge - 6010C6",
+        "the name its owner gave it, not the mDNS fullname",
+    );
+}
+
+/// A device that misses one listening window must not vanish from the pane.
+///
+/// One four-second scan is a sample, not a census. Before this was a merge, a responder that
+/// happened to be busy dropped out of the list and came back two minutes later, taking a
+/// revision bump with it in both directions.
+#[test]
+fn a_device_that_misses_one_window_stays_listed() {
+    use junod::discovery::survey::{Sighting, SurveyCache};
+
+    let sighting = |address: &str| Sighting {
+        name: address.to_string(),
+        address: address.to_string(),
+        via: "mdns".into(),
+        service: "_hue._tcp".into(),
+        installed: Some("signify.hue.bridge".into()),
+        candidates: Vec::new(),
+        announced: Default::default(),
+    };
+
+    let mut cache = SurveyCache::default();
+    assert!(cache.merge(vec![sighting("192.168.1.174")]), "a first sighting is a change");
+    assert!(
+        !cache.merge(vec![sighting("192.168.1.174")]),
+        "the same bridge again is not news, and must not wake every screen in the house",
+    );
+
+    // The bridge was busy this window. It answered ninety seconds ago; it has not gone.
+    assert!(!cache.merge(Vec::new()), "one silent window changes nothing");
+    assert_eq!(
+        cache.found.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(),
+        ["192.168.1.174"],
+        "still listed, so Install is still there to press",
+    );
+}

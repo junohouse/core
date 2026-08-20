@@ -4,7 +4,7 @@ import { api, type Project, type SpatialPreview } from "./api";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
-import { Notifications, ADOPT_FROM_HUB_EVENT } from "./components/Notifications";
+import { Notifications, ADOPT_FROM_HUB_EVENT, SHOW_DISCOVERY_EVENT } from "./components/Notifications";
 import { SystemDesign } from "./pages/design/SystemDesign";
 import { AutomationsPage } from "./pages/automations/AutomationsPage";
 import { LogsPage } from "./pages/logs/LogsPage";
@@ -50,6 +50,9 @@ export default function App() {
   // left for System Design to hear itself: the notification can be opened from any tab, so
   // the page that owns the wizard may not be mounted when the event fires.
   const [adoptFrom, setAdoptFrom] = useState<number | null>(null);
+  // Bumped rather than set true: pressing Show on a second notification while the pane is
+  // already open still has to be a request, and a boolean that is already true is not one.
+  const [showDiscovery, setShowDiscovery] = useState(0);
 
   const refresh = useCallback(async () => {
     try {
@@ -81,6 +84,14 @@ export default function App() {
     window.addEventListener(WORLD_SIMULATION_EVENT, open);
     return () => window.removeEventListener(WORLD_SIMULATION_EVENT, open);
   }, [view]);
+
+  // Same shape as Adopt below, and for the same reason: the notification can be opened from
+  // any tab, so the pane that owns Discovery is usually not mounted when this fires.
+  useEffect(() => {
+    const show = () => { setShowDiscovery((n) => n + 1); setView("design"); };
+    window.addEventListener(SHOW_DISCOVERY_EVENT, show);
+    return () => window.removeEventListener(SHOW_DISCOVERY_EVENT, show);
+  }, []);
 
   useEffect(() => {
     const adopt = (event: Event) => {
@@ -159,7 +170,8 @@ export default function App() {
       <div className="work">
         {view === "design"
           ? <SystemDesign project={project} refresh={refresh}
-              adoptFrom={adoptFrom} onAdoptOpened={() => setAdoptFrom(null)} />
+              adoptFrom={adoptFrom} onAdoptOpened={() => setAdoptFrom(null)}
+              showDiscovery={showDiscovery} />
           : view === "world"
           ? <WorldModelPage project={project} refresh={refresh} simulation={worldSimulation}
               onCloseSimulation={() => {

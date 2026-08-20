@@ -23,6 +23,13 @@ export function adoptFromHub(device: number) {
   window.dispatchEvent(new CustomEvent<number>(ADOPT_FROM_HUB_EVENT, { detail: device }));
 }
 
+/** Somebody pressed Show on a thing the controller found on the network. */
+export const SHOW_DISCOVERY_EVENT = "juno:show-discovery";
+
+export function showDiscovery() {
+  window.dispatchEvent(new Event(SHOW_DISCOVERY_EVENT));
+}
+
 export function Notifications() {
   const [items, setItems] = useState<Notification[]>([]);
   const [open, setOpen] = useState(false);
@@ -75,6 +82,22 @@ export function Notifications() {
                   <div className="notify-actions">
                     {/* Adopting is the existing wizard, seeded with the hub. Dismissing first
                         so the prompt does not sit there unread behind the dialog it opened. */}
+                    {/* The controller found something on the network. Both the Install and
+                        the Add buttons for it already exist on the Discovery pane and the row
+                        is right there, so this opens that rather than growing a second, worse
+                        copy of them in a dropdown. */}
+                    {n.kind === "device_found" && (
+                      <button
+                        className="primary"
+                        onClick={() => {
+                          void dismiss(n.id);
+                          setOpen(false);
+                          showDiscovery();
+                        }}
+                      >
+                        Show…
+                      </button>
+                    )}
                     {n.kind === "device_added" && n.device !== undefined && (
                       <button
                         className="primary"

@@ -523,6 +523,22 @@ async fn serve_async(
         std::thread::spawn(move || adapter_event_loop(rt, wake));
     }
 
+    // Keep looking. A bridge is plugged in while nobody is on the Discovery pane, and until
+    // this existed the house only learned about it if somebody happened to open that pane and
+    // press a button. Anything new and actionable raises a notification, which is a view like
+    // every other one — see `Runtime::notify_user`.
+    {
+        let (rt, survey) = (Arc::clone(&rt), Arc::clone(&app.survey));
+        std::thread::spawn(move || {
+            loop {
+                // Stable channel: a background scan must not offer beta builds to somebody who
+                // did not ask for them. The pane's own toggle still fetches the beta index.
+                start_scan_with(&rt, &survey, false, true);
+                std::thread::sleep(crate::discovery::survey::EVERY);
+            }
+        });
+    }
+
     let router = axum::Router::new()
         .route("/events", axum::routing::get(events_route))
         .route("/artwork", axum::routing::get(artwork_route))
@@ -5387,13 +5403,30 @@ fn start_scan(
     survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     beta: bool,
 ) -> bool {
-    {
+    start_scan_with(rt, survey, beta, false)
+}
+
+/// `background` says this scan is the timer's rather than a person's: it may reuse a recently
+/// fetched catalog, where somebody who pressed Scan is owed a fresh one.
+fn start_scan_with(
+    rt: &Arc<Mutex<Runtime>>,
+    survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
+    beta: bool,
+    background: bool,
+) -> bool {
+    let cached = {
         let mut cache = survey.lock();
         if cache.scanning {
             return false;
         }
         cache.scanning = true;
-    }
+        cache
+            .catalog
+            .as_ref()
+            .filter(|_| background)
+            .filter(|(at, _)| at.elapsed() < crate::discovery::survey::CATALOG_TTL)
+            .map(|(_, index)| index.clone())
+    };
 
     let rt = Arc::clone(rt);
     let survey = Arc::clone(survey);
@@ -5404,26 +5437,77 @@ fn start_scan(
             crate::driver::catalog::Channel::Stable
         };
         // No catalog is not an error. A controller with no internet still surveys, and still
-        // matches whatever it already has installed.
-        let index = crate::driver::catalog::fetch_index(&channel.url()).unwrap_or_else(|e| {
-            eprintln!("registry unreachable, surveying with installed drivers only: {e}");
-            crate::driver::catalog::Index {
-                schema: crate::driver::catalog::SUPPORTED_SCHEMA,
-                generated: String::new(),
-                drivers: Vec::new(),
-            }
+        // matches whatever it already has installed — and since the meta-query asks the network
+        // what it is advertising rather than asking the catalog what to look for, it still
+        // *finds* things too.
+        let fetched = cached.is_none();
+        let index = cached.unwrap_or_else(|| {
+            crate::driver::catalog::fetch_index(&channel.url()).unwrap_or_else(|e| {
+                eprintln!("registry unreachable, surveying with installed drivers only: {e}");
+                crate::driver::catalog::Index {
+                    schema: crate::driver::catalog::SUPPORTED_SCHEMA,
+                    generated: String::new(),
+                    drivers: Vec::new(),
+                }
+            })
         });
 
         let (mdns, ssdp, probes) = { rt.lock().survey_targets(&index) };
         let raw = crate::discovery::survey::scan(&mdns, &ssdp, &probes);
         let found = { rt.lock().describe_scan(&index, raw) };
 
-        let mut cache = survey.lock();
-        cache.found = found;
-        cache.finished_at = Some(std::time::Instant::now());
-        cache.scanning = false;
+        let (announce, changed) = {
+            let mut cache = survey.lock();
+            let announce = cache
+                .newly_actionable(&found)
+                .iter()
+                .map(|s| (s.name.clone(), describe_offer(s)))
+                .collect::<Vec<_>>();
+            // Folded in rather than assigned, and it reports whether anything a person would
+            // see actually moved — waking every screen in the house every two minutes to
+            // redraw the same four rows is a busy loop with extra steps.
+            let changed = cache.merge(found);
+            if fetched {
+                cache.catalog = Some((std::time::Instant::now(), index));
+            }
+            cache.finished_at = Some(std::time::Instant::now());
+            cache.scanning = false;
+            (announce, changed)
+        };
+
+        // After the survey lock is released, never under both: `describe_scan` takes the
+        // runtime and this takes it again, and holding the cache across that is how a scan
+        // ends up waiting on the house.
+        if changed || !announce.is_empty() {
+            let mut rt = rt.lock();
+            for (name, offer) in announce {
+                rt.notify_user("device_found", None, format!("Found {name}"), offer);
+            }
+            // What is on the network is a view like every other one: bump the revision and
+            // every screen re-reads it off `/events`. Discovery used to be the one pane that
+            // polled, which meant it was only live while somebody had it open — and a scan
+            // that ran while they were on another tab reached them fifteen seconds late or
+            // not at all.
+            rt.touched();
+        }
     });
     true
+}
+
+/// What a person can do about a thing that just turned up, in one sentence.
+fn describe_offer(sighting: &crate::discovery::survey::Sighting) -> String {
+    match (&sighting.installed, sighting.candidates.first()) {
+        (Some(driver), _) => format!(
+            "{} · {driver} is installed and can drive it.",
+            sighting.address
+        ),
+        (None, Some(candidate)) => format!(
+            "{} · {} would drive it, and is not installed yet.",
+            sighting.address, candidate.name
+        ),
+        // Not reachable from the filter above, and cheaper to answer than to prove.
+        (None, None) => sighting.address.clone(),
+    }
 }
 
 /// A suggestion as the UI and the assistant see it.

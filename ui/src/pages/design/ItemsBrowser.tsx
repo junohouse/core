@@ -99,7 +99,7 @@ function matches(d: CatalogDriver, on: Set<Filter>): boolean {
 }
 
 export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd,
-                               simulatedDrivers, onToggleSimulation }: {
+                               simulatedDrivers, onToggleSimulation, showDiscovery }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
   refresh: () => void;
@@ -108,8 +108,16 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   onAdd: (driverId: string) => void;
   simulatedDrivers: Set<string>;
   onToggleSimulation: (driverId: string) => void;
+  /** Bumped when somebody pressed Show on a notification about something on the network. */
+  showDiscovery?: number;
 }) {
   const [tab, setTab] = useState<"items" | "discovery">("items");
+
+  // Not on mount: this panel is mounted the whole time System Design is open, so only a
+  // change means somebody just asked.
+  useEffect(() => {
+    if (showDiscovery) setTab("discovery");
+  }, [showDiscovery]);
 
   // Every address the project already reaches something at. A bridge that is already a device
   // should not be offered again — adding it twice makes a second device pointed at the same

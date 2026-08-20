@@ -34,11 +34,14 @@ export type MenuTarget =
  *  Drivers and Discovery both live here now: choosing a driver and finding the hardware it
  *  drives are the same job, and were two tabs away from each other and from the room you were
  *  putting it in. */
-export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened }: {
+export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showDiscovery }: {
   project: Project; refresh: () => void;
   /** A hub somebody pressed Adopt on in the notification bell, if any. */
   adoptFrom?: number | null;
   onAdoptOpened?: () => void;
+  /** Bumped when somebody pressed Show on something the controller found. Handed straight
+   *  down to the Items panel, which owns the tabs. */
+  showDiscovery?: number;
 }) {
   const dialog = useDialog();
   const [sel, setSel] = useState<Sel>({ kind: "project" });
@@ -415,7 +418,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened }: {
       <div className="panel items">
         <div className="panel-head"><span className="panel-title">Items</span></div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
-                      refresh={refresh} onMenu={menu.show}
+                      refresh={refresh} onMenu={menu.show} showDiscovery={showDiscovery}
                       simulatedDrivers={simulatedDrivers}
                       onToggleSimulation={toggleSimulation}
                       onAdd={(driverId) => {

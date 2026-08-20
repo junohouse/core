@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, type DriverCandidate, type Sighting } from "../../api";
+import { useHouseEvents } from "../../lib/ui";
 
 /** Kilobytes, so "how big is this download" is answerable at a glance. */
 function size(bytes: number): string {
@@ -60,14 +61,21 @@ export function DiscoveryPanel({
     }
   }
 
+  // The controller scans on its own timer now, and says so on the revision stream like every
+  // other change. So this pane is not a poller with a stream bolted on: it reads once for the
+  // state that already exists — a scan finished before this was ever opened still draws
+  // immediately — and after that the stream drives it.
+  useHouseEvents(read);
+
   useEffect(() => {
     let live = true;
     const tick = async () => {
       const busy = await read();
       if (!live) return;
-      // Only poll while something is happening. A finished scan is a static answer, and
-      // polling it forever would be a request a second for nothing.
-      polling.current = window.setTimeout(tick, busy ? 1000 : 15000);
+      // The one thing the revision stream cannot carry: a scan *starting* changes nothing a
+      // person can see except the spinner, and bumping the house revision to animate a button
+      // would wake every screen in the house. So poll while one is running, and stop.
+      polling.current = busy ? window.setTimeout(tick, 1000) : null;
     };
     tick();
     return () => {
