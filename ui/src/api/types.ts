@@ -492,6 +492,9 @@ export type Driver = {
   latest_commit?: string;
   /** Anything the linter said about it, so the pane can badge a driver that will not behave. */
   findings?: { proxy: string; says: string; fix: string; confidence: string }[];
+  /** The `.junodrv` it came out of, by file name — the same string for every driver in it.
+   *  A package is a product line and can only be installed or removed whole. */
+  package?: string;
 };
 
 export type Automation = {

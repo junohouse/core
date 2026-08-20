@@ -3723,8 +3723,14 @@ fn route(
                 return json!({ "error": "driver_id is required" });
             };
             let mut rt = rt.lock();
+            // What is about to go, read before it goes: one package is a whole product line,
+            // and anything declaring the named driver as its parent goes with it — see
+            // `Runtime::removal_set`. The configurator names them in the confirmation, because
+            // "Remove Philips Hue Bridge?" that quietly also removes the lights is a dialog
+            // that lied.
+            let going = rt.removal_set(id);
             match rt.remove_driver(id) {
-                Ok(()) => json!({ "ok": true }),
+                Ok(()) => json!({ "ok": true, "removed": going }),
                 Err(e) => json!({ "error": e }),
             }
         }

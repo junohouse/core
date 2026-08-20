@@ -1764,6 +1764,14 @@ impl Runtime {
                     .count(),
                 readme: d.readme.clone(),
                 commit: self.commit_of(&d.manifest.driver.id),
+                // By file name: it is the same string for every driver in the package, which
+                // is all anything needs it for, and it is not a path off this machine.
+                package: d
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.file_name())
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default(),
             })
             .collect()
     }
@@ -1780,24 +1788,111 @@ impl Runtime {
             .unwrap_or_default()
     }
 
-    /// Remove a driver. Refused while devices still use it — otherwise the project would
-    /// reference something that no longer exists.
+    /// Everything that goes when `driver_id` goes.
+    ///
+    /// Two reasons a driver cannot leave on its own, and both are ordinary rather than special
+    /// cases for any one vendor.
+    ///
+    /// **It shares a file.** One `.junodrv` carries a whole product line — a Hue package is a
+    /// bridge, a light, a motion sensor and four remotes. Half a file cannot be deleted, so
+    /// removing one of them and leaving the rest loaded means the rest come back at the next
+    /// restart, when the package is read again.
+    ///
+    /// **It is somewhere else's child.** A driver that declares `parent` cannot be adopted
+    /// without one, so a bulb driver whose bridge driver has gone is a row in a catalog that
+    /// can never become a device. Transitive, because a child may itself be a parent.
+    pub fn removal_set(&self, driver_id: &str) -> Vec<String> {
+        let Some(driver) = self.drivers.get(driver_id) else {
+            return Vec::new();
+        };
+        // Everything out of the same package. A driver with no file behind it — built in, or
+        // loaded from a directory — is only itself.
+        let mut going: std::collections::BTreeSet<String> = match &driver.source {
+            None => [driver_id.to_string()].into_iter().collect(),
+            Some(source) => self
+                .drivers
+                .values()
+                .filter(|other| other.source.as_ref() == Some(source))
+                .map(|other| other.manifest.driver.id.clone())
+                .collect(),
+        };
+        // Then anything orphaned by that, and anything orphaned by *those*.
+        loop {
+            let orphans: Vec<String> = self
+                .drivers
+                .values()
+                .filter(|other| !going.contains(&other.manifest.driver.id))
+                .filter(|other| {
+                    other
+                        .manifest
+                        .driver
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| going.contains(parent))
+                })
+                .map(|other| other.manifest.driver.id.clone())
+                .collect();
+            if orphans.is_empty() {
+                return going.into_iter().collect();
+            }
+            going.extend(orphans);
+        }
+    }
+
+    /// Remove a driver, and everything that cannot survive without it — see [`Self::removal_set`].
+    ///
+    /// Refused while any device still uses any of them, otherwise the project would reference
+    /// something that no longer exists. The count is over the whole set: refusing on behalf of
+    /// only the named driver would leave the bulbs behind a bridge stranded.
     pub fn remove_driver(&mut self, driver_id: &str) -> Result<(), String> {
-        let in_use = self
-            .project
-            .devices
+        let going = self.removal_set(driver_id);
+        if going.is_empty() {
+            return Err(format!("`{driver_id}` is not installed"));
+        }
+
+        let in_use: Vec<(String, usize)> = going
             .iter()
-            .filter(|d| d.driver_id == driver_id)
-            .count();
-        if in_use > 0 {
+            .map(|id| {
+                let count = self
+                    .project
+                    .devices
+                    .iter()
+                    .filter(|d| &d.driver_id == id)
+                    .count();
+                (id.clone(), count)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        if !in_use.is_empty() {
+            let total: usize = in_use.iter().map(|(_, count)| count).sum();
+            let which = in_use
+                .iter()
+                .map(|(id, count)| format!("{count} × `{id}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(format!(
-                "{in_use} device(s) still use `{driver_id}` — remove them first"
+                "{total} device(s) still use this package ({which}) — remove them first"
             ));
         }
-        match self.drivers.remove(driver_id) {
-            Some(_) => Ok(()),
-            None => Err(format!("`{driver_id}` is not installed")),
+
+        // The file last, and only once nothing refused: leaving it would bring every driver in
+        // it back at the next restart, which is the whole reason removal is per package.
+        let source = self
+            .drivers
+            .get(driver_id)
+            .and_then(|driver| driver.source.clone());
+        for id in &going {
+            self.drivers.remove(id);
         }
+        // Only a file this controller wrote. A package installed by path is somebody's own
+        // copy sitting wherever they keep it, and unloading a driver is not permission to
+        // delete a file out of their downloads.
+        if let Some(source) = source
+            && source.starts_with(&self.driver_dir)
+        {
+            let _ = std::fs::remove_file(source);
+        }
+        Ok(())
     }
 
     /// Add a device running an already-loaded driver.

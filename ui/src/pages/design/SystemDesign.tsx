@@ -131,7 +131,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         toast.error(String(e), { id: t });
         return;
       }
-      if (!driver) return;
+      // Installed, and still not there: something in the package failed to load. Silence here
+      // was the whole of the bug — the toast said Installed and the wizard never opened.
+      if (!driver) {
+        toast.error(`${driverId} installed but did not load — its setup cannot open.`);
+        return;
+      }
     }
     if (driver.parent) {
       const bridge = project.drivers.find((d) => d.driver_id === driver.parent);
@@ -476,13 +481,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                         // driver installed a moment ago from the Discovery row is on the
                         // controller before `refresh` has come back, and refusing then would
                         // mean "not installed" about the thing just installed.
+                        //
+                        // One read, no grace period. `installFromRegistry` waits for the
+                        // install job now, so by here the controller is holding it or the
+                        // press has already failed with a reason.
                         let driver = project.drivers.find((d) => d.driver_id === driverId);
-                        // Installed a moment ago and `refresh` has not come back: read again,
-                        // and give the controller a beat to finish loading the package rather
-                        // than reporting "not installed" about the thing just installed. The
-                        // failure this replaces was silent — the press did nothing visible.
-                        for (let tries = 0; !driver && tries < 5; tries++) {
-                          if (tries) await new Promise((r) => setTimeout(r, 200));
+                        if (!driver) {
                           driver = (await api.project()).drivers
                             .find((d) => d.driver_id === driverId);
                         }

@@ -45,13 +45,33 @@ export function SystemTree({
   onToggleBridges: () => void;
   onMenu: (e: React.MouseEvent, t: MenuTarget) => void;
   onDropDevices: (ids: number[], roomTitle: string) => void;
-  onDropDriver: (driverId: string, room: Room) => void;
+  onDropDriver: (driverId: string, room: Room | null) => void;
   onDeleteMarked: () => void;
   onAddRoom: () => void;
 }) {
-  const [dropRoom, setDropRoom] = useState<number | null>(null);
+  // A room id, or the project itself. Dropping onto the project rather than into a room is
+  // how a bridge arrives: it lives in a cupboard and serves the whole house, so there is no
+  // true answer to "which room", and every room row being the only target meant the gesture
+  // needed a lie to complete.
+  const [dropRoom, setDropRoom] = useState<number | "project" | null>(null);
   const bridges = bridgesOf(project);
   const unplaced = unplacedOf(project);
+
+  // Dropped on the project, or on the Bridges group: added with no room. What that means is
+  // `addTo`'s to decide — a bridge is placed nowhere, and anything else is told to pick a room
+  // rather than being filed into whichever one was first in the list.
+  const intoProject = {
+    onDragOver: (e: React.DragEvent) => { e.preventDefault(); setDropRoom("project"); },
+    onDragLeave: () => setDropRoom(null),
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      setDropRoom(null);
+      const p = e.dataTransfer.getData("text/plain");
+      // Devices are moved between rooms, and there is no room here to move them to.
+      if (draggedDevices(p)) return;
+      onDropDriver(p, null);
+    },
+  };
 
   return (
   <div className="panel">
@@ -72,10 +92,12 @@ export function SystemTree({
              e.preventDefault();
              onDeleteMarked();
            }}>
-        <div className={cx("tw-row", sel.kind === "project" && "sel")}
+        <div className={cx("tw-row", sel.kind === "project" && "sel",
+                           dropRoom === "project" && "drop")}
              role="treeitem" tabIndex={0} aria-selected={sel.kind === "project"}
              onKeyDown={(e) => activate(e, () => onSelect({ kind: "project" }))}
-             onClick={() => onSelect({ kind: "project" })}>
+             onClick={() => onSelect({ kind: "project" })}
+             {...intoProject}>
           <Twisty open />
           <span className="tw-ic"><House size={14} strokeWidth={1.8} /></span>
           <span className="tw-label">Project</span>
@@ -84,10 +106,12 @@ export function SystemTree({
 
         {bridges.length > 0 && (
           <>
-            <div className="tw-row" style={{ paddingLeft: 14 }}
+            <div className={cx("tw-row", dropRoom === "project" && "drop")}
+                 style={{ paddingLeft: 14 }}
                  role="treeitem" tabIndex={0} aria-expanded={openBridges}
                  onKeyDown={(e) => activate(e, () => onToggleBridges())}
-                 onClick={() => onToggleBridges()}>
+                 onClick={() => onToggleBridges()}
+                 {...intoProject}>
               <Twisty open={openBridges} />
               <span className="tw-ic"><Router size={14} strokeWidth={1.8} /></span>
               <span className="tw-label">Bridges</span>

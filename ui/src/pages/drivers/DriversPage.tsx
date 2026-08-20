@@ -5,6 +5,7 @@ import { api, type Driver } from "../../api";
 import { useDialog } from "../../components/Dialogs";
 import { byVendor, withoutPrefix } from "../../lib/vendors";
 import { classIcon } from "../../components/icons";
+import { goingWith, inUse, list } from "../../lib/drivers";
 
 /** What is installed, and whether it is current.
  *
@@ -50,17 +51,28 @@ export function DriversPage() {
   }
 
   async function remove(d: Driver) {
+    const going = goingWith(d, drivers ?? []);
+    const others = going.filter((x) => x.driver_id !== d.driver_id);
     if (!await dialog.confirm({
       title: `Remove ${d.name}?`,
-      description: "The package is unloaded. Anything it drives has to be removed first, and "
-        + "adding it again fetches it from the catalog.",
+      // Named, not counted. A dialog offering to remove a bridge that also removes every light
+      // behind it, silently, is a dialog that lied — and the count on its own does not say
+      // whether the thing about to go is the one holding the house together.
+      description: others.length === 0
+        ? "The package is unloaded and its file deleted. Adding it again fetches it from the "
+          + "catalog."
+        : `This also removes ${list(others.map((x) => x.name))}, which ${
+            others.length === 1 ? "comes" : "come"} in the same package or cannot work without `
+          + "it. Adding it again fetches the lot from the catalog.",
       confirmLabel: "Remove", danger: true,
     })) return;
     setBusy(d.driver_id);
     try {
       const r = await api.removeDriver(d.driver_id);
       if (r.error) toast.error(String(r.error));
-      else toast.success(`Removed ${d.name}`);
+      else toast.success(going.length > 1
+        ? `Removed ${d.name} and ${going.length - 1} more`
+        : `Removed ${d.name}`);
       await load();
     } finally {
       setBusy(null);
@@ -110,9 +122,14 @@ export function DriversPage() {
                 </button>
                 {/* Refused by core while anything still uses it, which is the right way round —
                     a project full of devices whose driver has gone is not recoverable from
-                    here. Disabled rather than hidden, so the count explains why. */}
-                <button className="act danger" disabled={busy === d.driver_id || d.devices > 0}
-                        title={d.devices > 0 ? `${d.devices} device(s) still use it` : "Remove"}
+                    here. Disabled rather than hidden, so the count explains why. Counted over
+                    everything that would go with it: removing a bridge takes the lights behind
+                    it, so a light still in the project refuses the bridge. */}
+                <button className="act danger"
+                        disabled={busy === d.driver_id || inUse(d, drivers) > 0}
+                        title={inUse(d, drivers) > 0
+                          ? `${inUse(d, drivers)} device(s) still use this package`
+                          : "Remove"}
                         onClick={() => void remove(d)}>
                   <Trash2 size={13} strokeWidth={2} />
                 </button>

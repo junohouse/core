@@ -755,9 +755,27 @@ export const api = {
 
   /** Fetch and load one driver the survey offered. Separate from looking, deliberately.
    *  Distinct from `installDriver`, which sideloads a file already on the controller. */
-  installFromRegistry: (driver_id: string, channel?: "stable" | "beta") =>
-    post<{ ok?: boolean; installed?: string[]; error?: string }>(
-      "/discover/install", { driver_id, channel }),
+  /** Fetch a driver from the catalog and wait until the controller is actually holding it.
+   *
+   *  `/discover/install` starts a job and answers with its id: fetching a package crosses the
+   *  internet twice, and core never holds a request open for that. So the call returning is not
+   *  the driver being installed, and every caller that treated it as one had the same bug —
+   *  press add, watch the toast say Installed, watch nothing else happen. The wizard then opened
+   *  only if the download had happened to finish inside whatever grace period that caller had
+   *  invented, which is why a second press usually worked.
+   *
+   *  Resolves with every driver the package registered, which for a bridge is the bridge and
+   *  everything that lives behind it.
+   */
+  installFromRegistry: async (driver_id: string, channel?: "stable" | "beta") => {
+    const started = await post<{ ok?: boolean; job?: string; installed?: string[];
+                                error?: string }>("/discover/install", { driver_id, channel });
+    if (started.error || !started.job) return started;
+    const done = await awaitJob<{ installed?: string[]; cancelled?: boolean }>(started.job);
+    if (done.error) return { error: done.error };
+    if (done.session?.cancelled) return { error: "cancelled" };
+    return { ok: true, installed: done.session?.installed ?? [driver_id] };
+  },
 
   /** What the house has noticed, and how long it has been watching.
    *
