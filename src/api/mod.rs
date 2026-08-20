@@ -5498,6 +5498,17 @@ fn start_scan_with(
             (announce, changed)
         };
 
+        // Where each device is now. Done every scan, not only when something looks broken: the
+        // identity has to be learned while a device is still answering where it is expected, or
+        // there is nothing to match it by once it has moved.
+        {
+            let seen = { survey.lock().found.clone() };
+            let mut rt = rt.lock();
+            for (device, was, now) in rt.follow_addresses(&seen) {
+                eprintln!("device {device} moved from {was} to {now}");
+            }
+        }
+
         // After the survey lock is released, never under both: `describe_scan` takes the
         // runtime and this takes it again, and holding the cache across that is how a scan
         // ends up waiting on the house.

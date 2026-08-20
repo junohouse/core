@@ -415,6 +415,16 @@ impl Hall {
         binding
     }
 
+    /// A device with an address property, for the tests about following one that moves.
+    ///
+    /// Returns the device id rather than a binding: what moves is the device, and the property
+    /// being rewritten is the device's own.
+    pub fn add_bridge_at(&mut self, name: &str, address: &str) -> u32 {
+        let device = self.rt.add_device("test.lamp", name).unwrap();
+        self.rt.set_property(device, "Address", serde_json::json!(address));
+        device
+    }
+
     /// A lock in the same room. For the risk tiers: being wrong about one of these is a way into
     /// the house, and it should not be held to a lamp's standard.
     pub fn add_lock(&mut self) -> u32 {

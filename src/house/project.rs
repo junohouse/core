@@ -57,6 +57,17 @@ pub struct Device {
     /// device has none, which is an empty `Vec` inside a `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_connections: Option<Vec<ConnectionDecl>>,
+    /// What the network calls this device, as opposed to where it currently answers.
+    ///
+    /// Learned from the survey — see `Sighting::identity` — and kept so the address can follow
+    /// it. An address is a lease: every house here runs DHCP, and storing one as though it
+    /// were an identity is why a bridge stops working after a router reboot and somebody is
+    /// told to go and set a reservation.
+    ///
+    /// Persisted, because the identity is worth more than the address it was learned beside
+    /// and a restart must not have to rediscover it before anything works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_as: Option<String>,
     #[serde(default)]
     pub properties: BTreeMap<String, Value>,
     /// The bridge this device lives behind, if any. Its properties are inherited.
@@ -456,6 +467,7 @@ impl Project {
             simulation: None,
             dynamic_contracts: BTreeMap::new(),
             dynamic_connections: None,
+            found_as: None,
             parent: None,
             group: None,
             context: ItemContext::default(),
@@ -508,6 +520,7 @@ impl Project {
             simulation: None,
             dynamic_contracts: BTreeMap::new(),
             dynamic_connections: None,
+            found_as: None,
             parent: Some(parent),
             group: None,
             context: ItemContext::default(),
@@ -548,6 +561,7 @@ impl Project {
             }),
             dynamic_contracts: BTreeMap::new(),
             dynamic_connections: None,
+            found_as: None,
             properties: BTreeMap::new(),
             parent: None,
             group: None,

@@ -2667,6 +2667,116 @@ impl Runtime {
         Some(id)
     }
 
+    /// Learn where each device is, and follow it when it moves.
+    ///
+    /// An address is a lease. Every house here runs DHCP, so the number a bridge answers on is
+    /// not a fact about the bridge — and a project that stores one as though it were is a
+    /// project that breaks on a router reboot, with nothing to say about why. The usual advice
+    /// is to go and set a reservation for every device in the house, which is asking somebody
+    /// to do the controller's job.
+    ///
+    /// So: while a device is answering where it is expected, remember what the network calls
+    /// it. When it stops and that same identity turns up elsewhere, rewrite the address. The
+    /// identity has to be learned *before* the move — nothing can be matched afterwards
+    /// otherwise — which is why this runs on every scan rather than only when something looks
+    /// broken.
+    ///
+    /// Only the device's own address property is touched, never an inherited one: a Hue bulb
+    /// reads its bridge's address, and the bridge is what moved.
+    ///
+    /// Returns what was rewritten, for the log.
+    pub fn follow_addresses(
+        &mut self,
+        found: &[crate::discovery::survey::Sighting],
+    ) -> Vec<(DeviceId, String, String)> {
+        use std::collections::BTreeMap;
+
+        let host = |value: &str| value.split(':').next().unwrap_or(value).trim().to_string();
+        let at: BTreeMap<String, &crate::discovery::survey::Sighting> =
+            found.iter().map(|s| (s.address.clone(), s)).collect();
+        let by_identity: BTreeMap<String, &crate::discovery::survey::Sighting> = found
+            .iter()
+            .filter_map(|s| s.identity().map(|id| (id, s)))
+            .collect();
+
+        // Read first, write second: the borrow checker aside, deciding while iterating over
+        // devices whose properties are about to change is how a rename half-applies.
+        let mut learn: Vec<(DeviceId, String)> = Vec::new();
+        let mut moved: Vec<(DeviceId, String, String, String)> = Vec::new();
+        for device in &self.project.devices {
+            let Some((key, value)) = device
+                .properties
+                .iter()
+                .find(|(key, _)| key.to_lowercase().contains("address"))
+                .and_then(|(key, value)| value.as_str().map(|v| (key.clone(), v.to_string())))
+            else {
+                continue;
+            };
+            let where_it_is = host(&value);
+            if where_it_is.is_empty() {
+                continue;
+            }
+            match at.get(&where_it_is) {
+                // Answering where it is expected. Remember what it is called, so there is
+                // something to match on the day it moves.
+                Some(sighting) => {
+                    if let Some(identity) = sighting.identity()
+                        && device.found_as.as_deref() != Some(identity.as_str())
+                    {
+                        learn.push((device.id, identity));
+                    }
+                }
+                // Gone from where it was. If what it calls itself is answering somewhere else,
+                // that is the same device on a new lease.
+                None => {
+                    if let Some(identity) = &device.found_as
+                        && let Some(sighting) = by_identity.get(identity)
+                        && sighting.address != where_it_is
+                    {
+                        // The port is ours, not the lease's: a Hue bridge is `:443` and a Roku
+                        // `:8060`, and rewriting the whole value would drop it.
+                        let port = value
+                            .strip_prefix(&where_it_is)
+                            .filter(|rest| rest.starts_with(':'))
+                            .unwrap_or("");
+                        moved.push((
+                            device.id,
+                            key,
+                            value.clone(),
+                            format!("{}{port}", sighting.address),
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (device, identity) in learn {
+            if let Some(record) = self.project.device_mut(device) {
+                record.found_as = Some(identity);
+                self.project_dirty = true;
+            }
+        }
+        let mut rewritten = Vec::new();
+        for (device, key, was, now) in moved {
+            let Some(record) = self.project.device_mut(device) else {
+                continue;
+            };
+            record.properties.insert(key, Value::String(now.clone()));
+            self.project_dirty = true;
+            let name = record.name.clone();
+            self.record_log(
+                Some(device),
+                "info",
+                format!("{name} moved from {was} to {now}; following it"),
+            );
+            rewritten.push((device, was, now));
+        }
+        if !rewritten.is_empty() {
+            self.touched();
+        }
+        rewritten
+    }
+
     /// Every address the project already reaches something at.
     ///
     /// Read from the devices rather than remembered, because a project can gain a device by

@@ -155,6 +155,39 @@ fn instance_name(fullname: &str, service: &str) -> String {
 }
 
 impl Sighting {
+    /// What this device is, as opposed to where it currently is.
+    ///
+    /// An address is a lease. Every house here runs DHCP, so the number a bridge answers on
+    /// today is not a fact about the bridge — and storing it as though it were is why a
+    /// television stops working after a router reboot and a person is told to go and set a
+    /// reservation. What does not move is what the device says about itself.
+    ///
+    /// In order of how much it is worth trusting: a serial number or vendor id out of the
+    /// announcement, then SSDP's `USN` (a UUID that survives a reboot), then the mDNS instance
+    /// name — which somebody chose and which only changes when they rename it. A name that is
+    /// really an identifier is refused as a name but accepted here, since as an identity that
+    /// is exactly what it is.
+    ///
+    /// `None` means nothing said anything durable, and this device can only be followed by its
+    /// address — which is the behaviour everything had before.
+    pub fn identity(&self) -> Option<String> {
+        const FIELDS: &[&str] = &[
+            "bridgeid", "serialnumber", "serial", "deviceid", "uuid", "usn", "id", "mac", "ap",
+        ];
+        let announced: BTreeMap<String, String> = self
+            .announced
+            .iter()
+            .map(|(k, v)| (k.to_lowercase(), v.clone()))
+            .collect();
+        for field in FIELDS {
+            if let Some(value) = announced.get(*field).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                return Some(format!("{field}:{}", value.to_lowercase()));
+            }
+        }
+        (!self.name.trim().is_empty() && self.name != self.address)
+            .then(|| format!("name:{}", self.name.trim().to_lowercase()))
+    }
+
     /// Whether there is something to press. Installed means Add, a candidate means Install;
     /// neither means a row that says what answered and nothing more.
     pub fn actionable(&self) -> bool {
@@ -600,6 +633,14 @@ impl Runtime {
                 ssdp: vec![f.target.clone()],
                 ..Default::default()
             };
+            // `USN` carries the device's own UUID and survives a reboot and a new lease, which
+            // is what makes it worth keeping — see `Sighting::identity`. The rest is what a
+            // person needs to write a rule against it.
+            let announced = [("usn", &f.usn), ("server", &f.server), ("location", &f.location)]
+                .into_iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
             out.push(self.describe(
                 index,
                 core_version.as_ref(),
@@ -616,7 +657,7 @@ impl Runtime {
                     port: 0,
                     installed: None,
                     candidates: Vec::new(),
-                    announced: BTreeMap::new(),
+                    announced,
                 },
             ));
         }
