@@ -245,6 +245,11 @@ impl SurveyCache {
             "found": self.found,
             "scanning": self.scanning,
             "age_secs": self.finished_at.map(|t| t.elapsed().as_secs()),
+            // How many drivers the catalog offered. `0` is the difference between "nothing out
+            // there is supported" and "there is no catalog to check against", and a pane that
+            // cannot tell them apart makes an empty registry look like broken discovery — which
+            // is exactly how it read.
+            "catalog": self.catalog.as_ref().map(|(_, index)| index.drivers.len()),
         })
     }
 }

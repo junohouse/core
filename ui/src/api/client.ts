@@ -736,7 +736,10 @@ export const api = {
    *  is seconds long, so the controller scans in the background and this reads the result.
    *  `scanning` says one is in flight; `age_secs` how stale the answer is. */
   discover: (channel?: "stable" | "beta") =>
-    json<{ found: Sighting[]; scanning: boolean; age_secs: number | null }>(
+    json<{ found: Sighting[]; scanning: boolean; age_secs: number | null;
+           /** Drivers in the catalog this matched against. `0` means there was nothing to
+            *  match against, which is not the same as nothing being supported. */
+           catalog: number | null }>(
       `/discover${channel === "beta" ? "?channel=beta" : ""}`),
 
   /** Ask again now. Returns as soon as the scan is started, not when it finishes. */

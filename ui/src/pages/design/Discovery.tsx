@@ -42,6 +42,11 @@ export function DiscoveryPanel({
   const [shown, setShown] = useState<Set<string>>(new Set());
 
   const [age, setAge] = useState<number | null>(null);
+  const [catalog, setCatalog] = useState<number | null>(null);
+  // Collapsed by default. Since the survey started asking the network what it advertises
+  // rather than only what a driver declared, most of what answers is a laptop, a printer or a
+  // speaker — worth being able to see, never worth being the first thing you read.
+  const [showRest, setShowRest] = useState(false);
   const polling = useRef<number | null>(null);
 
   // Read whatever the controller already knows, and keep reading while a scan is running.
@@ -53,6 +58,7 @@ export function DiscoveryPanel({
       setFound(r.found);
       setScanning(r.scanning);
       setAge(r.age_secs);
+      setCatalog(r.catalog);
       return r.scanning;
     } catch (e) {
       setErr(String(e));
@@ -115,6 +121,13 @@ export function DiscoveryPanel({
     }
   }
 
+  // What somebody can act on, and everything else. Since the survey started asking the network
+  // what it advertises rather than only what a driver declared, the second list is most of it —
+  // a laptop's AirPlay receiver, a printer, a speaker. Worth being able to see; never worth
+  // being what you read first when you came here to find a bridge.
+  const claimed = found?.filter((s) => s.installed || s.candidates.length > 0) ?? [];
+  const rest = found?.filter((s) => !s.installed && s.candidates.length === 0) ?? [];
+
   return (
     <>
       {/* Same shape as the Items search above it — this is a second way to fill the same
@@ -134,7 +147,9 @@ export function DiscoveryPanel({
           <button className={beta ? "on" : ""} aria-pressed={beta}
                   onClick={() => setBeta(!beta)}>Beta builds</button>
           {found && <span className="sub" style={{ alignSelf: "center" }}>
-            {found.length} found
+            {/* Both numbers, because they answer different questions: whether the scan is
+                working at all, and whether any of it is something you can add. */}
+            {claimed.length} with a driver · {found.length} answered
           </span>}
         </div>
         {msg && <p className="disc-msg">{msg}</p>}
@@ -149,7 +164,33 @@ export function DiscoveryPanel({
           </p>
         )}
 
-        {found?.map((s) => {
+        {claimed.map(row)}
+
+        {/* Why nothing is claimed, when that is the answer. An empty registry and a network
+            full of unsupported hardware look identical on this pane otherwise, and the first
+            reading everybody reaches for is that discovery is broken. */}
+        {catalog === 0 && claimed.length === 0 && found && found.length > 0 && (
+          <p className="hint" style={{ padding: "14px 12px" }}>
+            The driver catalog is empty, so nothing found here can be matched to a driver.
+            Install one by hand, or drop a <code>.junodrv</code> onto this window.
+          </p>
+        )}
+
+        {rest.length > 0 && (
+          <>
+            <button className="act" style={{ margin: "10px 12px" }}
+                    onClick={() => setShowRest((v) => !v)}>
+              {showRest ? "Hide" : "Show"} {rest.length} other
+              {rest.length === 1 ? " device" : " devices"} on the network
+            </button>
+            {showRest && rest.map(row)}
+          </>
+        )}
+      </div>
+    </>
+  );
+
+  function row(s: Sighting) {
           const key = `${s.address}/${s.via}`;
           const here = addresses?.has(s.address);
           return (
@@ -221,8 +262,5 @@ export function DiscoveryPanel({
               )}
             </div>
           );
-        })}
-      </div>
-    </>
-  );
+  }
 }

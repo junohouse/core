@@ -380,9 +380,15 @@ fn parse_bonjour_zone(service: &str, zone: &str) -> Vec<Found> {
     records.into_values().collect()
 }
 
+/// `Joey\\226\\128\\153s` back into `Joey\u{2019}s`.
+///
+/// Bytes, then one decode at the end. Decoding each escape straight into a `char` looks
+/// right and is wrong for everything outside ASCII: an apostrophe is three bytes of UTF-8,
+/// and pushing them as three separate chars renders `Joey\u{e2}\u{80}\u{99}s` — which is
+/// what the Discovery pane showed for every Apple device on the network.
 #[cfg(target_os = "macos")]
 fn decode_zone_name(value: &str) -> String {
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::with_capacity(value.len());
     let bytes = value.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -390,17 +396,19 @@ fn decode_zone_name(value: &str) -> String {
             && at + 3 < bytes.len()
             && bytes[at + 1..at + 4].iter().all(u8::is_ascii_digit)
         {
-            let number = (bytes[at + 1] - b'0') * 100
-                + (bytes[at + 2] - b'0') * 10
-                + (bytes[at + 3] - b'0');
-            out.push(number as char);
+            // Saturating rather than wrapping: `\255` is a legal escape and 255 does not fit
+            // the arithmetic below in a debug build, which panics rather than mis-renders.
+            let number = (bytes[at + 1] - b'0') as u32 * 100
+                + (bytes[at + 2] - b'0') as u32 * 10
+                + (bytes[at + 3] - b'0') as u32;
+            out.push(number.min(255) as u8);
             at += 4;
         } else {
-            out.push(bytes[at] as char);
+            out.push(bytes[at]);
             at += 1;
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(target_os = "macos")]
@@ -435,6 +443,16 @@ Hue\032Bridge\032-\0324D64A8._hue._tcp TXT "bridgeid=001788fffe4d64a8" "modelid=
         assert_eq!(found[0].port, 443);
         assert_eq!(found[0].txt["__host"], "0017884d64a8.local.");
         assert_eq!(found[0].txt["bridgeid"], "001788fffe4d64a8");
+    }
+
+    /// Apple puts the owner's name in the instance, and owners have apostrophes in their names.
+    #[test]
+    fn a_name_with_a_multibyte_character_survives_decoding() {
+        let zone = "\
+Joey\\226\\128\\153s\\032MacBook\\032Pro._raop._tcp SRV 0 0 7000 joeys-mbp.local.
+";
+        let found = parse_bonjour_zone("_raop._tcp", zone);
+        assert_eq!(found[0].name, "Joey\u{2019}s MacBook Pro._raop._tcp.local.");
     }
 
     /// The listing a controller with no drivers and an empty catalog has to work from.
