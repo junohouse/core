@@ -936,6 +936,23 @@ impl Runtime {
         // until someone commands it.
         let _ = self.bind_device(device);
 
+        // "Found a Hue bridge" has done its job the moment the bridge is in the project.
+        // Withdrawn against every address this device turned out to reach, because that is
+        // what the prompt named — and leaving it to be cleared by hand is how a bell stops
+        // being read.
+        for address in self
+            .project
+            .resolved_properties(device)
+            .into_iter()
+            .filter(|(key, _)| key.to_lowercase().contains("address"))
+            .filter_map(|(_, value)| value.as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+        {
+            // A property may carry a port the survey never had — see `Sighting::address`.
+            let host = address.split(':').next().unwrap_or(&address).to_string();
+            self.dismiss_about(&host);
+        }
+
         Ok(Adopted {
             device,
             name,

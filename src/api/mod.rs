@@ -5472,7 +5472,7 @@ fn start_scan_with(
             let announce = cache
                 .newly_actionable(&found)
                 .iter()
-                .map(|s| (s.name.clone(), describe_offer(s)))
+                .map(|s| (s.name.clone(), s.address.clone(), describe_offer(s)))
                 .collect::<Vec<_>>();
             // Folded in rather than assigned, and it reports whether anything a person would
             // see actually moved — waking every screen in the house every two minutes to
@@ -5491,8 +5491,8 @@ fn start_scan_with(
         // ends up waiting on the house.
         if changed || !announce.is_empty() {
             let mut rt = rt.lock();
-            for (name, offer) in announce {
-                rt.notify_user("device_found", None, format!("Found {name}"), offer);
+            for (name, address, offer) in announce {
+                rt.notify_about("device_found", &address, format!("Found {name}"), offer);
             }
             // What is on the network is a view like every other one: bump the revision and
             // every screen re-reads it off `/events`. Discovery used to be the one pane that

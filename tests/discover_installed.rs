@@ -447,3 +447,46 @@ fn a_row_seeds_the_setup_flow_it_starts() {
         "an address nothing was found at seeds nothing, and the flow searches as before",
     );
 }
+
+/// The prompt goes when the thing it offered is in the project.
+///
+/// "Found Hue Bridge - 6010C6" has done its job the moment the bridge is added, and a bell
+/// still ringing for something you added ten minutes ago is a bell nobody reads.
+#[test]
+fn adopting_a_device_withdraws_the_prompt_that_offered_it() {
+    use driver_sdk::host::Candidate;
+
+    let mut rt = rt();
+    rt.notify_about(
+        "device_found",
+        "192.168.1.174",
+        "Found Hue Bridge - 6010C6",
+        "192.168.1.174 · test.finder is installed and can drive it.",
+    );
+    assert_eq!(rt.notifications(false).len(), 1);
+
+    rt.adopt_under(
+        &Candidate {
+            label: "Hue Bridge".into(),
+            kind: "bridge".into(),
+            driver_id: "test.finder".into(),
+            // The port the driver stores; the survey only ever knew the host.
+            properties: [("Address".to_string(), serde_json::json!("192.168.1.174:443"))]
+                .into_iter()
+                .collect(),
+            verified: String::new(),
+            room: String::new(),
+        },
+        "test.finder",
+        None,
+        None,
+        None,
+    )
+    .expect("adopts");
+
+    assert!(
+        rt.notifications(false).is_empty(),
+        "the prompt should have been withdrawn, still had {:?}",
+        rt.notifications(false),
+    );
+}

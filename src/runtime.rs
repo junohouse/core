@@ -80,6 +80,12 @@ pub struct Notification {
     pub device: Option<DeviceId>,
     pub title: String,
     pub body: String,
+    /// What on the network this is about, when it is about something on the network — an
+    /// address. Carried so the prompt can be withdrawn once the thing it offered is in the
+    /// project: a bell still ringing for a bridge you added ten minutes ago is a bell you stop
+    /// reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     pub seen: bool,
 }
 
@@ -2654,10 +2660,46 @@ impl Runtime {
             device,
             title,
             body,
+            about: None,
             seen: false,
         });
         self.bump_revision();
         Some(id)
+    }
+
+    /// Say something about a thing at an address, so it can be withdrawn once that thing is in
+    /// the project — see [`Runtime::dismiss_about`].
+    pub fn notify_about(
+        &mut self,
+        kind: impl Into<String>,
+        address: &str,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Option<u64> {
+        let id = self.notify_user(kind, None, title, body)?;
+        if let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) {
+            n.about = Some(address.to_string());
+        }
+        Some(id)
+    }
+
+    /// Withdraw whatever was being said about a thing at this address.
+    ///
+    /// "Found a Hue bridge" has done its job the moment the bridge is in the project, and
+    /// leaving it for somebody to clear by hand is how a bell stops being read. Called when a
+    /// device is adopted, against every address it turned out to reach.
+    pub fn dismiss_about(&mut self, address: &str) -> bool {
+        let ids: Vec<u64> = self
+            .notifications
+            .iter()
+            .filter(|n| !n.seen && n.about.as_deref() == Some(address))
+            .map(|n| n.id)
+            .collect();
+        let hit = !ids.is_empty();
+        for id in ids {
+            self.dismiss_notification(Some(id));
+        }
+        hit
     }
 
     /// Newest first, because a notification list is read from the top and abandoned.
