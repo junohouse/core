@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Cpu, Link2, PanelsTopLeft, Pencil, Plus, Trash2 } from "lucide-react";
+import { Cpu, Download, Link2, PanelsTopLeft, Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Device, type Driver, type Project, type Room } from "../../api";
 import { roomOf } from "../../lib/project";
@@ -365,6 +365,14 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                // unplaced and get filed from the tree.
                onSelect: () => setWizard({ driver, room: "", browse: device.id }) }]
           : []),
+        // Fetching the driver again is how a device gets a fix. It is on the device rather
+        // than tucked away in a driver list because that is where somebody is standing when
+        // they notice their television has stopped switching inputs — and the driver a device
+        // runs is a fact about that device.
+        ...(driver
+          ? [{ label: "Update driver", icon: <Download size={14} />,
+               onSelect: () => updateDriver(driver) }]
+          : []),
         // Moving a device between rooms without dragging, for anyone who would rather not.
         // Offered even with no rooms yet, since the prompt can make the first one.
         { label: "Move to…", icon: <PanelsTopLeft size={14} />,
@@ -389,9 +397,40 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     return [
       { label: `Add ${driver.name}…`, icon: <Plus size={14} />, disabled: !!driver.parent,
         onSelect: () => addTo(driver.driver_id, selectedRoom) },
+      { label: "Update driver", icon: <Download size={14} />,
+        onSelect: () => updateDriver(driver) },
       { label: "Show in Drivers", icon: <Cpu size={14} />,
         onSelect: () => setPicked(driver.driver_id) },
     ];
+  }
+
+  /** Fetch this driver again from the catalog the controller follows.
+   *
+   *  The same call adding one from the registry makes — core verifies the digest before the
+   *  file is written and validates the manifest against the proxy contracts before any of its
+   *  code runs, so "update" is "install again" and needs no separate path. What it needs is to
+   *  say which version arrived, because "Updated" on its own is indistinguishable from having
+   *  refetched the build already installed.
+   */
+  async function updateDriver(driver: Driver) {
+    const before = driver.version;
+    const t = toast.loading(`Updating ${driver.name}…`);
+    try {
+      const r = await api.installFromRegistry(driver.driver_id);
+      if (r.error) { toast.error(`${driver.name}: ${r.error}`, { id: t }); return; }
+      const fresh = (await api.project()).drivers
+        .find((d) => d.driver_id === driver.driver_id);
+      const after = fresh?.version;
+      toast.success(
+        after && after !== before
+          ? `${driver.name} ${before} → ${after}`
+          : `${driver.name} is already ${before}`,
+        { id: t },
+      );
+      refresh();
+    } catch (e) {
+      toast.error(String(e), { id: t });
+    }
   }
 
   return (
