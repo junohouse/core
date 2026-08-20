@@ -308,6 +308,48 @@ fn one_device_claimed_over_two_protocols_keeps_both_offers() {
         ["apple.tv", "roku.tv"],
         "both claims survive the collapse — whichever is right, order must not decide it",
     );
+    assert_eq!(
+        seen[0].name, "40in Hisense Roku TV",
+        "the name its owner gave it over mDNS, not the SSDP version banner",
+    );
+}
+
+/// Two drivers that ship in one package are one offer.
+///
+/// `roku.tv` and `roku.player` both claim anything answering `roku:ecp` and both live in
+/// `roku-1.0.0.junodrv`, so a television carried two Install buttons for a single download —
+/// and asked somebody to choose between them, which the driver settles for itself by reading
+/// `is-tv` during setup.
+#[test]
+fn drivers_shipping_in_one_package_are_offered_once() {
+    let rt = rt();
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"roku.tv","name":"Roku TV","manufacturer":"Roku","repo":"junohouse/roku",
+             "discovery":{"ssdp":["roku:ecp"]},
+             "versions":[{"version":"1.0.0","core":"","url":"https://x/roku-1.0.0.junodrv","sha256":"a","size":1}]},
+            {"id":"roku.player","name":"Roku Player","manufacturer":"Roku","repo":"junohouse/roku",
+             "discovery":{"ssdp":["roku:ecp"]},
+             "versions":[{"version":"1.0.0","core":"","url":"https://x/roku-1.0.0.junodrv","sha256":"a","size":1}]}
+        ]}"#,
+    )
+    .expect("parses");
+
+    let seen = rt.describe_scan(
+        &index,
+        junod::discovery::survey::RawScan {
+            ssdp: vec![junod::discovery::ssdp::Found {
+                address: "192.168.1.157".into(),
+                target: "roku:ecp".into(),
+                server: "Roku UPnP/1.0".into(),
+                location: String::new(),
+                usn: String::new(),
+            }],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(seen[0].candidates.len(), 1, "one package, one Install");
 }
 
 /// Adding from Discovery must not re-run the search that found it.

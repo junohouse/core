@@ -535,12 +535,24 @@ impl Runtime {
         // the television lost to one that should not have claimed it at all. Order decided
         // which driver you were offered.
         let mut merged: Vec<Sighting> = Vec::new();
+        let mut named = std::collections::BTreeSet::new();
         for sighting in out {
             let Some(kept) = merged.iter_mut().find(|kept| kept.address == sighting.address) else {
                 merged.push(sighting);
                 continue;
             };
             kept.installed = kept.installed.take().or(sighting.installed);
+            // An mDNS instance name is what somebody called the device. An SSDP `SERVER`
+            // header is a version banner: the Roku above was `Roku/15.3.4 UPnP/1.0 Roku/15.`
+            // where mDNS had `40in Hisense Roku TV`.
+            //
+            // The first one only. A television advertises several services and they are not
+            // equally well named — taking each in turn left that same Roku called
+            // `d9900a93-bbb6-5ac7-9466-a21a1adc6608`, which is what its Spotify Connect
+            // instance is called and nothing a person would recognise.
+            if sighting.via == "mdns" && kept.via != "mdns" && named.insert(kept.address.clone()) {
+                kept.name = sighting.name;
+            }
             for candidate in sighting.candidates {
                 if !kept.candidates.contains(&candidate) {
                     kept.candidates.push(candidate);
@@ -598,6 +610,12 @@ impl Runtime {
         });
 
         if sighting.installed.is_none() {
+            // One offer per package, not per driver in it. A Roku answers `roku:ecp` and both
+            // `roku.tv` and `roku.player` claim it, which put two Install buttons on one
+            // television for a single download — and asked somebody to decide something the
+            // driver settles for itself: its setup flow reads `is-tv` out of
+            // `/query/device-info` and adopts as whichever it turns out to be.
+            let mut offered = std::collections::BTreeSet::new();
             sighting.candidates = matches
                 .iter()
                 .filter(|e| !self.driver_loaded(&e.id))
@@ -606,6 +624,9 @@ impl Runtime {
                     // naming the newest published and then failing to install it is worse than
                     // saying nothing.
                     let release = core_version.and_then(|v| e.best_for(v))?;
+                    if !offered.insert(release.url.clone()) {
+                        return None;
+                    }
                     Some(Candidate {
                         driver_id: e.id.clone(),
                         name: e.name.clone(),
