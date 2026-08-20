@@ -522,4 +522,17 @@ fn the_name_kept_is_the_one_a_person_chose() {
 
     assert_eq!(seen.len(), 1, "one television");
     assert_eq!(seen[0].name, "Living Room");
+
+    // A dashed UUID is not five short hex runs that each pass — it is an identifier.
+    let seen = rt.describe_scan(
+        &empty,
+        junod::discovery::survey::RawScan {
+            mdns: vec![
+                at("_remotepairing._tcp", "5B07FE77-DFCE-44B4-B55A-8C4A1F0D9E22"),
+                at("_airplay._tcp", "Kitchen Speaker"),
+            ],
+            ..Default::default()
+        },
+    );
+    assert_eq!(seen[0].name, "Kitchen Speaker");
 }

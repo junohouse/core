@@ -69,7 +69,9 @@ fn named_well(name: &str) -> bool {
             if hex >= 12 {
                 return false;
             }
-        } else {
+        } else if c != '-' {
+            // A dash does not break the run, or a UUID would read as five short ones and pass:
+            // `5B07FE77-DFCE-44B4-B55A-8C4A1F0D9E22` is not a name somebody typed.
             hex = 0;
         }
     }
