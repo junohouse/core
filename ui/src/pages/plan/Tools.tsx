@@ -20,7 +20,7 @@ import {
   ground, lowest, turnUnderlay,
 } from "../../lib/plan";
 import { PLAN_MIME, planDrag, type PlanDrop } from "../../lib/plandrop";
-import { fromMetres, inputUnit, toMetres, type Unit } from "../../lib/units";
+import { fromMeters, inputUnit, toMeters, type Unit } from "../../lib/units";
 import { cx } from "../../lib/ui";
 import type { Layer, Tool } from "./draw";
 import { Field } from "./Inspector";
@@ -112,13 +112,13 @@ export function Tools({
   setUnit: (u: Unit) => void;
   grid: number;
   setGrid: (g: number) => void;
-  /** What the numeric field is currently driving, in metres, and what to call it. */
-  dim: { label: string; metres: number };
+  /** What the numeric field is currently driving, in meters, and what to call it. */
+  dim: { label: string; meters: number };
   axis: number;
   setAxis: (a: number) => void;
   /** A gesture is in flight, which is the only state in which Tab may cycle the axis. */
   live: boolean;
-  onDim: (metres: number) => void;
+  onDim: (meters: number) => void;
   onCancel: () => void;
   undo: () => void;
   redo: () => void;
@@ -127,7 +127,7 @@ export function Tools({
 }) {
   const dialog = useDialog();
   // Top floor first, the way a building is drawn in section. Sorted rather than stored in order,
-  // because `level` is the stack and array position is only what core happened to serialise.
+  // because `level` is the stack and array position is only what core happened to serialize.
   const stack = [...plan.storeys].sort((a, b) => b.level - a.level);
   /** The floor on show. The same fallback the page uses, so the ceiling field below is never
    *  editing a floor nobody is looking at. */
@@ -214,15 +214,15 @@ export function Tools({
     if (storey === s.id) setStorey(left[0].id);
   };
 
-  /** A canvas number, typed in centimetres or feet and stored in metres. The canvas belongs to
+  /** A canvas number, typed in centimeters or feet and stored in meters. The canvas belongs to
    *  the building, not to a floor: a first floor drawn to a different wall thickness than the
    *  ground floor is a mistake somebody made rather than a fact about the house. */
   const page = (key: "w" | "h" | "wall", lo: number, hi: number) => (
     <Field label={key === "wall" ? "Wall" : key === "w" ? "Width" : "Height"}
-           value={fromMetres(plan[key], unit)}
-           lo={fromMetres(lo, unit)} hi={fromMetres(hi, unit)}
+           value={fromMeters(plan[key], unit)}
+           lo={fromMeters(lo, unit)} hi={fromMeters(hi, unit)}
            step={unit === "metric" ? 5 : 0.5} suffix={inputUnit(unit)}
-           onChange={(v) => edit(clampPlan({ ...plan, [key]: toMetres(v, unit) }))} />
+           onChange={(v) => edit(clampPlan({ ...plan, [key]: toMeters(v, unit) }))} />
   );
 
   return (
@@ -275,14 +275,14 @@ export function Tools({
           <div className="group">Dimension</div>
           <label className="pl-num">
             <span>{dim.label}</span>
-            <input type="number" className="pl-dim" key={`${dim.label}:${dim.metres}`}
-                   defaultValue={fromMetres(dim.metres, unit)}
+            <input type="number" className="pl-dim" key={`${dim.label}:${dim.meters}`}
+                   defaultValue={fromMeters(dim.meters, unit)}
                    step={unit === "metric" ? 5 : 0.5}
                    aria-label={`${dim.label}, ${inputUnit(unit)}. Enter to apply.`}
                    onKeyDown={(e) => {
                      if (e.key === "Enter") {
                        e.preventDefault();
-                       const m = toMetres(Number((e.target as HTMLInputElement).value), unit);
+                       const m = toMeters(Number((e.target as HTMLInputElement).value), unit);
                        if (Number.isFinite(m)) onDim(m);
                      }
                      if (e.key === "Escape") { e.preventDefault(); onCancel(); }
@@ -511,11 +511,11 @@ export function Tools({
               has not said gets the tallest a ceiling may be — so this is the difference between
               "2.4 m up" meaning under the ceiling and meaning nothing at all. Zero is a real
               answer and is what almost every house says. */}
-          <Field label="Ceiling" value={fromMetres(here.ceiling_height ?? 0, unit)}
-                 lo={0} hi={fromMetres(CEILING_MAX, unit)} suffix={inputUnit(unit)}
+          <Field label="Ceiling" value={fromMeters(here.ceiling_height ?? 0, unit)}
+                 lo={0} hi={fromMeters(CEILING_MAX, unit)} suffix={inputUnit(unit)}
                  step={unit === "metric" ? 5 : 0.5}
                  onChange={(v) => putStoreys(plan.storeys.map((s) =>
-                   (s.id === here.id ? { ...s, ceiling_height: toMetres(v, unit) } : s)))} />
+                   (s.id === here.id ? { ...s, ceiling_height: toMeters(v, unit) } : s)))} />
           <p className="pl-hint">
             {here.ceiling_height
               ? `Devices on ${here.name} may be mounted up to this high.`

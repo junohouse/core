@@ -1,6 +1,6 @@
 import type { Binding, Device, Project, Room, Scene, SceneStep } from "../../api";
 
-export type SceneColour =
+export type SceneColor =
   | { mode: "hs"; hue: number; sat: number }
   | { mode: "cct"; kelvin: number };
 
@@ -9,7 +9,7 @@ export type EditableLight = {
   device: Device;
   room: Room;
   level: boolean;
-  colour: boolean;
+  color: boolean;
   cct: boolean;
   kelvin: { min: number; max: number } | undefined;
 };
@@ -17,23 +17,23 @@ export type EditableLight = {
 export type LightSetting = {
   included: boolean;
   level: number;
-  colourEnabled: boolean;
-  colour: SceneColour;
+  colorEnabled: boolean;
+  color: SceneColor;
 };
 
-export type ColourPreset = {
+export type ColorPreset = {
   id: string;
   name: string;
   hint: string;
-  kind: "white" | "colour";
+  kind: "white" | "color";
   kelvin?: number;
   hue: number;
   sat: number;
 };
 
-/** A short, house-shaped palette rather than every colour in a rainbow. Colour-capable lights
+/** A short, house-shaped palette rather than every color in a rainbow. Color-capable lights
  * receive hue/saturation; tunable-white lights receive the matching useful temperature. */
-export const COLOUR_PRESETS: ColourPreset[] = [
+export const COLOR_PRESETS: ColorPreset[] = [
   { id: "candle", name: "Candle", hint: "Very warm evening light", kind: "white",
     kelvin: 2200, hue: 28, sat: 72 },
   { id: "warm", name: "Warm", hint: "Comfortable warm white", kind: "white",
@@ -44,9 +44,9 @@ export const COLOUR_PRESETS: ColourPreset[] = [
     kelvin: 4000, hue: 45, sat: 8 },
   { id: "daylight", name: "Daylight", hint: "Cool daylight white", kind: "white",
     kelvin: 6500, hue: 210, sat: 24 },
-  { id: "amber", name: "Amber", hint: "Rich amber colour", kind: "colour",
+  { id: "amber", name: "Amber", hint: "Rich amber color", kind: "color",
     kelvin: 2200, hue: 30, sat: 92 },
-  { id: "ocean", name: "Ocean", hint: "Cool blue colour", kind: "colour",
+  { id: "ocean", name: "Ocean", hint: "Cool blue color", kind: "color",
     kelvin: 6500, hue: 205, sat: 72 },
 ];
 
@@ -78,7 +78,7 @@ export function sceneLights(project: Project, rooms: number[]): EditableLight[] 
         device,
         room,
         level: has(binding, "set_level"),
-        colour: has(binding, "set_color"),
+        color: has(binding, "set_color"),
         cct: !!cctCommand,
         kelvin: kelvinParam
           ? { min: kelvinParam.min ?? 2000, max: kelvinParam.max ?? 6500 }
@@ -105,7 +105,7 @@ export function settingForLight(
 ): LightSetting {
   const steps = scene?.steps.filter((step) => step.binding === light.binding.id) ?? [];
   const levelStep = steps.find((step) => step.command === "set_level");
-  const colourStep = steps.find((step) => step.command === "set_color");
+  const colorStep = steps.find((step) => step.command === "set_color");
   const cctStep = steps.find((step) => step.command === "set_cct");
   const isOff = steps.some((step) => step.command === "off");
   const isOn = steps.some((step) => step.command === "on");
@@ -116,25 +116,25 @@ export function settingForLight(
   const storedLevel = number(levelStep?.args.level);
   const level = isOff ? 0 : storedLevel ?? (isOn ? Math.max(1, liveLevel ?? 100) : liveLevel ?? 100);
 
-  let colour: SceneColour;
+  let color: SceneColor;
   if (cctStep && light.cct) {
-    colour = { mode: "cct", kelvin: number(cctStep.args.kelvin) ?? 2700 };
-  } else if (colourStep && light.colour) {
-    colour = {
+    color = { mode: "cct", kelvin: number(cctStep.args.kelvin) ?? 2700 };
+  } else if (colorStep && light.color) {
+    color = {
       mode: "hs",
-      hue: number(colourStep.args.hue) ?? 30,
-      sat: number(colourStep.args.sat) ?? 60,
+      hue: number(colorStep.args.hue) ?? 30,
+      sat: number(colorStep.args.sat) ?? 60,
     };
   } else if (light.cct && typeof light.binding.values.kelvin === "number") {
-    colour = { mode: "cct", kelvin: light.binding.values.kelvin };
-  } else if (light.colour) {
-    colour = {
+    color = { mode: "cct", kelvin: light.binding.values.kelvin };
+  } else if (light.color) {
+    color = {
       mode: "hs",
       hue: number(light.binding.values.hue) ?? 30,
       sat: number(light.binding.values.sat) ?? 60,
     };
   } else {
-    colour = { mode: "cct", kelvin: light.kelvin?.min ?? 2700 };
+    color = { mode: "cct", kelvin: light.kelvin?.min ?? 2700 };
   }
 
   return {
@@ -142,31 +142,31 @@ export function settingForLight(
       ? steps.some((step) => ["on", "off", "set_level", "set_color", "set_cct"].includes(step.command))
       : includeNew,
     level: Math.round(clamp(level, 0, 100)),
-    // A new scene starts as the room is now, colour included. The level and the colour were
-    // both already read off the live bindings, and then colour was left switched off — so a
+    // A new scene starts as the room is now, color included. The level and the color were
+    // both already read off the live bindings, and then color was left switched off — so a
     // scene captured from a room lit warm and low saved the brightness and dropped the warmth,
     // and recalling it changed the room somebody had just set up by hand.
-    colourEnabled: scene ? !!(colourStep || cctStep) : includeNew,
-    colour,
+    colorEnabled: scene ? !!(colorStep || cctStep) : includeNew,
+    color,
   };
 }
 
-/** Apply a named colour across unlike fittings without promising capabilities they do not have. */
-export function colourFromPreset(light: EditableLight, preset: ColourPreset): SceneColour | null {
-  // A dual-mode bulb gets actual colour for named colours, not a white temperature that merely
+/** Apply a named color across unlike fittings without promising capabilities they do not have. */
+export function colorFromPreset(light: EditableLight, preset: ColorPreset): SceneColor | null {
+  // A dual-mode bulb gets actual color for named colors, not a white temperature that merely
   // approximates it. The warmth presets deliberately prefer the bulb's tunable-white channel.
-  if (preset.kind === "colour" && light.colour) {
+  if (preset.kind === "color" && light.color) {
     return { mode: "hs", hue: preset.hue, sat: preset.sat };
   }
   if (light.cct && preset.kelvin !== undefined) {
     const range = light.kelvin ?? { min: 2000, max: 6500 };
     return { mode: "cct", kelvin: Math.round(clamp(preset.kelvin, range.min, range.max)) };
   }
-  if (light.colour) return { mode: "hs", hue: preset.hue, sat: preset.sat };
+  if (light.color) return { mode: "hs", hue: preset.hue, sat: preset.sat };
   return null;
 }
 
-/** Compile the editor back to Core's command document. Brightness and colour are separate steps
+/** Compile the editor back to Core's command document. Brightness and color are separate steps
  * for one binding; off is always one step alone, matching `house::scene`'s invariant. */
 export function compileLightSteps(
   lights: EditableLight[],
@@ -190,21 +190,21 @@ export function compileLightSteps(
     } else {
       steps.push({ binding: light.binding.id, command: "on", args: {} });
     }
-    if (!setting.colourEnabled) continue;
-    if (setting.colour.mode === "cct" && light.cct) {
+    if (!setting.colorEnabled) continue;
+    if (setting.color.mode === "cct" && light.cct) {
       const range = light.kelvin ?? { min: 2000, max: 6500 };
       steps.push({
         binding: light.binding.id,
         command: "set_cct",
-        args: { kelvin: Math.round(clamp(setting.colour.kelvin, range.min, range.max)) },
+        args: { kelvin: Math.round(clamp(setting.color.kelvin, range.min, range.max)) },
       });
-    } else if (setting.colour.mode === "hs" && light.colour) {
+    } else if (setting.color.mode === "hs" && light.color) {
       steps.push({
         binding: light.binding.id,
         command: "set_color",
         args: {
-          hue: clamp(setting.colour.hue, 0, 360),
-          sat: clamp(setting.colour.sat, 0, 100),
+          hue: clamp(setting.color.hue, 0, 360),
+          sat: clamp(setting.color.sat, 0, 100),
         },
       });
     }

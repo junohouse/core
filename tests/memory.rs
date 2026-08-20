@@ -5,8 +5,8 @@
 //! compiled, measured against history and replayed before anybody is asked. A note is prose, and
 //! there is no arithmetic that confirms "the hall is a through-route".
 //!
-//! Which makes this the one channel where behaviour could arrive without being measured. Prose in a
-//! room card *is* behaviour — a model reading "always turn the hall light off at midnight" will act
+//! Which makes this the one channel where behavior could arrive without being measured. Prose in a
+//! room card *is* behavior — a model reading "always turn the hall light off at midnight" will act
 //! on it — and it would have gone round the measurement, the backtest and the household's consent
 //! all at once. So the interesting tests here are the refusals, and the most interesting is the one
 //! that catches a routine wearing a note's clothes.
@@ -181,7 +181,7 @@ fn something_too_short_or_too_long_is_refused() {
 }
 
 #[test]
-fn the_same_thought_twice_is_recognised_rather_than_accumulated() {
+fn the_same_thought_twice_is_recognized_rather_than_accumulated() {
     let (rt, store) = house();
     let text = "People cross this room on the way to the kitchen at night.";
     memory::propose(&rt, &store, &proposal("Hall", text), NOW).expect("first time");

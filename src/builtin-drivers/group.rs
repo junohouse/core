@@ -17,7 +17,7 @@
 //! binding — `HostCall` offers `Invoke`, `Tx`, `Http`, `Notify`, `SetState` and `Log`, and every
 //! one of them acts on the driver's *own* device. That is not an oversight to work around: a
 //! driver reaching sideways into the project is exactly what the proxy boundary exists to stop.
-//! So the module below does nothing at all, and core recognises a group binding and issues the
+//! So the module below does nothing at all, and core recognizes a group binding and issues the
 //! members' commands itself, through the same door everything else uses.
 //!
 //! # What a group can do
@@ -59,7 +59,7 @@ capabilities = { dimmer = true }
 /// Does nothing, and is meant to.
 ///
 /// A group has no hardware and no protocol. Core never asks this module to do anything —
-/// `dispatch` recognises the group first and commands the members — but a device has to have a
+/// `dispatch` recognizes the group first and commands the members — but a device has to have a
 /// driver behind it to have a contract at all, so this is what stands there.
 pub struct Group;
 
@@ -71,7 +71,7 @@ impl DriverModule for Group {
         _cmd: &str,
         _args: &Args,
     ) -> Vec<HostCall> {
-        // Reaching here would mean dispatch stopped recognising groups. Silence rather than a
+        // Reaching here would mean dispatch stopped recognizing groups. Silence rather than a
         // panic: a light that does nothing is a bug report, a controller that falls over is an
         // evening without lights.
         Vec::new()
@@ -95,7 +95,7 @@ pub fn load(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
 /// first member states, so the surface is stable rather than shuffling as members are added.
 /// A capability survives only where every member agrees on its value — two bulbs whose
 /// `cct_min` differs have no shared minimum worth claiming, and claiming one anyway is how a
-/// group ends up asking for a colour temperature half of it cannot reach.
+/// group ends up asking for a color temperature half of it cannot reach.
 ///
 /// An empty group can do nothing, which is the honest answer: there is nothing behind it yet.
 pub fn intersect(proxy_type: &str, members: &[&Resolved]) -> Resolved {

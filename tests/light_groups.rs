@@ -297,7 +297,7 @@ fn is_on(rt: &Runtime, device: u32) -> bool {
 
 /// A group needs an internal driver to supply its ordinary light contract, but it is created by
 /// core's group workflow rather than installed as hardware. The implementation must therefore be
-/// loaded without appearing in the driver catalogue or discovery picker.
+/// loaded without appearing in the driver catalog or discovery picker.
 #[test]
 fn the_internal_group_driver_is_not_advertised_as_hardware() {
     let rt = rt();
@@ -309,7 +309,7 @@ fn the_internal_group_driver_is_not_advertised_as_hardware() {
         rt.available_drivers()
             .iter()
             .all(|driver| driver.driver_id != junod::group::DRIVER_ID),
-        "groups belong in the group workflow, not the driver catalogue"
+        "groups belong in the group workflow, not the driver catalog"
     );
     assert!(
         rt.discoverable()

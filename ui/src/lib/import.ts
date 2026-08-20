@@ -8,7 +8,7 @@
  * ## Why a DXF reader is shaped like this
  *
  * A DXF is polyline soup: layers, blocks, hatches, dimension chains, text and a title block, in
- * millimetres about an arbitrary origin, with two lines per wall and no centrelines. Core's model
+ * millimeters about an arbitrary origin, with two lines per wall and no centerlines. Core's model
  * is a box plus a fractional bite plus a quarter turn. Getting from one to the other is not
  * parsing, it is shape recognition — deciding which closed regions are rooms, which are furniture,
  * and squaring off every wall that is 0.4° out. It will sometimes be wrong, and it will be wrong in
@@ -16,7 +16,7 @@
  * adjacency, which decides what "here" means for a voice command and which rooms a captured scene
  * covers. There is nothing in the document that would look wrong afterwards.
  *
- * So the recogniser is allowed to be wrong, and is not allowed to be quiet about it. Every count it
+ * So the recognizer is allowed to be wrong, and is not allowed to be quiet about it. Every count it
  * can report, it reports: how many segments were squared and by how much, how many closed regions
  * fitted no parametric outline, what was left behind. The output is drawn over the drawing and
  * committed by a person pressing a button, never by this module.
@@ -34,10 +34,10 @@
  * having when it knows something we do not; this one knows the parts we throw away.
  *
  * ponytail: closed regions only, found by walking the faces of the welded segment graph. Wall
- * centrelines are not recovered from double-line walls. Such a layer encloses each room twice — once
+ * centerlines are not recovered from double-line walls. Such a layer encloses each room twice — once
  * inside the outer faces, once inside the inner — and both loops fit, so the outer one is dropped as
  * "a region with another inside it" and counted in the panel, leaving the room the size of its floor
- * rather than the size of its box: a few centimetres per wall, and visible in the preview. Match
+ * rather than the size of its box: a few centimeters per wall, and visible in the preview. Match
  * offset pairs and take their midline the day somebody imports a drawing where that matters and can
  * point at the wall.
  */
@@ -55,7 +55,7 @@ import {
  *
  * Ids are local to the candidate and are replaced when it is accepted — ids have to be unique
  * across the whole document and this module cannot see the document. The counts are the honest
- * half: a recogniser that reports only what it managed is a recogniser nobody can check.
+ * half: a recognizer that reports only what it managed is a recognizer nobody can check.
  */
 export type Candidate = {
   rooms: PlanRoom[];
@@ -321,21 +321,21 @@ export function readDxf(text: string): Dxf {
  *  and the code AutoCAD writes for "unitless" — are not lengths anybody draws a house in. */
 const INSUNITS: Record<number, string> = { 1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m" };
 
-/** Every unit the panel offers, and what one of them is in metres. The list is short on purpose:
+/** Every unit the panel offers, and what one of them is in meters. The list is short on purpose:
  *  these are the five a floor plan is ever drawn in. */
-export const UNITS: { id: string; label: string; metres: number }[] = [
-  { id: "mm", label: "Millimetres", metres: 0.001 },
-  { id: "cm", label: "Centimetres", metres: 0.01 },
-  { id: "m", label: "Metres", metres: 1 },
-  { id: "in", label: "Inches", metres: 0.0254 },
-  { id: "ft", label: "Feet", metres: 0.3048 },
+export const UNITS: { id: string; label: string; meters: number }[] = [
+  { id: "mm", label: "Millimeters", meters: 0.001 },
+  { id: "cm", label: "Centimeters", meters: 0.01 },
+  { id: "m", label: "Meters", meters: 1 },
+  { id: "in", label: "Inches", meters: 0.0254 },
+  { id: "ft", label: "Feet", meters: 0.3048 },
 ];
 
 /**
  * Which unit the drawing is in, and how sure that is.
  *
  * The single most likely way an import goes wrong, and the only one that is completely silent: a
- * plan read as metres when it was drawn in millimetres is a house 300 m across, and one read the
+ * plan read as meters when it was drawn in millimeters is a house 300 m across, and one read the
  * other way is a house you could post. So the file's own answer is used when it gives one, the
  * extents are used when it does not, and either way the panel shows the choice as a control the
  * person can change rather than as a fact.
@@ -345,8 +345,8 @@ export function guessUnit(dxf: Dxf): { id: string; why: string } {
   if (said) return { id: said, why: "the file says so ($INSUNITS)" };
   // Per axis, and the larger of the two. A single min/max across x and y pooled together measures
   // the distance from the drawing's origin rather than the size of the drawing, and a DXF's origin
-  // is as often a survey coordinate as a corner of the building — so an 8 m room drawn in metres at
-  // (512340, 187650) read as 324,698 across and was answered "millimetres", which makes it 8 mm,
+  // is as often a survey coordinate as a corner of the building — so an 8 m room drawn in meters at
+  // (512340, 187650) read as 324,698 across and was answered "millimeters", which makes it 8 mm,
   // welds every corner into one, and reports the failure as a layer problem.
   let loX = Infinity;
   let hiX = -Infinity;
@@ -359,22 +359,22 @@ export function guessUnit(dxf: Dxf): { id: string; why: string } {
     hiY = Math.max(hiY, q.y);
   }
   const span = Math.max(hiX - loX, hiY - loY);
-  // A house is somewhere between 5 and 30 m across. That is 5,000–30,000 in millimetres and
-  // 500–3,000 in centimetres, and the three ranges do not overlap — which is the whole reason a
-  // guess off the extents is worth making at all. Feet and inches overlap centimetres and cannot
+  // A house is somewhere between 5 and 30 m across. That is 5,000–30,000 in millimeters and
+  // 500–3,000 in centimeters, and the three ranges do not overlap — which is the whole reason a
+  // guess off the extents is worth making at all. Feet and inches overlap centimeters and cannot
   // be guessed apart from it, so they are only ever picked by hand.
   const id = span >= 2000 ? "mm" : span >= 200 ? "cm" : "m";
   return { id, why: `the file does not say; ${Math.round(span)} across reads as ${id}` };
 }
 
-export const metresPer = (id: string) => UNITS.find((u) => u.id === id)?.metres ?? 1;
+export const metersPer = (id: string) => UNITS.find((u) => u.id === id)?.meters ?? 1;
 
 /* ------------------------------------------------------------------ squaring, welding, faces */
 
 type Seg = { a: PlanPoint; b: PlanPoint };
 
 /**
- * Every segment on the chosen layers, in metres, turned to the nearest axis where it is close
+ * Every segment on the chosen layers, in meters, turned to the nearest axis where it is close
  * enough and dropped where it is not.
  *
  * Squaring is not tidying. Every shape in core's model is axis-aligned by construction — that is
@@ -423,32 +423,32 @@ function squared(dxf: Dxf, layers: Set<string>, scale: number, tolDeg: number) {
  *  where the lines do not quite meet is the ordinary case, not the broken one. */
 const WELD = 0.02;
 
-/** And the most, whatever squaring did. Five centimetres is `FIT` below, the drawing's own snap
+/** And the most, whatever squaring did. Five centimeters is `FIT` below, the drawing's own snap
  *  step, and it is the width of nothing anybody builds. */
 const WELD_MAX = 0.05;
 
 /**
  * How far apart corners may be for this drawing, given how far squaring just moved them.
  *
- * Not a constant, and this is the subtle part of the whole recogniser. Turning a wall that was 1.5°
- * off over three metres onto the axis moves each of its ends four centimetres, so a corner that met
- * exactly in the file no longer does — and welding at a fixed two centimetres would leave every
+ * Not a constant, and this is the subtle part of the whole recognizer. Turning a wall that was 1.5°
+ * off over three meters onto the axis moves each of its ends four centimeters, so a corner that met
+ * exactly in the file no longer does — and welding at a fixed two centimeters would leave every
  * loop that squaring had just fixed hanging open, reporting nothing recovered from a drawing that
  * squared perfectly. Allowing the displacement that was applied closes those corners.
  *
  * Capped, and the cap is not a tidy-up. `moved` is the worst *single* segment in the whole drawing,
- * so one unrelated twenty-metre wall 1.9° off square sets a thirty-three-centimetre tolerance for
+ * so one unrelated twenty-meter wall 1.9° off square sets a thirty-three-centimeter tolerance for
  * every corner on the layer — and a review found exactly that: two rooms separated by a 0.3 m party
  * wall came back sharing a wall, one of them 4.3 m wide instead of 4.0, with nothing on the panel
  * saying anything had happened. An invented adjacency is what `neighbours()` reports and what a
  * voice command means by "here", and it is the failure this whole module is arranged around; a loop
  * left hanging open is merely a room that is not found, and the counts say so. So the direction to
- * fail in is under-welding, and a long wall squared by more than five centimetres per end is a
+ * fail in is under-welding, and a long wall squared by more than five centimeters per end is a
  * drawing to fix in CAD or trace over as a picture.
  *
  * ponytail: one tolerance for the whole drawing, clamped. Weld per corner, from the displacement
  * actually applied to the two segments meeting there, the day somebody has a drawing whose loops
- * only close above five centimetres and can point at the corner.
+ * only close above five centimeters and can point at the corner.
  */
 const weldFor = (moved: number) => Math.min(WELD_MAX, Math.max(WELD, moved * 1.05));
 
@@ -461,7 +461,7 @@ const weldFor = (moved: number) => Math.min(WELD_MAX, Math.max(WELD, moved * 1.0
  *
  * Two walls that cross rather than stop at each other are split where they cross, whether or not
  * either of them has an end there. That is the overshooting partition, which is how a partition is
- * routinely drawn — five centimetres past the wall it meets, so the CAD tool's own trim has
+ * routinely drawn — five centimeters past the wall it meets, so the CAD tool's own trim has
  * something to bite on — and without the split neither end welds to anything, the shell is never
  * divided, and two rooms come back as one open space with `unfitted` at zero and nothing said. Only
  * the crossing point is added; the T-junction pass below does the rest, because a crossing corner is
@@ -638,7 +638,7 @@ function same(a: PlanPoint[], b: PlanPoint[], tol: number): boolean {
  * formulas would each be a place for the bite to come out mirrored on one quarter turn, which is
  * exactly the kind of thing that survives a code review and fails on a drawing.
  *
- * `null` is a region this model has no shape for — a five-sided room, an off-centre U, a wall
+ * `null` is a region this model has no shape for — a five-sided room, an off-center U, a wall
  * thickness. The caller counts them and says so. Nothing is rounded into the nearest rectangle.
  */
 export function fitRoom(ring: PlanPoint[], tol = FIT): Omit<PlanRoom, "id" | "name"> | null {
@@ -708,11 +708,11 @@ export const wallLayers = (dxf: Dxf): string[] => {
  * the guess is wrong. Doors and windows are four keystrokes each on a drawing that is already
  * traced; a wrong one is an adjacency nobody finds.
  */
-export function recognise(
+export function recognize(
   dxf: Dxf, layers: Set<string>, unit: string, tolDeg: number,
 ): Candidate {
   const out = empty();
-  const scale = metresPer(unit);
+  const scale = metersPer(unit);
   const { segs, turned, worst, skew, moved } = squared(dxf, layers, scale, tolDeg);
   const weld = weldFor(moved);
   out.squared = turned;
@@ -729,7 +729,7 @@ export function recognise(
     const fitted = fitRoom(ring, Math.max(FIT, weld));
     if (fitted) { found.push(fitted); continue; }
     // A sliver is a wall's own thickness caught between its two lines, or a hatch. Counting those
-    // as rooms this could not recognise would bury the ones that matter under forty of them.
+    // as rooms this could not recognize would bury the ones that matter under forty of them.
     const xs = ring.map((p) => p.x);
     const ys = ring.map((p) => p.y);
     const w = Math.max(...xs) - Math.min(...xs);
@@ -745,7 +745,7 @@ export function recognise(
   // run over a floor with twice the rooms it has.
   //
   // The inner loop is kept because it is the room's floor, which is what this model's box means.
-  // The outer one is the wall centrelines pushed out by half a wall on every side, and is nobody's
+  // The outer one is the wall centerlines pushed out by half a wall on every side, and is nobody's
   // room. A cupboard genuinely drawn inside a room is lost to the same rule — reported, not silent,
   // and two rooms one inside the other is not a thing core can hold anyway.
   const enclosing = (a: typeof found[number], b: typeof found[number]) =>
@@ -779,11 +779,11 @@ export function recognise(
   if (nested.length) {
     out.notes.push(nested.length === 1
       ? "1 region had another inside it and was dropped — that is what a double-line wall layer "
-        + "looks like, and what is kept is the floor inside the walls. Pick the centreline layer "
+        + "looks like, and what is kept is the floor inside the walls. Pick the centerline layer "
         + "instead if the file has one."
       : `${nested.length} regions had others inside them and were dropped — that is what a `
         + "double-line wall layer looks like, and what is kept is the floor inside the walls. Pick "
-        + "the centreline layer instead if the file has one.");
+        + "the centerline layer instead if the file has one.");
   }
 
   if (skew) {
@@ -791,7 +791,7 @@ export function recognise(
       + "and left out — a curve, a splay, or a drawing that is not square to its own axes.");
   }
   // Squaring widened the tolerance for the whole drawing, which is how a room can come back a few
-  // centimetres bigger than it was drawn. Said out loud, because it is the one number in here that
+  // centimeters bigger than it was drawn. Said out loud, because it is the one number in here that
   // silently changes a room's size and it is set by the worst wall on the layer rather than by
   // anything near the room it affects.
   if (weld > WELD) {
@@ -821,7 +821,7 @@ export function recognise(
  * either bare or wrapped as `{ floorplan: … }` beside the placement, both are legitimate, and
  * reading only the bare one meant a plan taken straight off the controller imported as a design
  * with no rooms in it — which, on an empty canvas, looks exactly like the button doing nothing at
- * all. His `normalise` is `clampPlan` here and the shapes have gained storeys since, so what is his
+ * all. His `normalize` is `clampPlan` here and the shapes have gained storeys since, so what is his
  * is the unwrap and the refusal to commit an empty read; the rest is this document's.
  */
 export function readPlan(input: unknown, floor?: number): Candidate {
@@ -880,12 +880,12 @@ const num = (v: unknown, fallback: number) =>
   typeof v === "number" && Number.isFinite(v) ? v : fallback;
 
 /**
- * Centimetres or metres?
+ * Centimeters or meters?
  *
  * Benjamin's, unchanged, and it is the same argument `guessUnit` above makes for a DXF: captures
- * are usually in centimetres and this is in metres, and nothing in the file says which. The room
- * decides. A span of 320 is a 3.2 m bedroom in centimetres or a 320 m hall in metres, and only one
- * of those is a room; `MAX_PLAN` is 60 m, so anything past it was never metres to begin with.
+ * are usually in centimeters and this is in meters, and nothing in the file says which. The room
+ * decides. A span of 320 is a 3.2 m bedroom in centimeters or a 320 m hall in meters, and only one
+ * of those is a room; `MAX_PLAN` is 60 m, so anything past it was never meters to begin with.
  */
 const scaleOf = (span: number): number => (span > MAX_PLAN ? 100 : 1);
 
@@ -1046,8 +1046,8 @@ export function check(): string {
 
   /* ---------------------------------------------------------- a small DXF, read */
 
-  /** Four lines round a 4 × 3 m room in millimetres, plus a wall 1.5° off square and a door block
-   *  inserted a metre in. Written by hand so that every number below is one somebody can check. */
+  /** Four lines round a 4 × 3 m room in millimeters, plus a wall 1.5° off square and a door block
+   *  inserted a meter in. Written by hand so that every number below is one somebody can check. */
   const dxf = [
     "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "4", "0", "ENDSEC",
     "0", "SECTION", "2", "BLOCKS",
@@ -1067,7 +1067,7 @@ export function check(): string {
   ].join("\n");
 
   const read1 = readDxf(dxf);
-  ok(read1.units === 4, `$INSUNITS was read as ${read1.units}, not 4 (millimetres)`);
+  ok(read1.units === 4, `$INSUNITS was read as ${read1.units}, not 4 (millimeters)`);
   // Five lines on two layers, plus the one inside the inserted block, which is the whole point of
   // expanding blocks at all rather than counting them.
   ok(read1.pieces.length === 6, `read ${read1.pieces.length} pieces, not 6`);
@@ -1080,8 +1080,8 @@ export function check(): string {
   ok(close(door.points[0].x, 1000) && close(door.points[1].x, 1900),
      `an inserted block landed at ${JSON.stringify(door.points)}`);
   ok(wallLayers(read1).join() === "WALLS", `guessed the wall layer as ${wallLayers(read1)}`);
-  ok(guessUnit(read1).id === "mm", "a file that says millimetres was read as something else");
-  // And the guess when it does not say: 4,000 across is millimetres, 400 is centimetres.
+  ok(guessUnit(read1).id === "mm", "a file that says millimeters was read as something else");
+  // And the guess when it does not say: 4,000 across is millimeters, 400 is centimeters.
   ok(guessUnit({ ...read1, units: null }).id === "mm", "4,000 units across did not read as mm");
   ok(guessUnit({ ...read1, units: null,
                  pieces: [{ layer: "W", closed: false,
@@ -1091,11 +1091,11 @@ export function check(): string {
   /* ---------------------------------------------------------- units, squaring, fitting */
 
   const walls = new Set(["WALLS"]);
-  const got = recognise(read1, walls, "mm", 2);
+  const got = recognize(read1, walls, "mm", 2);
   ok(got.rooms.length === 1, `recovered ${got.rooms.length} rooms from four walls, not 1`);
   const room = got.rooms[0];
-  // Millimetres, read as millimetres: 4 × 3 m. Read as metres it would be 4 km and core would
-  // refuse the document; read as centimetres it is a wardrobe.
+  // Millimeters, read as millimeters: 4 × 3 m. Read as meters it would be 4 km and core would
+  // refuse the document; read as centimeters it is a wardrobe.
   ok(close(room.w, 4, 1e-3) && close(room.h, 3, 1e-3), `a 4 × 3 m room came out ${room.w} × ${room.h}`);
   ok(room.shape === "rect", `four square walls fitted as ${room.shape}`);
   ok(close(room.x, MARGIN, 1e-3) && close(room.y, MARGIN, 1e-3), "the room did not land at the margin");
@@ -1107,14 +1107,14 @@ export function check(): string {
 
   // The same drawing at a tolerance that will not take it: the wall is dropped rather than bent,
   // the loop no longer closes, and the answer is nothing recovered — not a room with three walls.
-  const strict = recognise(read1, walls, "mm", 0.5);
+  const strict = recognize(read1, walls, "mm", 0.5);
   ok(strict.rooms.length === 0 && strict.squared === 0,
      "a wall past the tolerance was squared anyway");
   ok(strict.notes.some((n) => /off square/.test(n)), "a dropped wall was not reported");
 
-  // Units, wrong on purpose: the same file read as metres is a building 4 km across, and every
+  // Units, wrong on purpose: the same file read as meters is a building 4 km across, and every
   // region is then past what core will hold rather than quietly clamped down to fit.
-  const huge = recognise(read1, walls, "m", 2);
+  const huge = recognize(read1, walls, "m", 2);
   ok(huge.rooms.length === 0 && huge.unfitted === 1,
      "a drawing read at a thousand times its size produced rooms anyway");
 
@@ -1141,12 +1141,12 @@ export function check(): string {
     { x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 3, y: 4 }, { x: 2, y: 2.5 }, { x: 0, y: 2.5 },
   ];
   ok(fitRoom(five) === null, "a room the model cannot draw was approximated instead of refused");
-  // An off-centre U is the common version of the same thing: the model's slot is always centred.
-  const offCentre = [
+  // An off-center U is the common version of the same thing: the model's slot is always centerd.
+  const offCenter = [
     { x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 2 }, { x: 2, y: 2 }, { x: 2, y: 0 },
     { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 0, y: 4 },
   ];
-  ok(fitRoom(offCentre) === null, "an off-centre slot was fitted as a centred one");
+  ok(fitRoom(offCenter) === null, "an off-center slot was fitted as a centerd one");
 
   // Two rooms sharing a wall: the face walk has to find both interiors and neither the outside of
   // the pair nor the two of them together. This is the case a chain walk over degree-2 corners
@@ -1158,7 +1158,7 @@ export function check(): string {
       ["0", "LINE", "8", "W", "10", `${x1}`, "20", `${y1}`, "11", `${x2}`, "21", `${y2}`]),
     "0", "ENDSEC", "0", "EOF",
   ].join("\n");
-  const two = recognise(readDxf(pair), new Set(["W"]), "m", 2);
+  const two = recognize(readDxf(pair), new Set(["W"]), "m", 2);
   ok(two.rooms.length === 2, `two rooms sharing a wall came back as ${two.rooms.length}`);
   ok(two.rooms.every((r) => close(r.w, 4, 1e-6) && close(r.h, 3, 1e-6)),
      `the shared-wall rooms came out ${two.rooms.map((r) => `${r.w}×${r.h}`).join(" ")}`);
@@ -1175,14 +1175,14 @@ export function check(): string {
         ["0", "LINE", "8", "W", "10", `${x1}`, "20", `${y1}`, "11", `${x2}`, "21", `${y2}`]),
     "0", "ENDSEC", "0", "EOF",
   ].join("\n");
-  const three = recognise(readDxf(flat), new Set(["W"]), "m", 2);
+  const three = recognize(readDxf(flat), new Set(["W"]), "m", 2);
   ok(three.rooms.length === 3, `three rooms behind one outline came back as ${three.rooms.length}`);
   ok(close(three.rooms.reduce((n, r) => n + r.w * r.h, 0), 48, 1e-6),
      "the three rooms do not add up to the 48 m² they are drawn in");
 
   /* ---------------------------------------------------------- what one bad wall may not do */
 
-  /** A drawing on one layer, in metres, from a list of segments. Every fixture below is one wall at
+  /** A drawing on one layer, in meters, from a list of segments. Every fixture below is one wall at
    *  a time so that the number each assertion turns on is visible in the file. */
   const drawn = (segs: number[][]) => readDxf([
     "0", "SECTION", "2", "ENTITIES",
@@ -1198,14 +1198,14 @@ export function check(): string {
     [4.3, 0, 8.3, 0], [8.3, 0, 8.3, 3], [8.3, 3, 4.3, 3], [4.3, 3, 4.3, 0],
   ];
   const rooms2 = (c: Candidate) => c.rooms.map((r) => `${r.w.toFixed(3)}×${r.h.toFixed(3)}`).join(" ");
-  const separate = recognise(drawn(apart), only, "m", 2);
+  const separate = recognize(drawn(apart), only, "m", 2);
   ok(separate.rooms.length === 2 && separate.rooms.every((r) => close(r.w, 4, 1e-6)),
      `two rooms with a party wall came back as ${rooms2(separate)}`);
-  // And now with one unrelated twenty-metre wall 1.9° off square somewhere else on the layer.
+  // And now with one unrelated twenty-meter wall 1.9° off square somewhere else on the layer.
   // Squaring moves its ends by 33 cm, and letting that set the weld for the whole drawing welded
   // the second room's left wall onto the first room's right one: 4.3 m wide, sharing a wall it does
   // not share, reported as a clean fit. An invented adjacency is what this module exists to avoid.
-  const tilted = recognise(
+  const tilted = recognize(
     drawn([...apart, [0, 10, 20, 10 + 20 * Math.tan((1.9 * Math.PI) / 180)]]), only, "m", 2);
   ok(tilted.rooms.length === 2 && tilted.rooms.every((r) => close(r.w, 4, 1e-6)),
      `one tilted wall elsewhere resized the rooms to ${rooms2(tilted)}`);
@@ -1215,14 +1215,14 @@ export function check(): string {
   // Neither of its ends welds to anything, so without splitting where the lines cross the shell is
   // never divided and two rooms come back as one open 48 m² space with nothing said.
   const shell = [[0, 0, 8, 0], [8, 0, 8, 6], [8, 6, 0, 6], [0, 6, 0, 0]];
-  const over = recognise(drawn([...shell, [4, -0.05, 4, 6.05]]), only, "m", 2);
+  const over = recognize(drawn([...shell, [4, -0.05, 4, 6.05]]), only, "m", 2);
   ok(over.rooms.length === 2, `an overshooting partition gave ${over.rooms.length} rooms`);
   ok(over.rooms.every((r) => close(r.w, 4, 1e-6) && close(r.h, 6, 1e-6)),
      `the two halves came out ${rooms2(over)}`);
 
   // A double-line wall layer — what a real architectural drawing is. Each room is enclosed twice,
   // and offering both writes every room in the house twice, one copy inside the other.
-  const twoLine = recognise(
+  const twoLine = recognize(
     drawn([...shell, [0.1, 0.1, 7.9, 0.1], [7.9, 0.1, 7.9, 5.9], [7.9, 5.9, 0.1, 5.9],
            [0.1, 5.9, 0.1, 0.1]]), only, "m", 2);
   ok(twoLine.rooms.length === 1, `a double-line wall gave ${twoLine.rooms.length} rooms`);
@@ -1233,14 +1233,14 @@ export function check(): string {
   // A drawing set out on a site origin, which is as ordinary as one at zero. Seeding the minimum
   // with zero left it where it was drawn, `clampRoom` pinned every room to `MAX_PLAN`, and two rooms
   // side by side arrived stacked exactly on top of each other — a false adjacency, silently.
-  const away = recognise(drawn(apart.map((s) => [s[0] + 520, s[1] + 180, s[2] + 520, s[3] + 180])),
+  const away = recognize(drawn(apart.map((s) => [s[0] + 520, s[1] + 180, s[2] + 520, s[3] + 180])),
                          only, "m", 2);
   ok(away.rooms.length === 2 && close(away.rooms[0].x, MARGIN, 1e-6),
      `a drawing at a site origin landed at ${JSON.stringify(away.rooms.map((r) => r.x))}`);
   ok(!close(away.rooms[0].x, away.rooms[1].x, 1e-6), "two rooms side by side came back coincident");
 
   // The units guess measures the drawing, not its distance from the origin. Pooling x and y into one
-  // min/max answered "millimetres" for an 8 m room drawn in metres about a survey coordinate, which
+  // min/max answered "millimeters" for an 8 m room drawn in meters about a survey coordinate, which
   // makes it 8 mm and reports the failure as a layer problem.
   const metric = drawn(shell);
   ok(guessUnit({ ...metric, units: null }).id === "m", "an 8 m shell at the origin did not read as m");
@@ -1294,13 +1294,13 @@ export function check(): string {
   }, 1);
   ok(upstairs.rooms.length === 2, "the named floor of a two-storey file was not the one read");
   ok(upstairs.notes.some((n) => /2 floors/.test(n)), "a multi-storey file did not say so");
-  // Nothing recognisable is nothing, and the reader above turns that into a refusal rather than
+  // Nothing recognizable is nothing, and the reader above turns that into a refusal rather than
   // committing a blank drawing over somebody's house.
   ok(readPlan({ hello: "world" }).rooms.length === 0, "a file that is not a plan read as one");
 
   /* ---------------------------------------------------------- Benjamin's capture fixture */
 
-  /** His fixture, unchanged: one scanned bedroom, walls in centimetres about a centred origin,
+  /** His fixture, unchanged: one scanned bedroom, walls in centimeters about a centerd origin,
    *  a door and two windows pinned to walls by a fraction along them. The app that produced it
    *  reports 9.3 m², one door and two windows. */
   const capture = {
@@ -1327,7 +1327,7 @@ export function check(): string {
       stairs: [],
     }],
   };
-  ok(isCapture(capture), "a room capture was not recognised as one");
+  ok(isCapture(capture), "a room capture was not recognized as one");
   // A plan is not a capture, or every import would go through the wrong door.
   ok(!isCapture({ w: 10, h: 8, wall: 0.1, storeys: [], placement: { rooms: {}, devices: {} } }),
      "a plan was mistaken for a capture");

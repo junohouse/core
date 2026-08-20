@@ -206,7 +206,7 @@ mod tests {
             "unquoted values are normal in the wild"
         );
         assert_eq!(f.driver, "sony_display_ip_kdl50w800b.c4i");
-        // Unrecognised headers are kept rather than dropped: the field set is a vendor's to
+        // Unrecognized headers are kept rather than dropped: the field set is a vendor's to
         // change, and a driver author may need to match on something we have not heard of.
         assert_eq!(
             f.extra.get("config-url").map(String::as_str),

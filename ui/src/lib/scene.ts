@@ -17,7 +17,7 @@
  *
  * **A fixture explicitly off emits `off` alone.** Not `set_level{0}`, which asks the contract
  * whether zero is off or the dimmest on and gets a different answer per device, and not `off`
- * with a colour beside it, which is a command sent to a dark lamp.
+ * with a color beside it, which is a command sent to a dark lamp.
  *
  * They are enforced in [`tell`] rather than in [`steps`] — at the point a fixture is *told*
  * something, so the panel listing the composition shows what will be saved rather than a
@@ -70,7 +70,7 @@ export const composable = (b: Binding) => b.commands.filter((c) => !RELATIVE.has
  * because they are two ways of saying the same thing and core cannot tell which was meant.
  */
 export function tell(told: Told, command: string, args: Args): Told {
-  // Off is the whole message. A colour or a temperature beside it is a command sent to a lamp
+  // Off is the whole message. A color or a temperature beside it is a command sent to a lamp
   // that is not lit, which some drivers refuse and the rest silently drop.
   if (command === "off") return { off: {} };
   const next: Told = { ...told, [command]: args };
@@ -189,7 +189,7 @@ export const holdPreview = (back: Step[] | null) => { snapshot = back; };
  *  Only ever seen on a bulb that dims and nothing more, which is most of them. */
 const WARM = "#ffcc8a";
 
-/** How a fixture is showing: bright enough for an opacity, coloured well enough for a symbol. */
+/** How a fixture is showing: bright enough for an opacity, colored well enough for a symbol. */
 export type Lit = {
   /** 0–100, or `null` for a fixture that has never said anything and has not been told anything
    *  either. Drawn as an outline rather than as a dark lamp — "off" and "no idea" are different
@@ -206,7 +206,7 @@ const num = (v: unknown): number | null => (typeof v === "number" ? v : null);
  * The composed answer first is the whole reason this is a plan and not a list — the drawing shows
  * the scene before anything in the house has moved.
  *
- * `hsl()` rather than a hue/saturation conversion: it is a colour CSS and SVG both take directly,
+ * `hsl()` rather than a hue/saturation conversion: it is a color CSS and SVG both take directly,
  * and pulling `@uiw/color-convert` in here would end this module's bare-node check for one string.
  */
 export function lit(b: Binding, told?: Told): Lit {
@@ -341,13 +341,13 @@ export function check(): string {
 
   const cool = lit(bulb({ level: 50, kelvin: 6500 })).hex;
   const cosy = lit(bulb({ level: 50, kelvin: 2200 })).hex;
-  ok(cool !== cosy && cool.startsWith("#"), `kelvin did not colour the symbol: ${cool} ${cosy}`);
+  ok(cool !== cosy && cool.startsWith("#"), `kelvin did not color the symbol: ${cool} ${cosy}`);
   ok(lit(bulb({ level: 50 }), { set_cct: { kelvin: 2200 } }).hex === cosy,
-     "a composed temperature did not colour the symbol");
+     "a composed temperature did not color the symbol");
   ok(lit(bulb({ level: 50, hue: 210, sat: 80 })).hex === "hsl(210 80% 60%)",
-     "a colour bulb did not draw its colour");
+     "a color bulb did not draw its color");
   ok(lit(bulb({ level: 50, hue: 210, sat: 0 })).hex === WARM,
-     "a bulb sitting at zero saturation drew as a colour rather than as white");
+     "a bulb sitting at zero saturation drew as a color rather than as white");
 
   return "scene ok";
 }

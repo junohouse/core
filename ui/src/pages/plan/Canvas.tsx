@@ -1,9 +1,9 @@
 /**
- * The drawing board: one `<svg>` whose `viewBox` is metres, and the only file on this page that
+ * The drawing board: one `<svg>` whose `viewBox` is meters, and the only file on this page that
  * knows a pixel exists.
  *
  * That boundary is the point. Everything under the `viewBox` — `draw.tsx`, `lib/plan.ts`,
- * `lib/snap.ts`, the document itself — is in metres, and nothing below here has to be told how
+ * `lib/snap.ts`, the document itself — is in meters, and nothing below here has to be told how
  * wide the panel ended up. What crosses the line goes through `getScreenCTM()`: the browser's own
  * screen-to-user transform, which is exact under any `preserveAspectRatio` and a great deal less
  * code than working the letterboxing out by hand.
@@ -63,7 +63,7 @@ export type Mods = { shift: boolean; alt: boolean };
  * only thing that holds both the composition and the live project; this file draws it.
  */
 export type LightLayer = {
-  /** The lights on this floor, already coloured. Only `kind === "light"`, and groups already
+  /** The lights on this floor, already colored. Only `kind === "light"`, and groups already
    *  dropped by `lib/place.ts` — drawing a group as well as its members shows three cans four
    *  times, and telling both in one scene sends the same bulb two levels. */
   fixtures: Fixture[];
@@ -82,7 +82,7 @@ export type LightLayer = {
  * reason: the handles, the extents and anything measuring the picture all want the rectangle it
  * actually occupies on the page, not the one it would occupy if nobody had turned it. So the
  * `<image>` is laid out in the box before rotation — swapped on an odd quarter — and turned about
- * the box's own centre, which leaves it exactly inside the box the document describes.
+ * the box's own center, which leaves it exactly inside the box the document describes.
  *
  * `preserveAspectRatio="none"` is safe *because* nothing ever changes the aspect of the box against
  * the aspect of the picture: it arrives at the picture's own ratio from `fitUnderlay`, `calibrate`
@@ -108,12 +108,12 @@ function UnderlayImage({ href, at }: { href: string; at: Underlay }) {
   );
 }
 
-/** How far, in **pixels**, a snap reaches. Turned into metres against the live zoom before it
- *  reaches `snap()` — a fixed metre radius is a whole room at 3 m across and invisible at 60. */
+/** How far, in **pixels**, a snap reaches. Turned into meters against the live zoom before it
+ *  reaches `snap()` — a fixed meter radius is a whole room at 3 m across and invisible at 60. */
 const SNAP_PX = 14;
 
 /** The zoom range, as a multiple of "the whole canvas fits". Below a quarter the plan is a stamp;
- *  above sixteen a 5 cm step is a centimetre of screen and there is nothing left to see. */
+ *  above sixteen a 5 cm step is a centimeter of screen and there is nothing left to see. */
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 16;
 
@@ -178,7 +178,7 @@ export function Canvas({
    *  a scene, so it has to be able to be on at the same time as either. */
   coverage: boolean;
   /** The devices standing on **this** floor, already filtered by the page. A dot on another
-   *  storey is not drawn faintly or greyed — it is not drawn, because a plan is one floor and a
+   *  storey is not drawn faintly or grayed — it is not drawn, because a plan is one floor and a
    *  bulb from upstairs hanging over the kitchen is a drawing that says something false. */
   dots: Dot[];
   sel: Sel | null;
@@ -187,16 +187,16 @@ export function Canvas({
   view: Box;
   setView: (v: Box) => void;
   draft: Draft | null;
-  /** The snap radius in **metres** at the current zoom, handed up on every press so the page's
+  /** The snap radius in **meters** at the current zoom, handed up on every press so the page's
    *  snapping is in the same units it draws in. A callback rather than a number because it
    *  changes with every wheel notch and only the transform knows by how much. */
-  setNear: (metres: number) => void;
+  setNear: (meters: number) => void;
   grid: number;
   onDown: (at: Spot, target: Target, mods: Mods) => void;
   onMove: (at: Spot, mods: Mods) => void;
   onUp: (at: Spot, mods: Mods) => void;
-  /** A drag out of the tool strip or the device list, hovering, in metres. The page turns it into
-   *  a ghost; this file's whole part in it is the same screen-to-metres transform a press gets. */
+  /** A drag out of the tool strip or the device list, hovering, in meters. The page turns it into
+   *  a ghost; this file's whole part in it is the same screen-to-meters transform a press gets. */
   onDragTo: (at: Spot, mods: Mods) => void;
   /** The cursor has left the board. Whatever ghost is up has to go with it. */
   onDragOut: () => void;
@@ -240,17 +240,17 @@ export function Canvas({
     };
   }, []);
 
-  /** Screen to metres, through the browser's own transform. Doing this by hand means
+  /** Screen to meters, through the browser's own transform. Doing this by hand means
    *  reimplementing `preserveAspectRatio`'s letterboxing, and being a few pixels out on a
    *  drafting surface is being wrong. */
-  const metres = (e: { clientX: number; clientY: number }): Spot => {
+  const meters = (e: { clientX: number; clientY: number }): Spot => {
     const ctm = svg.current?.getScreenCTM();
     if (!ctm) return { x: 0, y: 0 };
     const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(ctm.inverse());
     return { x: p.x, y: p.y };
   };
 
-  /** Metres per pixel, off the same transform: `a` is the horizontal scale of the screen CTM. */
+  /** Meters per pixel, off the same transform: `a` is the horizontal scale of the screen CTM. */
   const perPixel = () => {
     const a = svg.current?.getScreenCTM()?.a;
     return a ? 1 / a : view.w / 800;
@@ -271,21 +271,21 @@ export function Canvas({
     // not make you choose a mode for.
     if (e.button === 1) {
       e.preventDefault();
-      panning.current = metres(e);
+      panning.current = meters(e);
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
     if (e.button !== 0) return;
     // Space held turns any drag into a pan, which is the other half of the same convention.
     if (space.current) {
-      panning.current = metres(e);
+      panning.current = meters(e);
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
     setNear(SNAP_PX * perPixel());
     dragging.current = true;
-    onDown(metres(e), targetOf(e), { shift: e.shiftKey, alt: e.altKey });
+    onDown(meters(e), targetOf(e), { shift: e.shiftKey, alt: e.altKey });
   };
 
   const move = (e: ReactPointerEvent<SVGSVGElement>) => {
@@ -293,13 +293,13 @@ export function Canvas({
       // Read the pointer's world position *before* the view moves, then shift the view by the
       // difference. Panning by a pixel delta divided by the scale drifts, because the scale it
       // divides by is the one from the frame it is compensating for.
-      const at = metres(e);
+      const at = meters(e);
       setView({ ...view, x: view.x - (at.x - panning.current.x), y: view.y - (at.y - panning.current.y) });
       return;
     }
     if (!dragging.current) return;
     setNear(SNAP_PX * perPixel());
-    onMove(metres(e), { shift: e.shiftKey, alt: e.altKey });
+    onMove(meters(e), { shift: e.shiftKey, alt: e.altKey });
   };
 
   const up = (e: ReactPointerEvent<SVGSVGElement>) => {
@@ -309,18 +309,18 @@ export function Canvas({
     }
     if (!dragging.current) return;
     dragging.current = false;
-    onUp(metres(e), { shift: e.shiftKey, alt: e.altKey });
+    onUp(meters(e), { shift: e.shiftKey, alt: e.altKey });
   };
 
   /**
    * Zoom about the cursor, not about the middle.
    *
    * Scaling the `viewBox` about the world point under the pointer keeps that point under the
-   * pointer even with `meet` letterboxing: the visible region and the `viewBox` share a centre
+   * pointer even with `meet` letterboxing: the visible region and the `viewBox` share a center
    * and scale together, so the same transform applies to both.
    */
   const wheel = (e: WheelEvent<SVGSVGElement>) => {
-    const at = metres(e);
+    const at = meters(e);
     const w = clamp(view.w * Math.exp(e.deltaY * 0.0015), plan.w / ZOOM_MAX, plan.w / ZOOM_MIN);
     const scale = w / view.w;
     setView({
@@ -360,7 +360,7 @@ export function Canvas({
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
     setNear(SNAP_PX * perPixel());
-    onDragTo(metres(e), { shift: e.shiftKey, alt: e.altKey });
+    onDragTo(meters(e), { shift: e.shiftKey, alt: e.altKey });
   };
 
   // Only the devices this layer is actually drawing. The lighting layer replaces the dots with
@@ -406,7 +406,7 @@ export function Canvas({
            if (file && /\.junodrv$/i.test(file.name)) return;
            e.preventDefault();
            if (file) { onDropFile(file); return; }
-           onDropAt(metres(e), { shift: e.shiftKey, alt: e.altKey },
+           onDropAt(meters(e), { shift: e.shiftKey, alt: e.altKey },
                     e.dataTransfer.getData(PLAN_MIME));
          }}
          // Native scrolling and the browser's own pan/zoom would fight every gesture here, and a

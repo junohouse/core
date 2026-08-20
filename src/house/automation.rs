@@ -114,7 +114,7 @@ pub enum Trigger {
     },
 }
 
-/// `op` is left out of a serialised rule when it is the default, so the format stays the one
+/// `op` is left out of a serialized rule when it is the default, so the format stays the one
 /// people were already writing by hand.
 fn is_default_cmp(op: &Cmp) -> bool {
     *op == Cmp::Eq
@@ -241,7 +241,7 @@ pub enum Action {
 /// A one-shot group of actions owned by Core until its deadline.
 ///
 /// This is deliberately not an automation: “turn the hall off in two minutes” is one request,
-/// not a standing rule that should remain in the household's automation list. It is serialised
+/// not a standing rule that should remain in the household's automation list. It is serialized
 /// separately by the store so the AI can disconnect—or Core can restart—without losing it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScheduledActions {

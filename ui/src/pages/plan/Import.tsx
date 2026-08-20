@@ -9,7 +9,7 @@
  * ## Nothing here writes the plan
  *
  * The panel produces a **candidate** and hands it upwards on every change, which the canvas draws
- * over the drawing in the accent colour. Pressing Accept is the only thing that turns it into
+ * over the drawing in the accent color. Pressing Accept is the only thing that turns it into
  * rooms, and from that moment they are ordinary rooms — snappable, editable, clamped, undoable.
  * That gap is the whole design: a DXF recovers walls by shape recognition, its mistakes look
  * plausible, and a plausibly-wrong wall becomes a wrong adjacency, which decides what "here" means
@@ -19,7 +19,7 @@
  * ## Which controls are here, and why those
  *
  * Units and layers, because those are the two decisions that are made wrong silently. A plan read
- * as metres when it was drawn in millimetres is a house three hundred metres across; picking the
+ * as meters when it was drawn in millimeters is a house three hundred meters across; picking the
  * wall layer is most of the recognition, done for free by somebody who can see the layer names.
  * The tolerance is here because the number of segments it squared is only meaningful next to the
  * knob that decided it.
@@ -30,7 +30,7 @@ import { X } from "lucide-react";
 import type { Storey } from "../../api";
 import { useDialog } from "../../components/Dialogs";
 import {
-  UNITS, guessUnit, read, recognise, wallLayers, type Candidate, type Source,
+  UNITS, guessUnit, read, recognize, wallLayers, type Candidate, type Source,
 } from "../../lib/import";
 import { toggleIn } from "../../lib/ui";
 import { Field } from "./Inspector";
@@ -82,7 +82,7 @@ export function Import({ file, storey, onPreview, onAccept, onClose }: {
   const candidate = useMemo((): Candidate | null => {
     if (!source) return null;
     if (source.kind !== "dxf") return source.candidate;
-    return recognise(source.dxf, layers, unit, tol);
+    return recognize(source.dxf, layers, unit, tol);
   }, [source, layers, unit, tol]);
 
   // The preview is the page's to draw, so it is pushed rather than returned — and cleared on the
@@ -147,8 +147,8 @@ export function Import({ file, storey, onPreview, onAccept, onClose }: {
                 {UNITS.map((u) => <option key={u.id} value={u.id}>{u.label}</option>)}
               </select>
             </label>
-            {/* The one failure that is completely silent. A plan read as metres when it was drawn
-                in millimetres is a house three hundred metres across, and nothing about it looks
+            {/* The one failure that is completely silent. A plan read as meters when it was drawn
+                in millimeters is a house three hundred meters across, and nothing about it looks
                 wrong except the numbers in the middle of every room. */}
             <p className="pl-hint">
               {guessUnit(source.dxf).why}. Check a room&rsquo;s area in the preview — if it reads

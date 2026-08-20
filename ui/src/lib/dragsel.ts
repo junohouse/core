@@ -18,7 +18,7 @@ export function dragPayload(deviceId: number, marked: Iterable<number>): string 
 }
 
 /** The devices a drop should act on, or `null` when the payload is a driver id dragged out of
- *  the catalogue rather than a row dragged out of the tree. */
+ *  the catalog rather than a row dragged out of the tree. */
 export function draggedDevices(payload: string): number[] | null {
   if (!payload.startsWith(PREFIX)) return null;
   const ids = payload

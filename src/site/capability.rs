@@ -16,7 +16,7 @@
 //! # Nothing here touches the network
 //!
 //! Verification is a signature check against a pinned key and a row read from `config.db`. That
-//! is not an optimisation — dealer access has to keep working when the uplink is the thing the
+//! is not an optimization — dealer access has to keep working when the uplink is the thing the
 //! dealer was called out to fix. It is also why revocation is expiry (see [`super`]): a
 //! revocation list would have to be fetched, which puts the uplink back in the path.
 //!
@@ -36,7 +36,7 @@ pub const DEALER_TTL: i64 = 3600;
 /// so there is one encoder, one decoder and one set of corners in this system rather than two.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capability {
-    /// The dealer organisation. What the household consented to, and what the audit trail names.
+    /// The dealer organization. What the household consented to, and what the audit trail names.
     pub dealer: String,
     /// The individual technician, so an audit line names a person and not just a company.
     #[serde(default)]

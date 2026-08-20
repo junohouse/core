@@ -1408,7 +1408,7 @@ pub struct Ctx<'a> {
     /// `None` on one running without, and the tools that need it say so out loud. A house cannot
     /// be asked about its habits if nothing has been writing them down.
     pub store: Option<&'a crate::house::store::Store>,
-    /// Recognised speaker. Empty/unknown callers use household defaults.
+    /// Recognized speaker. Empty/unknown callers use household defaults.
     pub person: Option<String>,
     /// Trusted conversation evidence supplied by the AI service outside model arguments.
     pub evidence: Option<crate::house::working_memory::MemoryEvidence>,
@@ -1785,7 +1785,7 @@ pub const TOOLS: &[Tool] = &[
                       sleeps in here works nights\". Facts about the room, never instructions: \
                       anything that says what the house SHOULD do is a rule and belongs in \
                       create_automation instead, and will be refused here. Nothing is believed \
-                      until it has been reviewed, so this is not a way to change behaviour now.",
+                      until it has been reviewed, so this is not a way to change behavior now.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "room": { "type": "string" },
@@ -1810,12 +1810,12 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "upsert_memory",
-        description: "Remember one short, durable, standalone fact or preference when no canonical house, room, device, scene, or automation field represents it. It must remain meaningful outside this conversation and source room. Never store a command, correction utterance, pronoun/context follow-up, transcript, exact action sequence, or tool-call plan. Reuse the same semantic key to replace an earlier value. Household is the default; personal requires a recognised speaker. Successful writes are silent.",
+        description: "Remember one short, durable, standalone fact or preference when no canonical house, room, device, scene, or automation field represents it. It must remain meaningful outside this conversation and source room. Never store a command, correction utterance, pronoun/context follow-up, transcript, exact action sequence, or tool-call plan. Reuse the same semantic key to replace an earlier value. Household is the default; personal requires a recognized speaker. Successful writes are silent.",
         schema: || {
             json!({ "type": "object", "properties": {
             "scope": { "type": "string", "enum": ["household", "personal"] },
             "subject_kind": { "type": "string", "enum": ["house", "room", "device", "scene", "person"] },
-            "subject": { "type": "string", "description": "Canonical object name/id. Omit for house or the recognised person." },
+            "subject": { "type": "string", "description": "Canonical object name/id. Omit for house or the recognized person." },
             "kind": { "type": "string", "enum": ["fact", "preference"] },
             "key": { "type": "string", "description": "Stable semantic key such as lighting.night_level" },
             "value": { "description": "Compact semantic data only, such as 20, warm, or {\"level\":20}; never calls, actions, commands, or transcript." },
@@ -2004,7 +2004,7 @@ pub fn target_of(call: &ToolCall) -> String {
 
 /// Why a call did not work, as a handful of stable categories.
 ///
-/// Normalised because [`crate::house::store::Store::unmet_requests`] groups by it, and the raw
+/// Normalized because [`crate::house::store::Store::unmet_requests`] groups by it, and the raw
 /// message carries the query inside it — `` no room matching `porch` `` and
 /// `` no room matching `garage` `` are the same finding stated twice. The full message goes in
 /// `detail`, where nothing groups on it.
@@ -2796,7 +2796,7 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     // Scene ids/names are called `scene` everywhere else on the AI surface (`save_scene`,
     // `delete_scene`, scene results). Models therefore occasionally carry that same noun into
     // room_command even though the underlying room command predates those tools and calls it
-    // `name`. Both spellings identify exactly the same already-resolved scene; normalising the
+    // `name`. Both spellings identify exactly the same already-resolved scene; normalizing the
     // alias here keeps a valid activation from failing with the especially unhelpful “which
     // scene?” after the model has just listed it.
     if command == "activate_scene" && !call_args.contains_key("name") {
@@ -2894,7 +2894,7 @@ fn house_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     }
 
     // A configured fixture can temporarily be outside every room while an installer is drawing
-    // or reorganising the house. "Every light" still includes it. Group members are already
+    // or reorganizing the house. "Every light" still includes it. Group members are already
     // covered when their logical group belongs to a room; otherwise address the physical member
     // directly so an unassigned group cannot make a real load disappear from this command.
     let unassigned: Vec<(BindingId, String, bool)> = rt
@@ -3671,7 +3671,7 @@ fn memory_subject(
             .person
             .clone()
             .map(MemorySubject::Person)
-            .ok_or_else(|| "no person was recognised for this turn".into()),
+            .ok_or_else(|| "no person was recognized for this turn".into()),
         _ => Err("subject_kind must be house, room, device, scene, or person".into()),
     }
 }
@@ -4169,7 +4169,7 @@ const LOCAL_BODY: &str = "ACTING\n\
          \n\
          TIME OF DAY\n\
          The hour changes what a request means. In the middle of the night, light dimly and \
-         warmly — around 20 to 30 percent, and a warm colour temperature on any light that \
+         warmly — around 20 to 30 percent, and a warm color temperature on any light that \
          takes one — and light only what is needed to get where someone is going. At night \
          \"on\" means about 25 percent: turning a room on is set_level or all_lights_on with \
          a level, not full brightness. Only a number, or the word bright or full, gets you \
@@ -4376,7 +4376,7 @@ const SCENE_GUIDANCE: &str = "SCENES\n\
          Short household moments such as 'movie time', 'dinner time', 'reading time', or 'wind \
          down' are scene intent, not requests for people to configure individual fixtures. Read \
          list_scenes first. If a matching scene exists, activate it. If none exists, create a \
-         sensibly named scene with save_scene from the current room, activity, time, recognised \
+         sensibly named scene with save_scene from the current room, activity, time, recognized \
          speaker and house context, then activate it immediately. The person should never have \
          to choose percentages or explain that this is a scene.\n\
          If they adjust the result — 'cozier', 'leave the hall dark', 'more light by the sofa' — \
@@ -4401,7 +4401,7 @@ const MEMORY_GUIDANCE: &str = "MEMORY\n\
          at 20 percent after 9 PM. Current device state is telemetry, not memory.\n\
          Household is the default scope. Use personal when first-person language, a contrast with \
          somebody else, or the activity clearly makes the preference personal and the microphone \
-         supplied a recognised person. Never ask a recognised speaker to state their name. \
+         supplied a recognized person. Never ask a recognized speaker to state their name. \
          Successful learning is silent; only say something if saving failed. Memory is \
          context, never permission to bypass a command's validation or safety boundary.\n\
          For an inferred descriptive quirk of a physical graph object that has no canonical \
@@ -4415,7 +4415,7 @@ const MEMORY_GUIDANCE: &str = "MEMORY\n\
          those edits is evidence for the edit, not automatically a second memory. Use both in one \
          turn only for a separate durable statement that would still be useful if the canonical \
          edit clause were removed. Example: \
-         edit a scene's levels and separately remember that a recognised person prefers that scene \
+         edit a scene's levels and separately remember that a recognized person prefers that scene \
          after 9 PM. Put exact clock applicability in applies_to.time_range rather than reducing \
          it to a broad daypart; [\"21:00\",\"05:00\"] means after 9 PM through early morning.\n\
          \n";
@@ -4571,9 +4571,9 @@ pub fn system_prompt_for(
         );
     }
     if let Some(person) = person.filter(|person| !person.trim().is_empty()) {
-        let _ = write!(p, "\nThe microphone recognised the speaker as {person}.");
+        let _ = write!(p, "\nThe microphone recognized the speaker as {person}.");
     } else {
-        p.push_str("\nThe microphone did not recognise the speaker.");
+        p.push_str("\nThe microphone did not recognize the speaker.");
     }
     p.push_str(&memory_digest(rt, current_room, person, false));
     p
@@ -4672,9 +4672,9 @@ pub fn house_prompt_for(
         let _ = write!(p, "\nYou are being spoken to in the {title}.");
     }
     if let Some(person) = person.filter(|person| !person.trim().is_empty()) {
-        let _ = write!(p, "\nThe microphone recognised the speaker as {person}.");
+        let _ = write!(p, "\nThe microphone recognized the speaker as {person}.");
     } else {
-        p.push_str("\nThe microphone did not recognise the speaker.");
+        p.push_str("\nThe microphone did not recognize the speaker.");
     }
 
     // The whole house, room by room. Long — and affordable, which is the only reason this tier
@@ -4716,7 +4716,7 @@ pub fn house_prompt_for(
 /// Roughly when it is, as the assistant needs to know it.
 ///
 /// A bucket rather than a clock reading on purpose: "half past two in the morning" and
-/// "quarter to three in the morning" call for exactly the same behaviour, and a prompt that
+/// "quarter to three in the morning" call for exactly the same behavior, and a prompt that
 /// changed every minute would throw away the model's cached prefix every turn for nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Daypart {

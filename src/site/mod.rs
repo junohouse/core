@@ -57,7 +57,7 @@ pub const CLOUD_KEY: &str = "site.cloud_pubkey";
 ///
 /// Cheap to build — deriving an Ed25519 keypair from a stored seed is microseconds — so it is
 /// loaded per request rather than held somewhere and threaded through every call site. That is
-/// not an optimisation deferred; it is the reason there is no `Arc<Mutex<Identity>>` anywhere.
+/// not an optimization deferred; it is the reason there is no `Arc<Mutex<Identity>>` anywhere.
 pub struct Identity {
     /// Never leaves this struct, never leaves the process, never goes in a log line.
     keypair: ring::signature::Ed25519KeyPair,

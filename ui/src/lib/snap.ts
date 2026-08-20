@@ -6,17 +6,17 @@
  * is a drawing where two rooms do not share a wall — which core reads as no adjacency, which
  * reads to the model as a house whose kitchen is next to nothing.
  *
- * ## The order is the whole behaviour
+ * ## The order is the whole behavior
  *
  * Candidates are offered in one fixed priority order and **the first one within `near` wins**:
  * a box corner, an edge midpoint, the perpendicular foot from where the gesture started, the
  * extension of an edge's own line, the axis lock, and only then the grid. Nearest-overall would
  * be easier to write and wrong in the one case that matters: with a 5 cm grid every corner has a
  * grid slot within 2.5 cm of it, so nearest-overall means the grid always wins and every wall
- * lands a centimetre or two short of its neighbour.
+ * lands a centimeter or two short of its neighbour.
  *
- * `near` is a radius **in metres**, worked out by the caller from a pixel radius and the current
- * zoom. That is the one place pixels touch geometry and they have to: a fixed metre radius is a
+ * `near` is a radius **in meters**, worked out by the caller from a pixel radius and the current
+ * zoom. That is the one place pixels touch geometry and they have to: a fixed meter radius is a
  * whole room at 3 m across and invisible at 60, and a tool that only snaps at one zoom is a tool
  * nobody trusts at either end.
  *
@@ -36,7 +36,7 @@ export type SnapBox = { id: string; x: number; y: number; w: number; h: number }
 
 export type SnapWorld = {
   boxes: SnapBox[];
-  /** The grid step in metres. Zero is a grid with no step — every point is on it — which is what
+  /** The grid step in meters. Zero is a grid with no step — every point is on it — which is what
    *  turning the grid off means rather than a reason to hand back nothing. */
   grid: number;
   /** Shift. Forces the axis lock however far off the axis the pointer has wandered, which is why
@@ -263,7 +263,7 @@ export function check(): string {
   const ext = snap({ x: 7, y: 0.05 }, world(), near);
   ok(ext.kind === "ext" && ext.x === 7 && ext.y === 0, `an extension came back as ${ext.kind}`);
 
-  // Axis lock is judged by angle, not by distance: 1.1° over five metres is 10 cm off, which no
+  // Axis lock is judged by angle, not by distance: 1.1° over five meters is 10 cm off, which no
   // snap radius would have caught.
   const axis = snap({ x: 5, y: 0.1 }, { boxes: [], grid: 0.05 }, near, { x: 0, y: 0 });
   ok(axis.kind === "axis" && axis.y === 0, `a 1° line was not straightened: ${axis.kind}`);

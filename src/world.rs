@@ -1,9 +1,9 @@
 //! The physical world model: floors, barriers, placed devices, and the deterministic geometry
 //! an automation needs to explain its real-world effect.
 //!
-//! This deliberately is not a CAD system. It records the facts that change automation behaviour
+//! This deliberately is not a CAD system. It records the facts that change automation behavior
 //! — where a sensor can see, where a light reaches, and what a wall, opening, or stairwell lets
-//! through — in metres and from one source of truth.
+//! through — in meters and from one source of truth.
 
 use crate::driver::Args;
 use crate::house::project::{BindingId, Project};
@@ -62,7 +62,7 @@ pub enum CoverageKind {
     /// A ceiling lamp or ordinary device whose direction does not matter.
     #[default]
     Omni,
-    /// A spotlight or a pointed sensor. `heading_deg` points into the centre of the cone.
+    /// A spotlight or a pointed sensor. `heading_deg` points into the center of the cone.
     Cone,
 }
 
@@ -85,7 +85,7 @@ pub enum MountKind {
 pub struct Opening {
     pub id: String,
     pub kind: OpeningKind,
-    /// Distance from the boundary's start point, in metres.
+    /// Distance from the boundary's start point, in meters.
     pub at: f64,
     pub width: f64,
     /// The source editor's opening family — `sliding`, `casement`, `pocket`, and so on.
@@ -113,7 +113,7 @@ pub struct Boundary {
     pub start: Point,
     pub end: Point,
     pub kind: BoundaryKind,
-    /// Metres above the finished floor. Full walls use the floor's `ceiling_height`.
+    /// Meters above the finished floor. Full walls use the floor's `ceiling_height`.
     #[serde(default)]
     pub height: f64,
     /// Thickness is not relevant to ray casting, but is a real part of a drawn plan and is
@@ -187,9 +187,9 @@ pub struct Connector {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Furniture {
     pub id: String,
-    /// A concise catalogue-style type, for example `sofa`, `dining_table`, or `fridge`.
+    /// A concise catalog-style type, for example `sofa`, `dining_table`, or `fridge`.
     pub kind: String,
-    /// Centre point, in metres relative to this floor.
+    /// Center point, in meters relative to this floor.
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -359,7 +359,7 @@ fn default_ceiling() -> f64 {
 pub struct Coverage {
     #[serde(default)]
     pub kind: CoverageKind,
-    /// Metres from the placed binding. Zero means "not modelled yet".
+    /// Meters from the placed binding. Zero means "not modelled yet".
     #[serde(default)]
     pub range: f64,
     /// Degrees, only meaningful for `cone`.
@@ -411,7 +411,7 @@ pub struct MicrophonePose {
     pub y: f64,
     #[serde(default)]
     pub height: f64,
-    /// Local floor-plan heading from array centre toward the USB/notched edge. XVF beam 0° points
+    /// Local floor-plan heading from array center toward the USB/notched edge. XVF beam 0° points
     /// along this line, then measured angles increase clockwise in SVG/plan coordinates.
     #[serde(default)]
     pub usb_heading_deg: f64,
@@ -442,7 +442,7 @@ pub struct WorldModel {
     /// different physical places, while a bridge has no reason to appear on a plan at all.
     #[serde(default)]
     pub placements: BTreeMap<BindingId, DevicePose>,
-    /// ReSpeaker id to its fixed array centre and USB zero-degree reference.
+    /// ReSpeaker id to its fixed array center and USB zero-degree reference.
     #[serde(default)]
     pub microphones: BTreeMap<String, MicrophonePose>,
     /// User supplied symbols that floor-plan editors keep at project scope. They are kept with
@@ -1081,7 +1081,7 @@ impl WorldModel {
                     "usb_heading_deg": pose.usb_heading_deg,
                     "house_usb_heading_deg": house_heading,
                     "usb_bearing_deg": normalized_bearing(self.north_bearing_deg + 90.0 + house_heading),
-                    "angle_reference": "XVF voice beam 0 degrees points from the array centre toward the USB/notched edge",
+                    "angle_reference": "XVF voice beam 0 degrees points from the array center toward the USB/notched edge",
                 }))
             }).collect::<Vec<_>>(),
         })
@@ -1576,7 +1576,7 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
             };
             let width = number(stair, "width").unwrap_or(100.0).abs();
             let depth = number(stair, "depth").unwrap_or(200.0).abs();
-            // OpenPlan positions stairs by their centre, then draws each stair type in local
+            // OpenPlan positions stairs by their center, then draws each stair type in local
             // coordinates. L stairs turn right after the landing and therefore extend beyond
             // their nominal width. Include that real, rotated footprint in the import bounds.
             let style = text(stair, "stairType").to_lowercase();
@@ -1663,13 +1663,13 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
             min_y = min_y.min(position.y);
             max_y = max_y.max(position.y);
         }
-        // Captures may be centred on zero and commonly use centimetres. Translate them into a
-        // positive, metre-based canvas before storing, so the validator and every UI see one
+        // Captures may be centerd on zero and commonly use centimeters. Translate them into a
+        // positive, meter-based canvas before storing, so the validator and every UI see one
         // coordinate system.
         let span = (max_x - min_x).max(max_y - min_y);
         let scale = if span > MAX_FLOOR { 100.0 } else { 1.0 };
         for boundary in &mut floor.boundaries {
-            // Preserve the source coordinates exactly. A scanner's three-centimetre skew can
+            // Preserve the source coordinates exactly. A scanner's three-centimeter skew can
             // be a genuine angled wall, and an imported drawing must not silently redraw it.
             boundary.start.x = (boundary.start.x - min_x) / scale + 0.5;
             boundary.start.y = (boundary.start.y - min_y) / scale + 0.5;
@@ -1703,9 +1703,9 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
                     continue;
                 };
                 let len = segment_length(&boundary.start, &boundary.end);
-                // Capture applications store `position` at the *centre* of a door/window.
+                // Capture applications store `position` at the *center* of a door/window.
                 // World openings store their leading-edge offset because that is what makes
-                // `at + width <= boundary length` directly checkable. Treating a centred 311 cm
+                // `at + width <= boundary length` directly checkable. Treating a centerd 311 cm
                 // window as an edge offset was the source of the apparent overhangs on imports.
                 let width = opening
                     .get("width")
@@ -1713,13 +1713,13 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
                     .map(|width| width / scale)
                     .unwrap_or(if kind == "doors" { 0.9 } else { 1.2 })
                     .clamp(MIN_SPAN, len.max(MIN_SPAN));
-                let centre = opening
+                let center = opening
                     .get("position")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.5)
                     .clamp(0.0, 1.0)
                     * len;
-                let at = (centre - width / 2.0).clamp(0.0, (len - width).max(0.0));
+                let at = (center - width / 2.0).clamp(0.0, (len - width).max(0.0));
                 boundary.openings.push(Opening {
                     id: source_id(opening, kind, oi),
                     kind: if kind == "doors" {
@@ -2040,14 +2040,14 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
                     y: point.x * angle.sin() + point.y * angle.cos(),
                 }
             };
-            let lower_centre = rotate(
+            let lower_center = rotate(
                 Point {
                     x: lower_rect.x + lower_rect.w / 2.0,
                     y: lower_rect.y + lower_rect.h / 2.0,
                 },
                 lower.heading_deg,
             );
-            let upper_centre = rotate(
+            let upper_center = rotate(
                 Point {
                     x: upper_rect.x + upper_rect.w / 2.0,
                     y: upper_rect.y + upper_rect.h / 2.0,
@@ -2055,8 +2055,8 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
                 upper.heading_deg,
             );
             upper.origin = Point {
-                x: lower.origin.x + lower_centre.x - upper_centre.x,
-                y: lower.origin.y + lower_centre.y - upper_centre.y,
+                x: lower.origin.x + lower_center.x - upper_center.x,
+                y: lower.origin.y + lower_center.y - upper_center.y,
             };
             report.push(format!(
                 "Linked and aligned {} stair `{lower_id}` to {} stair `{upper_id}`.",
@@ -2180,14 +2180,14 @@ fn polygon_from_walls(boundaries: &[Boundary], ids: &[String]) -> Option<Vec<Poi
 
 fn same_point(a: &Point, b: &Point) -> bool {
     // Scanned drawings commonly put the two ends of an otherwise continuous wall a few
-    // decimetres apart. This comparison is used only while closing one room's explicit wall
+    // decimeters apart. This comparison is used only while closing one room's explicit wall
     // list, so a 30 cm tolerance reconnects that capture noise without joining unrelated
     // walls from elsewhere on the plan.
     (a.x - b.x).abs() < 0.30 && (a.y - b.y).abs() < 0.30
 }
 
 /// Open3D furniture expresses its base dimensions in capture units and can scale each drawing
-/// axis independently. A few catalogue items omit their dimensions, so use a conservative
+/// axis independently. A few catalog items omit their dimensions, so use a conservative
 /// real-world footprint rather than dropping them from the plan.
 fn capture_furniture_size(value: &Value) -> (f64, f64) {
     let kind = value
@@ -2624,7 +2624,7 @@ fn covers(pose: &DevicePose, target: Point) -> bool {
 /// Whether a coverage footprint reaches any useful part of a named polygon. The centroid is a
 /// useful representative point for whole-room coverage, but not the definition of intersection:
 /// a wall fixture on the edge of a large foyer can visibly light that foyer without reaching its
-/// centre at a low dimmer level.
+/// center at a low dimmer level.
 fn reaches_space(floor: &Floor, pose: &DevicePose, space: &Space) -> bool {
     let Some(middle) = centroid(&space.points) else {
         return false;
@@ -2696,11 +2696,11 @@ fn blocked(floor: &Floor, from: Point, to: Point, ray_height: f64) -> bool {
             }
             // An archway is a real opening only over its own span. Doors and windows remain
             // opaque in this static model because their live open/closed state is not geometry.
-            let metres = along * segment_length(&b.start, &b.end);
+            let meters = along * segment_length(&b.start, &b.end);
             !b.openings.iter().any(|opening| {
                 opening.kind == OpeningKind::Archway
-                    && metres >= opening.at
-                    && metres <= opening.at + opening.width
+                    && meters >= opening.at
+                    && meters <= opening.at + opening.width
             })
         })
 }
@@ -3102,9 +3102,9 @@ capabilities = { dimmer = true }
     }
 
     #[test]
-    fn centred_capture_openings_and_small_scan_skew_import_cleanly() {
-        // The common scanner shape: centimetres, opening centres expressed as fractions, and a
-        // wall whose two x values differ by three centimetres. All three are present in
+    fn centerd_capture_openings_and_small_scan_skew_import_cleanly() {
+        // The common scanner shape: centimeters, opening centers expressed as fractions, and a
+        // wall whose two x values differ by three centimeters. All three are present in
         // scanner exports and none should turn a usable capture into a rejected world model.
         let capture = serde_json::json!({
             "floors": [{

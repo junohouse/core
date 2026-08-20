@@ -7,7 +7,7 @@
 # it's not" — an error about the wrong repository entirely.
 [workspace]
 
-# Drivers are dynamic libraries loaded at runtime; optimising them is worth the build time,
+# Drivers are dynamic libraries loaded at runtime; optimizing them is worth the build time,
 # and a debug-sized dylib is several times larger to ship.
 [profile.release]
 opt-level = 2

@@ -297,7 +297,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 {/* The project's tree rows, because this is the same list a moment before it
                     becomes that tree. It was a run of checkboxes with a kind chip and a
                     sentence of prose per row: three lamps that differ only in name were three
-                    lines of "COLOUR LIGHT — bridge reports it on", which is a column of
+                    lines of "COLOR LIGHT — bridge reports it on", which is a column of
                     identical text either side of the one word that matters. */}
                 {g.rows.map(({ candidate: c, index: i }) => (
                   <label className={"tw-row" + (picked.has(i) ? " sel" : "")} key={i}>

@@ -109,7 +109,7 @@ fn cache(agent: Agent) -> &'static Cache {
 /// `http://host:port` for an agent, if there is one.
 pub fn find(agent: Agent) -> Option<String> {
     if let Some(configured) = agent.configured() {
-        return Some(normalise(&configured));
+        return Some(normalize(&configured));
     }
 
     {
@@ -139,7 +139,7 @@ pub fn find(agent: Agent) -> Option<String> {
 /// Forgiving on purpose: somebody will write this four ways in a unit file or a compose file, and
 /// three of them producing a URL with two slashes in it is a failure nobody would guess from the
 /// symptom.
-fn normalise(configured: &str) -> String {
+fn normalize(configured: &str) -> String {
     let base = configured.trim().trim_end_matches('/');
     if base.contains("://") {
         base.to_string()
@@ -219,7 +219,7 @@ pub fn present() -> Value {
 mod tests {
     use super::*;
 
-    /// The configured form is the one that has to be forgiving — see [`normalise`].
+    /// The configured form is the one that has to be forgiving — see [`normalize`].
     ///
     /// Tested as a pure function rather than through `find`: environment variables are
     /// process-global, so two tests that set one race each other under the test harness's
@@ -232,10 +232,10 @@ mod tests {
             "http://127.0.0.1:7440",
             "http://127.0.0.1:7440/",
         ] {
-            assert_eq!(normalise(written), "http://127.0.0.1:7440", "written as {written:?}");
+            assert_eq!(normalize(written), "http://127.0.0.1:7440", "written as {written:?}");
         }
         // An explicit scheme is kept, because somebody putting one there means it.
-        assert_eq!(normalise("https://netmon.example:443"), "https://netmon.example:443");
+        assert_eq!(normalize("https://netmon.example:443"), "https://netmon.example:443");
     }
 
     /// A single cache shared between the two would hand a controller the system monitor's

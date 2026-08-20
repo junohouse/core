@@ -16,7 +16,7 @@ export function restoreAiTestSuite(project: Project): AiTestScenario[] {
     const parsed = JSON.parse(localStorage.getItem(AI_TEST_STORAGE_KEY) ?? "null") as unknown;
     if (Array.isArray(parsed) && parsed.length > 0
       && parsed.every((item) => item && typeof item === "object")) {
-      const current = parsed.map(normaliseBenchmark);
+      const current = parsed.map(normalizeBenchmark);
       const seeded = new Map(seedScenarios(project).map((scenario) => [scenario.id, scenario]));
       return current.map((scenario) => {
         const replacement = seeded.get(scenario.id);
@@ -31,7 +31,7 @@ export function restoreAiTestSuite(project: Project): AiTestScenario[] {
     const reviewSuite = JSON.parse(localStorage.getItem(REVIEW_SUITE_KEY) ?? "null") as unknown;
     if (Array.isArray(reviewSuite) && reviewSuite.length > 0
       && reviewSuite.every((item) => item && typeof item === "object")) {
-      return reviewSuite.map(normaliseBenchmark);
+      return reviewSuite.map(normalizeBenchmark);
     }
     // Earlier drafts used implementation language, overly rigid oracles, or made people choose
     // percentages. Replace their built-ins while retaining scenarios authored or imported by the
@@ -42,7 +42,7 @@ export function restoreAiTestSuite(project: Project): AiTestScenario[] {
       ?? localStorage.getItem(LEGACY_STORAGE_KEY) ?? "null") as unknown;
     const custom = Array.isArray(previous)
       ? (previous as AiTestScenario[]).filter((scenario) => scenario?.custom === true)
-        .map(normaliseBenchmark) : [];
+        .map(normalizeBenchmark) : [];
     return [...seedScenarios(project), ...custom];
   } catch {
     // A corrupt local review file should not take the Configurator down.
@@ -50,7 +50,7 @@ export function restoreAiTestSuite(project: Project): AiTestScenario[] {
   return seedScenarios(project);
 }
 
-function normaliseBenchmark(value: unknown): AiTestScenario {
+function normalizeBenchmark(value: unknown): AiTestScenario {
   const legacy = value as AiTestScenario & { verdict?: string };
   const existing = legacy.benchmark;
   const status = existing?.status === "saved" || existing?.status === "draft"
@@ -85,7 +85,7 @@ export function mergeSharedAiTestSuite(
   const latest = new Map<string, AiTestScenario>();
   for (const value of shared) {
     if (!value || typeof value !== "object") continue;
-    const scenario = normaliseBenchmark(value);
+    const scenario = normalizeBenchmark(value);
     if (!scenario.id || !scenario.title || !scenario.room || !scenario.why
       || !Array.isArray(scenario.prompts) || scenario.prompts.length < 1
       || !Array.isArray(scenario.setup) || !Array.isArray(scenario.expected)

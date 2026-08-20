@@ -99,7 +99,7 @@ are load-bearing in a way the positive cases are not.
 - **Refuse at the boundary, not in the middle.** A command a device cannot do should not
   exist in its resolved contract. Nothing downstream should ever need to handle it.
 - **`ponytail:` comments mark deliberate shortcuts** with the ceiling and the upgrade path.
-  Search for them before optimising anything. The tz one in `automation.rs` is now load-bearing
+  Search for them before optimizing anything. The tz one in `automation.rs` is now load-bearing
   in a new way: the miner *derives* clock times from timestamps, so a fixed UTC offset makes
   every learned morning rule shift an hour in March. That is the moment the comment was written
   for — sun-relative rules dodge it where a habit plausibly follows the sun, and the rest is

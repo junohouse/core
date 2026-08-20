@@ -6,9 +6,9 @@
  * can be typed here, and every value typed here goes through the same clamps a gesture does, so a
  * `PUT` can never be refused for something somebody typed either.
  *
- * Lengths are shown in **centimetres** (or feet), never metres. That is what a dimension chain on
+ * Lengths are shown in **centimeters** (or feet), never meters. That is what a dimension chain on
  * an architectural drawing carries — `347`, not `3.47 m` — and it keeps every number on the plan
- * an integer. The document underneath stays metres; see `lib/units.ts`.
+ * an integer. The document underneath stays meters; see `lib/units.ts`.
  *
  * A shape is parameters, not points, and this panel is the plainest statement of that: rotating
  * is four buttons that step `turn`, and an L's bite is two percentages. Nothing here can produce
@@ -27,7 +27,7 @@ import {
   LANDING_MAX, LANDING_MIN, MAX_PLAN, MIN_ITEM, MIN_ROOM, OPENING_MIN, STEPS_MAX, STEPS_MIN, area,
   clampItem, clampOpening, clampRoom, polygon,
 } from "../../lib/plan";
-import { area as showArea, fromMetres, inputUnit, toMetres, type Unit } from "../../lib/units";
+import { area as showArea, fromMeters, inputUnit, toMeters, type Unit } from "../../lib/units";
 import { cx } from "../../lib/ui";
 import type { Sel } from "./draw";
 
@@ -50,7 +50,7 @@ export function Field({ label, value, lo, hi, step = 1, suffix, disabled, wrap, 
   hi: number;
   step?: number;
   suffix?: string;
-  /** Greyed rather than gone. A control that vanishes when a dropdown changes reads as a bug, and
+  /** Grayed rather than gone. A control that vanishes when a dropdown changes reads as a bug, and
    *  the sill is only meaningful on a half wall. */
   disabled?: boolean;
   /** An angle, where `lo`–`hi` is a circle rather than a pair of ends to stop at. 400° is 40°,
@@ -153,7 +153,7 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
   const u = unit;
   const cm = inputUnit(u);
   /** A length bound, in whatever unit the fields are showing. */
-  const at = (metres: number) => fromMetres(metres, u);
+  const at = (meters: number) => fromMeters(meters, u);
 
   /** The floor's own ceiling, or the tallest one may be where nobody has measured. Core bounds a
    *  mounting height the same two ways. */
@@ -223,10 +223,10 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
             <p className="sub">{dot.name} — {dot.kind}</p>
             <Field label="X" value={at(dot.x)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => pose({ x: toMetres(v, u) })} />
+                   onChange={(v) => pose({ x: toMeters(v, u) })} />
             <Field label="Y" value={at(dot.y)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => pose({ y: toMetres(v, u) })} />
+                   onChange={(v) => pose({ y: toMeters(v, u) })} />
 
             {/* How high it is mounted, against this floor's own ceiling where somebody has
                 measured one — and against the tallest a ceiling may be where nobody has. Core
@@ -237,7 +237,7 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
             <div className="group">Where it points</div>
             <Field label="Height" value={at(dot.height ?? 0)} lo={0} hi={at(ceiling)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => pose({ height: toMetres(v, u) })} />
+                   onChange={(v) => pose({ height: toMeters(v, u) })} />
             <Field label="Heading" value={Math.round(dot.heading_deg ?? 0)} lo={0} hi={360} step={5}
                    suffix="°" disabled={dot.coverage?.kind !== "cone"} wrap
                    onChange={(v) => pose({ heading_deg: v })} />
@@ -271,7 +271,7 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
                 <Field label="Reach" value={at(dot.coverage.range)} lo={0} hi={at(MAX_PLAN)}
                        suffix={cm} step={u === "metric" ? 10 : 1}
                        onChange={(v) => pose({
-                         coverage: { ...dot.coverage!, range: toMetres(v, u) },
+                         coverage: { ...dot.coverage!, range: toMeters(v, u) },
                        })} />
                 <Field label="Beam" value={Math.round(dot.coverage.beam_deg)} lo={BEAM_MIN}
                        hi={BEAM_MAX} step={5} suffix="°"
@@ -308,16 +308,16 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
             <div className="group">Box</div>
             <Field label="X" value={at(room.x)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putRoom({ ...room, x: toMetres(v, u) })} />
+                   onChange={(v) => putRoom({ ...room, x: toMeters(v, u) })} />
             <Field label="Y" value={at(room.y)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putRoom({ ...room, y: toMetres(v, u) })} />
+                   onChange={(v) => putRoom({ ...room, y: toMeters(v, u) })} />
             <Field label="Width" value={at(room.w)} lo={at(MIN_ROOM)} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putRoom({ ...room, w: toMetres(v, u) })} />
+                   onChange={(v) => putRoom({ ...room, w: toMeters(v, u) })} />
             <Field label="Height" value={at(room.h)} lo={at(MIN_ROOM)} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putRoom({ ...room, h: toMetres(v, u) })} />
+                   onChange={(v) => putRoom({ ...room, h: toMeters(v, u) })} />
 
             <div className="group">Shape</div>
             <label className="pl-num">
@@ -383,7 +383,7 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
             </label>
             <Field label="Width" value={at(opening.width)} lo={at(OPENING_MIN)} hi={at(MAX_PLAN)}
                    suffix={cm} step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putOpening({ ...opening, width: toMetres(v, u) })} />
+                   onChange={(v) => putOpening({ ...opening, width: toMeters(v, u) })} />
             {/* Only a half wall may have one, and core refuses the document by name for a height
                 on anything else — so the field is disabled rather than hidden.
 
@@ -400,7 +400,7 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
             <Field label="Sill" value={at(opening.height ?? 0)} lo={0} hi={at(HALF_WALL_MAX)}
                    suffix={cm} step={u === "metric" ? 5 : 0.5}
                    disabled={opening.kind !== "halfwall"}
-                   onChange={(v) => putOpening({ ...opening, height: toMetres(v, u) })} />
+                   onChange={(v) => putOpening({ ...opening, height: toMeters(v, u) })} />
             <p className="pl-hint">
               Runs {opening.along === "h" ? "left to right" : "top to bottom"}, and which wall it
               is on is the wall it was dropped on — never typed. Drag it, or nudge it with the
@@ -430,16 +430,16 @@ export function Inspector({ plan, storey, sel, project, unit, dot, poseDot, patc
             )}
             <Field label="X" value={at(item.x)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putItem({ ...item, x: toMetres(v, u) })} />
+                   onChange={(v) => putItem({ ...item, x: toMeters(v, u) })} />
             <Field label="Y" value={at(item.y)} lo={0} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putItem({ ...item, y: toMetres(v, u) })} />
+                   onChange={(v) => putItem({ ...item, y: toMeters(v, u) })} />
             <Field label="Width" value={at(item.w)} lo={at(MIN_ITEM)} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putItem({ ...item, w: toMetres(v, u) })} />
+                   onChange={(v) => putItem({ ...item, w: toMeters(v, u) })} />
             <Field label="Height" value={at(item.h)} lo={at(MIN_ITEM)} hi={at(MAX_PLAN)} suffix={cm}
                    step={u === "metric" ? 5 : 0.5}
-                   onChange={(v) => putItem({ ...item, h: toMetres(v, u) })} />
+                   onChange={(v) => putItem({ ...item, h: toMeters(v, u) })} />
 
             <div className="group">Rotation</div>
             <div className="pl-turns" role="group" aria-label="Quarter turns clockwise">

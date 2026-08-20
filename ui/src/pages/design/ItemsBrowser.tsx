@@ -7,7 +7,7 @@ import { Tabs } from "../../components/Tabs";
 import { classIcon, Twisty } from "../../components/icons";
 import { DiscoveryPanel } from "./Discovery";
 
-/** One driver in the catalogue: a top-level one, or a child that comes with its parent.
+/** One driver in the catalog: a top-level one, or a child that comes with its parent.
  *
  *  A child is not draggable and cannot be picked, because it is not something anybody adds —
  *  adding the bridge is what brings it. It is listed so that searching for "bulb" finds the
@@ -194,7 +194,7 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   }, [catalog, q, filters]);
 
   // A Hue bulb is not a thing you add — it arrives with the bridge. Flat, the list said that
-  // in grey text on nine rows; nested, the shape says it. A driver whose parent is not in the
+  // in gray text on nine rows; nested, the shape says it. A driver whose parent is not in the
   // catalog stands on its own rather than disappearing under a heading that is not there.
   const [openDrivers, setOpenDrivers] = useState<Set<string>>(new Set());
   const expandAll = q.trim().length > 0;

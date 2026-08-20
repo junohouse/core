@@ -131,7 +131,7 @@ fn the_ecobee_is_picked_out_from_everything_else_answering() {
 }
 
 #[test]
-fn a_newer_model_code_is_still_recognised_as_an_ecobee() {
+fn a_newer_model_code_is_still_recognized_as_an_ecobee() {
     // Ecobee's newer thermostats announce a part number rather than a friendly name. A
     // hardcoded list of model names would quietly stop finding them.
     let Some(mut rt) = rt_with_hap_driver() else {
@@ -146,7 +146,7 @@ fn a_newer_model_code_is_still_recognised_as_an_ecobee() {
 }
 
 #[test]
-fn the_model_string_a_real_thermostat_actually_announces_is_recognised() {
+fn the_model_string_a_real_thermostat_actually_announces_is_recognized() {
     // Taken off the wire, not off a product page: a Smart Thermostat advertising over
     // `_hap._tcp` reports `md=ECB701`. Matching the marketing name (`ecobee…`) or the part
     // number on the box (`EB-STATE…`) misses it, and the wizard then sends the installer off

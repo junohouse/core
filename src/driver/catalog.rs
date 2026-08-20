@@ -240,7 +240,7 @@ mod sddp_tests {
     }
 
     /// The headline case: a device announces the filename of somebody else's driver, and ours
-    /// claims it by recognising the name. The filename carries the model, so the pattern has
+    /// claims it by recognizing the name. The filename carries the model, so the pattern has
     /// to be a glob rather than an equality.
     #[test]
     fn a_driver_claims_a_device_by_the_driver_file_it_announces() {

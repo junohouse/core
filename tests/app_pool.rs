@@ -294,7 +294,7 @@ fn one_app_per_service_not_one_per_box() {
 /// An app the catalog has never seen keeps the device's own name rather than vanishing, and is
 /// still merged with the same app on another box.
 #[test]
-fn an_uncatalogued_app_is_still_offered_and_still_merged() {
+fn an_uncatalogd_app_is_still_offered_and_still_merged() {
     let mut h = house();
     report_apps(&mut h, 0, &["Church Of The Sofa"]);
     report_apps(&mut h, 1, &["church of the sofa"]);

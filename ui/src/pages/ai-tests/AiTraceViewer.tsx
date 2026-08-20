@@ -23,7 +23,7 @@ export function AiTraceViewer({ exchanges, microphoneRoom, person }: {
         <div className="ai-test-trace-body">
           <div className="ai-test-trace-context">
             <span><small>Microphone</small><b>{microphoneRoom}</b></span>
-            <span><small>Speaker</small><b>{person || "Unrecognised"}</b></span>
+            <span><small>Speaker</small><b>{person || "Unrecognized"}</b></span>
             <span><small>Conversation room after turn</small><b>{exchange.turn.room || microphoneRoom}</b></span>
           </div>
 

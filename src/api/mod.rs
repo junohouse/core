@@ -287,7 +287,7 @@ mod memory_routing_tests {
     }
 
     #[test]
-    fn a_scene_memory_recognises_the_room_command_used_by_cached_intents() {
+    fn a_scene_memory_recognizes_the_room_command_used_by_cached_intents() {
         let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies"));
         let scene = rt
             .project
@@ -339,7 +339,7 @@ fn validate_written_scene(rt: &Runtime, req: &WrittenScene) -> Result<(), String
         return Err("a scene with no steps is not a scene".into());
     }
     if req.animation.palette.len() > 9 {
-        return Err("a Hue dynamic palette can contain at most 9 colours".into());
+        return Err("a Hue dynamic palette can contain at most 9 colors".into());
     }
     if req
         .animation
@@ -4626,7 +4626,7 @@ fn route(
         //
         // Capture rather than a form, because the way anybody arrives at a scene is by getting
         // the room right and then wanting to keep it. Describing the same arrangement in a
-        // dialogue — five lights, a level and a colour each — is a thing nobody would finish.
+        // dialogue — five lights, a level and a color each — is a thing nobody would finish.
         ("POST", "/scene/capture") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -6046,7 +6046,7 @@ fn project_json(rt: &Runtime) -> Value {
                         // name a person uses for it — nobody should have to read
                         // `level_changed` to build a rule.
                         // What this one can do, as the contract resolved it: how many keys a
-                        // keypad has, what is printed on them, whether a bulb has colour. The
+                        // keypad has, what is printed on them, whether a bulb has color. The
                         // configurator builds button links and controls from these, and
                         // without them it would have to guess at the shape of the hardware.
                         "capabilities": contract.map(|c| c.caps.clone()).unwrap_or_default(),

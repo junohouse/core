@@ -305,7 +305,7 @@ impl Io {
             };
 
             // A driver opens a websocket by sending the handshake it wants made — the same way
-            // it opens an event stream. Core recognises it and takes the protocol over from
+            // it opens an event stream. Core recognizes it and takes the protocol over from
             // there, so the vendor's path, subprotocol and key stay in the driver.
             if let Some(h) = ws::is_handshake(&text) {
                 let host = format!("{}:{}", spec.host, spec.port);
@@ -1094,7 +1094,7 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
     let mut rt = rt.lock();
     let at = rt.now();
     for (device, args) in heard {
-        // Whether anything behind this connection recognised the frame. A bridge fans one frame
+        // Whether anything behind this connection recognized the frame. A bridge fans one frame
         // out to every device behind it and all but one of them say nothing, which is normal —
         // so the interesting case is *none* of them saying anything, and until now that was
         // indistinguishable from the ordinary case because the outcome was dropped on the floor.
@@ -1106,7 +1106,7 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         // `[ { "creationtime": ..., "data": [ { "type": "light", ... } ] } ]`.
         // Core owns this transport grammar, so its Hue driver always receives the resource list
         // itself — exactly the shape a startup HTTP read has.  Crucially this is not a
-        // first-recognised-wins fallback: one SSE event can carry several lights, buttons, and
+        // first-recognized-wins fallback: one SSE event can carry several lights, buttons, and
         // sensors, and all of them must be read. There is no brightness/change threshold here;
         // `Runtime::process` applies every value a device reports and journals each exact state
         // transition.
@@ -1154,7 +1154,7 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         };
         let claimed = deliver_stream_frame(&mut rt, device, &dispatched, at);
         // The installed Hue driver owns its vendor vocabulary, but older builds did not emit a
-        // notification for every perfectly valid `light` resource (notably a colour-temperature
+        // notification for every perfectly valid `light` resource (notably a color-temperature
         // only update). Keep a small, exact state reconciliation here as a compatibility net.
         // It never samples, debounces, or applies a percentage threshold: the raw brightness is
         // retained alongside Juno's whole-percent control value, so even a 0.01% SSE change is
@@ -1167,8 +1167,8 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         let buttons = hue_bridge && reconcile_hue_buttons(&mut rt, &dispatched);
         if !claimed && !reconciled && !buttons {
             eprintln!(
-                "device {device}: nothing behind this stream recognised a frame: {}",
-                summarise(&args)
+                "device {device}: nothing behind this stream recognized a frame: {}",
+                summarize(&args)
             );
         }
     }
@@ -1201,7 +1201,7 @@ fn trace_hue_sse(rt: &mut Runtime, device: DeviceId, raw: &Args, resources: &Arg
 /// live data path. `manifest_of` is useful for driver metadata, but it can be temporarily absent
 /// while a package is being refreshed even though the already-configured bridge socket is still
 /// correctly delivering SSE frames. Dropping that narrow window made real Hue updates look like
-/// unrecognised data.
+/// unrecognized data.
 fn is_hue_bridge(rt: &Runtime, device: DeviceId) -> bool {
     rt.project
         .device(device)
@@ -1449,7 +1449,7 @@ fn deliver_stream_frame(rt: &mut Runtime, device: DeviceId, args: &Args, at: i64
 /// Pull the resources out of a Hue CLIP v2 SSE envelope.
 ///
 /// `None` means the payload is not the wrapper at all; an empty resource list is still a real
-/// envelope and lets the caller keep its useful "nothing recognised" diagnostic.
+/// envelope and lets the caller keep its useful "nothing recognized" diagnostic.
 struct HueResources {
     resources: Args,
     /// Number of complete Hue update envelopes consumed from the wire packet.
@@ -1561,7 +1561,7 @@ fn complete_hue_event_objects(text: &str) -> Vec<Value> {
 ///
 /// Truncated because a Hue scene recall names every light in the house in one push, and a log
 /// line long enough to hold that is a log nobody reads.
-fn summarise(args: &crate::driver::Args) -> String {
+fn summarize(args: &crate::driver::Args) -> String {
     let text = args
         .get("data")
         .and_then(|d| d.as_str())
@@ -1610,7 +1610,7 @@ mod stream_tests {
             ),
         )]);
 
-        let unpacked = clip_resources(&args).expect("the outer Hue event is recognised");
+        let unpacked = clip_resources(&args).expect("the outer Hue event is recognized");
         assert_eq!(
             unpacked.resources.get("data"),
             Some(&json!([

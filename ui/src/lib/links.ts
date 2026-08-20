@@ -23,7 +23,7 @@ import { bindingOf } from "./project";
  *    · **many to one and one to many** — three keypads may drive the hall light, and one key
  *      may drive every light in a room. Neither is special: they are separate lines.
  *    · **toggle**, because half the buttons in a house are one rocker.
- *    · **a level or a colour carried with the press** — "this key is the 30% one" is drawn
+ *    · **a level or a color carried with the press** — "this key is the 30% one" is drawn
  *      rather than programmed.
  */
 /** What starts the line.
@@ -63,7 +63,7 @@ export type Link = {
    *  `set_color`, `set_cct`, `open`, `set_speed`.
    *
    *  Derived, never listed here. Core resolves each device's contract against what its
-   *  hardware said it can do — a bulb that cannot change colour has no `set_color` in its
+   *  hardware said it can do — a bulb that cannot change color has no `set_color` in its
    *  command set, a fan has `set_speed`, a blind has `open` — so what this offers is exactly
    *  what the thing on the other end can be asked. A fixed list of five would have been wrong
    *  for the sixth device anybody added. */
@@ -200,7 +200,7 @@ export function linksOf(automations: Automation[]): Link[] {
 /** One line in words: "Press · Toggle", "Hold · 60%", "Press · 2700K". What the canvas labels
  *  an edge with — the argument says more than the command's own name, so it wins when there
  *  is one. */
-export function summarise(l: Link, commands: Command[] = []): string {
+export function summarize(l: Link, commands: Command[] = []): string {
   const src = l.source;
   const action = src.kind === "key"
     ? ACTIONS.find((a) => a.id === src.action)?.label ?? src.action
@@ -230,7 +230,7 @@ export function toDoc(link: Link, sourceLabel: string): Doc {
     id: link.id,
     // Something findable in a list of forty. The source is already named, so the summary
     // contributes only what it sends — "Detected → off", not "Detected on · off".
-    name: `${sourceLabel} → ${summarise(link).split(" · ").pop()}`,
+    name: `${sourceLabel} → ${summarize(link).split(" · ").pop()}`,
     enabled: true,
     trigger: [trigger],
     condition: conditionOf(link.gate, link.keep),

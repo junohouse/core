@@ -105,7 +105,7 @@ fn a_parameter_is_narrowed_to_what_this_device_accepts() {
     let kelvin = ai::params(&rt, light, "set_cct")
         .into_iter()
         .find(|p| p.name == "kelvin")
-        .expect("a tunable bulb takes a colour temperature");
+        .expect("a tunable bulb takes a color temperature");
 
     // The contract says 1000-10000. This bulb says otherwise, and the bulb wins.
     assert_eq!(

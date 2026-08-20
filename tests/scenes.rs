@@ -423,7 +423,7 @@ fn a_scene_is_kept_across_a_restart() {
     );
     rt.capture_scene(&[lounge], "Relax").expect("captures");
 
-    let doc = serde_json::to_string(&rt.project).expect("the project serialises");
+    let doc = serde_json::to_string(&rt.project).expect("the project serializes");
     let back: junod::house::project::Project = serde_json::from_str(&doc).expect("and comes back");
     assert_eq!(back.scenes.len(), 1);
     assert_eq!(back.scenes[0].title, "Relax");

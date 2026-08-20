@@ -48,7 +48,7 @@ export function Notifications() {
 
   return (
     // Radix rather than a hand-rolled dropdown. The outside-click, Escape, focus trapping and
-    // return-focus-to-the-bell were all written here by hand — four behaviours nobody thinks
+    // return-focus-to-the-bell were all written here by hand — four behaviors nobody thinks
     // about until one of them is missing, and the same four the dialogs beside it already get
     // from a library.
     <Popover.Root open={open} onOpenChange={setOpen}>

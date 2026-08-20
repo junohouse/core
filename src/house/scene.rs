@@ -52,7 +52,7 @@ pub struct BorrowedScene {
     pub dynamic_palette: bool,
 }
 
-/// One CIE xy colour in a controller-run dynamic palette.
+/// One CIE xy color in a controller-run dynamic palette.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScenePaletteColor {
     pub x: f64,

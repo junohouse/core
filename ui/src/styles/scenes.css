@@ -84,7 +84,7 @@
   border-bottom:1px solid var(--line); background:#ffffff04; }
 .scene-include { min-width:0; flex:1; display:flex; align-items:center; gap:9px; margin:0;
   text-transform:none; letter-spacing:0; cursor:pointer; }
-.scene-include input, .scene-colour-toggle input { width:16px; height:16px; margin:0;
+.scene-include input, .scene-color-toggle input { width:16px; height:16px; margin:0;
   accent-color:var(--accent); flex:none; }
 .scene-include b, .scene-include small { display:block; min-width:0; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap; }
@@ -102,19 +102,19 @@
 .scene-power-row > div { display:flex; gap:5px; }
 .scene-power-row button { border-radius:7px; }
 
-.scene-colour { border-top:1px solid var(--line); padding-top:11px; }
-.scene-colour.unavailable { opacity:.5; }
-.scene-colour-toggle { display:flex; align-items:center; gap:7px; margin:0; text-transform:none;
+.scene-color { border-top:1px solid var(--line); padding-top:11px; }
+.scene-color.unavailable { opacity:.5; }
+.scene-color-toggle { display:flex; align-items:center; gap:7px; margin:0; text-transform:none;
   letter-spacing:0; cursor:pointer; }
-.scene-colour details { margin-top:10px; }
-.scene-colour summary { display:flex; align-items:center; gap:8px; padding:7px 9px;
+.scene-color details { margin-top:10px; }
+.scene-color summary { display:flex; align-items:center; gap:8px; padding:7px 9px;
   border:1px solid var(--line); border-radius:8px; color:var(--dim); cursor:pointer; list-style:none; }
-.scene-colour summary::-webkit-details-marker { display:none; }
-.scene-colour summary i { width:18px; height:18px; border-radius:50%; border:1px solid #ffffff2f; }
-.scene-colour summary span { flex:1; min-width:0; color:var(--text); font-size:11.5px; }
-.scene-colour summary small { font-size:10px; }
-.scene-colour details[open] summary { margin-bottom:12px; border-color:var(--accent); }
-.scene-colour .colourfield { max-width:260px; margin:0 auto 4px; }
+.scene-color summary::-webkit-details-marker { display:none; }
+.scene-color summary i { width:18px; height:18px; border-radius:50%; border:1px solid #ffffff2f; }
+.scene-color summary span { flex:1; min-width:0; color:var(--text); font-size:11.5px; }
+.scene-color summary small { font-size:10px; }
+.scene-color details[open] summary { margin-bottom:12px; border-color:var(--accent); }
+.scene-color .colorfield { max-width:260px; margin:0 auto 4px; }
 .scene-effect-row { display:flex; align-items:center; justify-content:space-between; gap:10px;
   border-top:1px solid var(--line); padding-top:11px; }
 .scene-effect-row label { display:flex; align-items:center; gap:6px; margin:0; }

@@ -14,7 +14,7 @@ fn a_reported_power_is_not_overwritten_by_a_level() {
     let lamp = hall.lamp;
     let rt = &mut hall.rt;
 
-    // Inferred, because nothing has said otherwise. This is the old behaviour and it stays.
+    // Inferred, because nothing has said otherwise. This is the old behavior and it stays.
     rt.command(lamp, "set_level", &args(&[("level", json!(47))])).unwrap();
     assert_eq!(
         rt.state_of(lamp).and_then(|s| s.get("on").cloned()),

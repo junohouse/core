@@ -220,7 +220,7 @@ export function RuleEditor({ project, doc, setDoc, onAddTrigger, onSaved, onErro
     return above === -1 ? nodes.length : above;
   };
 
-  /** A drop target: the three zones and every group inside If share this behaviour. */
+  /** A drop target: the three zones and every group inside If share this behavior. */
   const dropProps = (zone: Zone, prefix: number[]) => ({
     onDragOver: (e: React.DragEvent) => {
       e.preventDefault();

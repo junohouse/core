@@ -13,7 +13,7 @@
 //! than discouraged.
 //!
 //! **It cannot be replicated.** A second controller has to receive what happened, and a boxed
-//! closure does not cross a wire. An actor whose input is an ordered stream of *serialisable*
+//! closure does not cross a wire. An actor whose input is an ordered stream of *serializable*
 //! commands, applied by deterministic transitions, is the definition of a replicated state
 //! machine — which is why this type exists before there is a second box to run one on, and why
 //! `tests/determinism.rs` came first. See ARCHITECTURE.md §0d.
@@ -159,7 +159,7 @@ mod tests {
     use serde_json::json;
 
     /// A command has to survive the wire, because the point of it being data is that a second
-    /// controller receives it. Asserted through the serialised form rather than by cloning, so
+    /// controller receives it. Asserted through the serialized form rather than by cloning, so
     /// a field that stops being carried fails here.
     #[test]
     fn a_command_is_the_same_command_after_a_round_trip() {
@@ -173,7 +173,7 @@ mod tests {
             1_700_000_000,
         );
 
-        let wire = serde_json::to_string(&issued).expect("a command serialises");
+        let wire = serde_json::to_string(&issued).expect("a command serializes");
         let back: Issued = serde_json::from_str(&wire).expect("and comes back");
 
         assert_eq!(back.command, issued.command);

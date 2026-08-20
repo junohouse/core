@@ -184,6 +184,6 @@ function OpenPlanFurnitureShape({ kind }: { kind: FurnitureArtKind }) {
   }
   if (kind === "wall_sconce") return <><Rect x="-.5" y="-.5" width="1" height="1" rx=".025" /><Circle className="op-light" cx="0" cy="0" r=".25" /></>;
 
-  // OpenPlan3D uses this same rounded-rectangle fallback for catalogue items without a custom 2D symbol.
+  // OpenPlan3D uses this same rounded-rectangle fallback for catalog items without a custom 2D symbol.
   return <Rect x="-.5" y="-.5" width="1" height="1" rx=".025" />;
 }

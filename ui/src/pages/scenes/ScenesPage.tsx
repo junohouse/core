@@ -3,18 +3,18 @@ import { Flame, Lightbulb, Palette, Play, Plus, Save, Sparkles, Trash2, Upload, 
 import { toast } from "sonner";
 import { api, type Project, type Scene } from "../../api";
 import { useDialog } from "../../components/Dialogs";
-import { ColourField, colourHex, type Colour } from "../../components/fields";
+import { ColorField, colorHex, type Color } from "../../components/fields";
 import { cctName } from "../../lib/color";
 import {
-  COLOUR_PRESETS,
-  colourFromPreset,
+  COLOR_PRESETS,
+  colorFromPreset,
   compileLightSteps,
   preservedSceneSteps,
   sceneLights,
   settingForLight,
   type EditableLight,
   type LightSetting,
-  type SceneColour,
+  type SceneColor,
 } from "./model";
 
 type Draft = {
@@ -127,14 +127,14 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
     change({ settings: { ...draft.settings, [binding]: next } });
   }
 
-  function applyPreset(preset: (typeof COLOUR_PRESETS)[number]) {
+  function applyPreset(preset: (typeof COLOR_PRESETS)[number]) {
     if (!draft) return;
     const settings = { ...draft.settings };
     for (const light of lights) {
       const current = settings[light.binding.id];
       if (!current?.included) continue;
-      const colour = colourFromPreset(light, preset);
-      if (colour) settings[light.binding.id] = { ...current, colour, colourEnabled: true };
+      const color = colorFromPreset(light, preset);
+      if (color) settings[light.binding.id] = { ...current, color, colorEnabled: true };
     }
     change({ settings });
   }
@@ -217,7 +217,7 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
       <header className="scenes-head">
         <div>
           <h1>Scenes</h1>
-          <p>Save the brightness and colour of each light without changing the live house.</p>
+          <p>Save the brightness and color of each light without changing the live house.</p>
         </div>
         <button className="act primary" onClick={() => void replaceDraft(makeDraft())}>
           <Plus size={15} /> New scene
@@ -349,15 +349,15 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
 
               <section className="scene-presets">
                 <div>
-                  <label>Colour presets</label>
+                  <label>Color presets</label>
                   <p>Apply to the {included} included light{included === 1 ? "" : "s"} that support it.</p>
                 </div>
                 <div className="scene-preset-row">
-                  {COLOUR_PRESETS.map((preset) => (
+                  {COLOR_PRESETS.map((preset) => (
                     <button key={preset.id} disabled={borrowed || included === 0} title={preset.hint}
                             onClick={() => applyPreset(preset)}>
                       <i style={{ background: preset.kind === "white" && preset.kelvin
-                        ? colourHex({ mode: "cct", kelvin: preset.kelvin })
+                        ? colorHex({ mode: "cct", kelvin: preset.kelvin })
                         : `hsl(${preset.hue} ${preset.sat}% 58%)` }} />
                       {preset.name}
                     </button>
@@ -369,7 +369,7 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
                 <section className="scene-dynamic">
                   <div className="scene-dynamic-head">
                     <div>
-                      <label className="scene-colour-toggle">
+                      <label className="scene-color-toggle">
                         <input type="checkbox" checked={draft.animation.enabled}
                                onChange={(event) => change({ animation: {
                                  ...draft.animation, enabled: event.target.checked,
@@ -410,7 +410,7 @@ export function ScenesPage({ project, refresh }: { project: Project; refresh: ()
                                } })} />
                         <small>{Math.round((draft.animation.speed ?? 0.5) * 100)}%</small>
                       </label>
-                      <label className="scene-colour-toggle">
+                      <label className="scene-color-toggle">
                         <input type="checkbox" checked={draft.animation.auto_dynamic}
                                onChange={(event) => change({ animation: {
                                  ...draft.animation, auto_dynamic: event.target.checked,
@@ -480,12 +480,12 @@ function LightEditor({ light, setting, project, readOnly, effect, onEffect, onCh
   onEffect: (effect: string) => void;
   onChange: (setting: LightSetting) => void;
 }) {
-  const supportsColour = light.colour || light.cct;
-  const colour = setting.colour as Colour;
-  const swatch = colourHex(colour);
-  const colourName = colour.mode === "cct"
-    ? `${cctName(colour.kelvin)} · ${colour.kelvin}K`
-    : `Hue ${Math.round(colour.hue)}° · ${Math.round(colour.sat)}%`;
+  const supportsColor = light.color || light.cct;
+  const color = setting.color as Color;
+  const swatch = colorHex(color);
+  const colorName = color.mode === "cct"
+    ? `${cctName(color.kelvin)} · ${color.kelvin}K`
+    : `Hue ${Math.round(color.hue)}° · ${Math.round(color.sat)}%`;
   const update = (patch: Partial<LightSetting>) => onChange({ ...setting, ...patch });
 
   return (
@@ -532,25 +532,25 @@ function LightEditor({ light, setting, project, readOnly, effect, onEffect, onCh
           </div>
         )}
 
-        {supportsColour && (
-          <div className={`scene-colour${setting.level === 0 ? " unavailable" : ""}`}>
-            <label className="scene-colour-toggle">
-              <input type="checkbox" checked={setting.colourEnabled}
+        {supportsColor && (
+          <div className={`scene-color${setting.level === 0 ? " unavailable" : ""}`}>
+            <label className="scene-color-toggle">
+              <input type="checkbox" checked={setting.colorEnabled}
                      disabled={readOnly || !setting.included || setting.level === 0}
-                     onChange={(event) => update({ colourEnabled: event.target.checked })} />
-              <span>Set colour in this scene</span>
+                     onChange={(event) => update({ colorEnabled: event.target.checked })} />
+              <span>Set color in this scene</span>
             </label>
-            {setting.colourEnabled && setting.level > 0 && (
+            {setting.colorEnabled && setting.level > 0 && (
               <details>
                 <summary>
                   <i style={{ background: swatch }} />
-                  <span>{colourName}</span>
+                  <span>{colorName}</span>
                   <small>Change</small>
                 </summary>
-                <ColourField key={`${light.binding.id}-${colour.mode}`}
-                             value={colour} onChange={(next) => update({ colour: next as SceneColour })}
+                <ColorField key={`${light.binding.id}-${color.mode}`}
+                             value={color} onChange={(next) => update({ color: next as SceneColor })}
                              project={project} automations={project.automations}
-                             hue={light.colour} kelvin={light.kelvin} />
+                             hue={light.color} kelvin={light.kelvin} />
               </details>
             )}
           </div>

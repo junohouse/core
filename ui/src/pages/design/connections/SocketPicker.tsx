@@ -1,6 +1,6 @@
 import type { Command, Project } from "../../../api";
 import {
-  DRIVABLE, commandsFor, keyList, sameTarget, summarise, type Link,
+  DRIVABLE, commandsFor, keyList, sameTarget, summarize, type Link,
 } from "../../../lib/links";
 import { roomOf, sourceEdges } from "../../../lib/project";
 import type { Wiring } from "./build";
@@ -57,7 +57,7 @@ export function SocketPicker({ socket, project, wiring, links, roomCommands, bus
               && (l.source as Extract<typeof mine, { kind: "state" }>).to === mine.to))
         .flatMap((l) => l.targets.flatMap((t) => {
           const s = t.kind === "room" ? room(t.id, l.command) : loadSocket(project, t.id);
-          return s ? [{ ...s, note: summarise(l, commandsFor(project, l.targets, roomCommands)),
+          return s ? [{ ...s, note: summarize(l, commandsFor(project, l.targets, roomCommands)),
                         linkId: l.id }] : [];
         }));
     }
@@ -67,7 +67,7 @@ export function SocketPicker({ socket, project, wiring, links, roomCommands, bus
         .filter((l) => l.targets.some((t) => sameTarget(t, target)))
         .flatMap((l) => {
           const s = sourceSocket(project, l.source);
-          return s ? [{ ...s, note: summarise(l, commandsFor(project, l.targets, roomCommands)),
+          return s ? [{ ...s, note: summarize(l, commandsFor(project, l.targets, roomCommands)),
                         linkId: l.id }] : [];
         });
     }

@@ -239,7 +239,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
 
             {/* Not a second copy of the bridge's settings. They are held once, on the bridge,
                 and were listed here read-only on every device behind it — so a Hue bulb's
-                properties page was mostly the bridge's address and application key, greyed
+                properties page was mostly the bridge's address and application key, grayed
                 out, above the two fields that are actually the bulb's. Say where they live
                 and go there. */}
             {inherited.length > 0 && bridge && (

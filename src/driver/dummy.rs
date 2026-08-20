@@ -6,7 +6,7 @@
 //! Lock locks, a Dummy Motion Sensor trips when you tell it to — enough to lay out a whole house
 //! and run its automations before a single bulb exists.
 //!
-//! Nothing here is generated from a table of device classes. A dummy's behaviour is read off
+//! Nothing here is generated from a table of device classes. A dummy's behavior is read off
 //! the contract itself — `set_level{level}` is answered with `level_changed{level}` because
 //! those are the only two things in the `light` contract that speak of a level — so a proxy
 //! written tomorrow gets a working dummy the day it lands, with no edit here.
@@ -125,7 +125,7 @@ pub fn manifests(registry: &ProxyRegistry) -> Vec<Manifest> {
 
 /// Every virtual device, available on a real controller under the configurator's Dummy group.
 /// The internal placeholder is only used to restore persistent copies and is hidden from the
-/// add-device catalogue.
+/// add-device catalog.
 pub fn simulator_manifests(registry: &ProxyRegistry) -> Vec<Manifest> {
     let mut out = manifests(registry);
     if registry.get("sensor").is_some() {
@@ -602,7 +602,7 @@ mod tests {
         assert!(ids.contains(&DEVICE_DRIVER.to_string()), "{ids:?}");
     }
 
-    /// The point of reading behaviour off the contract: a command with arguments finds its own
+    /// The point of reading behavior off the contract: a command with arguments finds its own
     /// notification, with no per-class table to keep up to date.
     #[test]
     fn a_command_with_arguments_is_answered_by_the_matching_notification() {

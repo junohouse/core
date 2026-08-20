@@ -68,7 +68,7 @@ body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; over
           display:flex; align-items:center; gap:14px; padding:0 14px; font-size:11.5px;
           color:var(--dim); }
 /* The house is doing something somebody asked for on another tab and may have forgotten. Amber
-   and underlined rather than a quiet grey span, because it is the only thing in this bar that is
+   and underlined rather than a quiet gray span, because it is the only thing in this bar that is
    asking to be pressed. */
 .status-warn { background:none; border:0; padding:0; font:inherit; color:var(--warn);
                text-decoration:underline; cursor:pointer; }
@@ -131,7 +131,7 @@ button.act:disabled { opacity: .45; cursor: not-allowed; }
    `grid`/`place-items` rather than padding: an SVG sitting on the text baseline is what made
    the plus look a pixel high and off to one side.
    `.panel-head button` sets a border and 2px/7px padding, which both out-specifies a bare
-   `.icon-btn` and is what pushed the glyph off centre — 8px of padding on the left of a 22px
+   `.icon-btn` and is what pushed the glyph off center — 8px of padding on the left of a 22px
    box. Matched on the element too, so this wins without !important. */
 .panel-head button.icon-btn,
 button.icon-btn {

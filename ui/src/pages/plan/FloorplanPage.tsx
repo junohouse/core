@@ -93,7 +93,7 @@ const TRACED_ENOUGH = 10;
  *  reach the thing they actually want back. */
 const COALESCE_MS = 600;
 
-/** What each kind of opening is by default, in metres. Doors and windows are the sizes they are
+/** What each kind of opening is by default, in meters. Doors and windows are the sizes they are
  *  in a house; an archway and a half wall are wider, because width is most of what makes them
  *  read as one thing rather than the other. */
 const OPENING_WIDTH: Record<OpeningKind, number> = {
@@ -107,7 +107,7 @@ const OPENING_TOOLS: Partial<Record<Tool, OpeningKind>> = {
 };
 
 /** How big a thing is when it is placed at a *point* rather than dragged out corner to corner, in
- *  metres, centred on that point. One table for the letter keys and for a drop, so pressing R and
+ *  meters, centerd on that point. One table for the letter keys and for a drop, so pressing R and
  *  dragging Room off the strip cannot start producing different rooms. Anything absent from here
  *  is not placeable by a point at all — `select`, and the openings, which are placed by the wall
  *  they land on and have no box. */
@@ -243,7 +243,7 @@ export function FloorplanPage({ project }: { project: Project }) {
    * between it being useful and being a mode: which rooms a sensor sees is a thing you ask
    * *while* moving it and *while* setting a scene, so it has to be able to be on at the same time
    * as either. Off to begin with — most houses have no coverage drawn at all, and sixty square
-   * metres of wash over a plan nobody has posed is a page that looks broken.
+   * meters of wash over a plan nobody has posed is a page that looks broken.
    */
   const [coverage, setCoverage] = useState(false);
   const [composed, setComposed] = useState<Composed>({});
@@ -299,7 +299,7 @@ export function FloorplanPage({ project }: { project: Project }) {
    *
    * Derived on every render and never stored. A `placement.devices` entry is a person's decision;
    * everything here that is not one of those is a guess, and writing a guess into the document
-   * would put a coordinate for every binding into a file the controller re-serialises on every
+   * would put a coordinate for every binding into a file the controller re-serializes on every
    * button press and cannot afterwards tell from a coordinate somebody chose. `lib/place.ts` makes
    * the argument at length.
    */
@@ -365,10 +365,10 @@ export function FloorplanPage({ project }: { project: Project }) {
   }, [layer, plan, storey, sel, roomsByBinding, project]);
 
   /**
-   * Every light on this floor, coloured by what it has been told or — where nobody has told it
+   * Every light on this floor, colored by what it has been told or — where nobody has told it
    * anything — by what it is reporting, and what each room adds up to.
    *
-   * Off `placed`, so the two layers agree about where a fixture is down to the last centimetre and
+   * Off `placed`, so the two layers agree about where a fixture is down to the last centimeter and
    * groups are already dropped: a group binding is an ordinary `light` binding on a group device,
    * and drawing both shows three cans four times while telling both in one scene sends the same
    * bulb two levels.
@@ -389,7 +389,7 @@ export function FloorplanPage({ project }: { project: Project }) {
     // One wash per drawn shape, over the lights that are *in that core room* rather than over the
     // ones standing inside its outline: a dot dragged a foot past a wall is still the kitchen's
     // bulb, because which room a device belongs to is System Design's to say and not the drawing's.
-    // Mean level, and the colour of the brightest — an average of two hexes is a colour neither
+    // Mean level, and the color of the brightest — an average of two hexes is a color neither
     // lamp is showing.
     const wash: Record<string, Lit> = {};
     for (const shape of storey.rooms) {
@@ -491,7 +491,7 @@ export function FloorplanPage({ project }: { project: Project }) {
    * the plan on its own account — `forget_room` when a room is deleted in System Design, over MCP
    * or by the model, `forget_binding` when a device goes — and each of those unlinks a shape and
    * drops a `placement` entry without any `PUT` happening. The read-before-save then sees a
-   * document it does not recognise and refuses, `schedule` deliberately never clears the latch,
+   * document it does not recognize and refuses, `schedule` deliberately never clears the latch,
    * and from that moment the tab can be drawn on for an hour with nothing reaching the controller
    * and Reload the only offered way out, which throws all of it away.
    *
@@ -773,7 +773,7 @@ export function FloorplanPage({ project }: { project: Project }) {
    * A picture dropped or chosen: keep the bytes, then put the rectangle on the plan.
    *
    * Two writes, deliberately in that order and deliberately not one. The bytes go to a row of their
-   * own in `config.db` — core re-serialises the whole project after every request that changes
+   * own in `config.db` — core re-serializes the whole project after every request that changes
    * anything, so a two-megabyte photograph in the plan document would put a two-megabyte write on
    * the path of pressing a light switch — and the rectangle is an ordinary plan edit that rides the
    * debounced `PUT` with everything else. If the upload is refused, nothing touches the drawing.
@@ -1142,7 +1142,7 @@ export function FloorplanPage({ project }: { project: Project }) {
     if (target) {
       // A dot is not in the storey — it is in `placement.devices`, or nowhere yet because it is
       // still a guess. Either way its own position is what the drag measures from, so that
-      // grabbing the edge of a dot does not snap its centre to the pointer.
+      // grabbing the edge of a dot does not snap its center to the pointer.
       const from = target.kind === "device" ? dotRef.current.get(target.id) : boxOf(here, target);
       setSel(target);
       begin();
@@ -1232,27 +1232,27 @@ export function FloorplanPage({ project }: { project: Project }) {
     // Above the selection, because a calibration is what the field is for while it is running —
     // and the number in it is what the two clicked points currently measure, so typing over it is
     // literally correcting the drawing's idea of the distance.
-    if (span != null) return { label: "Real distance", metres: span };
+    if (span != null) return { label: "Real distance", meters: span };
     if (gesture?.at === "make") {
       const b = boxOfDraft(gesture);
-      return { label: across ? "Width" : "Height", metres: across ? b.w : b.h };
+      return { label: across ? "Width" : "Height", meters: across ? b.w : b.h };
     }
-    if (selRoom) return { label: across ? "Width" : "Height", metres: across ? selRoom.w : selRoom.h };
-    if (selItem) return { label: across ? "Width" : "Height", metres: across ? selItem.w : selItem.h };
-    if (selOpening) return { label: "Opening width", metres: selOpening.width };
-    return { label: "New room", metres: 3 };
+    if (selRoom) return { label: across ? "Width" : "Height", meters: across ? selRoom.w : selRoom.h };
+    if (selItem) return { label: across ? "Width" : "Height", meters: across ? selItem.w : selItem.h };
+    if (selOpening) return { label: "Opening width", meters: selOpening.width };
+    return { label: "New room", meters: 3 };
   })();
 
   /** A typed length lands wherever the drawing is: on the rubber band if one is up, on the
    *  selection if there is one, and otherwise on a new room in the middle of the view. That last
    *  arm is what makes this field a drawing path on its own rather than a shortcut for one. */
-  const onDim = useCallback((metres: number) => {
+  const onDim = useCallback((meters: number) => {
     const g = grip.current;
     // The scan's scale, and nothing else while it is being set. One `edit`, so the whole
     // calibration is one undo step and one debounced save.
     if (calib?.length === 2) {
       const doc = planRef.current;
-      const scaled = doc?.underlay && calibrate(doc.underlay, calib[0], calib[1], metres);
+      const scaled = doc?.underlay && calibrate(doc.underlay, calib[0], calib[1], meters);
       if (!doc || !scaled) {
         toast.error("Pick two points that are not the same point, and a distance above zero.");
         return;
@@ -1270,7 +1270,7 @@ export function FloorplanPage({ project }: { project: Project }) {
       }
       // `length` answers with the bare number, because everywhere else it is used the unit is the
       // dimension chain's and is implied by the drawing. In a sentence it has to be said.
-      toast(`Scan scaled so that span is ${showLength(metres, unit)} ${lengthUnit(unit)}. `
+      toast(`Scan scaled so that span is ${showLength(meters, unit)} ${lengthUnit(unit)}. `
         + "Trace away.");
       return;
     }
@@ -1278,29 +1278,29 @@ export function FloorplanPage({ project }: { project: Project }) {
       // Away from the point the drag started, keeping whichever direction it was already going.
       const sign = (d: number) => Math.sign(d) || 1;
       const to = across
-        ? { x: g.from.x + sign(g.to.x - g.from.x) * metres, y: g.to.y }
-        : { x: g.to.x, y: g.from.y + sign(g.to.y - g.from.y) * metres };
+        ? { x: g.from.x + sign(g.to.x - g.from.x) * meters, y: g.to.y }
+        : { x: g.to.x, y: g.from.y + sign(g.to.y - g.from.y) * meters };
       setGesture(null);
       finish(g.tool, boxOfDraft({ ...g, to }));
       return;
     }
     if (sel && sel.kind !== "opening") {
-      shape(sel, false, () => (across ? { w: metres } : { h: metres }));
+      shape(sel, false, () => (across ? { w: meters } : { h: meters }));
       return;
     }
     if (selOpening) {
-      patch(withOpening(selOpening.id, (o) => clampOpening({ ...o, width: metres })));
+      patch(withOpening(selOpening.id, (o) => clampOpening({ ...o, width: meters })));
       return;
     }
-    addRoom({ x: view.x + view.w / 2 - metres / 2, y: view.y + view.h / 2 - metres / 2,
-              w: metres, h: metres });
+    addRoom({ x: view.x + view.w / 2 - meters / 2, y: view.y + view.h / 2 - meters / 2,
+              w: meters, h: meters });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [across, sel, selOpening, shape, patch, addRoom, finish, view, setGesture, calib, edit, unit]);
 
   /* ---------------------------------------------------------------- the keyboard */
 
   const say = useCallback((m: number) =>
-    (unit === "metric" ? `${m.toFixed(1)} metres` : showLength(m, unit)), [unit]);
+    (unit === "metric" ? `${m.toFixed(1)} meters` : showLength(m, unit)), [unit]);
 
   const describe = useCallback((s: Sel): string => {
     const on = storey;
@@ -1361,12 +1361,12 @@ export function FloorplanPage({ project }: { project: Project }) {
   }, [sel, patch]);
 
   /**
-   * A tool and a point in metres → that thing on the drawing. **The one gate.**
+   * A tool and a point in meters → that thing on the drawing. **The one gate.**
    *
    * A letter key, a drop out of the tool strip and — through `finish` below, which is the same
    * three calls handed a box somebody dragged instead of a default one — a rubber band all end
    * here. Adding the drop was what made this worth extracting: a second copy of "a room is 3 × 3
-   * centred on the point, an opening asks the wall" is a second place for the two to disagree
+   * centerd on the point, an opening asks the wall" is a second place for the two to disagree
    * about what dropping a Door does, and the drop is the one people will use.
    *
    * `at` is already decided — snapped by the caller, or the wall point an opening landed on. There
@@ -1388,12 +1388,12 @@ export function FloorplanPage({ project }: { project: Project }) {
    *  The same letters the tool strip shows, off the same table, so the two cannot drift. */
   const place = useCallback((want: Tool) => {
     setTool(want);
-    const centre = { x: view.x + view.w / 2, y: view.y + view.h / 2 };
+    const center = { x: view.x + view.w / 2, y: view.y + view.h / 2 };
     // The middle of the view is almost never on a wall, so an opening is offered the nearest one
     // on the floor instead — the forgiveness a keyboard needs and a cursor does not, and the whole
     // of what this path does differently. Nothing is snapped: a letter key has no pointer that
     // could have meant somewhere near here, so there is nothing for the snap to infer from.
-    const at = OPENING_TOOLS[want] ? nearestWall(centre) : centre;
+    const at = OPENING_TOOLS[want] ? nearestWall(center) : center;
     if (!at) {
       toast.error("Nothing on this floor to put an opening in yet. Draw a room first.");
       return;
@@ -1404,11 +1404,11 @@ export function FloorplanPage({ project }: { project: Project }) {
   /* ---------------------------------------------------------------- dragging things on */
 
   /**
-   * Where a drop would land, in metres, or `null` when it would be refused.
+   * Where a drop would land, in meters, or `null` when it would be refused.
    *
    * Asked twice for the same drag: by the ghost on every `dragover`, and by the drop itself. That
    * is the whole reason it is a function — a preview that works out its own idea of where the
-   * thing goes is a preview that is eventually a few centimetres wrong, and then it is worse than
+   * thing goes is a preview that is eventually a few centimeters wrong, and then it is worse than
    * no preview at all, because the only thing a ghost is for is making the drop predictable.
    */
   const landing = useCallback((what: PlanDrop, at: Spot, mods: Mods): Spot | null => {
@@ -1417,7 +1417,7 @@ export function FloorplanPage({ project }: { project: Project }) {
       const doc = planRef.current;
       const on = now();
       // Raw, never snapped, exactly as a press with a door tool up is. Which wall an opening is on
-      // is the only thing that decides where it goes, and a grid step of half a metre would carry
+      // is the only thing that decides where it goes, and a grid step of half a meter would carry
       // the point clean off the wall it was dropped on — refusing a drop that was on one.
       return doc && on ? wallHit(on, doc.wall, at.x, at.y) : null;
     }
@@ -1428,7 +1428,7 @@ export function FloorplanPage({ project }: { project: Project }) {
     setOver(null);
     setCarry(null);
     // Anything not ours falls through untouched: a row out of the device tree, a driver id out of
-    // the catalogue, a file. `lib/plandrop.ts` is the one thing that decides, and it says no by
+    // the catalog, a file. `lib/plandrop.ts` is the one thing that decides, and it says no by
     // default rather than reading whatever it was handed.
     const what = planDrop(payload);
     if (!what) return;

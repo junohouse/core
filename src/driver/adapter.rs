@@ -162,7 +162,7 @@ impl Adapter {
         // The package tree is deleted and written again at every start, so anything an adapter
         // saves beside its code is gone by the next boot. For core-zigbee that is the
         // controller's TLS identity, the herdsman device database and the network key — losing
-        // them means the access point refuses a controller it no longer recognises, and a mesh
+        // them means the access point refuses a controller it no longer recognizes, and a mesh
         // whose key is gone orphans every device on it. The state belongs with the house, not
         // with the code that reads it.
         let _ = std::fs::create_dir_all(state);

@@ -204,7 +204,7 @@ fn a_plan_comes_back_exactly_as_it_was_drawn() {
 ///
 /// It does *not* come back byte-for-byte, and that is deliberate: it comes back as the same
 /// house on a ground floor. Re-emitting the old shape for single-storey plans would be a second
-/// serialiser free to disagree with the first, silently.
+/// serializer free to disagree with the first, silently.
 #[test]
 fn a_plan_drawn_before_storeys_existed_keeps_its_rooms() {
     let rt = demo_house();
@@ -476,7 +476,7 @@ fn an_underlay_is_sniffed_stored_and_travels_with_an_export() {
     assert_eq!(split_body(&back), A_PNG, "the bytes came back changed");
 
     // The picture is not in the plan document, which is the reason it is in a table of its own:
-    // the project is re-serialised to `config.db` after every request that changes anything.
+    // the project is re-serialized to `config.db` after every request that changes anything.
     let mut drawn = a_plan(living, kitchen);
     drawn["underlay"] = json!({ "x": 0.2, "y": 0.2, "w": 9.0, "h": 6.0, "fade": 0.35 });
     assert_eq!(
@@ -649,7 +649,7 @@ fn a_refused_import_leaves_the_scan_where_it_was() {
 }
 
 /// The other half of the same promise, over the wire: a house nobody is tracing anything over
-/// serialises exactly as it did before this existed. Every byte-equality assertion in this file
+/// serializes exactly as it did before this existed. Every byte-equality assertion in this file
 /// depends on it, and a `"underlay": null` would fail all of them at once.
 #[test]
 fn a_plan_with_nothing_to_trace_grows_no_underlay_key() {

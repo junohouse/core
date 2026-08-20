@@ -750,7 +750,7 @@ fn read(row: &crate::house::store::StoredSuggestion) -> Option<Suggestion> {
 }
 
 /// Detector names are `&'static str` in memory and text on disk. Mapping back through a known
-/// list keeps an unrecognised name — an older or newer build's detector — from becoming a leak.
+/// list keeps an unrecognized name — an older or newer build's detector — from becoming a leak.
 fn detector_name(stored: &str) -> &'static str {
     const KNOWN: [&str; 6] = [
         "sensor_to_load",
@@ -1045,7 +1045,7 @@ pub fn revise_suggestion(
 
 /// Bindings grouped by the room they are in.
 ///
-/// This is the whole defence against spurious correlation: two things in one room plausibly
+/// This is the whole defense against spurious correlation: two things in one room plausibly
 /// relate, and two things in different rooms mostly do not. A statistical test cannot tell the
 /// difference. A floor plan can.
 fn rooms_with_bindings(rt: &Runtime) -> Vec<(RoomId, Vec<Candidate>)> {
@@ -1990,7 +1990,7 @@ fn reached(
 
 /// A substring rather than an exact match, because a proxy type is a driver author's word:
 /// `occupancy_sensor`, `motion_sensor` and `sensor` are all the same thing to a preview, and a
-/// preview that only recognised one of them would silently stop warning about the other two.
+/// preview that only recognized one of them would silently stop warning about the other two.
 fn is_light(kind: &str) -> bool {
     kind.contains("light")
 }
@@ -2686,8 +2686,8 @@ fn spread(values: &[f64]) -> f64 {
     if values.is_empty() {
         return f64::MAX;
     }
-    let centre = median_f(values);
-    let deviations: Vec<f64> = values.iter().map(|v| (v - centre).abs()).collect();
+    let center = median_f(values);
+    let deviations: Vec<f64> = values.iter().map(|v| (v - center).abs()).collect();
     median_f(&deviations)
 }
 

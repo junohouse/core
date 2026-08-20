@@ -79,14 +79,14 @@ keeping them out of a real house; it had stopped being read long before this was
 `load_simulators()` runs unconditionally — so the flag was removed rather than left in three
 files promising a guarantee nothing enforced. Simulators are not only a development convenience
 now: persistent contract-accurate device copies and whole-house Testing Mode are built on the
-same generic behaviour, which is why they are always present.
+same generic behavior, which is why they are always present.
 
 If a controller in someone's house should not offer them, that is a real gate somebody has to
 write, in the runtime, with a test. An environment variable nothing consults is worse than
 nothing, because it reads as a control that has been thought about.
 
 They are ordinary drivers: same manifest validation, same contracts, same commands. A Dummy
-Light dims and takes a colour; a Dummy Lock locks. Sensors declare no commands — that is what a
+Light dims and takes a color; a Dummy Lock locks. Sensors declare no commands — that is what a
 sensor *is* — so they are set by hand, from **Simulate** on the device's Properties tab, or:
 
 ```bash
@@ -157,7 +157,7 @@ PUT /floorplan     replace it, whole
 ```
 
 Core stores the *parameters* and refuses what is not drawable — a canvas of `NaN`, a wall six
-metres thick, two shapes under one id. It derives no geometry: an L is a box and the size of
+meters thick, two shapes under one id. It derives no geometry: an L is a box and the size of
 the bite out of it, and whatever draws it works the outline out. Those bounds used to be the
 drawing tool's own, checked as somebody dragged; they are here now because the tool is no
 longer the only writer.

@@ -153,7 +153,7 @@ impl Catalog {
 
     /// The name to show, and to ask a room for.
     ///
-    /// An app nobody has catalogued keeps the device's own spelling rather than disappearing: a
+    /// An app nobody has catalogd keeps the device's own spelling rather than disappearing: a
     /// sideloaded player, a regional service, a channel added last week. It is then simply not
     /// merged with anything, which is the honest answer — we do not know that it is the same as
     /// anything else.
@@ -165,7 +165,7 @@ impl Catalog {
 
     /// Whether two spellings, from two different boxes, are the same service.
     ///
-    /// Falls back to comparing reduced spellings, so two boxes that both list an uncatalogued app
+    /// Falls back to comparing reduced spellings, so two boxes that both list an uncatalogd app
     /// still agree about it.
     pub fn same(&self, a: &str, b: &str) -> bool {
         match (self.find(a), self.find(b)) {
@@ -237,7 +237,7 @@ mod tests {
             "prefix matching here would silently fold a different app into Netflix"
         );
         assert!(!c.same("Netflix", "Netflix Kids"));
-        // And an app nobody has catalogued keeps its own name rather than vanishing.
+        // And an app nobody has catalogd keeps its own name rather than vanishing.
         assert_eq!(c.canonical("Some Local Sideload"), "Some Local Sideload");
         assert!(c.same("Some Local Sideload", "some local sideload"));
     }

@@ -97,7 +97,7 @@ impl Line {
     /// [`Self::read_available`] is line-oriented and returns a `String`, which is right for
     /// telnet and for SSE and wrong for anything framed. Both exist rather than one being
     /// written in terms of the other: the line-oriented read stops on a newline, which is the
-    /// behaviour its callers rely on to frame a reply.
+    /// behavior its callers rely on to frame a reply.
     pub fn read_bytes_available(&mut self, wait: Duration) -> Vec<u8> {
         self.set_read_timeout(wait);
         let mut out = Vec::new();

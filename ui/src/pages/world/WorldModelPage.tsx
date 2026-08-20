@@ -8,7 +8,7 @@ import { api, type Binding, type DevicePose, type MicrophonePose, type Project, 
   type WorldSpace, type WorldTextAnnotation } from "../../api";
 import { coveragePolygon, dragCoverage, dragMicrophoneUsbHeading, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
   furnitureColor, furnitureName, lightColor, lightLevel, originAlignedToConnector, sensorActive,
-  spatialDeviceKind, microphoneUsbPoint, MICROPHONE_RANGE_METRES, pointBetweenFloors, poseAppearsOnFloor, poseOnFloor,
+  spatialDeviceKind, microphoneUsbPoint, MICROPHONE_RANGE_METERS, pointBetweenFloors, poseAppearsOnFloor, poseOnFloor,
   type CoverageHandle } from "../../lib/world";
 import { OpenPlanFurniture } from "./OpenPlanFurniture";
 
@@ -605,7 +605,7 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     };
     changeFloor((current) => {
       if (target.kind === "space") {
-        const item = current.spaces.find((s) => s.id === target.id); const anchor = item && centre(item.points);
+        const item = current.spaces.find((s) => s.id === target.id); const anchor = item && center(item.points);
         return !item || !anchor ? current : { ...current, spaces: current.spaces.map((s) => s.id !== target.id ? s
           : { ...s, points: s.points.map((p) => ({ x: p.x + at.x - anchor.x, y: p.y + at.y - anchor.y })) }) };
       }
@@ -709,7 +709,7 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
       return { ...current, floors: current.floors.map((candidate) => candidate.id === movingFloor.id
         ? { ...candidate, origin } : candidate) };
     });
-    toast.success("Connected stair centres aligned");
+    toast.success("Connected stair centers aligned");
   }
 
   function goToLinkedConnector(connector: WorldConnector) {
@@ -969,7 +969,7 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
             fill={space.color || undefined}
             points={space.points.map((p) => `${p.x},${p.y}`).join(" ")} onPointerDown={(e) => { e.stopPropagation(); setSelection({ kind: "space", id: space.id }); }}
             onDoubleClick={(e) => { e.stopPropagation(); renameSpace(space.id, space.name); }} />)}
-          {floor.spaces.map((space) => { const c = centre(space.points); const offset = space.label_offset ?? { x: 0, y: 0 }; return c && <text key={`${space.id}-label`} x={c.x + offset.x} y={c.y + offset.y} className="world-label" onDoubleClick={(e) => { e.stopPropagation(); renameSpace(space.id, space.name); }}>{space.name}</text>; })}
+          {floor.spaces.map((space) => { const c = center(space.points); const offset = space.label_offset ?? { x: 0, y: 0 }; return c && <text key={`${space.id}-label`} x={c.x + offset.x} y={c.y + offset.y} className="world-label" onDoubleClick={(e) => { e.stopPropagation(); renameSpace(space.id, space.name); }}>{space.name}</text>; })}
           {displayMode === "edit" && floor.measurements.map((item) => <MeasurementMark key={item.id} item={item} selected={selectedMeasurement?.id === item.id}
             onSelect={() => setSelection({ kind: "measurement", id: item.id })} />)}
           {displayMode === "edit" && floor.annotations.map((item) => <AnnotationMark key={item.id} item={item} selected={selectedAnnotation?.id === item.id}
@@ -1104,7 +1104,7 @@ function MicrophonePalette({ respeakers, discoveryError, world, floor, onPlace, 
     </div>;
   };
   return <div className="world-device-list world-microphone-list">
-    <p className="world-device-help"><b>Microphone arrays</b><br />Place the centre, then point the USB handle along the hardware's 0° beam direction. The plan shows the nominal 5 m pickup radius.</p>
+    <p className="world-device-help"><b>Microphone arrays</b><br />Place the center, then point the USB handle along the hardware's 0° beam direction. The plan shows the nominal 5 m pickup radius.</p>
     {devices.map(row)}
     {devices.length === 0 && <p className="hint world-microphone-empty">{discoveryError
       ? "The AI voice service is unavailable. Saved arrays will still appear here."
@@ -1184,7 +1184,7 @@ function FloorProperties({ floor, onChange }: { floor: WorldFloor; onChange: (pa
     <label>Rotation relative to ground (degrees)<NumberInput value={floor.heading_deg} step={90} onChange={(heading_deg) => onChange({ heading_deg })} /></label>
     <label>House offset X (m)<NumberInput value={floor.origin?.x ?? 0} onChange={(x) => onChange({ origin: { ...(floor.origin ?? { x: 0, y: 0 }), x } })} /></label>
     <label>House offset Y (m)<NumberInput value={floor.origin?.y ?? 0} onChange={(y) => onChange({ origin: { ...(floor.origin ?? { x: 0, y: 0 }), y } })} /></label>
-    <p className="hint">Rotation and offsets align independently scanned floors without rewriting their walls. Pair the stair landings, then use “Align stair centres”.</p>
+    <p className="hint">Rotation and offsets align independently scanned floors without rewriting their walls. Pair the stair landings, then use “Align stair centers”.</p>
   </div>;
 }
 
@@ -1212,11 +1212,11 @@ function CompassRose({ width, depth, planTopBearing }: { width: number; depth: n
 }
 
 function SpaceProperties({ space, rooms, room, editing, onChange, onMove, onEdit, onSaveContext }: { space: WorldSpace; rooms: Project["rooms"]; room?: Project["rooms"][number]; editing: boolean; onChange: (patch: Partial<WorldSpace>) => void; onMove: () => void; onEdit: () => void; onSaveContext?: (patch: Record<string, unknown>) => Promise<void> | void }) {
-  return <><div className="world-form"><div className="world-space-actions"><button className="act" onClick={onMove}>Move on plan</button><button className={`act${editing ? " primary" : ""}`} aria-pressed={editing} onClick={onEdit}>{editing ? "Finish editing boundaries" : "Edit room boundaries"}</button></div><label>Name<input value={space.name} onChange={(e) => onChange({ name: e.target.value })} /></label><label>Category<input value={space.category} onChange={(e) => onChange({ category: e.target.value })} /></label><label>Fill colour<input value={space.color} onChange={(e) => onChange({ color: e.target.value })} /></label><label>Floor texture<input value={space.floor_texture} onChange={(e) => onChange({ floor_texture: e.target.value })} /></label><label>Juno room<select value={space.room_id ?? ""} onChange={(e) => onChange({ room_id: e.target.value ? Number(e.target.value) : undefined })}><option value="">Not linked</option>{rooms.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.title}</option>)}</select></label><p className="hint">{editing ? "Drag a blue corner on the plan. Rectangular rooms stay rectangular; imported shapes keep their original outline." : "Move shifts the complete room outline. A space can stay unlinked for halls, landings and physical areas."}</p></div>{room && onSaveContext && <><div className="section">Room description & aliases</div><ContextFields aliases={room.aliases} description={room.description} onSave={onSaveContext} /></>}</>;
+  return <><div className="world-form"><div className="world-space-actions"><button className="act" onClick={onMove}>Move on plan</button><button className={`act${editing ? " primary" : ""}`} aria-pressed={editing} onClick={onEdit}>{editing ? "Finish editing boundaries" : "Edit room boundaries"}</button></div><label>Name<input value={space.name} onChange={(e) => onChange({ name: e.target.value })} /></label><label>Category<input value={space.category} onChange={(e) => onChange({ category: e.target.value })} /></label><label>Fill color<input value={space.color} onChange={(e) => onChange({ color: e.target.value })} /></label><label>Floor texture<input value={space.floor_texture} onChange={(e) => onChange({ floor_texture: e.target.value })} /></label><label>Juno room<select value={space.room_id ?? ""} onChange={(e) => onChange({ room_id: e.target.value ? Number(e.target.value) : undefined })}><option value="">Not linked</option>{rooms.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.title}</option>)}</select></label><p className="hint">{editing ? "Drag a blue corner on the plan. Rectangular rooms stay rectangular; imported shapes keep their original outline." : "Move shifts the complete room outline. A space can stay unlinked for halls, landings and physical areas."}</p></div>{room && onSaveContext && <><div className="section">Room description & aliases</div><ContextFields aliases={room.aliases} description={room.description} onSave={onSaveContext} /></>}</>;
 }
 function BoundaryProperties({ boundary, onChange, onMove }: { boundary: WorldBoundary; onChange: (patch: Partial<WorldBoundary>) => void; onMove: () => void }) {
   const point = (name: "start" | "end", axis: "x" | "y", value: number) => onChange({ [name]: { ...boundary[name], [axis]: value } });
-  return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>Boundary<select value={boundary.kind} onChange={(e) => onChange({ kind: e.target.value as WorldBoundary["kind"] })}><option value="wall">Wall</option><option value="half_wall">Half wall</option><option value="open">Open boundary</option></select></label><label>Start X (m)<NumberInput value={boundary.start.x} onChange={(v) => point("start", "x", v)} /></label><label>Start Y (m)<NumberInput value={boundary.start.y} onChange={(v) => point("start", "y", v)} /></label><label>End X (m)<NumberInput value={boundary.end.x} onChange={(v) => point("end", "x", v)} /></label><label>End Y (m)<NumberInput value={boundary.end.y} onChange={(v) => point("end", "y", v)} /></label><label>Thickness (m)<NumberInput value={boundary.thickness} onChange={(v) => onChange({ thickness: v })} /></label><label>Height (m)<NumberInput value={boundary.height} onChange={(v) => onChange({ height: v })} /></label><label>Colour<input value={boundary.color} onChange={(e) => onChange({ color: e.target.value })} /></label><label>Texture<input value={boundary.texture} onChange={(e) => onChange({ texture: e.target.value })} /></label><p className="hint">Full walls block coverage. Open boundaries do not; half walls block rays below their height.</p></div>;
+  return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>Boundary<select value={boundary.kind} onChange={(e) => onChange({ kind: e.target.value as WorldBoundary["kind"] })}><option value="wall">Wall</option><option value="half_wall">Half wall</option><option value="open">Open boundary</option></select></label><label>Start X (m)<NumberInput value={boundary.start.x} onChange={(v) => point("start", "x", v)} /></label><label>Start Y (m)<NumberInput value={boundary.start.y} onChange={(v) => point("start", "y", v)} /></label><label>End X (m)<NumberInput value={boundary.end.x} onChange={(v) => point("end", "x", v)} /></label><label>End Y (m)<NumberInput value={boundary.end.y} onChange={(v) => point("end", "y", v)} /></label><label>Thickness (m)<NumberInput value={boundary.thickness} onChange={(v) => onChange({ thickness: v })} /></label><label>Height (m)<NumberInput value={boundary.height} onChange={(v) => onChange({ height: v })} /></label><label>Color<input value={boundary.color} onChange={(e) => onChange({ color: e.target.value })} /></label><label>Texture<input value={boundary.texture} onChange={(e) => onChange({ texture: e.target.value })} /></label><p className="hint">Full walls block coverage. Open boundaries do not; half walls block rays below their height.</p></div>;
 }
 function OpeningProperties({ opening, contacts, onChange, onMove }: { opening: WorldOpening; contacts: Binding[]; onChange: (patch: Partial<WorldOpening>) => void; onMove: () => void }) {
   const contact = contacts.find((binding) => binding.id === opening.contact_binding);
@@ -1234,15 +1234,15 @@ function ConnectorProperties({ connector, floor, floors, onChange, onMove, onLin
     <label>Type<select value={connector.kind} onChange={(e) => onChange({ kind: e.target.value as WorldConnector["kind"] })}><option value="stairs">Stairs</option><option value="void">Void</option><option value="double_height">Double height</option></select></label><label>X (m)<NumberInput value={connector.rect.x} onChange={(v) => rect("x", v)} /></label><label>Y (m)<NumberInput value={connector.rect.y} onChange={(v) => rect("y", v)} /></label><label>Width (m)<NumberInput value={connector.rect.w} onChange={(v) => rect("w", v)} /></label><label>Depth (m)<NumberInput value={connector.rect.h} onChange={(v) => rect("h", v)} /></label><label>Heading (degrees)<NumberInput value={connector.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label>Stair style<input value={connector.style} onChange={(e) => onChange({ style: e.target.value })} /></label><label>Direction<input value={connector.direction} onChange={(e) => onChange({ direction: e.target.value })} /></label>
     <label>Connects to floor<select value={connector.to_floor ?? ""} onChange={(e) => onLink(e.target.value || undefined, undefined)}><option value="">Not linked yet</option>{floors.filter((candidate) => candidate.id !== floor.id).map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}</option>)}</select></label>
     {targetFloor && <label>Matching stair / landing<select value={connector.to_connector ?? ""} onChange={(e) => onLink(targetFloor.id, e.target.value || undefined)}><option value="">Choose landing</option>{targetFloor.connectors.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.kind === "stairs" ? "Stairs" : pretty(candidate.kind)} · {candidate.style || candidate.id}</option>)}</select></label>}
-    {connector.to_connector && <div className="world-link-actions"><button className="act" onClick={onAlign}>Align stair centres</button><button className="act" onClick={onGo}>Go to landing</button></div>}
+    {connector.to_connector && <div className="world-link-actions"><button className="act" onClick={onAlign}>Align stair centers</button><button className="act" onClick={onGo}>Go to landing</button></div>}
     <p className="hint">A matching landing makes the link reciprocal. Floor rotation and alignment stay editable independently.</p>
   </div>;
 }
 function FurnitureProperties({ item, onChange, onMove }: { item: WorldFurniture; onChange: (patch: Partial<WorldFurniture>) => void; onMove: () => void }) {
-  return <div className="world-form"><h3>Furniture</h3><button className="act" onClick={onMove}>Move on plan</button><label>Type / name<input value={item.kind} onChange={(e) => onChange({ kind: e.target.value })} /></label><label>X (m)<NumberInput value={item.x} onChange={(v) => onChange({ x: v })} /></label><label>Y (m)<NumberInput value={item.y} onChange={(v) => onChange({ y: v })} /></label><label>Width (m)<NumberInput value={item.width} onChange={(v) => onChange({ width: v })} /></label><label>Depth (m)<NumberInput value={item.depth} onChange={(v) => onChange({ depth: v })} /></label><label>Height (m)<NumberInput value={item.height} onChange={(v) => onChange({ height: v })} /></label><label>Heading (degrees)<NumberInput value={item.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label>Colour<input value={item.color} onChange={(e) => onChange({ color: e.target.value })} /></label><label>Material<input value={item.material} onChange={(e) => onChange({ material: e.target.value })} /></label><label><input type="checkbox" checked={item.locked} onChange={(e) => onChange({ locked: e.target.checked })} /> Locked</label></div>;
+  return <div className="world-form"><h3>Furniture</h3><button className="act" onClick={onMove}>Move on plan</button><label>Type / name<input value={item.kind} onChange={(e) => onChange({ kind: e.target.value })} /></label><label>X (m)<NumberInput value={item.x} onChange={(v) => onChange({ x: v })} /></label><label>Y (m)<NumberInput value={item.y} onChange={(v) => onChange({ y: v })} /></label><label>Width (m)<NumberInput value={item.width} onChange={(v) => onChange({ width: v })} /></label><label>Depth (m)<NumberInput value={item.depth} onChange={(v) => onChange({ depth: v })} /></label><label>Height (m)<NumberInput value={item.height} onChange={(v) => onChange({ height: v })} /></label><label>Heading (degrees)<NumberInput value={item.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label>Color<input value={item.color} onChange={(e) => onChange({ color: e.target.value })} /></label><label>Material<input value={item.material} onChange={(e) => onChange({ material: e.target.value })} /></label><label><input type="checkbox" checked={item.locked} onChange={(e) => onChange({ locked: e.target.checked })} /> Locked</label></div>;
 }
 function ColumnProperties({ item, onChange, onMove }: { item: WorldColumn; onChange: (patch: Partial<WorldColumn>) => void; onMove: () => void }) {
-  return <div className="world-form"><h3>Column</h3><button className="act" onClick={onMove}>Move on plan</button><label>Shape<select value={item.shape} onChange={(e) => onChange({ shape: e.target.value })}><option value="round">Round</option><option value="square">Square</option></select></label><label>X (m)<NumberInput value={item.x} onChange={(v) => onChange({ x: v })} /></label><label>Y (m)<NumberInput value={item.y} onChange={(v) => onChange({ y: v })} /></label><label>Diameter (m)<NumberInput value={item.diameter} onChange={(v) => onChange({ diameter: v })} /></label><label>Height (m)<NumberInput value={item.height} onChange={(v) => onChange({ height: v })} /></label><label>Colour<input value={item.color} onChange={(e) => onChange({ color: e.target.value })} /></label></div>;
+  return <div className="world-form"><h3>Column</h3><button className="act" onClick={onMove}>Move on plan</button><label>Shape<select value={item.shape} onChange={(e) => onChange({ shape: e.target.value })}><option value="round">Round</option><option value="square">Square</option></select></label><label>X (m)<NumberInput value={item.x} onChange={(v) => onChange({ x: v })} /></label><label>Y (m)<NumberInput value={item.y} onChange={(v) => onChange({ y: v })} /></label><label>Diameter (m)<NumberInput value={item.diameter} onChange={(v) => onChange({ diameter: v })} /></label><label>Height (m)<NumberInput value={item.height} onChange={(v) => onChange({ height: v })} /></label><label>Color<input value={item.color} onChange={(e) => onChange({ color: e.target.value })} /></label></div>;
 }
 function GuideProperties({ item, onChange, onMove }: { item: WorldGuide; onChange: (patch: Partial<WorldGuide>) => void; onMove: () => void }) {
   return <div className="world-form"><button className="act" onClick={onMove}>Move guide</button><label>Orientation<select value={item.orientation} onChange={(e) => onChange({ orientation: e.target.value })}><option value="horizontal">Horizontal</option><option value="vertical">Vertical</option></select></label><label>Position (m)<NumberInput value={item.position} onChange={(v) => onChange({ position: v })} /></label></div>;
@@ -1256,7 +1256,7 @@ function AnnotationProperties({ item, onChange, onMove }: { item: WorldAnnotatio
   return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>Label<input value={item.label} onChange={(e) => onChange({ label: e.target.value })} /></label><label>Offset (m)<NumberInput value={item.offset} onChange={(v) => onChange({ offset: v })} /></label><label>Start X (m)<NumberInput value={item.start.x} onChange={(v) => point("start", "x", v)} /></label><label>Start Y (m)<NumberInput value={item.start.y} onChange={(v) => point("start", "y", v)} /></label><label>End X (m)<NumberInput value={item.end.x} onChange={(v) => point("end", "x", v)} /></label><label>End Y (m)<NumberInput value={item.end.y} onChange={(v) => point("end", "y", v)} /></label></div>;
 }
 function TextProperties({ item, onChange, onMove }: { item: WorldTextAnnotation; onChange: (patch: Partial<WorldTextAnnotation>) => void; onMove: () => void }) {
-  return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>Text<input value={item.text} onChange={(e) => onChange({ text: e.target.value })} /></label><label>X (m)<NumberInput value={item.x} onChange={(v) => onChange({ x: v })} /></label><label>Y (m)<NumberInput value={item.y} onChange={(v) => onChange({ y: v })} /></label><label>Size<NumberInput value={item.font_size} onChange={(v) => onChange({ font_size: v })} /></label><label>Heading (degrees)<NumberInput value={item.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label>Colour<input value={item.color} onChange={(e) => onChange({ color: e.target.value })} /></label></div>;
+  return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>Text<input value={item.text} onChange={(e) => onChange({ text: e.target.value })} /></label><label>X (m)<NumberInput value={item.x} onChange={(v) => onChange({ x: v })} /></label><label>Y (m)<NumberInput value={item.y} onChange={(v) => onChange({ y: v })} /></label><label>Size<NumberInput value={item.font_size} onChange={(v) => onChange({ font_size: v })} /></label><label>Heading (degrees)<NumberInput value={item.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label>Color<input value={item.color} onChange={(e) => onChange({ color: e.target.value })} /></label></div>;
 }
 function EntourageProperties({ item, onChange, onMove }: { item: WorldEntourage; onChange: (patch: Partial<WorldEntourage>) => void; onMove: () => void }) {
   return <div className="world-form"><button className="act" onClick={onMove}>Move on plan</button><label>Symbol id<input value={item.def_id} onChange={(e) => onChange({ def_id: e.target.value })} /></label><label>X (m)<NumberInput value={item.x} onChange={(v) => onChange({ x: v })} /></label><label>Y (m)<NumberInput value={item.y} onChange={(v) => onChange({ y: v })} /></label><label>Width (m)<NumberInput value={item.width} onChange={(v) => onChange({ width: v })} /></label><label>Heading (degrees)<NumberInput value={item.heading_deg} step={5} onChange={(v) => onChange({ heading_deg: v })} /></label><label>Opacity<NumberInput value={item.opacity} step={.1} onChange={(v) => onChange({ opacity: v })} /></label><label><input type="checkbox" checked={item.locked} onChange={(e) => onChange({ locked: e.target.checked })} /> Locked</label></div>;
@@ -1281,7 +1281,7 @@ function MicrophoneProperties({ device, pose, floor, respeaker, onChange, onMove
     <label>USB / beam 0° heading<NumberInput value={pose.usb_heading_deg} step={1}
       onChange={(usb_heading_deg) => onChange({ usb_heading_deg: normalizeBearing(usb_heading_deg) })} /></label>
     <p className="world-orientation-reading"><Compass size={13} /><span>USB points <strong>{houseHeading.toFixed(0)}°</strong> in the house frame</span></p>
-    <p className="hint"><strong>Nominal pickup radius: {MICROPHONE_RANGE_METRES} m.</strong> Drag the offset USB point on the plan until its line points from the array centre toward the physical USB/notched edge. Every reported voice angle is measured clockwise from that 0° line.</p>
+    <p className="hint"><strong>Nominal pickup radius: {MICROPHONE_RANGE_METERS} m.</strong> Drag the offset USB point on the plan until its line points from the array center toward the physical USB/notched edge. Every reported voice angle is measured clockwise from that 0° line.</p>
   </div>;
 }
 function PoseProperties({ binding, device, floor, floors, pose, onChange, onMove, powerBusy, onPower, onSaveContext }: {
@@ -1317,7 +1317,7 @@ function PoseProperties({ binding, device, floor, floors, pose, onChange, onMove
     <label>Coverage<select value={coverage.kind} onChange={(e) => onChange({ coverage: { ...coverage, kind: e.target.value as "omni" | "cone" } })}><option value="omni">All directions</option><option value="cone">Pointed cone</option></select></label>
     <label>Reach (m)<input type="number" min="0" max="80" step="0.25" value={coverage.range} onChange={(e) => onChange({ coverage: { ...coverage, range: Number(e.target.value) } })} /></label>
     {coverage.kind === "cone" && <><label>Heading (degrees)<input type="number" min="-360" max="360" step="5" value={pose.heading_deg} onChange={(e) => onChange({ heading_deg: Number(e.target.value) })} /></label><label>Beam angle<input type="number" min="1" max="360" step="5" value={coverage.beam_deg} onChange={(e) => onChange({ coverage: { ...coverage, beam_deg: Number(e.target.value) } })} /></label></>}
-    <p className="hint">Drag the dot to move it. The blue centre handle aims and sets reach; cone edge handles set beam width.</p>
+    <p className="hint">Drag the dot to move it. The blue center handle aims and sets reach; cone edge handles set beam width.</p>
   </div>{device && onSaveContext && <><div className="section">Description & aliases</div><ContextFields aliases={device.aliases} description={device.description} onSave={onSaveContext} /></>}</>;
 }
 
@@ -1488,7 +1488,7 @@ function MicrophoneMark({ device, pose, displayMode, connected, selected, onSele
   };
   return <g data-world-selection={selectionToken({ kind: "microphone", id: device })}
     className={`world-microphone-mark${selected ? " selected" : ""}${connected ? " connected" : " offline"}`}>
-    <circle className="world-microphone-range" cx={pose.x} cy={pose.y} r={MICROPHONE_RANGE_METRES} />
+    <circle className="world-microphone-range" cx={pose.x} cy={pose.y} r={MICROPHONE_RANGE_METERS} />
     <line className="world-microphone-usb-axis" x1={pose.x} y1={pose.y} x2={usb.x} y2={usb.y} />
     <circle className="world-microphone-body" cx={pose.x} cy={pose.y} r=".27" onPointerDown={down} />
     <circle className="world-microphone-core" cx={pose.x} cy={pose.y} r=".08" onPointerDown={down} />
@@ -1497,7 +1497,7 @@ function MicrophoneMark({ device, pose, displayMode, connected, selected, onSele
       onPointerDown={(event) => onDragStart(event, "usb")} />}
     <text className="world-microphone-usb-label" x={usb.x} y={usb.y - .21}>USB · 0°</text>
     <text className="world-device-label" x={pose.x + .34} y={pose.y - .3}>{device}</text>
-    <text className="world-microphone-range-label" x={pose.x + .34} y={pose.y - .08}>{MICROPHONE_RANGE_METRES} m range</text>
+    <text className="world-microphone-range-label" x={pose.x + .34} y={pose.y - .08}>{MICROPHONE_RANGE_METERS} m range</text>
   </g>;
 }
 
@@ -1677,7 +1677,7 @@ const contactClosed = (binding?: Binding) => {
 };
 const isSpatial = (binding: Binding) => binding.kind.includes("light") || isSensor(binding);
 const length = (b: WorldBoundary) => Math.hypot(b.end.x-b.start.x, b.end.y-b.start.y);
-const centre = (points: WorldPoint[]) => {
+const center = (points: WorldPoint[]) => {
   if (!points.length) return undefined;
   const sum = points.reduce((a, p) => ({ x: a.x + p.x, y: a.y + p.y }), { x: 0, y: 0 });
   return { x: sum.x / points.length, y: sum.y / points.length };

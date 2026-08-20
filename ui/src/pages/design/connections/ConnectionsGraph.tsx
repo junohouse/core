@@ -91,7 +91,7 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
   /** The button links, which are rules — see `lib/links.ts` for why. Read here rather than in
    *  a pane of their own, because on this canvas they are lines like any other. */
   const [links, setLinks] = useState<Link[]>([]);
-  // Kept as well as the links they became: the colour picker's palette is every colour the
+  // Kept as well as the links they became: the color picker's palette is every color the
   // project uses, which includes rules that are not button links.
   const [automations, setAutomations] = useState<Automation[]>([]);
   /** What a *room* can be asked to do. Served by core rather than written down here — see
@@ -131,7 +131,7 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
    *  it — not every box it could conceivably reach. A receiver in a house with forty lights
    *  would otherwise open onto forty boxes nobody asked about. What else belongs in the
    *  picture is the installer's choice: drag a row out of the tree, drag a driver out of the
-   *  catalogue, or pick one from the palette. */
+   *  catalog, or pick one from the palette. */
   const [added, setAdded] = useState<Set<number>>(new Set());
   /** Bumped whenever somebody puts a device on the canvas by hand. Adding is a deliberate act
    *  and its result has to be on screen — unlike the poll, which must never move the view. */
@@ -462,7 +462,7 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
                }
                return;
              }
-             // A driver out of the catalogue: add one to the room this drawing is about, which
+             // A driver out of the catalog: add one to the room this drawing is about, which
              // is the wizard's job, and put it on the canvas when it arrives.
              if (onAddDriver) { catching.current = true; onAddDriver(raw); }
            }}>
@@ -503,7 +503,7 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
         )}
         {/* Nothing arrives on this canvas by itself: it opens on its subject and whatever is
             already wired to it, and everything else is placed deliberately — dragged out of
-            the tree, out of the catalogue, or out of this. */}
+            the tree, out of the catalog, or out of this. */}
         <div className="palette-anchor">
           {adding && (
             <Palette project={project} wiring={wiring.devices} roomCommands={roomCommands}

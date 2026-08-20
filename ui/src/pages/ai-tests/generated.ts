@@ -2,7 +2,7 @@ import { api, type Project } from "../../api";
 import type { AiTestScenario, TestExpectation, TestSetup } from "./model";
 import { uid } from "./model";
 
-export function normaliseExpected(
+export function normalizeExpected(
   value: Record<string, unknown>[] | undefined,
   fallbackRoom: string,
 ): TestExpectation[] {
@@ -64,7 +64,7 @@ function stringList(value: unknown): string[] {
 }
 
 /** Validate the auditor's complete replacement while preserving browser-owned identity fields. */
-export function normaliseAuditedScenario(
+export function normalizeAuditedScenario(
   value: Record<string, unknown> | undefined,
   current: AiTestScenario,
   project: Project,
@@ -111,7 +111,7 @@ export function normaliseAuditedScenario(
     room,
     prompts,
     setup,
-    expected: normaliseExpected(value.expected as Record<string, unknown>[] | undefined, room),
+    expected: normalizeExpected(value.expected as Record<string, unknown>[] | undefined, room),
     person,
     benchmark: { ...current.benchmark, expected_result: expectedResult },
     freshSessionTurns: freshSessionTurns.length ? freshSessionTurns : undefined,
@@ -161,6 +161,6 @@ export async function generatedScenario(
       materialized_at: new Date().toISOString(),
     },
     setup,
-    expected: normaliseExpected(generated.expected, room),
+    expected: normalizeExpected(generated.expected, room),
   };
 }

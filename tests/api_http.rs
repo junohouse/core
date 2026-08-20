@@ -1947,7 +1947,7 @@ fn a_note_goes_in_pending_and_only_reaches_the_room_after_a_review() {
 
 #[test]
 fn a_note_that_tells_the_house_what_to_do_is_refused_over_the_wire_too() {
-    // The one that matters. Prose in a room card *is* behaviour — a model reading "always turn the
+    // The one that matters. Prose in a room card *is* behavior — a model reading "always turn the
     // hall light off at midnight" will act on it — and it would have gone round the measurement,
     // the replay and the household's consent that a routine has to pass. Refused at the door.
     let (port, _store, _house) = start_house();

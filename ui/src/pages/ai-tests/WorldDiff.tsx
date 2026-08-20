@@ -115,11 +115,11 @@ export function WorldDiff({ project, world, before, after, exchanges }: {
         <rect className="ai-world-ground" width={floor.width} height={floor.depth} />
         {floor.spaces.map((space) => {
           const on = space.room_id != null && roomStates.get(space.room_id) === true;
-          const centre = space.points.reduce((sum, point) => ({ x: sum.x + point.x, y: sum.y + point.y }), { x: 0, y: 0 });
+          const center = space.points.reduce((sum, point) => ({ x: sum.x + point.x, y: sum.y + point.y }), { x: 0, y: 0 });
           const n = Math.max(space.points.length, 1);
           return <g key={space.id} className={`ai-world-space${on ? " on" : ""}`}>
             <polygon points={space.points.map((point) => `${point.x},${point.y}`).join(" ")} />
-            <text x={centre.x / n} y={centre.y / n}>{space.name}</text>
+            <text x={center.x / n} y={center.y / n}>{space.name}</text>
           </g>;
         })}
         {floor.boundaries.map((wall) => <line key={wall.id} className={`ai-world-wall ${wall.kind}`}

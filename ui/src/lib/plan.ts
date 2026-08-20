@@ -252,7 +252,7 @@ export function flight(item: PlanItem): { treads: [PlanPoint, PlanPoint][]; arro
   //
   // The one place this file is not literally webui's. There the field is always present and the
   // test reads `handed === 'right'`; here core leaves it out when it is right, so the same test
-  // would hand every default flight the wrong way round. Same behaviour, written for a field
+  // would hand every default flight the wrong way round. Same behavior, written for a field
   // that can be absent.
   const rightward = (item.going === "up") === (item.handed !== "left");
   const near = rightward ? 0 : lw - wide;
@@ -289,10 +289,10 @@ export const path = (points: PlanPoint[]) =>
   points.map((p, i) => `${i === 0 ? "M" : "L"} ${round(p.x)} ${round(p.y)}`).join(" ") + " Z";
 
 /**
- * The area a posed device reaches, as one path, in plan metres.
+ * The area a posed device reaches, as one path, in plan meters.
  *
  * `null` for a device nobody has given a coverage to and for a range of zero — both mean "not
- * modelled", and drawing a nought-metre disc would put a dot of ink over the fixture and say
+ * modelled", and drawing a nought-meter disc would put a dot of ink over the fixture and say
  * something the document does not.
  *
  * One path for both kinds rather than a circle for one and an arc for the other: the caller then
@@ -343,14 +343,14 @@ export function area(points: PlanPoint[]): number {
 /**
  * Where to write a room's name and area.
  *
- * The centre of the box, unless the box's centre is in the bite — which it is for a U, and
+ * The center of the box, unless the box's center is in the bite — which it is for a U, and
  * can be for an L or a T. Then sit in the band that is always solid: the far edge from the
  * cut. A centroid would be worse, not better: for a U it lands in the slot.
  */
 export function label(room: PlanRoom): PlanPoint {
-  const centre = { x: room.x + room.w / 2, y: room.y + room.h / 2 };
-  if (room.shape === "rect") return centre;
-  return contains(polygon(room), centre) ? centre : deepest(polygon(room));
+  const center = { x: room.x + room.w / 2, y: room.y + room.h / 2 };
+  if (room.shape === "rect") return center;
+  return contains(polygon(room), center) ? center : deepest(polygon(room));
 }
 
 /** Ray casting. Only ever asked about a point in the middle of a room, so the usual
@@ -391,7 +391,7 @@ export function deepest(points: PlanPoint[]): PlanPoint {
 
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** Four decimals is a tenth of a millimetre. Past that it is float noise in the SVG. */
+/** Four decimals is a tenth of a millimeter. Past that it is float noise in the SVG. */
 export const round = (v: number) => Math.round(v * 1e4) / 1e4;
 
 /* ------------------------------------------------------------------ what a room's box means */
@@ -497,7 +497,7 @@ export function roomBox(plan: Floorplan, room: number): On<PlanRect> | null {
 
 /* ------------------------------------------------------------------ auto-placement */
 
-/** Off the walls, and clear of the room name that sits along the top. In metres. */
+/** Off the walls, and clear of the room name that sits along the top. In meters. */
 const INSET = { side: 0.3, top: 0.55 };
 
 /**
@@ -656,7 +656,7 @@ export function clampPose(at: Pose, ceiling?: number): Pose {
  * One floor, drawable.
  *
  * `level` is rounded because core's field is an `i32`: a fractional one does not fail `check`,
- * it fails to deserialise, and the answer is "that is not a floorplan" with nothing said about
+ * it fails to deserialize, and the answer is "that is not a floorplan" with nothing said about
  * which floor. An empty id would be worse than wrong — an arrangement written before storeys
  * existed says "" for its floor, so a storey with an empty id silently adopts every one of them.
  */
@@ -742,7 +742,7 @@ export function clampPlan(plan: Floorplan): Floorplan {
   };
   // Assigned rather than spread in, so that a plan with nothing to trace over goes back over the
   // wire without an `underlay` key at all. Core leaves the key out entirely — that is what makes
-  // every plan drawn before this existed serialise byte for byte — and a `"underlay": undefined`
+  // every plan drawn before this existed serialize byte for byte — and a `"underlay": undefined`
   // survives `JSON.stringify`'s dropping of it, but `"underlay": null` would not, and the
   // read-before-save guard compares two documents as strings.
   if (plan.underlay) out.underlay = clampUnderlay(plan.underlay);
@@ -786,7 +786,7 @@ export function clampUnderlay(u: Underlay): Underlay {
  * wide along one axis, and calibration is a single isotropic factor, so nothing afterwards can undo
  * it — every wall traced along one axis is wrong and nothing on the page says so.
  *
- * About the box's own centre, so a turn reads as the picture spinning where it lies rather than
+ * About the box's own center, so a turn reads as the picture spinning where it lies rather than
  * jumping to another part of the page.
  */
 export function turnUnderlay(u: Underlay, turn: number): Underlay {
@@ -823,11 +823,11 @@ export function fitUnderlay(plan: Floorplan, aspect: number): Underlay {
  *
  * Scaled about `a`, so the point somebody clicked first does not move. That matters more than it
  * sounds: the natural thing to click first is a corner already lined up with a wall, and scaling
- * about the centre would slide it away and make the second half of the job a drag as well as a
+ * about the center would slide it away and make the second half of the job a drag as well as a
  * calibration.
  *
  * Isotropic, one factor for both axes, which is what keeps `fitUnderlay`'s aspect ratio true for
- * the life of the picture. `turn` is untouched: rotating about the box's own centre and scaling
+ * the life of the picture. `turn` is untouched: rotating about the box's own center and scaling
  * about a point commute, so a sideways photograph calibrates exactly like an upright one.
  *
  * Answers `null` rather than throwing for the two degenerate cases — the same point clicked twice,
@@ -844,11 +844,11 @@ export function fitUnderlay(plan: Floorplan, aspect: number): Underlay {
  * last-resort guard for a hand-written document.
  */
 export function calibrate(
-  u: Underlay, a: PlanPoint, b: PlanPoint, metres: number,
+  u: Underlay, a: PlanPoint, b: PlanPoint, meters: number,
 ): Underlay | null {
   const span = Math.hypot(b.x - a.x, b.y - a.y);
-  if (!(span > 1e-6) || !Number.isFinite(metres) || metres <= 0) return null;
-  const k = Math.min(metres / span, MAX_PLAN / u.w, MAX_PLAN / u.h);
+  if (!(span > 1e-6) || !Number.isFinite(meters) || meters <= 0) return null;
+  const k = Math.min(meters / span, MAX_PLAN / u.w, MAX_PLAN / u.h);
   return clampUnderlay({
     ...u,
     x: a.x + (u.x - a.x) * k,
@@ -897,13 +897,13 @@ export function check(): string {
   );
   ok(close(area(polygon({ ...box, turn: 3 })), 9), "three quarters changed how big the room is");
 
-  // The label sits somewhere solid. A U's box centre is in the slot, so this is the case that
+  // The label sits somewhere solid. A U's box center is in the slot, so this is the case that
   // proves `contains` and `deepest` are both doing something.
   const u = { ...box, shape: "u" as const };
   ok(contains(polygon(u), label(u)), "a U's label landed in its own slot");
   ok(contains(polygon(box), label(box)), "an L's label landed in the bite");
 
-  ok(round(1.23456789) === 1.2346, "round is four decimals, a tenth of a millimetre");
+  ok(round(1.23456789) === 1.2346, "round is four decimals, a tenth of a millimeter");
   ok(round(0.05 * 3) === 0.15, "float noise survived rounding");
 
   // Four devices in the smallest room core will accept. The dots used to be laid out by
@@ -1023,7 +1023,7 @@ export function check(): string {
   const wide = fitUnderlay(page, 2);
   ok(close(wide.w / wide.h, 2), `a 2:1 scan landed at ${wide.w / wide.h}:1`);
   ok(wide.w <= 10 + 1e-9 && wide.h <= 8 + 1e-9, "a scan landed off the page");
-  ok(close(wide.x + wide.w / 2, 5) && close(wide.y + wide.h / 2, 4), "a scan landed off centre");
+  ok(close(wide.x + wide.w / 2, 5) && close(wide.y + wide.h / 2, 4), "a scan landed off center");
   ok(close(fitUnderlay(page, 0.25).h, 8), "a tall scan did not fill the page's height");
 
   // Two points 2 m apart on the drawing that are really 4 m apart: everything doubles about the
@@ -1054,7 +1054,7 @@ export function check(): string {
      `a quarter turn gave ${sideways.w}×${sideways.h} from ${upright.w}×${upright.h}`);
   ok(close(sideways.x + sideways.w / 2, upright.x + upright.w / 2)
      && close(sideways.y + sideways.h / 2, upright.y + upright.h / 2),
-     "a turn moved the scan off its own centre");
+     "a turn moved the scan off its own center");
   ok(close(turnUnderlay(sideways, 3).w, sideways.w), "an odd turn to another odd turn transposed");
   ok(close(turnUnderlay(sideways, 0).w, upright.w), "turning back did not restore the box");
 

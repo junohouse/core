@@ -229,7 +229,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              -- The project is one JSON document rather than a dozen tables. It is small, it
              -- is always read whole, and this way an export is a file you can read and diff.
-             -- ponytail: normalise it when someone needs to query devices in SQL.
+             -- ponytail: normalize it when someone needs to query devices in SQL.
              CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY CHECK (id = 1),
                                                  doc TEXT NOT NULL);
              -- Live assistant conversations. Operational continuity rather than house truth:
@@ -250,7 +250,7 @@ impl Store {
              -- question again — so it belongs in the file that gets backed up.
              CREATE TABLE IF NOT EXISTS suggestions (
                  id      INTEGER PRIMARY KEY,
-                 -- What the miner would build. Stable across runs, so re-mining recognises a
+                 -- What the miner would build. Stable across runs, so re-mining recognizes a
                  -- suggestion it has already made rather than proposing a duplicate.
                  fingerprint TEXT NOT NULL UNIQUE,
                  doc     TEXT NOT NULL,
@@ -268,7 +268,7 @@ impl Store {
              -- Things the assistant has worked out about a graph object and would like to remember.
              --
              -- Prose, and therefore the one channel in this system where a model could smuggle
-             -- behaviour past the verification a routine gets: \"always turn the hall light off
+             -- behavior past the verification a routine gets: \"always turn the hall light off
              -- at midnight\" written as a note is a routine in a disguise that nothing measures
              -- and nobody approved. So a note goes through the same review gate as a routine,
              -- and `memory::propose` refuses instruction-shaped prose outright.
@@ -292,7 +292,7 @@ impl Store {
                  review TEXT NOT NULL DEFAULT 'pending',
                  review_notes TEXT NOT NULL DEFAULT '',
                  reviewed_at  INTEGER NOT NULL DEFAULT 0,
-                 -- Normalised text, so the same thought arriving twice is recognised rather than
+                 -- Normalized text, so the same thought arriving twice is recognized rather than
                  -- accumulating. Unique per target.
                  fingerprint TEXT NOT NULL,
                  UNIQUE (room, fingerprint));
@@ -674,7 +674,7 @@ impl Store {
         // `\x89PNG\r\n\x1a\n<svg onload=…>` is eight bytes of PNG followed by a script, and a bare
         // `starts_with` called it a PNG and stored it — served back afterwards from core's own
         // origin, the one holding every pairing key. `nosniff` is what stopped that being stored
-        // XSS, and one header is too thin a thing to be the whole defence.
+        // XSS, and one header is too thin a thing to be the whole defense.
         //
         // A PNG's first chunk is always `IHDR`, at a fixed offset, and it is always 13 bytes long.
         // A JPEG's SOI is followed by a marker, which always begins `\xFF` and is never `\xFF\x00`

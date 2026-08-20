@@ -8,7 +8,7 @@ import {
 import type { MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
 
-/** An icon for a device class. Recognising a thermostat at a glance is most of what a tree
+/** An icon for a device class. Recognizing a thermostat at a glance is most of what a tree
  *  is for; text alone makes every row look the same. */
 export function classIcon(kind: string, size = 14) {
   const p = { size, strokeWidth: 1.8 };
@@ -34,7 +34,7 @@ export function classIcon(kind: string, size = 14) {
  *
  * Matched on the name rather than stored, so an existing house gets icons without anyone
  * editing it and a new room is right the moment it is named. A room called something we do
- * not recognise keeps the neutral panel icon — which is the honest answer, and better than
+ * not recognize keeps the neutral panel icon — which is the honest answer, and better than
  * guessing wrong at a glance.
  */
 const RULES: [RegExp, LucideIcon][] = [
@@ -63,7 +63,7 @@ export const ROOM_ICONS: Record<string, LucideIcon> = {
 };
 
 export function roomIcon(title: string, icon?: string): LucideIcon {
-  // A stored choice wins; an unrecognised one falls through to the name rather than to a
+  // A stored choice wins; an unrecognized one falls through to the name rather than to a
   // blank, because a project edited by hand should not be able to break the tree.
   return (icon ? ROOM_ICONS[icon] : undefined)
     ?? RULES.find(([re]) => re.test(title))?.[1]

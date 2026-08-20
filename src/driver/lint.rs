@@ -89,8 +89,8 @@ pub fn check(manifest: &Manifest, proxies: &ProxyRegistry) -> Vec<Finding> {
                 }
                 if flag("supports_color") && !flag("supports_cct") {
                     finding(
-                        "declares full colour but not tunable white",
-                        "most colour bulbs also do colour temperature — add `supports_cct = true` \
+                        "declares full color but not tunable white",
+                        "most color bulbs also do color temperature — add `supports_cct = true` \
                          with `cct_min`/`cct_max` if it does",
                         "worth_checking",
                     );

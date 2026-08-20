@@ -1,5 +1,5 @@
 /**
- * The drawn house, as SVG, in plan metres.
+ * The drawn house, as SVG, in plan meters.
  *
  * Everything here is a pure function of a document and a unit: no state, no pointer handling,
  * no knowledge of what is selected beyond an `accent` flag. `Canvas.tsx` wraps these in the
@@ -12,12 +12,12 @@
  * not match the thing it designs is worse than no designer. Two differences, both forced. The
  * plural wrappers (`Shell`, `Openings`, `Items`) are gone, because this page needs one room at a
  * time to wrap it; and webui's `--color-*` are Tailwind theme variables that do not exist in this
- * app, so the four colours are `--plan-*` tokens declared in `styles/plan.css`.
+ * app, so the four colors are `--plan-*` tokens declared in `styles/plan.css`.
  *
- * Walls are the polygon's own stroke, centred on the outline. That is what gives the band an
+ * Walls are the polygon's own stroke, centerd on the outline. That is what gives the band an
  * architectural plan has, and it is why two rooms sharing an edge share one wall instead of
  * drawing two of them a hair apart. There is no wall object anywhere in this system, and an
- * opening is the floor colour painted back over that stroke at `wall * 1.08`.
+ * opening is the floor color painted back over that stroke at `wall * 1.08`.
  */
 
 import type { PlanItem, PlanOpening, PlanRoom, Pose } from "../../api";
@@ -100,7 +100,7 @@ export function OpeningMark({ o, wall }: { o: PlanOpening; wall: number }) {
   const a = o.along === "h" ? { x: o.x - half, y: o.y } : { x: o.x, y: o.y - half };
   const b = o.along === "h" ? { x: o.x + half, y: o.y } : { x: o.x, y: o.y + half };
 
-  // A shade proud of the wall, so antialiasing leaves no grey hairline in the hole.
+  // A shade proud of the wall, so antialiasing leaves no gray hairline in the hole.
   const gap = (
     <line x1={round(a.x)} y1={round(a.y)} x2={round(b.x)} y2={round(b.y)}
           stroke="var(--plan-floor)" strokeWidth={wall * 1.08} strokeLinecap="butt" />
@@ -172,7 +172,7 @@ export function ItemMark({ item, wall }: { item: PlanItem; wall: number }) {
   const box = { x: round(item.x), y: round(item.y), width: round(item.w), height: round(item.h) };
 
   // A sofa, a table, a fridge: the space it takes up, with its name in it and a nick on the side
-  // it faces. No symbol per catalogue kind — the document carries a box, a quarter turn and a
+  // it faces. No symbol per catalog kind — the document carries a box, a quarter turn and a
   // name, and a drawn three-seater would be claiming to know a shape nothing recorded. The name
   // is the whole point of furniture being here: "which lights are near the sofa" is answerable
   // because a box on the plan says Sofa.
@@ -280,7 +280,7 @@ export function DeviceMark({ at, name, ghost }: {
 /**
  * What one device sees, or lights, from where it stands.
  *
- * Under the dots and never a press target: it is up to sixty square metres of ink over the middle
+ * Under the dots and never a press target: it is up to sixty square meters of ink over the middle
  * of the drawing, and a room you cannot click because a sensor can see it is worse than no
  * coverage drawn at all.
  *
@@ -305,7 +305,7 @@ export function CoverageMark({ at, sel }: { at: Pose; sel: boolean }) {
 export type Fixture = Lit & { binding: number; name: string; x: number; y: number };
 
 /**
- * One light, coloured by what it is doing.
+ * One light, colored by what it is doing.
  *
  * The same bare dot the draw layer uses, lit. There is still no fixture type, no mounting height
  * and no beam angle anywhere in the document — a pendant and a downlight have nothing to draw
@@ -327,7 +327,7 @@ export function FixtureMark({ at, sel }: { at: Fixture; sel: boolean }) {
   return (
     <>
       {/* The halo is what makes the drawing read as a lit room rather than as a chart of dots, and
-          it is the only thing on this page blurred in screen pixels rather than in metres — which
+          it is the only thing on this page blurred in screen pixels rather than in meters — which
           is right: a glow is a property of the picture, not of the house, so it should not grow
           when somebody zooms in on one lamp. */}
       {lit && (
@@ -358,7 +358,7 @@ export function FixtureMark({ at, sel }: { at: Fixture; sel: boolean }) {
  * is no dry run anywhere in core — every command goes out to the hardware — so a picture is the
  * only preview there can be that does not switch somebody's lights on.
  *
- * Screen-blended rather than laid over the floor at an opacity, so two washes of different colours
+ * Screen-blended rather than laid over the floor at an opacity, so two washes of different colors
  * meeting in an open plan brighten each other the way light does instead of the later one hiding
  * the earlier.
  */
@@ -392,7 +392,7 @@ export function Dimension({ from, to, side, unit, along }: {
   along: "h" | "v";
 }) {
   const span = Math.abs(to - from);
-  // Sub-centimetre spans are rounding, not walls, and their labels only collide with the real
+  // Sub-centimeter spans are rounding, not walls, and their labels only collide with the real
   // ones.
   if (span < 0.01) return null;
   const mid = (from + to) / 2;

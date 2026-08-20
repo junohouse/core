@@ -533,7 +533,7 @@ fn main() -> Result<()> {
             // before `restore`, for the same reason real drivers do: a saved virtual item or
             // contract-accurate device copy still names its driver after a restart.
             println!(
-                "{} simulator driver(s) — full dummy device catalogue",
+                "{} simulator driver(s) — full dummy device catalog",
                 rt.load_simulators()
             );
 

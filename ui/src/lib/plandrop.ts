@@ -5,7 +5,7 @@
  * "not on the plan yet" list. One payload rather than a MIME type each, because the board has one
  * drop handler and a second type is a second thing to forget to read — and because a drag out of
  * anywhere else in the app has to fall straight through: a row out of the device tree carries
- * `device:1,2,3` in `text/plain`, a driver out of the catalogue carries a bare id, and a
+ * `device:1,2,3` in `text/plain`, a driver out of the catalog carries a bare id, and a
  * `.junodrv` carries a file. None of those may put a room on the plan, and one `null` here is
  * cheaper than a test in every handler.
  *
@@ -73,7 +73,7 @@ export function check(): string {
   // Everything else in the app that can be dragged. Each of these lands on the board sooner or
   // later, and none of them may place anything.
   ok(planDrop("") === null, "an empty payload placed something");
-  ok(planDrop("signify.hue.bulb") === null, "a driver id out of the catalogue placed something");
+  ok(planDrop("signify.hue.bulb") === null, "a driver id out of the catalog placed something");
   ok(planDrop("device:1,2,3") === null, "a device tree row placed one of its devices");
   ok(planDrop("device:") === null, "an id-less device payload moved binding 0");
   ok(planDrop("device:abc") === null, "a device payload that is not a number placed something");

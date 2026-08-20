@@ -29,7 +29,7 @@ export type MenuTarget =
   | { kind: "driver"; driver: Driver };
 
 /** System Design: the tree of what exists, the properties of whatever is selected, and the
- *  catalogue of what can be added — Composer's three panes.
+ *  catalog of what can be added — Composer's three panes.
  *
  *  Drivers and Discovery both live here now: choosing a driver and finding the hardware it
  *  drives are the same job, and were two tabs away from each other and from the room you were

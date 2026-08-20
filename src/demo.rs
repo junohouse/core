@@ -133,7 +133,7 @@ impl Virtual {
             Self::put(inst, proxy, "last", json!(level));
         }
         // Real hardware does not re-report an unchanged level, and neither does this: it is
-        // the behaviour every notification consumer is written against.
+        // the behavior every notification consumer is written against.
         if level as f64 == now {
             return Vec::new();
         }
@@ -666,7 +666,7 @@ fn pair(key: &str, v: Value) -> Args {
 }
 
 // ---------------------------------------------------------------------------------------
-// The catalogue
+// The catalog
 // ---------------------------------------------------------------------------------------
 
 /// One kind of dummy device: a manifest, and the module that answers for it.
@@ -1174,7 +1174,7 @@ mod tests {
         rt.command(binding, "off", &Args::new()).unwrap();
         assert_eq!(rt.state_of(binding).unwrap()["level"], json!(0));
 
-        // Back on at 30, not at full. This is the behaviour a real dimmer has, and getting
+        // Back on at 30, not at full. This is the behavior a real dimmer has, and getting
         // it wrong is the sort of thing a demo teaches people to expect.
         rt.command(binding, "on", &Args::new()).unwrap();
         assert_eq!(rt.state_of(binding).unwrap()["level"], json!(30));

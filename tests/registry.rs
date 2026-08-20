@@ -103,7 +103,7 @@ fn discovery_matches_drivers_that_are_not_installed_yet() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, "sony.bravia.ip");
 
-    // Nothing on the network we recognise -> no suggestions, not a wrong one.
+    // Nothing on the network we recognize -> no suggestions, not a wrong one.
     let stranger = Discovered {
         mdns: vec!["_printer._tcp".into()],
         ..Default::default()

@@ -16,7 +16,7 @@
 //!
 //! # Why the signature is over the encoded bytes and not the parsed claims
 //!
-//! Re-serialising and signing the result is the classic way to build a token that verifies
+//! Re-serializing and signing the result is the classic way to build a token that verifies
 //! something other than what it says. Two encoders disagree on field order or on how a float
 //! is written, the bytes that were signed and the bytes that were read differ, and either the
 //! token stops verifying (visible) or two different claim sets produce the same signature

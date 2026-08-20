@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { coveragePolygon, dragCoverage, dragMicrophoneUsbHeading, dragSpaceCorner, effectiveLightPose, floorView, furnitureArtKind,
   furnitureColor, furnitureName, lightColor, lightLevel, originAlignedToConnector, sensorActive,
   spatialDeviceKind, poseAppearsOnFloor, pointBetweenFloors, poseOnFloor, microphoneUsbPoint,
-  MICROPHONE_RANGE_METRES } from "./world.ts";
+  MICROPHONE_RANGE_METERS } from "./world.ts";
 import type { DevicePose, MicrophonePose, WorldFloor } from "../api/types.ts";
 
 const cone: DevicePose = {
@@ -52,7 +52,7 @@ assert.equal(resized.heading_deg, 37);
 const microphone: MicrophonePose = {
   floor_id: "ground", x: 2, y: 3, height: .8, usb_heading_deg: 0,
 };
-assert.equal(MICROPHONE_RANGE_METRES, 5, "the world model shows the ReSpeaker's nominal pickup radius");
+assert.equal(MICROPHONE_RANGE_METERS, 5, "the world model shows the ReSpeaker's nominal pickup radius");
 assert.deepEqual(microphoneUsbPoint(microphone), { x: 2.8, y: 3 },
   "the USB reference handle starts along the array zero-degree axis");
 assert.ok(Math.abs(dragMicrophoneUsbHeading(microphone, { x: 2, y: 2 }).usb_heading_deg - 270) < .0001,
@@ -62,11 +62,11 @@ assert.equal(furnitureArtKind("Dining Table"), "dining_table");
 assert.equal(furnitureArtKind("tumble-dryer"), "washer_dryer");
 assert.equal(furnitureArtKind("WC"), "toilet");
 assert.equal(furnitureArtKind("Storage"), "storage");
-assert.equal(furnitureArtKind("bed_queen"), "bed_queen", "OpenPlan3D catalogue ids are preserved exactly");
+assert.equal(furnitureArtKind("bed_queen"), "bed_queen", "OpenPlan3D catalog ids are preserved exactly");
 assert.equal(furnitureColor("sofa"), "#a78bfa");
-assert.equal(furnitureColor("sofa", "#123456"), "#123456", "saved item colours override the catalogue");
+assert.equal(furnitureColor("sofa", "#123456"), "#123456", "saved item colors override the catalog");
 assert.equal(furnitureName("bed_queen"), "Queen Bed");
-assert.equal(furnitureName("reading chair"), "Reading Chair", "a user rename is not replaced by the catalogue label");
+assert.equal(furnitureName("reading chair"), "Reading Chair", "a user rename is not replaced by the catalog label");
 
 const room = [{ x: 1, y: 1 }, { x: 4, y: 1 }, { x: 4, y: 3 }, { x: 1, y: 3 }];
 assert.deepEqual(dragSpaceCorner(room, 0, { x: .25, y: .5 }), [

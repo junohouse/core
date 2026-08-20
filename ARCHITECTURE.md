@@ -60,7 +60,7 @@ cached" since it was written; there was no cache.
 What deliberately did **not** move is the search. Path cost adds two for a device that is cold,
 so which path wins depends on what is currently switched on — precomputing routes wholesale
 would have frozen that and quietly started waking devices it used to avoid. Only the wiring is
-precomputed; the search still runs live. Routing behaviour is unchanged, which is why the AV
+precomputed; the search still runs live. Routing behavior is unchanged, which is why the AV
 tests pass untouched.
 
 **The rendered house** — `api::Renders`. `/project` is a pure function of the house, and twenty
@@ -416,7 +416,7 @@ Two things must be true before that is possible, and both are cheap now and expe
   never be replayed.
 
   `tests` in that module hold the property the whole design rests on: the same commands, in
-  the same order, at the same instants, reach the same house — checked *through the serialised
+  the same order, at the same instants, reach the same house — checked *through the serialized
   form*, because that is what a replica would actually receive.
 
   It **is** the dispatch path. Every runtime write enters through `Issued::apply`: the tool
@@ -451,7 +451,7 @@ Two things must be true before that is possible, and both are cheap now and expe
   a countdown can sit still for up to the render expiry, which is what that backstop is for.
   `poll_due` schedules polling off an `Instant`, and polling is a node-local decision about
   which controller talks to which device, so it would not be replicated anyway.
-- **Commands must be serialisable.** Effectively true.
+- **Commands must be serializable.** Effectively true.
 
 Clustering here is for **reach and resilience, not load**: radios have range, wings have their
 own switches, and a large install should not have one box whose failure is a dark house.
@@ -691,7 +691,7 @@ releases. Publishing is two halves on purpose:
   and attaches it to the driver's own release. Anyone may call it on their own driver — which
   is what makes "anyone can write a Juno driver" true rather than aspirational.
 - **`certified.yml`, beside it, indexes it.** The dispatch into the registry needs
-  `REGISTRY_TOKEN`, an organisation secret only a repository inside `junohouse` inherits — so a
+  `REGISTRY_TOKEN`, an organization secret only a repository inside `junohouse` inherits — so a
   third party can read and even call that workflow and still get a 401 on the step that
   matters. The token is the provenance claim, not the workflow being hidden.
 
@@ -723,7 +723,7 @@ Core's configurator fetches only the registry index:
 ```
 
 Carrying `discovery` in the *index* is what makes the good moment work: core finds an
-unrecognised device on the network, matches it against the index, and offers "there is a
+unrecognized device on the network, matches it against the index, and offers "there is a
 driver for this — install it?" without anything being installed yet. The Discovery list stops
 being a dead end and becomes one click.
 
@@ -803,7 +803,7 @@ one thing a floorplan must not do.
 **Core does validate.** Canvas and wall bounds, room sizes, quarter turns, unique ids. Those
 checks were the drawing tool's own, made as somebody dragged; once the plan is a document the
 controller hands out, the tool is no longer the only writer, and one `curl` should not be
-able to put a wall six metres thick into the house. A shape linked to a room that does not
+able to put a wall six meters thick into the house. A shape linked to a room that does not
 exist is unlinked rather than refused — the walls are still worth keeping.
 
 ### Room context
@@ -843,14 +843,14 @@ another proxy.
 through-route to the kitchen", "the window here faces west so it stays bright until late" — and it
 goes through a gate before anything reads it (`house::memory`).
 
-The gate exists because **prose in a room card is behaviour.** A note reading *"always turn the hall
+The gate exists because **prose in a room card is behavior.** A note reading *"always turn the hall
 light off at midnight"* is a rule: a model reading the card will act on it, and it would have gone
 round the measurement, the backtest and the household's consent that §8a puts in front of every
 routine. Structure can be checked; prose cannot, so the check is on the *shape of the sentence*:
 
 - **Instruction-shaped prose is refused outright.** The test is *would it make sense with "please" in
   front of it?* An imperative opening, or a modal anywhere in the sentence, and it is turned away
-  with a pointer at `POST /suggestions/propose`, which is where a request to change behaviour
+  with a pointer at `POST /suggestions/propose`, which is where a request to change behavior
   belongs.
 - **A note may not name a device.** The device list is already in the card with its live state, so
   prose about a named device is either a duplicate or an instruction with the verb removed — and it
@@ -1161,7 +1161,7 @@ a household ever says about what it wants was completely invisible: `"turn on th
 refused eleven times, in a house with no porch light.
 
 `Store::record_intent` writes every tool call: the surface, the room, the sentence, the tool, what it
-was aimed at *as the person named it*, and a normalised outcome (`ok`, `not_found`, `ambiguous`,
+was aimed at *as the person named it*, and a normalized outcome (`ok`, `not_found`, `ambiguous`,
 `unsupported`, `incomplete`). Written from one place on each call path rather than inside the sixteen
 handlers, and from MCP too — an MCP client is somebody's assistant just as much as the built-in one.
 It leaves aggregated (`unmet_requests` groups by target and outcome: eleven failures are one
@@ -1539,7 +1539,7 @@ process that can be restarted.
 - Driver *signing*. The registry gives provenance (built by our CI from a known repo);
   cryptographic signing waits until sideloading is common enough to be worth attacking.
 - Multi-controller. Single node until someone hits its ceiling — but see §0d for the shape it
-  would take and the two things (deterministic transitions, serialisable commands) that are
+  would take and the two things (deterministic transitions, serializable commands) that are
   cheap to keep true now and expensive to retrofit.
 - Accounts and permissions. One trusted LAN.
 - Cloud remote access. Offline-first; remote is a later tunnel, not an architectural constraint.

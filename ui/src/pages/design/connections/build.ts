@@ -12,7 +12,7 @@ import type {
 } from "../../../api";
 import type { Gate, Term } from "../../../lib/doc";
 import {
-  DRIVABLE, canSource, commandsFor, keyList, summarise,
+  DRIVABLE, canSource, commandsFor, keyList, summarize,
   type Link, type Source, type Target,
 } from "../../../lib/links";
 import { CONTROL_PROXIES, roomName, sourceEdges } from "../../../lib/project";
@@ -233,7 +233,7 @@ export function buildGraph({
     ...links.filter((l) => !gateFor(l)).flatMap((l) => {
       const from = startsAt(l.source);
       if (!from) return [];
-      const label = summarise(l, commandsFor(project, l.targets, roomCommands));
+      const label = summarize(l, commandsFor(project, l.targets, roomCommands));
       return l.targets.flatMap((t) => {
         const to = endsAt(t, l.command);
         return to ? [{
@@ -246,7 +246,7 @@ export function buildGraph({
     // into its `if`, and what it drives coming out.
     ...gates.flatMap((g): Edge[] => {
       const label = g.link
-        ? summarise(g.link, commandsFor(project, g.link.targets, roomCommands))
+        ? summarize(g.link, commandsFor(project, g.link.targets, roomCommands))
         : "";
       const command = g.link?.command ?? "";
       const trigger = g.when ? startsAt(g.when) : null;

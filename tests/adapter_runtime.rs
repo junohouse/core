@@ -73,7 +73,7 @@ primary = true
 name = "Coordinator"
 
 # Lights, and only lights. Without this the fixture's inventory is refused wholesale, which is
-# the intended behaviour: a hub may present what its manifest says it may present.
+# the intended behavior: a hub may present what its manifest says it may present.
 [children]
 proxies = ["light"]
 

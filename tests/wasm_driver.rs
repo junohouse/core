@@ -58,7 +58,7 @@ fn load(wasm: &[u8], name: &str) -> anyhow::Result<WasmDriver> {
 }
 
 /// The happy path, and the reason the ABI did not have to change to come to wasm: a request
-/// serialised into guest memory, a response read back out of it.
+/// serialized into guest memory, a response read back out of it.
 #[test]
 fn a_request_crosses_into_the_module_and_an_answer_comes_back() {
     let driver = load(

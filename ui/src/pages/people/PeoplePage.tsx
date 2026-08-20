@@ -261,7 +261,7 @@ export function PeoplePage() {
         {testResult.position && <span>{Math.round(testResult.position.angleDegrees)}° from the array
           {testResult.position.distanceMeters !== null
             ? ` · approximately ${testResult.position.distanceMeters.toFixed(1)} m`
-            : " · distance needs a one-metre calibration"}</span>}
+            : " · distance needs a one-meter calibration"}</span>}
       </div>}
       <button className="act" disabled={recording !== null || enrolling || testingVoice
         || !ai?.speaker_model || !selectedMicrophone} onClick={() => void testRecognition()}>

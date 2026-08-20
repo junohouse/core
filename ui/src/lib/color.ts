@@ -1,18 +1,18 @@
-/** The two colour facts that are this project's rather than a picker library's.
+/** The two color facts that are this project's rather than a picker library's.
  *
  *  Hue/saturation/RGB conversion belongs to `@uiw/color-convert`, which the pickers use — one
  *  implementation, with the corners already found. What is left here is the part no picker
- *  knows about: what a *kelvin* looks like, and which colours this house already uses.
+ *  knows about: what a *kelvin* looks like, and which colors this house already uses.
  */
 import type { Automation, Project } from "../api";
 
 export type Hs = { hue: number; sat: number };
 
-/** The colours this house already uses.
+/** The colors this house already uses.
  *
  *  An installer setting the third keypad in a room is reaching for the same amber they chose
  *  for the first two, and picking it out of a wheel again gets it nearly-but-not-quite right.
- *  So the palette is the project's own: every colour a rule sends and every colour a light is
+ *  So the palette is the project's own: every color a rule sends and every color a light is
  *  currently showing, most-used first.
  */
 export function projectColors(project: Project, automations: Automation[]): Hs[] {
@@ -47,7 +47,7 @@ export function projectColors(project: Project, automations: Automation[]): Hs[]
   return [...seen.values()].sort((a, b) => b.n - a.n).map((x) => x.hs);
 }
 
-/** Somewhere to start on a project that has no colours yet. Deliberately short and warm: the
+/** Somewhere to start on a project that has no colors yet. Deliberately short and warm: the
  *  ones a house actually uses, not a rainbow. */
 export const STOCK: Hs[] = [
   { hue: 30, sat: 60 },   // candle
@@ -104,9 +104,9 @@ export const mired = (n: number) => 1_000_000 / n;
  *  screen reader and the touch handling already right.
  *
  *  Sampled rather than interpolated between the two ends, because the curve is not linear: a
- *  straight blend from 2700 to 6500 goes through a grey that no bulb makes. Sampled evenly in
- *  mireds so that it matches the slider underneath it, which is laid out that way — the colour
- *  under the handle has to be the colour the handle is choosing.
+ *  straight blend from 2700 to 6500 goes through a gray that no bulb makes. Sampled evenly in
+ *  mireds so that it matches the slider underneath it, which is laid out that way — the color
+ *  under the handle has to be the color the handle is choosing.
  */
 export function cctGradient(min: number, max: number, stops = 9, inset = 0): string {
   const [warm, cool] = [mired(min), mired(max)];
@@ -179,7 +179,7 @@ export function check() {
   }
 
   // The strip runs warm to cool across the fitting's own range, and its ends are that range —
-  // a gradient that starts at some other temperature is a picker showing a colour it cannot
+  // a gradient that starts at some other temperature is a picker showing a color it cannot
   // send.
   const strip = cctGradient(2700, 6500);
   const ends = strip.match(/#[0-9a-f]{6}/g) ?? [];
@@ -235,5 +235,5 @@ export function check() {
     throw new Error(`names: ${[2000, 2700, 6500].map(cctName).join()}`);
   }
 
-  return "colour ok";
+  return "color ok";
 }

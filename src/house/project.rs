@@ -1,7 +1,7 @@
 //! The project: what is installed, how it is wired, and which room it is in.
 //!
 //! This is the document an installer builds and the thing that gets backed up. It is pure
-//! data — no driver code, no live state — so it serialises whole, diffs sensibly, and moves
+//! data — no driver code, no live state — so it serializes whole, diffs sensibly, and moves
 //! to a new controller by itself.
 //!
 //! # Devices and drivers
@@ -351,7 +351,7 @@ pub struct Project {
     next_id: u32,
 }
 
-/// A point on the connections canvas, in its own coordinates. Not metres, not pixels: the
+/// A point on the connections canvas, in its own coordinates. Not meters, not pixels: the
 /// canvas is zoomable and the numbers only ever mean something relative to each other.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Spot {
@@ -675,7 +675,7 @@ impl Project {
     /// A light group belongs in rooms, scenes, automations and command resolution, but it has no
     /// location of its own: its physical extent is exactly the placements of its member lights.
     /// Keeping this distinction beside the binding lookup gives every world-model boundary the
-    /// same answer instead of relying on individual screens to recognise one driver id.
+    /// same answer instead of relying on individual screens to recognize one driver id.
     pub fn is_group_binding(&self, id: BindingId) -> bool {
         self.binding(id)
             .and_then(|binding| self.device(binding.device))

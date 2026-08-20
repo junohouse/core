@@ -7,7 +7,7 @@
 //!
 //! Rust has no stable ABI. Handing a `Box<dyn DriverModule>` across a `dylib` boundary works
 //! right up until the driver and core are built by different compiler versions, at which
-//! point it corrupts memory silently. Serialising the call costs microseconds and cannot do
+//! point it corrupts memory silently. Serializing the call costs microseconds and cannot do
 //! that. It is also exactly the boundary a WASM runtime needs, so drivers do not change shape
 //! when sandboxing arrives.
 //!

@@ -204,7 +204,7 @@ export default function App() {
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
       <PackageDropZone refresh={refresh} />
-      {/* Dark to match the configurator; rich colours so a failure reads as one at a glance. */}
+      {/* Dark to match the configurator; rich colors so a failure reads as one at a glance. */}
       <Toaster theme="dark" richColors position="bottom-right" closeButton />
     </div>
     </Dialogs>

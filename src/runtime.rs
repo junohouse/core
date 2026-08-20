@@ -537,8 +537,8 @@ pub struct Runtime {
     /// is resolved when the node is adopted and kept here, and [`Runtime::contract_of`] looks
     /// here first.
     ///
-    /// This is what keeps a plain white bulb and an extended-colour bulb from resolving to the
-    /// same contract, which is the difference between a colour picker that works and one that
+    /// This is what keeps a plain white bulb and an extended-color bulb from resolving to the
+    /// same contract, which is the difference between a color picker that works and one that
     /// silently does nothing.
     node_contracts: BTreeMap<BindingId, Resolved>,
     /// A group's contract, narrowed to what its members can all do. Computed rather than
@@ -1636,7 +1636,7 @@ impl Runtime {
         best.map(|(_, p)| p)
     }
 
-    /// Load the contract-generated simulator catalogue available in every project.
+    /// Load the contract-generated simulator catalog available in every project.
     ///
     /// Every proxy is available under Dummy, not just switches and sensors. The same generic
     /// behavior powers persistent copies and whole-house Testing Mode, so a new proxy becomes
@@ -1645,7 +1645,7 @@ impl Runtime {
         self.load_dummy_manifests(crate::driver::dummy::simulator_manifests(&self.proxies))
     }
 
-    /// Compatibility spelling for callers that used to request the full dev-only catalogue.
+    /// Compatibility spelling for callers that used to request the full dev-only catalog.
     /// The ordinary simulator set is now already complete.
     pub fn load_dummies(&mut self) -> usize {
         self.load_dummy_manifests(crate::driver::dummy::manifests(&self.proxies))
@@ -3401,7 +3401,7 @@ impl Runtime {
     /// room: it is **on** if any member is on, because a group with one light lit is not off;
     /// its **level** is the average of the members that are on, because the average of a lit
     /// bulb and a dark one is not what the room looks like. Anything the members disagree about
-    /// and that has no sensible middle — a colour — is left out rather than guessed at.
+    /// and that has no sensible middle — a color — is left out rather than guessed at.
     pub fn refresh_group_state(&mut self, group: DeviceId, events: &mut Vec<Event>) {
         let group_bindings: Vec<(BindingId, String)> = self
             .project
@@ -4038,7 +4038,7 @@ impl Runtime {
                 format!(r#"{{\"f\":\"config\",\"coord\":{coord},\"config\":\"[redacted]\"}}"#)
             }
             _ => serde_json::to_string(frame)
-                .unwrap_or_else(|_| "[could not serialise frame]".into()),
+                .unwrap_or_else(|_| "[could not serialize frame]".into()),
         };
         self.record_log(device, "debug", format!("raw {source} ← {payload}"));
     }

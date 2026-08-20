@@ -10,9 +10,9 @@
 //! hall at 3am, the review pass has the context it needs, the assistant answers "why is the hall
 //! light on" without guessing — and there is no arithmetic that can confirm it.
 //!
-//! # Which makes this the one place behaviour could be smuggled in
+//! # Which makes this the one place behavior could be smuggled in
 //!
-//! Prose that reaches a prompt *is* behaviour. A note reading "always turn the hall light off at
+//! Prose that reaches a prompt *is* behavior. A note reading "always turn the hall light off at
 //! midnight" is a routine wearing a disguise: nothing measured it, nothing replayed it, nobody
 //! approved it, and yet a model reading the room card will act on it. It would have gone round every
 //! guarantee the routine path provides.

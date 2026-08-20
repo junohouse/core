@@ -578,7 +578,7 @@ impl Runtime {
             // The first one only. A television advertises several services and they are not
             // equally well named — taking each in turn left that same Roku called
             // `d9900a93-bbb6-5ac7-9466-a21a1adc6608`, which is what its Spotify Connect
-            // instance is called and nothing a person would recognise.
+            // instance is called and nothing a person would recognize.
             if sighting.via == "mdns" && kept.via != "mdns" && named.insert(kept.address.clone()) {
                 kept.name = sighting.name;
             }

@@ -112,7 +112,7 @@ capabilities = { dimmer = true }
     let resolved = m.resolve_all(&registry()).unwrap();
     let light = &resolved[&1];
     assert!(light.supports("set_level"));
-    assert!(!light.supports("set_color"), "colour was never declared");
+    assert!(!light.supports("set_color"), "color was never declared");
 }
 
 #[test]

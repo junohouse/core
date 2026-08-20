@@ -239,16 +239,16 @@ fn a_rule_matching_a_parameter_that_does_not_exist_is_refused() {
     let rule: Automation = serde_json::from_value(json!({
         "name": "Nonsense",
         "trigger": [{ "kind": "event", "binding": keypad_b, "name": "clicked",
-                      "params": { "colour": "red" } }],
+                      "params": { "color": "red" } }],
         "action": [{ "kind": "device", "binding": lamp_b, "command": "on" }],
     }))
     .expect("it parses");
 
     let problems = rt
         .add_automation(rule)
-        .expect_err("clicked carries no colour");
+        .expect_err("clicked carries no color");
     assert!(
-        problems.iter().any(|p| p.contains("colour")),
+        problems.iter().any(|p| p.contains("color")),
         "the refusal should name it: {problems:?}"
     );
 }

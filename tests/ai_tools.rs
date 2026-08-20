@@ -1489,10 +1489,10 @@ fn microphone_identity_is_part_of_both_model_views() {
     let rt = runtime();
     let local = ai::system_prompt_for(&rt, None, None, Some("Sam"));
     let house = ai::house_prompt_for(&rt, None, None, Some("Sam"));
-    assert!(local.contains("microphone recognised the speaker as Sam"));
-    assert!(house.contains("microphone recognised the speaker as Sam"));
+    assert!(local.contains("microphone recognized the speaker as Sam"));
+    assert!(house.contains("microphone recognized the speaker as Sam"));
     assert!(ai::system_prompt_for(&rt, None, None, None)
-        .contains("microphone did not recognise the speaker"));
+        .contains("microphone did not recognize the speaker"));
 }
 
 #[test]

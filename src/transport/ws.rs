@@ -31,7 +31,7 @@ use tungstenite::{Message, WebSocket};
 /// What a driver asked for, read out of the handshake bytes it sent.
 ///
 /// A driver opens a websocket the same way it opens an event stream: by sending the request
-/// it wants made. [`super::Io`] recognises it and takes over the protocol from there, exactly
+/// it wants made. [`super::Io`] recognizes it and takes over the protocol from there, exactly
 /// as [`super::sse::is_stream_request`] does. Doing it this way rather than declaring it in
 /// the manifest keeps the vendor's specifics — Sonos's path, its subprotocol, its API key
 /// header — in the driver that knows them, and needs no new transport kind and no ABI change.
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sonos_handshake_is_recognised_and_taken_apart() {
+    fn a_sonos_handshake_is_recognized_and_taken_apart() {
         let h = is_handshake(
             "GET /websocket/api HTTP/1.1\r\n\
              Host: 192.0.2.1:1443\r\n\

@@ -3,7 +3,7 @@ import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
 import { CommandControl, label, primary } from "../../../components/widgets";
-import { ColourField, kelvinRange, type Colour } from "../../../components/fields";
+import { ColorField, kelvinRange, type Color } from "../../../components/fields";
 import { deviceCommandArguments } from "../../../lib/commands";
 
 /** Controls are generated from the proxy contract, never written per device class.
@@ -23,7 +23,7 @@ export function Controls({
   binding, project, refresh, hiddenCommands = [], showReadings = true, showCommands = true,
 }: {
   binding: Binding;
-  /** For the colour picker: the palette is the project's own — see `projectColors`. */
+  /** For the color picker: the palette is the project's own — see `projectColors`. */
   project: Project;
   refresh: () => void; hiddenCommands?: string[];
   /** Device panes can place status and controls in separate ordered sections. */
@@ -61,7 +61,7 @@ export function Controls({
   }
 
   // A few classes earn a purpose-built surface: a d-pad is a cross, not a dropdown, and a
-  // channel is something you recognise by its logo. Those commands are claimed here and drawn
+  // channel is something you recognize by its logo. Those commands are claimed here and drawn
   // properly; everything else still goes through the generic path, which is what keeps a
   // newly written proxy controllable without anyone touching this file.
   const special = binding.kind === "media_player"
@@ -72,13 +72,13 @@ export function Controls({
   const claimed = special ? CLAIMED[binding.kind] ?? [] : [];
 
   const rest = commands.filter((c) => !claimed.includes(c.name));
-  // Hue with saturation is a colour, not two numbers, and the picker for it already exists —
+  // Hue with saturation is a color, not two numbers, and the picker for it already exists —
   // the one the connections editor uses, palette and all. It claims the white command too, so
-  // the Colour/White choice stays one decision rather than two panels, and a tunable-white-only
-  // fitting gets the same painted strip with no colour tabs above it.
-  const colour = rest.find((c) => c.params.some((p) => p.name === "hue"));
+  // the Color/White choice stays one decision rather than two panels, and a tunable-white-only
+  // fitting gets the same painted strip with no color tabs above it.
+  const color = rest.find((c) => c.params.some((p) => p.name === "hue"));
   const white = rest.find((c) => c.params.some((p) => p.name === "kelvin"));
-  const generic = rest.filter((c) => c !== colour && c !== white);
+  const generic = rest.filter((c) => c !== color && c !== white);
   // Hold-to-dim is one control, not two. Split by whether a command takes arguments, `ramp_stop`
   // landed in the button strip at the top while `ramp_start` sat halfway down the pane as its
   // own card — so the button that stops the dimming was nowhere near the ones that start it.
@@ -108,8 +108,8 @@ export function Controls({
 
       {special}
 
-      {(colour || white) && (
-        <ColourPicker binding={binding} project={project} colour={colour} white={white}
+      {(color || white) && (
+        <ColorPicker binding={binding} project={project} color={color} white={white}
                       busy={busy !== null} onSend={send} />
       )}
 
@@ -403,25 +403,25 @@ function Ramp({ commands, busy, onSend }: {
   );
 }
 
-/** What colour this light is being told to become.
+/** What color this light is being told to become.
  *
  *  The same picker the connections editor uses — wheel, RGB boxes, kelvin, and the swatches this
- *  house already uses. Two sliders labelled `hue` and `sat` is not how anybody chooses a colour,
+ *  house already uses. Two sliders labelled `hue` and `sat` is not how anybody chooses a color,
  *  and a second picker written for this pane would be the one that stopped matching.
  *
  *  Sent on a press rather than as the wheel moves: a drag is a hundred positions, and the bridges
  *  rate-limit long before somebody has settled on an amber. Starts where the light already is, so
  *  a nudge is a nudge and not a jump.
  */
-function ColourPicker({ binding, project, colour, white, busy, onSend }: {
+function ColorPicker({ binding, project, color, white, busy, onSend }: {
   binding: Binding; project: Project;
-  /** At least one of the two. A fitting may be full colour, tunable white, or both. */
-  colour?: Command; white?: Command; busy: boolean;
+  /** At least one of the two. A fitting may be full color, tunable white, or both. */
+  color?: Command; white?: Command; busy: boolean;
   onSend: (command: string, args: Record<string, unknown>) => void;
 }) {
-  const [draft, setDraft] = useState<Colour | null>(null);
+  const [draft, setDraft] = useState<Color | null>(null);
   const { hue, sat, kelvin } = binding.values;
-  const live: Colour = colour && typeof hue === "number" && typeof sat === "number"
+  const live: Color = color && typeof hue === "number" && typeof sat === "number"
     ? { mode: "hs", hue, sat }
     : typeof kelvin === "number" && white
       ? { mode: "cct", kelvin }
@@ -430,14 +430,14 @@ function ColourPicker({ binding, project, colour, white, busy, onSend }: {
 
   return (
     <div className="ctl-cmd">
-      <label>{(colour ?? white)!.title || label((colour ?? white)!.name)}</label>
-      <ColourField value={value} project={project} automations={project.automations}
-                   hue={!!colour} kelvin={kelvinRange(white)} onChange={setDraft} />
+      <label>{(color ?? white)!.title || label((color ?? white)!.name)}</label>
+      <ColorField value={value} project={project} automations={project.automations}
+                   hue={!!color} kelvin={kelvinRange(white)} onChange={setDraft} />
       <div className="ctl-row">
         <button className="act primary" disabled={busy}
                 onClick={() => value.mode === "cct"
                   ? onSend(white!.name, { kelvin: value.kelvin })
-                  : onSend(colour!.name, { hue: value.hue, sat: value.sat })}>
+                  : onSend(color!.name, { hue: value.hue, sat: value.sat })}>
           Send
         </button>
       </div>

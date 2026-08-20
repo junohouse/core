@@ -92,7 +92,7 @@ export type Binding = {
    *  schema pressing one does: which key, how far a dial turned. */
   events: { name: string; title: string; params: Param[] }[];
   /** The contract as resolved for this device: how many keys a keypad has, what is printed
-   *  on them, whether a bulb does colour. What button links and controls are built from. */
+   *  on them, whether a bulb does color. What button links and controls are built from. */
   capabilities?: Record<string, unknown>;
   /** The last page this binding was asked to list.
    *
@@ -296,7 +296,7 @@ export type DevicePose = {
   mount: "unspecified" | "ceiling" | "wall" | "floor_lamp" | "tabletop" | "freestanding";
   height: number; heading_deg: number; coverage: WorldCoverage;
 };
-/** Fixed ReSpeaker location. `usb_heading_deg` points from the array centre toward its USB/notched
+/** Fixed ReSpeaker location. `usb_heading_deg` points from the array center toward its USB/notched
  * edge, which is the hardware's zero-degree voice-beam reference. */
 export type MicrophonePose = {
   floor_id: string; x: number; y: number; height: number; usb_heading_deg: number;
@@ -852,13 +852,13 @@ export type AdapterNode = {
 /**
  * The floorplan, field for field off `core/src/floorplan.rs`.
  *
- * Everything below is metres. Feet and centimetres are a display concern that never reaches the
+ * Everything below is meters. Feet and centimeters are a display concern that never reaches the
  * wire — see `lib/units.ts`.
  *
  * `PlanRoom` is the only type in that Rust file carrying `#[serde(rename_all = "camelCase")]`,
  * which is why `roomId` is the one name here spelled differently from the field it stands for.
- * Everything else serialises verbatim and happens to be one word each. Getting a key wrong is
- * not a type error on this side and does not fail quietly either: core deserialises the whole
+ * Everything else serializes verbatim and happens to be one word each. Getting a key wrong is
+ * not a type error on this side and does not fail quietly either: core deserializes the whole
  * document or refuses it, so one wrong spelling means every save comes back "that is not a
  * floorplan" and no drawing is ever stored.
  *
@@ -882,7 +882,7 @@ export type CoverageKind = "omni" | "cone";
  */
 export type Coverage = {
   kind: CoverageKind;
-  /** Metres from where the device stands. */
+  /** Meters from where the device stands. */
   range: number;
   /** How wide the cone is, in degrees. Ignored by `omni`. */
   beam_deg: number;
@@ -896,7 +896,7 @@ export type Coverage = {
  * out by core when it is unset, so a dot nobody has posed is the `{x, y}` it always was.
  */
 export type Pose = PlanPoint & {
-  /** Metres above this floor. Absent or zero means nobody has said, which is not "on the floor". */
+  /** Meters above this floor. Absent or zero means nobody has said, which is not "on the floor". */
   height?: number;
   /** Degrees clockwise from the page's x axis, 0–360. Only read for a cone. */
   heading_deg?: number;
@@ -939,7 +939,7 @@ export type PlanCut = { w: number; h: number };
 export type PlanOpening = {
   id: string;
   kind: OpeningKind;
-  /** The mid-point of the opening, in metres. */
+  /** The mid-point of the opening, in meters. */
   x: number;
   y: number;
   /** How wide, measured along the wall. */
@@ -1003,9 +1003,9 @@ export type Storey = {
   /** What the household calls it: "Ground", "First", "Basement". */
   name: string;
   /** Where it sits in the stack — ground is 0, a basement negative. An integer: core's field is
-   *  an `i32` and a fractional level fails to deserialise, taking the whole save with it. */
+   *  an `i32` and a fractional level fails to deserialize, taking the whole save with it. */
   level: number;
-  /** Floor to ceiling, in metres. Absent or zero means nobody has measured it, which is most
+  /** Floor to ceiling, in meters. Absent or zero means nobody has measured it, which is most
    *  houses — and it is what a device's mounting height is bounded against, so a floor that has
    *  not said gets the tallest a ceiling may be rather than a refusal. */
   ceiling_height?: number;
@@ -1021,7 +1021,7 @@ export type Storey = {
 /**
  * Which storey something is arranged on, and where on it.
  *
- * The floor rides on the entry, flattened into it, exactly as core serialises it. A room is on
+ * The floor rides on the entry, flattened into it, exactly as core serializes it. A room is on
  * one storey, so nesting the maps per floor would make "which floor is the kitchen on" a search
  * and would let the same room be arranged on two floors at once.
  */
@@ -1044,7 +1044,7 @@ export type Placement = {
 /**
  * A scan or a photograph to trace over, and where it sits on the canvas.
  *
- * The picture itself is not here and never travels in this document: core re-serialises the whole
+ * The picture itself is not here and never travels in this document: core re-serializes the whole
  * project into `config.db` after every request that changes anything, so a two-megabyte photograph
  * riding along would put a two-megabyte write on the path of pressing a light switch. The bytes are
  * `GET /floorplan/underlay`; this is the rectangle they are drawn into.
@@ -1064,7 +1064,7 @@ export type Underlay = {
 
 /** The whole building's drawing: one document, one GET, one PUT, refused or accepted whole. */
 export type Floorplan = {
-  /** The canvas, in metres. The building's, not a floor's. */
+  /** The canvas, in meters. The building's, not a floor's. */
   w: number;
   h: number;
   wall: number;

@@ -1,7 +1,7 @@
 import type { Binding, Device, Project, Room, Scene } from "../../api/types.ts";
 import {
-  COLOUR_PRESETS,
-  colourFromPreset,
+  COLOR_PRESETS,
+  colorFromPreset,
   compileLightSteps,
   preservedSceneSteps,
   sceneLights,
@@ -35,7 +35,7 @@ const dimmer = binding(11, [
   command("set_cct", [{ name: "kelvin", type: "u32", optional: false, min: 2700, max: 4000,
     values: [], doc: "" }]),
 ], { level: 62, kelvin: 3000 });
-const colour = binding(12, [
+const color = binding(12, [
   command("on"), command("off"),
   command("set_color", [
     { name: "hue", type: "f32", optional: false, min: 0, max: 360, values: [], doc: "" },
@@ -44,7 +44,7 @@ const colour = binding(12, [
 ], { on: true, hue: 120, sat: 40 });
 const grouped = binding(13, [command("on"), command("off")]);
 const project = {
-  rooms: [room], devices: [device(21, dimmer), device(22, colour), device(23, grouped, true)],
+  rooms: [room], devices: [device(21, dimmer), device(22, color), device(23, grouped, true)],
   scenes: [], automations: [],
 } as unknown as Project;
 
@@ -62,22 +62,22 @@ const existing = {
 } as Scene;
 const existingSetting = settingForLight(lights[0], existing, false);
 assert(existingSetting.included && existingSetting.level === 28, "existing level opens exactly");
-assert(existingSetting.colourEnabled && existingSetting.colour.mode === "cct"
-  && existingSetting.colour.kelvin === 2800, "existing colour temperature opens exactly");
+assert(existingSetting.colorEnabled && existingSetting.color.mode === "cct"
+  && existingSetting.color.kelvin === 2800, "existing color temperature opens exactly");
 
 const steps = compileLightSteps(lights, {
   11: existingSetting,
-  12: { included: true, level: 100, colourEnabled: true,
-    colour: { mode: "hs", hue: 205, sat: 72 } },
+  12: { included: true, level: 100, colorEnabled: true,
+    color: { mode: "hs", hue: 205, sat: 72 } },
 });
 assert(steps.some((step) => step.binding === 11 && step.command === "set_level"
   && step.args.level === 28), "dimmer level compiles");
 assert(steps.some((step) => step.binding === 11 && step.command === "set_cct"
   && step.args.kelvin === 2800), "warmth compiles beside level");
 assert(steps.some((step) => step.binding === 12 && step.command === "on"),
-  "non-dimming colour light turns on");
+  "non-dimming color light turns on");
 assert(steps.some((step) => step.binding === 12 && step.command === "set_color"
-  && step.args.hue === 205), "full colour compiles");
+  && step.args.hue === 205), "full color compiles");
 
 const off = compileLightSteps([lights[0]], {
   11: { ...existingSetting, level: 0 },
@@ -85,13 +85,13 @@ const off = compileLightSteps([lights[0]], {
 assert(off.length === 1 && off[0].command === "off", `off is one step alone: ${JSON.stringify(off)}`);
 
 const cctLight = lights[0] as EditableLight;
-const daylight = colourFromPreset(cctLight, COLOUR_PRESETS.find((preset) => preset.id === "daylight")!);
+const daylight = colorFromPreset(cctLight, COLOR_PRESETS.find((preset) => preset.id === "daylight")!);
 assert(daylight?.mode === "cct" && daylight.kelvin === 4000,
   `preset clamps to the fitting: ${JSON.stringify(daylight)}`);
-const dual = { ...lights[0], colour: true };
-const ocean = colourFromPreset(dual, COLOUR_PRESETS.find((preset) => preset.id === "ocean")!);
+const dual = { ...lights[0], color: true };
+const ocean = colorFromPreset(dual, COLOR_PRESETS.find((preset) => preset.id === "ocean")!);
 assert(ocean?.mode === "hs" && ocean.hue === 205,
-  `named colours use the colour channel on a dual-mode bulb: ${JSON.stringify(ocean)}`);
+  `named colors use the color channel on a dual-mode bulb: ${JSON.stringify(ocean)}`);
 
 const switchedOff = { ...lights[1], binding: { ...lights[1].binding, values: { on: false } } };
 assert(settingForLight(switchedOff, undefined, true).level === 0,

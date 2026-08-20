@@ -4,7 +4,7 @@
  * A guess, and it writes nothing. `Placement`'s own doc in `core/src/floorplan.rs` says the maps
  * are sparse and that a missing entry is normal, because whatever draws the plan auto-places what
  * nobody has arranged. Backfilling on load would put a coordinate for every binding into a
- * document the controller re-serialises into `config.db` on every button press and that travels in
+ * document the controller re-serializes into `config.db` on every button press and that travels in
  * every backup — and it would erase the one distinction the map exists to carry, between "the tool
  * guessed" and "a person decided". Resize a room after a backfill and you have forty stale dots
  * with nobody able to say which of them were ever meant.
@@ -17,7 +17,7 @@
  * wrong place is a drawing somebody fixes in a minute — and a switch drawn beside the door is most
  * of the visible difference between a plan that was imported and one that was drawn.
  *
- * ## The order, and it is the whole behaviour
+ * ## The order, and it is the whole behavior
  *
  * **Arranged beats hinted beats grid.** An entry in `placement.devices` is somebody's decision and
  * is never second-guessed, including about which floor it is on. A hint is this file. The grid is
@@ -136,7 +136,7 @@ const gapTo = (w: Wall, p: PlanPoint): number => {
 };
 
 /**
- * A point on a wall, moved `by` metres to whichever side of it is the room.
+ * A point on a wall, moved `by` meters to whichever side of it is the room.
  *
  * Tried both ways and tested with `contains` rather than worked out from the winding order: the
  * outlines in `plan.ts` are not all wound the same way, and a quarter turn reverses whichever way
@@ -444,7 +444,7 @@ export function check(): string {
   const wall = 0.2;
   /** A door in the middle of the bottom wall of that room. */
   const door: PlanOpening = { id: "o1", kind: "door", x: 3.5, y: 5, width: 0.9, along: "h" };
-  /** How far a point is from the door itself — the leaf, not its centre. A switch sits beside the
+  /** How far a point is from the door itself — the leaf, not its center. A switch sits beside the
    *  architrave, so measuring to the middle of a 90 cm door would call 15 cm "60". */
   const fromDoor = (p: PlanPoint) => {
     const t = Math.min(1, Math.max(0, (p.x - (door.x - 0.45)) / 0.9));

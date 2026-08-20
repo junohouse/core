@@ -165,7 +165,7 @@ export function seedScenarios(project: Project): AiTestScenario[] {
 
     scenario(13, "The kids' quiet hours", 4, source,
       ["The kids go down at ten, so that's when quiet hours start for the whole house."],
-      "Juno should recognise a lasting household fact even though it was explained as part of ordinary family context.",
+      "Juno should recognize a lasting household fact even though it was explained as part of ordinary family context.",
       [], [noChanges(13), memoryCount(13, 1), tool(13, "upsert_memory"),
         memory(13, "house", house, ["quiet", "10"])]),
     scenario(14, "On second thought, forget that", 4, kitchen,

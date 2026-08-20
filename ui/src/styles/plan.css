@@ -123,7 +123,7 @@
 .pl-pick.sel .pl-dot { stroke: #fff; stroke-width: .05; }
 .pl-pick.sel .pl-dot-name { fill: var(--accent); }
 
-/* What a posed device reaches. Faint on purpose: it is up to sixty square metres of ink laid
+/* What a posed device reaches. Faint on purpose: it is up to sixty square meters of ink laid
    over the middle of the drawing, and it has to be readable *through* — the walls it stops at
    are the point of looking at it. Two overlapping wedges brightening each other is right, so it
    is screen-blended like the lighting wash. The selected device's is stronger, which is what
@@ -166,7 +166,7 @@
 .pl-wash { mix-blend-mode: screen; }
 
 /* Blurred in **screen** pixels, deliberately, and it is the only thing on this page that is. A
-   halo is a property of the picture and not of the house, so it must not grow into a five-metre
+   halo is a property of the picture and not of the house, so it must not grow into a five-meter
    cloud when somebody zooms in on one lamp. */
 .pl-glow { filter: blur(9px); mix-blend-mode: screen; pointer-events: none; }
 

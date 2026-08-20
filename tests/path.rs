@@ -1,4 +1,4 @@
-//! AV pathfinding, over a rack an installer would recognise.
+//! AV pathfinding, over a rack an installer would recognize.
 //!
 //! ```text
 //!   Roku ──HDMI──▶ Receiver ──HDMI──▶ TV

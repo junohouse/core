@@ -11,9 +11,9 @@ import {
  *
  *  Three ways of saying it, because the trade uses all three and they are not interchangeable:
  *
- *    · **colour** — hue and saturation, picked off a wheel. What `set_color` takes.
- *    · **RGB** — the same colour, typed. Some people have the number written down.
- *    · **white** — a colour temperature in kelvin. A different command (`set_cct`) and a
+ *    · **color** — hue and saturation, picked off a wheel. What `set_color` takes.
+ *    · **RGB** — the same color, typed. Some people have the number written down.
+ *    · **white** — a color temperature in kelvin. A different command (`set_cct`) and a
  *      different thing: 2700K is not "orange at 40%", it is what a warm bulb *is*, and a
  *      tunable-white fitting has no hue to set at all.
  *
@@ -33,18 +33,18 @@ import {
  *  callers work this out from the command the device declares, so a fitting is never shown a
  *  tab that sends something its driver will refuse.
  */
-export type Colour =
+export type Color =
   | { mode: "hs"; hue: number; sat: number }
   | { mode: "cct"; kelvin: number };
 
-export const asHs = (c: Colour): Hs =>
+export const asHs = (c: Color): Hs =>
   c.mode === "hs" ? { hue: c.hue, sat: c.sat } : { hue: 30, sat: 20 };
 
-/** Hue and saturation as the library's own colour, with value pinned: how bright the lamp is
- *  set is the level slider's business, not the colour's. */
+/** Hue and saturation as the library's own color, with value pinned: how bright the lamp is
+ *  set is the level slider's business, not the color's. */
 const toHsva = (hs: Hs): HsvaColor => ({ h: hs.hue, s: hs.sat, v: 100, a: 1 });
 
-export const colourHex = (c: Colour): string =>
+export const colorHex = (c: Color): string =>
   c.mode === "cct" ? cctToHex(c.kelvin) : hsvaToHex(toHsva(asHs(c)));
 
 /** What a `set_cct` command says this fitting can reach.
@@ -60,9 +60,9 @@ export function kelvinRange(command?: Command) {
   return p ? { min: p.min ?? 2000, max: p.max ?? 6500 } : undefined;
 }
 
-export function ColourField({ value, onChange, project, automations, kelvin, hue = true }: {
-  value: Colour;
-  onChange: (c: Colour) => void;
+export function ColorField({ value, onChange, project, automations, kelvin, hue = true }: {
+  value: Color;
+  onChange: (c: Color) => void;
   project: Project;
   automations: Automation[];
   /** What this fitting's tunable white can reach. Absent means it has none. */
@@ -71,19 +71,19 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
   hue?: boolean;
 }) {
   // Opens on white when that is what it holds, or when white is all this fitting has. A rule
-  // carrying a kelvin that was retargeted onto a colour-only light opens on Colour instead:
+  // carrying a kelvin that was retargeted onto a color-only light opens on Color instead:
   // there would be no tab to leave White by.
   const [mode, setMode] = useState<"hs" | "rgb" | "cct">(
     !hue || (value.mode === "cct" && !!kelvin) ? "cct" : "hs",
   );
   const hs = asHs(value);
   const hsva = toHsva(hs);
-  const hex = colourHex(value);
+  const hex = colorHex(value);
   const range = kelvin ?? { min: 2000, max: 6500 };
   const clamp = (k: number) => Math.min(range.max, Math.max(range.min, k));
   // Where White opens when it has not been chosen yet: 2700K if this fitting reaches it, and
   // otherwise the nearest thing it does — a 4000-6500K downlight has no warm white to default to.
-  const kelvinOf = (c: Colour) => clamp(c.mode === "cct" ? c.kelvin : 2700);
+  const kelvinOf = (c: Color) => clamp(c.mode === "cct" ? c.kelvin : 2700);
 
   const setHs = (c: HsvaColor) => onChange({ mode: "hs", hue: Math.round(c.h), sat: Math.round(c.s) });
 
@@ -95,7 +95,7 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
   }, [project, automations]);
 
   return (
-    <div className="colourfield" style={{ ["--puck" as string]: `${PUCK}px` }}>
+    <div className="colorfield" style={{ ["--puck" as string]: `${PUCK}px` }}>
       {/* One tab and there is nothing to choose between, so the row is not drawn at all. */}
       {hue && (
         <Segmented value={mode} onChange={(m) => {
@@ -104,13 +104,13 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
           if (m === "cct" && value.mode !== "cct") onChange({ mode: "cct", kelvin: kelvinOf(value) });
           if (m !== "cct" && value.mode === "cct") onChange({ mode: "hs", hue: 30, sat: 60 });
         }} options={[
-          { id: "hs" as const, label: "Colour" },
+          { id: "hs" as const, label: "Color" },
           { id: "rgb" as const, label: "RGB" },
           ...(kelvin ? [{ id: "cct" as const, label: "White" }] : []),
         ]} />
       )}
 
-      {/* Colour and white are the same object three times over: what it is now, a wheel to
+      {/* Color and white are the same object three times over: what it is now, a wheel to
           choose it on, and the ones already worth reaching for. Only the middle changes. Two
           pickers laid out differently is two things to learn about one decision. */}
       <div className="picker">
@@ -140,7 +140,7 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
         {mode === "cct" && <CctWheel value={kelvinOf(value)} range={range}
                                      onChange={(k) => onChange({ mode: "cct", kelvin: k })} />}
 
-        {/* The ones already worth reaching for: this house's own colours, or the whites that
+        {/* The ones already worth reaching for: this house's own colors, or the whites that
             have names. Same dot, same size, same ring on the one that is set. */}
         <div className="picker-chips">
           {mode === "cct"
@@ -175,7 +175,7 @@ export function ColourField({ value, onChange, project, automations, kelvin, hue
  *  drift apart — the CSS reads them off `--wheel` and `--puck` rather than keeping its own. */
 const WHEEL = 168;
 const PUCK = 28;
-/** How far the puck's centre may leave the middle: the radius, less its own and a hair of rim
+/** How far the puck's center may leave the middle: the radius, less its own and a hair of rim
  *  so the ring never sits on the edge. */
 const TRAVEL = WHEEL / 2 - PUCK / 2 - 2;
 /** The same distance as a percentage of the disc, for painting. The gradient has to stop where
@@ -185,12 +185,12 @@ const CCT_INSET = (100 * (WHEEL / 2 - TRAVEL)) / WHEEL;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 /** The white wheel: a disc of the whites this fitting can make, warm on one side and cool blue
- *  on the other, with the same puck the colour wheel has.
+ *  on the other, with the same puck the color wheel has.
  *
  *  A wheel because the other one is a wheel, and because these two are the same decision made
  *  twice — a disc beside a strip was two controls that happened to share a dialog.
  *
- *  The puck goes wherever it is dragged inside the disc, like the colour wheel's does. Only how
+ *  The puck goes wherever it is dragged inside the disc, like the color wheel's does. Only how
  *  far across it is means anything — a temperature is one number — but a handle that snaps back
  *  to a line makes the disc feel like a slider wearing a circle, and the pointer has to be on
  *  that line to be picked up at all.
@@ -238,7 +238,7 @@ function CctWheel({ value, range, onChange }: {
 
   return (
     <div ref={disc} className="cctwheel" tabIndex={0} role="slider"
-         aria-label="Colour temperature" aria-orientation="horizontal"
+         aria-label="Color temperature" aria-orientation="horizontal"
          aria-valuemin={range.min} aria-valuemax={range.max} aria-valuenow={value}
          aria-valuetext={`${cctName(value)}, ${value} kelvin`}
          style={{

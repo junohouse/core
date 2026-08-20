@@ -14,7 +14,7 @@ assert.equal(dragPayload(7, new Set([7])), "device:7");
 
 assert.deepEqual(draggedDevices("device:1,2,3"), [1, 2, 3]);
 assert.deepEqual(draggedDevices("device:7"), [7]);
-// A driver dragged out of the catalogue is a different kind of drop, not a device drag.
+// A driver dragged out of the catalog is a different kind of drop, not a device drag.
 assert.equal(draggedDevices("signify.hue.bulb"), null);
 // Malformed rather than empty: dropping this must not move device 0.
 assert.equal(draggedDevices("device:"), null);

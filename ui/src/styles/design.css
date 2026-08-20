@@ -1,6 +1,6 @@
 /* The System Design page.
    Composer Pro's shape: a system tree on the left, a property grid in the middle, and the
-   catalogue of things you can add on the right. Dark rather than Windows grey, because the
+   catalog of things you can add on the right. Dark rather than Windows gray, because the
    rest of Juno is, but the density and the information architecture are the point. */
 
 .composer { display:grid; grid-template-columns:288px 1fr 288px; height:100%;
@@ -38,7 +38,7 @@
    `dragstart` and never shows the element itself. */
 .tw-ghost { position:fixed; top:-1000px; left:-1000px; padding:4px 9px; border-radius:5px;
             background:#2a4d80; color:#fff; font-size:12px; white-space:nowrap; }
-/* The chevron. A drawn one, so it sits on the row's centre line rather than on a font's
+/* The chevron. A drawn one, so it sits on the row's center line rather than on a font's
    baseline — see `Twisty`. Wider than the glyph it replaced because it is now a thing you aim
    at: the marker toggles the row it is on, and 12px was smaller than the pointer. */
 .tw-tw { width:16px; flex:none; color:var(--dim);
@@ -142,7 +142,7 @@
 .context-readonly > div { padding:7px 9px; border:1px solid var(--line); border-radius:6px;
   background:var(--side); }
 
-/* One line a driver, not two: the catalogue is long enough that the list is scrolled more
+/* One line a driver, not two: the catalog is long enough that the list is scrolled more
    than it is read, and a name with its proxies beside it is the whole row. */
 .item { display:flex; align-items:baseline; gap:8px; padding:3px 10px; cursor:grab;
         font-size:12.5px; }

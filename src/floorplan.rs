@@ -11,7 +11,7 @@
 //!
 //! # Three things worth knowing
 //!
-//! **Everything is metres.** Feet are a display concern and never reach this file.
+//! **Everything is meters.** Feet are a display concern and never reach this file.
 //!
 //! **A building is a stack of storeys, and one document.** [`Floorplan`] is the whole
 //! building's drawing — one `GET`, one `PUT`, refused or accepted whole — and the floors are
@@ -29,7 +29,7 @@
 //!
 //! The bounds below were the drawing tool's own, checked as somebody dragged. Now that the
 //! plan is a document core hands out, the tool is no longer the only writer: a second UI, a
-//! restored export, or one `curl` can put a wall six metres thick or a canvas of `NaN` into
+//! restored export, or one `curl` can put a wall six meters thick or a canvas of `NaN` into
 //! the house, and the first anyone would know is a designer that opens to a blank page. So
 //! they are checked here, where the document is accepted, rather than where it is drawn.
 
@@ -65,7 +65,7 @@ pub const STEPS_MAX: u32 = 40;
 pub const MAX_STOREYS: usize = 8;
 /// Low enough to duck under, high enough for a stairwell to rise through. Bounded rather than
 /// taken on trust because a mounting height is measured against it: a sensor recorded three
-/// metres up in a room with a 2.4 m ceiling is a typo, and the first place it shows is a coverage
+/// meters up in a room with a 2.4 m ceiling is a typo, and the first place it shows is a coverage
 /// answer nobody can trace back to the number that caused it.
 pub const CEILING_MIN: f64 = 1.8;
 pub const CEILING_MAX: f64 = 8.0;
@@ -175,7 +175,7 @@ pub enum Handed {
 pub struct Coverage {
     #[serde(default)]
     pub kind: CoverageKind,
-    /// Metres from where the device stands.
+    /// Meters from where the device stands.
     pub range: f64,
     /// How wide the cone is, in degrees. Meaningless for [`CoverageKind::Omni`], and defaulted
     /// rather than required because a `cone` with no angle is a passive infrared sensor and
@@ -207,13 +207,13 @@ pub enum CoverageKind {
 /// reader happens to find is the one it believes.
 ///
 /// Everything past `x`/`y` is optional and left out when it is unset, so an entry nobody has
-/// posed serialises as the `{x, y}` it always did, and a plan drawn before any of this existed
+/// posed serializes as the `{x, y}` it always did, and a plan drawn before any of this existed
 /// round-trips byte for byte.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pose {
     pub x: f64,
     pub y: f64,
-    /// Metres above this floor. Zero means nobody has said — not "on the floor", which is where
+    /// Meters above this floor. Zero means nobody has said — not "on the floor", which is where
     /// almost nothing is.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub height: f64,
@@ -228,7 +228,7 @@ pub struct Pose {
     pub coverage: Option<Coverage>,
 }
 
-/// An axis-aligned rectangle, in metres. The drawing calls this a box; here it is a `Rect`,
+/// An axis-aligned rectangle, in meters. The drawing calls this a box; here it is a `Rect`,
 /// because a type called `Box` in a Rust module shadows the one in the prelude.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
@@ -253,17 +253,17 @@ pub struct Cut {
 pub struct Opening {
     pub id: String,
     pub kind: OpeningKind,
-    /// The mid-point of the opening, in metres.
+    /// The mid-point of the opening, in meters.
     pub x: f64,
     pub y: f64,
     /// How wide, measured along the wall.
     pub width: f64,
     pub along: Along,
-    /// How high the sill stands, in metres. Only meaningful for a [`OpeningKind::HalfWall`] —
+    /// How high the sill stands, in meters. Only meaningful for a [`OpeningKind::HalfWall`] —
     /// a pony wall is about 1.1 m and a kitchen island's back is a little lower.
     ///
     /// Zero means "whatever the drawing uses by default", which keeps every plan drawn before
-    /// half walls existed valid rather than silently a metre high.
+    /// half walls existed valid rather than silently a meter high.
     #[serde(default, skip_serializing_if = "crate::floorplan::is_zero")]
     pub height: f64,
 }
@@ -412,7 +412,7 @@ pub struct Storey {
     /// drawn house does not renumber the floors above it — and so a `Going::Up` flight can
     /// eventually be matched to the floor at level + 1 rather than to whatever came next.
     pub level: i32,
-    /// Floor to ceiling, in metres. Zero means nobody has measured it, which is most houses —
+    /// Floor to ceiling, in meters. Zero means nobody has measured it, which is most houses —
     /// the zero-is-unstated convention [`Opening::height`] already uses, and safe here for the
     /// same reason: there is no building whose ceiling is really at zero.
     ///
@@ -421,7 +421,7 @@ pub struct Storey {
     /// whether that is the ceiling or head height.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ceiling_height: f64,
-    /// How far this floor stands above the ground-floor datum, in metres.
+    /// How far this floor stands above the ground-floor datum, in meters.
     ///
     /// [`Self::level`] is still the stack order and still the thing [`Floorplan::check`] refuses
     /// two of; this is the measurement, and it is optional because almost nobody has it. An
@@ -541,7 +541,7 @@ impl Storey {
 /// is the kitchen on" a search instead of a lookup and let the same room be arranged on two
 /// floors at once — which is not something a room can do.
 ///
-/// Serialised flat, so an entry is the old `{x, y, w, h}` with one key added rather than a
+/// Serialized flat, so an entry is the old `{x, y, w, h}` with one key added rather than a
 /// nesting every reader would have to learn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct On<T> {
@@ -571,7 +571,7 @@ pub struct Placement {
 
 /// A scan or a photograph to trace over, and where it sits on the canvas.
 ///
-/// The picture itself is **not** here. The project is re-serialised into `config.db` after every
+/// The picture itself is **not** here. The project is re-serialized into `config.db` after every
 /// non-GET request the controller answers, so a two-megabyte photograph riding in this document
 /// would put a two-megabyte write on the path of pressing a light switch. This is where it sits
 /// and how faint it is drawn; the bytes live in a row of their own — see `Store::save_underlay`.
@@ -606,14 +606,14 @@ pub struct Underlay {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Wire")]
 pub struct Floorplan {
-    /// The canvas, in metres. The building's, not a floor's — see [`Storey`].
+    /// The canvas, in meters. The building's, not a floor's — see [`Storey`].
     pub w: f64,
     pub h: f64,
     pub wall: f64,
     pub storeys: Vec<Storey>,
     pub placement: Placement,
     /// Appended last, and left out entirely when there is none, so that every plan drawn before
-    /// tracing existed serialises byte for byte the way it always did — the guard `Opening::height`
+    /// tracing existed serializes byte for byte the way it always did — the guard `Opening::height`
     /// and `Item::stair` already carry, for the reason written above them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub underlay: Option<Underlay>,
@@ -624,12 +624,12 @@ pub struct Floorplan {
 /// Storeys arrived after houses had been drawn, and the plans already sitting in people's
 /// `config.db` are `{w, h, wall, rooms, openings, items, placement}`. A `#[serde(default)]` on
 /// `storeys` would have read one of those as a building with no floors — somebody's house
-/// deserialised into nothing, and then written back that way by the next request that changes
+/// deserialized into nothing, and then written back that way by the next request that changes
 /// anything, which is most of them. So the old field names are still read and folded onto the
 /// ground storey.
 ///
 /// Only the new shape is ever written. Re-emitting the old one for single-storey plans would be
-/// two serialisers free to disagree, and the disagreement would be silent.
+/// two serializers free to disagree, and the disagreement would be silent.
 ///
 /// That trade is one-way, and this is where it is written down. A controller rolled back to a
 /// build from before storeys reads a `storeys` document as a house with nothing in it: the old
@@ -894,8 +894,8 @@ impl Floorplan {
     ///
     /// Two facts decide it, and both are already drawn:
     ///
-    /// **Reach** — the room's centre is inside the radius, and inside the beam if the device is
-    /// pointed. The centre of the *box*, not of the shape, which is the simplification
+    /// **Reach** — the room's center is inside the radius, and inside the beam if the device is
+    /// pointed. The center of the *box*, not of the shape, which is the simplification
     /// [`PlanRoom::touches`] makes and carries the same ceiling: on an L whose bite is most of the
     /// box, the point measured to is not standing in the room.
     ///
@@ -1054,7 +1054,7 @@ impl Floorplan {
                     &mut problems,
                 );
                 // A half wall's height is the one thing about it worth getting wrong: a pony
-                // wall is roughly a metre, and a "half wall" at 2.4 m is a wall.
+                // wall is roughly a meter, and a "half wall" at 2.4 m is a wall.
                 if opening.kind == OpeningKind::HalfWall && opening.height != 0.0 {
                     span(
                         &format!("{at} height"),
@@ -1207,7 +1207,7 @@ impl Floorplan {
             if let Some(coverage) = &on.at.coverage {
                 // MAX_PLAN rather than a bound of its own: the widest canvas is 60 m, so a range
                 // past it is "everywhere" written twice, and a range of 4,000 is a unit mistake
-                // — someone's millimetres — which is exactly what this file exists to catch.
+                // — someone's millimeters — which is exactly what this file exists to catch.
                 span(
                     &format!("{at} coverage range"),
                     coverage.range,
@@ -1370,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wall_six_metres_thick_is_refused() {
+    fn a_wall_six_meters_thick_is_refused() {
         let plan = Floorplan {
             wall: 6.0,
             ..Default::default()
@@ -1857,7 +1857,7 @@ mod tests {
             beam_deg: 90.0,
         };
         assert!(seeing(sees).is_empty());
-        // Millimetres, which is the unit mistake this bound exists to catch.
+        // Millimeters, which is the unit mistake this bound exists to catch.
         assert!(
             seeing(Coverage {
                 range: 6000.0,
@@ -2015,7 +2015,7 @@ mod tests {
     /// the rooms in its own space and no further, so drawing the archway is what widens it.
     #[test]
     fn a_sensor_sees_through_an_archway_and_not_through_a_wall() {
-        // Three boxes in a row, four metres each, wall to wall.
+        // Three boxes in a row, four meters each, wall to wall.
         let box_ = |id: &str, x: f64| PlanRoom {
             id: id.into(),
             name: id.into(),

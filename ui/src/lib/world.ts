@@ -32,7 +32,7 @@ export function poseOnFloor(pose: DevicePose, floors: WorldFloor[], floorId: str
 }
 
 export type CoverageHandle = "range" | "edge";
-/** OpenPlan3D's indoor furniture catalogue. The colours are its catalogue defaults; imported
+/** OpenPlan3D's indoor furniture catalog. The colors are its catalog defaults; imported
  * items can still override them with their saved `color` value. */
 export const OPENPLAN_FURNITURE = {
   sofa: { name: "Sofa", color: "#a78bfa" }, loveseat: { name: "Loveseat", color: "#8b5cf6" },
@@ -198,7 +198,7 @@ function properlyIntersects(a: WorldPoint, b: WorldPoint, c: WorldPoint, d: Worl
 
 /** Turn a drag on the coverage boundary into the exact pose Core persists.
  *
- * The centre handle points a cone and sets its reach. Either edge handle changes both the
+ * The center handle points a cone and sets its reach. Either edge handle changes both the
  * cone's reach and its symmetric beam width. Omni-directional devices only have reach.
  */
 export function dragCoverage(pose: DevicePose, point: WorldPoint, handle: CoverageHandle): DevicePose {
@@ -260,8 +260,8 @@ export function sensorActive(binding?: Pick<Binding, "values">): boolean {
   return ["detected", "occupancy", "motion", "presence", "open"].some((key) => binding.values[key] === true);
 }
 
-/** A warm/cool fixture colour derived from its real report. Hue wins when available; otherwise
- * colour temperature moves between warm tungsten and cool daylight. */
+/** A warm/cool fixture color derived from its real report. Hue wins when available; otherwise
+ * color temperature moves between warm tungsten and cool daylight. */
 export function lightColor(binding?: Pick<Binding, "values">): string {
   const hue = binding?.values.hue;
   const saturation = binding?.values.sat;
@@ -357,7 +357,7 @@ export function localToHouse(floor: WorldFloor, point: WorldPoint): WorldPoint {
 }
 
 /** Seeed's nominal far-field pickup radius for the installed ReSpeaker array. */
-export const MICROPHONE_RANGE_METRES = 5;
+export const MICROPHONE_RANGE_METERS = 5;
 
 /** The visible USB reference handle for a microphone array. Voice beam 0° points here. */
 export function microphoneUsbPoint(pose: MicrophonePose, length = .8): WorldPoint {
@@ -365,7 +365,7 @@ export function microphoneUsbPoint(pose: MicrophonePose, length = .8): WorldPoin
   return { x: pose.x + Math.cos(angle) * length, y: pose.y + Math.sin(angle) * length };
 }
 
-/** Rotate a microphone by dragging its USB reference handle around the fixed array centre. */
+/** Rotate a microphone by dragging its USB reference handle around the fixed array center. */
 export function dragMicrophoneUsbHeading(pose: MicrophonePose, point: WorldPoint): MicrophonePose {
   if (Math.hypot(point.x - pose.x, point.y - pose.y) < .01) return pose;
   const heading = Math.atan2(point.y - pose.y, point.x - pose.x) * 180 / Math.PI;
@@ -421,13 +421,13 @@ export function floorView(floor: WorldFloor): FloorView {
   };
 }
 
-const centreOf = (connector: WorldConnector): WorldPoint => ({
+const centerOf = (connector: WorldConnector): WorldPoint => ({
   x: connector.rect.x + connector.rect.w / 2,
   y: connector.rect.y + connector.rect.h / 2,
 });
 
 /** Move a target floor in house coordinates so two explicitly paired stair footprints share a
- * centre. Its chosen quarter-turn is preserved, so rotation can be corrected before or after
+ * center. Its chosen quarter-turn is preserved, so rotation can be corrected before or after
  * linking without rewriting any imported wall coordinates. */
 export function originAlignedToConnector(
   sourceFloor: WorldFloor,
@@ -435,8 +435,8 @@ export function originAlignedToConnector(
   targetFloor: WorldFloor,
   target: WorldConnector,
 ): WorldPoint {
-  const sourceHouse = localToHouse(sourceFloor, centreOf(source));
-  const targetWithoutOrigin = localToHouse({ ...targetFloor, origin: { x: 0, y: 0 } }, centreOf(target));
+  const sourceHouse = localToHouse(sourceFloor, centerOf(source));
+  const targetWithoutOrigin = localToHouse({ ...targetFloor, origin: { x: 0, y: 0 } }, centerOf(target));
   return {
     x: sourceHouse.x - targetWithoutOrigin.x,
     y: sourceHouse.y - targetWithoutOrigin.y,

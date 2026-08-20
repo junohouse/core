@@ -65,7 +65,7 @@ export function Lighting({
   sceneId, setSceneId, preview, setPreview,
 }: {
   project: Project;
-  /** The lights on the floor being shown, already coloured by the composition. */
+  /** The lights on the floor being shown, already colored by the composition. */
   fixtures: Fixture[];
   /** Which core room a binding is in. The plan does not decide this and must not — System Design
    *  does — but the scene's `rooms` are exactly these, so the panel has to ask. */

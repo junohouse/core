@@ -403,7 +403,7 @@ fn a_wall_carrying_a_hatch_and_a_door_is_reported_as_a_door() {
 /// The inner wall of an L touches only the room drawn in the bite, because `touches` reads
 /// bounding boxes and that wall is nowhere near the L's own frame. Called the outdoors, it told
 /// the model a study has a door to the garden when it opens into the living room — a positive
-/// wrong claim where the old behaviour was silence.
+/// wrong claim where the old behavior was silence.
 #[test]
 fn a_door_on_the_inner_wall_of_an_l_is_not_called_the_outdoors() {
     // An 8 x 8 L with the top-right quarter bitten out, and a study drawn in the bite. The one
@@ -542,7 +542,7 @@ fn a_sensor_reports_every_room_its_coverage_reaches() {
     assert_eq!(preview["illuminated_spaces"], serde_json::json!([]));
     assert!(messages(&preview).is_empty(), "{:?}", messages(&preview));
 
-    // The living room's centre is the same 4 m away and behind a wall, so a range on its own was
+    // The living room's center is the same 4 m away and behind a wall, so a range on its own was
     // never the answer.
     let (walled, sensor) = holding("sensor", "Dining Motion", vec![], 6.0);
     let preview = junod::house::insight::preview(&walled, &when(sensor));

@@ -38,7 +38,7 @@ assert.ok(suite.some((scenario) => scenario.prompts.some((prompt) => /turning in
 assert.ok(suite.every((scenario) => scenario.prompts.every((prompt) => !/\bpercent\b|\d+\s*%/i.test(prompt))),
   "seeded users describe comfort and activity instead of choosing technical light percentages");
 assert.ok(suite.every((scenario) => scenario.person),
-  "every seeded voice test supplies recognised-speaker microphone metadata");
+  "every seeded voice test supplies recognized-speaker microphone metadata");
 assert.ok(suite.every((scenario) => scenario.prompts.every((prompt) => !/keep (?:that|this) in mind|remember (?:that|this)/i.test(prompt))),
   "people state preferences naturally instead of telling the house to remember them");
 const movieTime = suite.find((scenario) => scenario.title === "Movie time");

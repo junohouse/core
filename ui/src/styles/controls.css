@@ -4,7 +4,7 @@
 
 /* Cards that tile, rather than one column of full-width strips.
    A device pane is as wide as the window, and a control stretched across it is worse than a
-   small one: a slider 1100px long cannot be aimed, and a colour wheel with a thousand pixels
+   small one: a slider 1100px long cannot be aimed, and a color wheel with a thousand pixels
    of nothing beside it reads as a page that failed to load the rest. So each control is a card
    of its own, they tile across whatever room there is, and the leftover space stays empty —
    filling the window is not the job. The track has a maximum for the same reason.
@@ -63,7 +63,7 @@
 
 /* ---- thermostat -------------------------------------------------------------------------
    A thermostat is a number you read from across a room, so the reading leads and the
-   controls sit under it. Same palette as everything else; no new colours. */
+   controls sit under it. Same palette as everything else; no new colors. */
 .tstat { display: flex; flex-direction: column; gap: 14px; }
 .tstat-now { display: flex; flex-direction: column; gap: 2px; }
 .tstat-temp {
@@ -99,7 +99,7 @@
 .tstat-set button:disabled { opacity: 0.4; cursor: default; }
 
 /* ---- the fields -------------------------------------------------------------------------
-   Shared: anything that tells a light what to do uses these, so there is one behaviour to
+   Shared: anything that tells a light what to do uses these, so there is one behavior to
    learn and one to fix. See components/fields.tsx. */
 
 /* A row of choices with one on — what a dropdown was doing, without hiding the options. */
@@ -114,13 +114,13 @@
 .segmented button.on { color:#04060c; background:var(--accent); font-weight:600; }
 
 /* ---- the pickers ------------------------------------------------------------------------
-   Colour and white are the same decision made twice, so they are drawn as one thing three
+   Color and white are the same decision made twice, so they are drawn as one thing three
    times over: what it is now, a wheel to choose it on, and the ones already worth reaching
    for. Every size below is shared between them on purpose — two pickers laid out differently
-   is two things to learn about one decision. See `ColourField`. */
-/* `--puck` arrives from `ColourField`, which needs the same number to work out where a drag
+   is two things to learn about one decision. See `ColorField`. */
+/* `--puck` arrives from `ColorField`, which needs the same number to work out where a drag
    landed. One source, so the picture and the arithmetic cannot disagree. */
-.colourfield { --puck-ring:3px solid #fff; --puck-shadow:0 0 0 1px #0006, 0 2px 6px #0007;
+.colorfield { --puck-ring:3px solid #fff; --puck-shadow:0 0 0 1px #0006, 0 2px 6px #0007;
                display:flex; flex-direction:column; gap:12px; }
 .picker { display:flex; flex-direction:column; align-items:center; gap:12px; }
 
@@ -131,11 +131,11 @@
 .picker-read b { font-variant-numeric:tabular-nums; }
 .picker-read .sub { font-variant-numeric:tabular-nums; }
 
-/* One puck on both wheels: the colour wheel's handle is this too, passed in as its `pointer`.
-   Transparent, so it sits on the colour it is choosing rather than covering it, inside a white
+/* One puck on both wheels: the color wheel's handle is this too, passed in as its `pointer`.
+   Transparent, so it sits on the color it is choosing rather than covering it, inside a white
    ring that stays findable over an amber and over a light blue alike.
 
-   Positioned by its centre. The colour wheel places it with a transform from the top-left, so
+   Positioned by its center. The color wheel places it with a transform from the top-left, so
    the offset is a negative margin rather than a translate — a translate would be overwritten. */
 .picker-puck { display:block; position:absolute; width:var(--puck); height:var(--puck);
            border-radius:50%; background:transparent; border:var(--puck-ring);
@@ -143,7 +143,7 @@
            margin:calc(var(--puck) / -2) 0 0 calc(var(--puck) / -2); }
 .w-color-wheel { border-radius:50%; box-shadow:0 0 0 1px #ffffff20; }
 
-/* The white wheel: drag anywhere on it, like the colour one. `pointer-events:none` on the puck
+/* The white wheel: drag anywhere on it, like the color one. `pointer-events:none` on the puck
    so a drag that starts on the handle is still the disc's to follow. See `CctWheel` for why
    this is not a range input any more, and `CCT_INSET` for why the paint stops short of the
    rim. */
@@ -155,7 +155,7 @@
 .picker-rgb { display:flex; align-items:center; justify-content:center;
               min-height:var(--puck); }
 
-/* The ones already worth reaching for. A dot for a colour, a dot and a word for a white,
+/* The ones already worth reaching for. A dot for a color, a dot and a word for a white,
    because "Warm" is what somebody is looking for and 2700 is what they read off after. */
 .picker-chips { display:flex; flex-wrap:wrap; justify-content:center; gap:6px;
                 align-self:stretch; }

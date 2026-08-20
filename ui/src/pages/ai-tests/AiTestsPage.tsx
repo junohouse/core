@@ -6,7 +6,7 @@ import { browserUuid } from "../../lib/uuid";
 import { evaluateExpectations, recheck } from "./evaluate";
 import type { AiTestScenario, TestExchange, TestExpectation, TestSetup } from "./model";
 import { uid } from "./model";
-import { normaliseAuditedScenario } from "./generated";
+import { normalizeAuditedScenario } from "./generated";
 import { seedScenarios } from "./scenarios";
 import { consumeImportedSelection, mergeSharedAiTestSuite, restoreAiTestSuite, saveAiTestSuite } from "./storage";
 import { WorldDiff } from "./WorldDiff";
@@ -176,12 +176,12 @@ export function AiTestsPage({ project, refresh }: {
         snapshot,
         world: houseWorld,
         people,
-        microphone: { room: selected.room, recognised_person: selected.person ?? null },
+        microphone: { room: selected.room, recognized_person: selected.person ?? null },
       };
       const response = await api.auditAiTestScenario(
         JSON.parse(JSON.stringify(selected)) as Record<string, unknown>, aiRequest.trim(), context,
       );
-      replace(markBenchmarkDraft(normaliseAuditedScenario(response.scenario, selected, project)));
+      replace(markBenchmarkDraft(normalizeAuditedScenario(response.scenario, selected, project)));
       setAiRequest("");
       toast.success(response.summary || "Auditor updated the test");
     } catch (error) {
@@ -270,7 +270,7 @@ export function AiTestsPage({ project, refresh }: {
             : { ...next, result: undefined }))} />}
 
         <section className="ai-test-conversation card">
-          <div className="ai-test-section-head"><b>Conversation</b><span>Microphone · {selected.room} · {selected.person || "Unrecognised speaker"}</span></div>
+          <div className="ai-test-section-head"><b>Conversation</b><span>Microphone · {selected.room} · {selected.person || "Unrecognized speaker"}</span></div>
           {selected.prompts.map((prompt, index) => {
             const exchange = selected.result?.exchanges[index];
             return <div className="ai-test-exchange" key={`${index}-${prompt}`}>
@@ -354,7 +354,7 @@ function ScenarioEditor({ scenario, rooms, onChange }: {
       <label>Complexity<select value={scenario.complexity} onChange={(event) => patch({ complexity: Number(event.target.value) as AiTestScenario["complexity"] })}>
         {[1, 2, 3, 4, 5].map((value) => <option key={value}>{value}</option>)}</select></label>
       <label>Source room<RoomSelect rooms={rooms} value={scenario.room} onChange={(room) => patch({ room })} /></label>
-      <label>Microphone speaker<input value={scenario.person ?? ""} placeholder="Unrecognised"
+      <label>Microphone speaker<input value={scenario.person ?? ""} placeholder="Unrecognized"
         onChange={(event) => patch({ person: event.target.value.trim() || undefined })} /></label>
       <label className="wide">Purpose<input value={scenario.why} onChange={(event) => patch({ why: event.target.value })} /></label>
       <label className="wide">Human-authored expected result<textarea rows={3}
@@ -529,12 +529,12 @@ function NewScenario({ project, onCancel, onCreate }: {
       };
       const context = {
         project, context_graph: contextGraph, memories, snapshot, world: houseWorld, people,
-        microphone: { room: source, recognised_person: person.trim() || null },
+        microphone: { room: source, recognized_person: person.trim() || null },
       };
       const response = await api.materializeAiTestScenario(
         JSON.parse(JSON.stringify(draft)) as Record<string, unknown>, desired, setupMode, context,
       );
-      const scenario = normaliseAuditedScenario(response.scenario, draft, project);
+      const scenario = normalizeAuditedScenario(response.scenario, draft, project);
       scenario.benchmark = {
         status: "draft", revision: 1, expected_result: desired, setup_mode: setupMode,
         materialized_at: new Date().toISOString(),
@@ -559,7 +559,7 @@ function NewScenario({ project, onCancel, onCreate }: {
     <div className="ai-test-editor-grid">
       <label>Microphone room<RoomSelect rooms={project.rooms.map((room) => room.title)} value={source}
         onChange={(value) => change(setSource, value)} /></label>
-      <label>Recognised speaker<input value={person} placeholder="Unrecognised"
+      <label>Recognized speaker<input value={person} placeholder="Unrecognized"
         onChange={(event) => change(setPerson, event.target.value)} /></label>
       <label className="wide">User input · one turn per line<textarea autoFocus rows={4} value={prompts}
         placeholder={"Movie time.\nA little cozier, and keep the hallway dark when we do this."}

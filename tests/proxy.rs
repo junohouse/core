@@ -132,7 +132,7 @@ fn params_are_checked_against_the_contract() {
         p.validate_call(
             &dim,
             "set_level",
-            &args(&[("level", json!(5)), ("colour", json!("red"))])
+            &args(&[("level", json!(5)), ("color", json!("red"))])
         ),
         Err(CallError::UnknownParam(_))
     ));
@@ -146,19 +146,19 @@ fn params_are_checked_against_the_contract() {
 fn notifications_are_gated_the_same_way_as_commands() {
     let p = light();
     let plain = p.resolve(&BTreeMap::new()).unwrap();
-    let colour = p
+    let color = p
         .resolve(&args(&[("supports_color", json!(true))]))
         .unwrap();
 
-    // A driver that did not declare colour must not emit colour.
+    // A driver that did not declare color must not emit color.
     assert!(matches!(
         p.validate_notification(&plain, "color_changed", &args(&[("hue", json!(30.0))])),
         Err(CallError::Unsupported { .. })
     ));
-    p.validate_notification(&colour, "color_changed", &args(&[("hue", json!(30.0))]))
+    p.validate_notification(&color, "color_changed", &args(&[("hue", json!(30.0))]))
         .expect("declared, so allowed");
     assert!(matches!(
-        p.validate_notification(&colour, "color_changed", &BTreeMap::new()),
+        p.validate_notification(&color, "color_changed", &BTreeMap::new()),
         Err(CallError::MissingParam(_))
     ));
 }

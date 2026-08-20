@@ -425,7 +425,7 @@ fn a_habit_at_a_fixed_hour_stays_on_the_clock() {
 
 #[test]
 fn things_in_different_rooms_are_never_paired() {
-    // The defence against spurious correlation, and the reason it is topology rather than a
+    // The defense against spurious correlation, and the reason it is topology rather than a
     // p-value: a light and a sensor that happen to move together but are in different rooms are
     // a coincidence, and no statistical test can tell that from a habit.
     let mut hall = Hall::build(0);
@@ -469,7 +469,7 @@ fn a_dismissed_suggestion_is_never_offered_again() {
         .set_suggestion_status(dismissed, Status::Dismissed.tag(), 0)
         .unwrap();
 
-    // Mining again finds the same pattern — the history has not changed — and must recognise it.
+    // Mining again finds the same pattern — the history has not changed — and must recognize it.
     let second = insight::mine_and_save(&hall.rt, &store, now).unwrap();
     assert!(
         !second.iter().any(|s| s.id == dismissed),
@@ -957,13 +957,13 @@ fn an_amendment_cannot_reach_the_devices() {
     // The property that keeps a confused reviewer harmless. The amendment type has no field for a
     // binding, a device or a command, so the worst it can do is get a *timing* wrong — and this
     // test is the statement of that, in the one place somebody would think to widen it.
-    let deserialised: Result<Amendment, _> = serde_json::from_value(json!({
+    let deserialized: Result<Amendment, _> = serde_json::from_value(json!({
         "for_seconds": 300,
         "binding": 99,
         "command": "unlock",
         "device": "Front Door",
     }));
-    let amendment = deserialised.expect("unknown fields are ignored, not accepted");
+    let amendment = deserialized.expect("unknown fields are ignored, not accepted");
 
     let hall = Hall::build(0);
     let rule: junod::house::automation::Automation = serde_json::from_value(json!({

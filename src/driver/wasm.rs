@@ -362,7 +362,7 @@ impl WasmDriver {
     ///
     /// The cache is not versioned in its name on purpose. A `.cwasm` is only loadable by the
     /// wasmtime that produced it, and wasmtime says so itself when handed one that is not —
-    /// so an upgrade is a failed deserialise, a recompile, and a rewrite, rather than a naming
+    /// so an upgrade is a failed deserialize, a recompile, and a rewrite, rather than a naming
     /// convention that has to be remembered. The alternative leaves the old files behind
     /// forever and gets the version string wrong exactly once.
     pub fn from_bytes(bytes: &[u8], name: &str, dir: &Path) -> Result<WasmDriver> {
@@ -526,7 +526,7 @@ fn compile(bytes: &[u8], digest: &str, dir: &Path) -> Result<Module> {
     // the compiled module in hand is already good.
     if let Ok(serialized) = module.serialize() {
         let _ = std::fs::create_dir_all(dir);
-        // Written elsewhere and renamed, so a concurrent reader never deserialises half a
+        // Written elsewhere and renamed, so a concurrent reader never deserializes half a
         // file. Same reason the native loader does it; the failure here would be worse,
         // because half a `.cwasm` is half a page of machine code.
         let staging = dir.join(format!("{digest}.{}.partial", std::process::id()));
