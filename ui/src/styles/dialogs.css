@@ -4,13 +4,21 @@
 
 /* Setup runs in a dialog, not by replacing the whole workspace — losing sight of the tree
    while adding something to it is disorienting. */
-.scrim { position:fixed; inset:0; background:#000a; backdrop-filter:blur(2px);
-         display:grid; place-items:center; z-index:60; padding:24px; }
-/* Both the wizard's scrim and the package prompt's `.modal-back` hold one of these. */
-.modal { background:var(--side); border:1px solid var(--line); border-radius:12px;
-         padding:18px 20px; width:min(680px,100%); max-width:520px;
-         max-height:min(84vh,760px); display:flex; flex-direction:column;
+/* One overlay and one surface for everything that sits over the workspace.
+   There used to be two of each: `.scrim`+`.modal` for the wizard, `.dlg-overlay`+`.dlg` for
+   ask and confirm, differing in background, radius, shadow and blur — so which popup you were
+   looking at changed what a popup looked like. The structural differences are real and stay
+   (a wizard scrolls, a confirm does not); the surface is one thing. */
+.scrim, .dlg-overlay, .modal-back { position:fixed; inset:0; background:#000a;
+         backdrop-filter:blur(2px); display:grid; place-items:center; padding:24px; }
+.scrim { z-index:60; }
+.dlg-overlay { z-index:96; }
+.modal-back { z-index:95; }
+
+.modal, .dlg { background:var(--side); border:1px solid var(--line); border-radius:12px;
          box-shadow:0 24px 70px #000b; }
+.modal { padding:18px 20px; width:min(680px,100%); max-width:520px;
+         max-height:min(84vh,760px); display:flex; flex-direction:column; }
 .modal h3 { margin:0 0 4px; font-size:15px; }
 .modal ul { font-size:0.9em; line-height:1.6; }
 .modal-head { display:flex; align-items:center; gap:10px; padding:14px 18px;
@@ -58,10 +66,27 @@
 .dlg {
   position: fixed; z-index: 97; top: 50%; left: 50%; transform: translate(-50%, -50%);
   width: min(440px, calc(100vw - 40px));
-  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-  padding: 18px 20px; box-shadow: 0 14px 44px rgb(0 0 0 / 0.55);
+  display: flex; flex-direction: column; max-height: min(84vh, 760px);
 }
+/* Same head as `.modal`, so a title is a title wherever it is. `.dlg-title` stays for the
+   ask and confirm dialogs, which have no head bar to put it in. */
+.dlg > .modal-head { border-radius: 12px 12px 0 0; }
+.dlg > .dlg-title, .dlg > .dlg-desc, .dlg > .dlg-input, .dlg > .dlg-row,
+.dlg > .dlg-options { margin-left: 20px; margin-right: 20px; }
+.dlg > .dlg-title { margin-top: 18px; }
+.dlg > .dlg-row:last-child { margin-bottom: 18px; }
 .dlg-title { font-size: 1.05em; font-weight: 600; margin: 0; }
+
+/* An informational dialog: rows of what something said about itself. Monospaced values
+   because they are identifiers — a model string, a MAC, a service type — and reading one off
+   a screen to type it somewhere else is the whole reason this is here. */
+.dlg-info { padding: 4px 20px 16px; overflow-y: auto; }
+.dlg-info table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.dlg-info td { padding: 3px 0; vertical-align: top; }
+.dlg-info td:first-child { color: var(--dim); padding-right: 14px; white-space: nowrap; }
+.dlg-info td:last-child { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all; }
+.dlg-info .sub { display: block; margin: 0 0 10px; line-height: 1.5; }
 /* `pre-line`, so a caller can hand over a few labelled lines — what a device announced,
    say — without either flattening them into one paragraph or needing a second dialog that
    takes markup. Ordinary prose is unaffected: it has no newlines in it. */

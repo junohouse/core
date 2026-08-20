@@ -50,7 +50,7 @@ export function DiscoveryPanel({
   // rather than only what a driver declared, most of what answers is a laptop, a printer or a
   // speaker — worth being able to see, never worth being the first thing you read.
   const [showRest, setShowRest] = useState(false);
-  const { confirm } = useDialog();
+  const { info } = useDialog();
   const polling = useRef<number | null>(null);
 
   // Read whatever the controller already knows, and keep reading while a scan is running.
@@ -269,15 +269,19 @@ export function DiscoveryPanel({
    *  this instead of running a packet capture — which is why it is the whole TXT and not a
    *  summary of it. */
   function about(s: Sighting) {
-    const lines = [
-      `${s.address} · ${s.via}${s.service ? ` · ${s.service}` : ""}`,
-      s.installed
-        ? `Driven by ${s.installed}`
+    info({
+      title: s.name,
+      summary: s.installed
+        ? `Driven by ${s.installed}.`
         : s.candidates.length
-          ? s.candidates.map((c) => `${c.name} v${c.version} · ${size(c.size)} · ${c.repo}`).join("\n")
+          ? s.candidates.map((c) => `${c.name} v${c.version} · ${size(c.size)} · ${c.repo}`).join("  ")
           : "No driver claims this yet.",
-      ...Object.entries(s.announced ?? {}).map(([k, v]) => `${k} = ${v}`),
-    ];
-    void confirm({ title: s.name, description: lines.join("\n"), confirmLabel: "Close" });
+      rows: [
+        ["Address", s.port ? `${s.address}:${s.port}` : s.address],
+        ["Found by", s.via],
+        ...(s.service ? [["Service", s.service] as [string, string]] : []),
+        ...Object.entries(s.announced ?? {}),
+      ],
+    });
   }
 }

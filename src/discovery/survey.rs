@@ -291,6 +291,9 @@ impl SurveyCache {
             .iter()
             .find(|s| s.address == address && s.via == "mdns")?;
         Some(serde_json::json!({
+            // Which device, so the flow does not open by asking a person to confirm the row
+            // they just pressed — see the `Pick` arm of `discovery::drive`.
+            "chosen_address": sighting.address,
             "mdns_candidates": [{
                 "name": sighting.name,
                 "service": sighting.service,

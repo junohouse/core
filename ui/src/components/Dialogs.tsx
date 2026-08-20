@@ -64,14 +64,29 @@ type ConfirmOpts = {
   danger?: boolean;
 };
 
+/** Something to read rather than answer: what a device announced, what a driver is.
+ *
+ *  Here rather than built where it is needed, because a popup somebody assembles locally is
+ *  a popup that looks like itself — which is how there came to be two dialog surfaces before
+ *  this was one API. */
+type InfoOpts = {
+  title: string;
+  /** One line under the title. The plain-language part. */
+  summary?: string;
+  /** Label and value, in order. Values are shown monospaced: they are identifiers. */
+  rows?: [string, string][];
+};
+
 type Api = {
   ask: (o: AskOpts) => Promise<string | null>;
   confirm: (o: ConfirmOpts) => Promise<boolean>;
+  info: (o: InfoOpts) => void;
 };
 
 const Ctx = createContext<Api>({
   ask: async () => null,
   confirm: async () => false,
+  info: () => {},
 });
 
 export function useDialog() {
@@ -84,6 +99,7 @@ type ConfirmState = ConfirmOpts & { resolve: (v: boolean) => void };
 export function Dialogs({ children }: { children: React.ReactNode }) {
   const [ask, setAsk] = useState<AskState | null>(null);
   const [confirmState, setConfirm] = useState<ConfirmState | null>(null);
+  const [infoState, setInfo] = useState<InfoOpts | null>(null);
   const [value, setValue] = useState("");
   // Which suggestion the arrow keys are on; -1 is the text field itself.
   const [highlight, setHighlight] = useState(-1);
@@ -104,6 +120,8 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
         pending.current = () => resolve(false);
         setConfirm({ ...o, resolve });
       }),
+    // Nothing to resolve: there is no answer, only a Close.
+    info: (o) => setInfo(o),
   }), []);
 
   // Substring rather than prefix: "kitchen" should find "Upstairs Kitchen", which is how
@@ -251,6 +269,36 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog.Root>
+
+      {/* A dialog with nothing to decide. `AlertDialog` is the wrong primitive for that — it
+          exists to interrupt — so this is the ordinary one, with the same head bar the setup
+          wizard uses so a titled popup is a titled popup wherever you meet it. */}
+      <Dialog.Root open={!!infoState} onOpenChange={(open) => !open && setInfo(null)}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="dlg-overlay" />
+          <Dialog.Content className="dlg">
+            <div className="modal-head">
+              <Dialog.Title asChild><h2>{infoState?.title}</h2></Dialog.Title>
+              <Dialog.Close aria-label="Close">✕</Dialog.Close>
+            </div>
+            <Dialog.Description className="sr-only">
+              {infoState?.summary ?? infoState?.title}
+            </Dialog.Description>
+            <div className="dlg-info">
+              {infoState?.summary && <span className="sub">{infoState.summary}</span>}
+              {!!infoState?.rows?.length && (
+                <table>
+                  <tbody>
+                    {infoState.rows.map(([label, value]) => (
+                      <tr key={label}><td>{label}</td><td>{value}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </Ctx.Provider>
   );
 }

@@ -326,6 +326,14 @@ fn drive(
 ) -> Result<Session, String> {
     let mut input = input.clone();
     let mut discovering = first;
+    // The address this flow was started from, when it was started from a row in Discovery —
+    // see `SurveyCache::seed_for`. Taken rather than read, so it answers the one Pick that
+    // asks which device this is and not a later one asking which of its bulbs to adopt.
+    let mut chosen = session
+        .state
+        .get("chosen_address")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     // Connections a driver asked to keep. Local to this loop on purpose: when the flow
     // next needs a person, or ends, this drops and every socket closes. Nothing to leak
     // and nothing to reap.
@@ -460,6 +468,36 @@ fn drive(
                 if !note.is_empty() {
                     next.insert("note".into(), json!(note));
                 }
+                input = next;
+                continue;
+            }
+            // A choice already made. Reaching a flow by pressing Add on a row in Discovery
+            // means the device was on screen and it is the one being pointed at — so a table
+            // headed "Found 1 Hue bridge. Pick the one to set up." is asking somebody to
+            // confirm the thing they just clicked.
+            //
+            // Matched on the address rather than on the row count, so a driver that ignores
+            // the seed and searches for itself still skips the right row instead of the only
+            // row. A single unmatched row is taken as well: a flow that found exactly one
+            // thing after being told which one to find has not found something else.
+            SetupStep::Pick {
+                ref rows,
+                ref field,
+                ..
+            } if chosen.is_some() => {
+                let address = chosen.take().unwrap_or_default();
+                let picked = rows
+                    .iter()
+                    .find(|row| row.value.contains(&address))
+                    .or(rows.first())
+                    .map(|row| row.value.clone());
+                let Some(value) = picked else {
+                    session.step = step;
+                    return Ok(session);
+                };
+                say(&format!("using {address}"));
+                let mut next = Args::new();
+                next.insert(field.clone(), json!(value));
                 input = next;
                 continue;
             }
@@ -1427,4 +1465,118 @@ pub fn resume(
         }
     }
     drive_shared(rt, session, input, false, say, stop)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::host::{PickRow, Response};
+
+    /// A flow that asks which device this is, and then which of its lights to adopt.
+    fn ask(rows: Vec<&str>) -> impl FnMut(Request) -> Result<Response, String> {
+        let rows = rows.into_iter().map(str::to_string).collect::<Vec<_>>();
+        let mut turn = 0;
+        move |request| {
+            let state = match &request {
+                Request::Discover { state, .. } | Request::Setup { state, .. } => state.clone(),
+                _ => Value::Null,
+            };
+            turn += 1;
+            let step = match turn {
+                1 => SetupStep::Pick {
+                    title: "Found a bridge".into(),
+                    body: "Pick the one to set up.".into(),
+                    columns: vec!["Bridge".into()],
+                    rows: rows
+                        .iter()
+                        .map(|value| PickRow {
+                            value: value.clone(),
+                            cells: vec![value.clone()],
+                            note: String::new(),
+                        })
+                        .collect(),
+                    field: "bridge".into(),
+                    manual: None,
+                },
+                // The second choice is a person's to make however the flow was started.
+                _ => SetupStep::Pick {
+                    title: "Which lights?".into(),
+                    body: String::new(),
+                    columns: vec!["Light".into()],
+                    rows: vec![PickRow {
+                        value: "light-1".into(),
+                        cells: vec!["Kitchen".into()],
+                        note: String::new(),
+                    }],
+                    field: "light".into(),
+                    manual: None,
+                },
+            };
+            Ok(Response {
+                step: Some(step),
+                state: Some(state),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn run(state: Value, rows: Vec<&str>) -> Session {
+        let session = Session {
+            id: 1,
+            driver_id: "test.bridge".into(),
+            state,
+            step: SetupStep::Wait {
+                title: String::new(),
+                body: String::new(),
+                retry_ms: 0,
+            },
+        };
+        drive(session, &Args::new(), true, &mut ask(rows), &|_| {}, &|| false)
+            .expect("the flow runs")
+    }
+
+    /// Pressing Add on a row is the choice. Being shown a one-row table headed "pick the one to
+    /// set up" is being asked to confirm the thing you just clicked.
+    #[test]
+    fn a_flow_started_from_a_discovered_row_skips_the_question_it_answers() {
+        let session = run(
+            json!({ "chosen_address": "192.168.1.174" }),
+            vec!["192.168.1.174:443"],
+        );
+        assert!(
+            matches!(&session.step, SetupStep::Pick { title, .. } if title == "Which lights?"),
+            "it should be past the bridge question and on to the next one, was {:?}",
+            session.step,
+        );
+    }
+
+    /// A driver that ignores the seed and searches for itself still skips the *right* row.
+    #[test]
+    fn the_row_skipped_is_the_one_that_was_pressed() {
+        let session = run(
+            json!({ "chosen_address": "192.168.1.174" }),
+            vec!["192.168.1.9:443", "192.168.1.174:443", "192.168.1.50:443"],
+        );
+        assert!(matches!(&session.step, SetupStep::Pick { title, .. } if title == "Which lights?"));
+    }
+
+    /// And the skip is spent on that one question. Adopting the bridge's lights is a separate
+    /// decision, and nobody pressed anything to make it.
+    #[test]
+    fn a_later_choice_is_still_a_persons_to_make() {
+        let session = run(json!({ "chosen_address": "192.168.1.174" }), vec!["192.168.1.174:443"]);
+        assert!(matches!(&session.step, SetupStep::Pick { field, .. } if field == "light"));
+    }
+
+    /// Opened from the driver list rather than from a row: nothing has been chosen.
+    #[test]
+    fn a_flow_opened_without_a_row_still_asks() {
+        let session = run(json!({}), vec!["192.168.1.174:443"]);
+        assert!(
+            matches!(&session.step, SetupStep::Pick { field, .. } if field == "bridge"),
+            "was {:?}",
+            session.step,
+        );
+    }
 }

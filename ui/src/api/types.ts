@@ -728,13 +728,16 @@ export type DriverCandidate = {
 export type Sighting = {
   name: string;
   address: string;
-  via: "mdns" | "ssdp" | "sddp";
+  via: "mdns" | "ssdp" | "sddp" | "probe";
   service: string;
+  /** The advertised port, where the announcement carried one. */
+  port?: number;
   /** A driver already installed that claims this — nothing to fetch. */
   installed: string | null;
   candidates: DriverCandidate[];
-  /** What the device announced about itself. Only SDDP says much; it is here so an unclaimed
-   *  row is still useful, because these are the fields a match rule is written against. */
+  /** What the device announced about itself: an SDDP announcement's fields, or an mDNS TXT.
+   *  Here so an unclaimed row is still useful, because these are the fields a match rule is
+   *  written against — including a `{ service, txt = { … } }` mDNS rule. */
   announced?: Record<string, string>;
 };
 
