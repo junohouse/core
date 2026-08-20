@@ -129,7 +129,7 @@ fn only_new_and_actionable_sightings_are_announced() {
     ];
 
     let mut cache = SurveyCache::default();
-    let first = cache.newly_actionable(&found);
+    let first = cache.newly_actionable(&found, &Default::default());
     assert_eq!(
         first.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(),
         ["192.168.1.50"],
@@ -137,7 +137,7 @@ fn only_new_and_actionable_sightings_are_announced() {
     );
 
     assert!(
-        cache.newly_actionable(&found).is_empty(),
+        cache.newly_actionable(&found, &Default::default()).is_empty(),
         "the next scan finds the same bridge and must say nothing",
     );
 }
@@ -535,4 +535,36 @@ fn the_name_kept_is_the_one_a_person_chose() {
         },
     );
     assert_eq!(seen[0].name, "Kitchen Speaker");
+}
+
+/// A device already in the project is not something to be told about.
+///
+/// The pane stopped listing them; the bell did not, so a Hue bridge added an hour ago was
+/// still being offered for setup in the notification list.
+#[test]
+fn nothing_is_announced_about_a_device_already_in_the_project() {
+    use junod::discovery::survey::{Sighting, SurveyCache};
+
+    let bridge = Sighting {
+        name: "Hue Bridge - 6010C6".into(),
+        address: "192.168.1.174".into(),
+        via: "mdns".into(),
+        service: "_hue._tcp".into(),
+        port: 443,
+        installed: Some("signify.hue.bridge".into()),
+        candidates: Vec::new(),
+        announced: Default::default(),
+    };
+
+    let mut cache = SurveyCache::default();
+    let here: std::collections::BTreeSet<String> =
+        ["192.168.1.174".to_string()].into_iter().collect();
+    assert!(
+        cache.newly_actionable(&[bridge.clone()], &here).is_empty(),
+        "it is already added; there is nothing to offer",
+    );
+
+    // And the same sighting is worth saying when it is not in the project.
+    let mut cache = SurveyCache::default();
+    assert_eq!(cache.newly_actionable(&[bridge], &Default::default()).len(), 1);
 }

@@ -65,6 +65,8 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
         {d.devices > 0 && <span className="tw-meta">{d.devices}</span>}
 
         <span className="tw-acts">
+          {/* Same as Discovery: a child row has nothing to add, and Info still lines up. */}
+          {!(!child && onPlus) && <span className="tw-slot" aria-hidden />}
           {!child && onPlus && (
             <Tip text={remote ? "Fetch and add to the selected room" : "Add to the selected room"}>
               <button className="icon-btn" aria-label={`Add ${d.name}`}

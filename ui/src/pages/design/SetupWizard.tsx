@@ -82,6 +82,21 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     return () => clearTimeout(t);
   }, [session, busy]);
 
+  // A field's default is an answer the driver already has — the address a VIZIO was found at,
+  // say. It has to be in `form` and not only on screen: what gets submitted is `form`, so a
+  // default that was merely displayed arrived at the driver as nothing, and the flow asked
+  // again for something it had just been handed.
+  //
+  // Above the early returns further down, and it has to stay there. Hooks run in order, and
+  // this sat under `if (!session) return`: the wizard rendered one fewer hook while it was
+  // opening than it did a moment later, and React refuses that — at exactly the moment
+  // somebody adds a device.
+  useEffect(() => {
+    if (session?.step.step !== "form") return;
+    const fields = session.step.fields;
+    setForm((current) => withDefaults(fields, current));
+  }, [session]);
+
   async function adopt() {
     if (!session || session.step.step !== "done") return;
     setBusy(true); setErr(null);
@@ -168,16 +183,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   }
 
   const step = session.step;
-
-  // A field's default is an answer the driver already has — the address a VIZIO was found at,
-  // say. It has to be in `form` and not only on screen: what gets submitted is `form`, so a
-  // default that was merely displayed arrived at the driver as nothing, and the flow asked
-  // again for something it had just been handed.
-  useEffect(() => {
-    if (step.step !== "form") return;
-    setForm((current) => withDefaults(step.fields, current));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step]);
 
   return (
     <>

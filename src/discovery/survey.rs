@@ -318,10 +318,18 @@ impl SurveyCache {
     /// addressed to a person — every laptop on the network advertises something. *New*: the
     /// scan runs every couple of minutes forever, so anything that fires per scan fires
     /// eleven thousand times a fortnight.
-    pub fn newly_actionable(&mut self, found: &[Sighting]) -> Vec<Sighting> {
+    pub fn newly_actionable(
+        &mut self,
+        found: &[Sighting],
+        in_project: &std::collections::BTreeSet<String>,
+    ) -> Vec<Sighting> {
         found
             .iter()
             .filter(|s| s.actionable())
+            // Already added. Offering to set up a bridge that is in the tree is a prompt that
+            // was wrong the moment it appeared, and it is the pane's rule too — a device in the
+            // project is not something to discover.
+            .filter(|s| !in_project.contains(&s.address))
             .filter(|s| self.announced_addresses.insert(s.address.clone()))
             .cloned()
             .collect()

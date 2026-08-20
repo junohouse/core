@@ -255,10 +255,16 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 /* A discovered row's actions. Held at a fixed width and revealed on hover or focus, so a
    list of twelve devices is twelve names and one column of addresses rather than a wall of
    buttons — but never hidden from the keyboard, which is why `:focus-within` is here. */
-.tw-acts { display:flex; align-items:center; gap:2px; margin-left:8px; flex:none;
-  opacity:0; transition:opacity .1s; }
+/* Pinned to the right edge and a fixed width, so every row's buttons are in the same two
+   places. Sized to the column rather than to its contents: a row with only the Info button
+   used to put it where the Add button sat on the row above, so the one control every row has
+   was the one that moved. `.tw-slot` holds the gap open when there is nothing to add. */
+.tw-acts { display:flex; align-items:center; gap:2px; margin-left:auto; padding-left:8px;
+  flex:none; opacity:0; transition:opacity .1s; }
 .tw-row:hover .tw-acts, .tw-row:focus-within .tw-acts { opacity:1; }
 .tw-acts .icon-btn { padding:2px; }
+.tw-acts .tw-slot, .tw-acts .icon-btn { width:22px; height:22px; display:grid;
+  place-items:center; flex:none; }
 
 /* A button that reads as a link: it navigates rather than acting, so it should not look like
    something that changes the house. */

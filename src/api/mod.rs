@@ -5467,10 +5467,14 @@ fn start_scan_with(
         let raw = crate::discovery::survey::scan(&mdns, &ssdp, &probes);
         let found = { rt.lock().describe_scan(&index, raw) };
 
+        // Read once, off the runtime, before the cache lock: which addresses the house already
+        // reaches something at.
+        let in_project = { rt.lock().addresses_in_project() };
+
         let (announce, changed) = {
             let mut cache = survey.lock();
             let announce = cache
-                .newly_actionable(&found)
+                .newly_actionable(&found, &in_project)
                 .iter()
                 .map(|s| (s.name.clone(), s.address.clone(), describe_offer(s)))
                 .collect::<Vec<_>>();
@@ -5489,10 +5493,17 @@ fn start_scan_with(
         // After the survey lock is released, never under both: `describe_scan` takes the
         // runtime and this takes it again, and holding the cache across that is how a scan
         // ends up waiting on the house.
-        if changed || !announce.is_empty() {
+        if changed || !announce.is_empty() || !in_project.is_empty() {
             let mut rt = rt.lock();
             for (name, address, offer) in announce {
                 rt.notify_about("device_found", &address, format!("Found {name}"), offer);
+            }
+            // And withdraw anything still being said about a device that is now in the project.
+            // Adoption withdraws its own prompt, but a device can arrive by import, by restore,
+            // or from another screen — and a prompt raised before any of that has no other
+            // moment to be told.
+            for address in &in_project {
+                rt.dismiss_about(address);
             }
             // What is on the network is a view like every other one: bump the revision and
             // every screen re-reads it off `/events`. Discovery used to be the one pane that

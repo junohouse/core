@@ -2667,6 +2667,31 @@ impl Runtime {
         Some(id)
     }
 
+    /// Every address the project already reaches something at.
+    ///
+    /// Read from the devices rather than remembered, because a project can gain a device by
+    /// import, by restore, or by another screen — none of which pass through the code that
+    /// raised a prompt about it.
+    pub fn addresses_in_project(&self) -> std::collections::BTreeSet<String> {
+        self.project
+            .devices
+            .iter()
+            .flat_map(|device| self.project.resolved_properties(device.id))
+            .filter(|(key, _)| key.to_lowercase().contains("address"))
+            .filter_map(|(_, value)| value.as_str().map(str::to_string))
+            // A property may carry a port the survey never had.
+            .map(|address| {
+                address
+                    .split(':')
+                    .next()
+                    .unwrap_or(&address)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|address| !address.is_empty())
+            .collect()
+    }
+
     /// Say something about a thing at an address, so it can be withdrawn once that thing is in
     /// the project — see [`Runtime::dismiss_about`].
     pub fn notify_about(

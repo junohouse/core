@@ -252,6 +252,9 @@ export function DiscoveryPanel({
         <span className="tw-label">{s.name}</span>
 
         <span className="tw-acts">
+          {/* The slot is held open when there is nothing to add, so Info sits in the same place
+              on every row rather than sliding left on the ones nothing claims. */}
+          {!(s.installed || candidate) && <span className="tw-slot" aria-hidden />}
           {/* Adding is one button whichever side of installed the driver is on. Which of the
               two happens is core's business, not something to make somebody read a label to
               find out. */}
