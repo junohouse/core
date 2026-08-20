@@ -116,7 +116,10 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     if (!driver) {
       const t = toast.loading(`Fetching ${driverId}…`);
       try {
-        const r = await api.installFromRegistry(driverId, "beta");
+        // No channel: the controller follows the one it was started on. This said `beta`
+        // outright, so dropping a driver onto a room fetched from a catalog the house might
+        // not be on.
+        const r = await api.installFromRegistry(driverId);
         if (r.error) { toast.error(r.error, { id: t }); return; }
         toast.success(`Installed ${(r.installed ?? [driverId]).join(", ")}`, { id: t });
         // The wizard needs the driver as the controller now describes it, not as the
