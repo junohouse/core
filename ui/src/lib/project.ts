@@ -53,15 +53,20 @@ export const CONTROL_PROXIES = new Set(["relay", "contact", "ir_out", "serial_po
  *
  *  Deliberately state rather than notification: `detected_changed` fires on both edges and
  *  carries which in a parameter, so it cannot be a socket at all. */
-export function sourceEdges(b: Binding): {
+export function sourceEdges(b: Binding, qualify = false): {
   key: string; to: boolean; label: string; binding: number;
 }[] {
   if (b.kind === "keypad") return [];
+  // Qualified by which binding it belongs to when a device has more than one that could
+  // offer the same thing. A VIZIO is a `media_player` and a `tv`, both contracts carry a
+  // `mute` state, and both are true of it — so its block listed `Muted` twice with no way to
+  // tell which was which. Same rule as `loadName`: name the part only when there is a choice.
+  const of = (title: string) => (qualify ? `${b.name} · ${title}` : title);
   return (b.states ?? [])
     .filter((st) => st.type === "bool" && st.key !== "online")
     .flatMap((st) => [
-      { key: st.key, to: true, label: st.title, binding: b.id },
-      { key: st.key, to: false, label: `Not ${st.title.toLowerCase()}`, binding: b.id },
+      { key: st.key, to: true, label: of(st.title), binding: b.id },
+      { key: st.key, to: false, label: of(`Not ${st.title.toLowerCase()}`), binding: b.id },
     ]);
 }
 

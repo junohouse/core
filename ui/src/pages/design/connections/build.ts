@@ -71,7 +71,12 @@ export function deviceData(
     // motion — leaves here and arrives at the light.
     keys: d.bindings.filter((b) => b.kind === "keypad")
       .flatMap((b) => keyList(b).map((k) => ({ ...k, binding: b.id }))),
-    edges: d.bindings.flatMap(sourceEdges),
+    // Qualified only when the device has more than one binding that offers edges — see
+    // `sourceEdges`. A television that is both a player and a screen offers `Muted` from each.
+    edges: (() => {
+      const offering = d.bindings.filter((b) => sourceEdges(b).length > 0);
+      return offering.flatMap((b) => sourceEdges(b, offering.length > 1));
+    })(),
     loads: d.bindings.filter((b) => DRIVABLE.has(b.kind))
       .map((b) => ({ id: b.id, name: b.name, kind: b.kind })),
     room: roomName(project, d),
