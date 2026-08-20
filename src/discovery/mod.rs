@@ -134,6 +134,7 @@ impl Runtime {
                         properties,
                         verified: format!("{service} announced this access point"),
                         room: String::new(),
+                        capabilities: Default::default(),
                     }
                 })
             })
@@ -931,6 +932,11 @@ impl Runtime {
             }
         }
 
+        // What this one turned out to be, before anything is asked of it: a control surface
+        // built from the manifest's general claim and then corrected would flash `set_cct` at
+        // somebody with a plain white bulb.
+        self.apply_candidate_capabilities(device, candidate);
+
         // Ask the device where it stands. This is what fills in a Hue bulb's current level
         // and reads a Roku's channel list — without it a freshly added device looks dead
         // until someone commands it.
@@ -964,6 +970,54 @@ impl Runtime {
             verified: candidate.verified.clone(),
             room: placed,
         })
+    }
+
+    /// Resolve a device's contract against what the driver said *this one* can do.
+    ///
+    /// The manifest declares what is true of every unit — a Hue light is dimmable, ramps, and
+    /// has a minimum on level — and the candidate narrows it to the fitting actually in the
+    /// hall, which may have no color and no white balance. Without this, either every Hue
+    /// light advertises color, or Philips needs one driver per shape in the catalog.
+    ///
+    /// The primary proxy only. Capabilities resolve against one contract, and a map that
+    /// satisfies a `light` says nothing coherent to a `sensor` sharing the device. A driver
+    /// with per-proxy capability differences presents nodes, which are per-proxy already.
+    fn apply_candidate_capabilities(&mut self, device: DeviceId, candidate: &Candidate) {
+        if candidate.capabilities.is_empty() {
+            return;
+        }
+        let Some(manifest) = self.manifest_of(device) else {
+            return;
+        };
+        let Some(local) = manifest.primary_proxy() else {
+            return;
+        };
+        let Some(declared) = manifest.proxy.iter().find(|proxy| proxy.id == local) else {
+            return;
+        };
+        // The manifest's own declaration underneath: it is where the constants live — the
+        // things true of every unit of this product — and the candidate answers only for what
+        // varies between them.
+        let mut capabilities = declared.capabilities.clone();
+        capabilities.extend(candidate.capabilities.clone().into_iter());
+        let Some(proxy) = self.proxies.get(&declared.ty) else {
+            return;
+        };
+        let Ok(resolved) = proxy.resolve(&capabilities) else {
+            self.record_log(
+                Some(device),
+                "warn",
+                format!(
+                    "a `{}` candidate claimed capabilities its `{}` contract does not have; \
+                     using what the manifest declares",
+                    candidate.label, declared.ty
+                ),
+            );
+            return;
+        };
+        if let Some(record) = self.project.device_mut(device) {
+            record.dynamic_contracts.insert(local, resolved);
+        }
     }
 
     /// Reclassify a resource already living behind `parent`, without replacing its project
@@ -1107,6 +1161,10 @@ impl Runtime {
             .bindings_of(device)
             .map(|binding| binding.name.clone())
             .collect();
+
+        // A browse is also how a light that gained a firmware feature — or was swapped for a
+        // color one in the same fitting — stops being described by what it was last year.
+        self.apply_candidate_capabilities(device, candidate);
 
         // Refreshing is useful even when the classification did not change: a browse/reconcile
         // pass is also an explicit request to ask the bridge for the resource's present state.

@@ -1,4 +1,6 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Check, ChevronDown } from "lucide-react";
 import Wheel from "@uiw/react-color-wheel";
 import EditableInputRGBA from "@uiw/react-color-editable-input-rgba";
 import { hsvaToHex, type HsvaColor } from "@uiw/color-convert";
@@ -281,6 +283,98 @@ export function Segmented<T extends string>({ value, onChange, options, label }:
         </button>
       ))}
     </div>
+  );
+}
+
+/** A dropdown, ours rather than the browser's.
+ *
+ *  A native `select` is a control the operating system draws: on a Mac it is a grey system
+ *  menu in the middle of a dark panel, it cannot show a subtitle next to a choice, and it
+ *  ignores every color in the app. Once one screen has a list too long for [`Segmented`] —
+ *  a television's inputs, a Roku's forty channels — it needs a real one.
+ *
+ *  Portalled and fixed, like the right-click menu, because the list is usually opened inside a
+ *  card that clips or scrolls. Flips above the button when there is no room below it.
+ *
+ *  ponytail: no type-ahead, no virtualization. Forty channels is a short list. Add both if
+ *  something ever arrives with hundreds.
+ */
+export function Picker<T extends string | number>({
+  value, onChange, options, placeholder = "choose…", disabled, width,
+}: {
+  value?: T;
+  onChange: (v: T) => void;
+  options: { id: T; label: string; hint?: string }[];
+  placeholder?: string;
+  disabled?: boolean;
+  width?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const [at, setAt] = useState<{ left: number; top: number; width: number } | null>(null);
+  const current = options.find((o) => o.id === value);
+
+  // Anchored to where the button actually is, measured at the moment it opens. Scrolling the
+  // page underneath would leave the list behind, so that closes it — which is also what
+  // somebody scrolling a long page away from an open menu means by it.
+  useEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const r = button.current?.getBoundingClientRect();
+      if (!r) return;
+      const below = window.innerHeight - r.bottom;
+      const height = Math.min(options.length * 30 + 8, 260);
+      setAt({
+        left: r.left,
+        top: below < height + 8 ? Math.max(8, r.top - height - 4) : r.bottom + 4,
+        width: Math.max(r.width, 150),
+      });
+    };
+    place();
+    const shut = () => setOpen(false);
+    window.addEventListener("resize", shut);
+    // Capture: a scroll inside any card counts, and those do not bubble.
+    window.addEventListener("scroll", shut, true);
+    return () => {
+      window.removeEventListener("resize", shut);
+      window.removeEventListener("scroll", shut, true);
+    };
+  }, [open, options.length]);
+
+  return (
+    <>
+      <button ref={button} type="button" className={"picker-btn" + (open ? " open" : "")}
+              style={width ? { width } : undefined}
+              disabled={disabled} aria-haspopup="listbox" aria-expanded={open}
+              onClick={() => setOpen((o) => !o)}>
+        <span className={current ? "" : "dim"}>{current?.label ?? placeholder}</span>
+        <ChevronDown size={14} />
+      </button>
+
+      {open && at && createPortal(
+        <>
+          {/* Clicking anywhere else closes it, including on the thing clicked — a menu that
+              eats the next click makes every choice cost two. */}
+          <div className="picker-scrim" onMouseDown={() => setOpen(false)} />
+          <div className="picker-menu" role="listbox"
+               style={{ left: at.left, top: at.top, minWidth: at.width }}>
+            {options.map((o) => (
+              <button key={String(o.id)} type="button" role="option"
+                      aria-selected={o.id === value}
+                      className={o.id === value ? "on" : ""}
+                      onClick={() => { setOpen(false); onChange(o.id); }}>
+                <span className="picker-tick">
+                  {o.id === value && <Check size={13} />}
+                </span>
+                <span className="picker-label">{o.label}</span>
+                {o.hint && <span className="picker-hint">{o.hint}</span>}
+              </button>
+            ))}
+          </div>
+        </>,
+        document.body,
+      )}
+    </>
   );
 }
 

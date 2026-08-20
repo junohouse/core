@@ -63,6 +63,10 @@ export type Param = {
   min: number | null;
   max: number | null;
   values: string[];
+  /** What to call each of `values`, where the value is not something to show anybody: a
+   *  television's inputs are ids a project was wired against, and the person picking one is
+   *  looking for HDMI 2, not 1002. Absent when the values already read as words. */
+  titles?: string[];
   doc: string;
 };
 

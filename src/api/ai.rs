@@ -500,6 +500,11 @@ pub struct ResolvedParam {
     pub max: Option<f64>,
     /// Allowed values, whether fixed in the contract or read off the device.
     pub values: Vec<String>,
+    /// What to call each of `values`, where the value itself is not something to show anybody.
+    /// An input is a number a project wired against — 1002 — and a person picking one is
+    /// looking for HDMI 2. Empty when the values already read as words, which is most of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub titles: Vec<String>,
     pub doc: String,
 }
 
@@ -533,6 +538,25 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
         .map(|(name, p)| {
             // Values discovered from the device beat the ones written into the contract:
             // the contract cannot know what channels this Roku has installed.
+            // `connections` is not a state key. The inputs a set actually has arrive over
+            // `HostCall::Connections` and replace what the manifest guessed, so they are the
+            // only honest answer to "which input" — and they are numbers, so they come with
+            // names attached or nobody can pick one.
+            let inputs = (p.values_from.as_deref() == Some("connections"))
+                .then(|| {
+                    rt.project
+                        .binding(binding)
+                        .map(|b| b.device)
+                        .map(|device| {
+                            rt.connections_of(device)
+                                .iter()
+                                .filter(|c| c.dir == driver_sdk::host::Direction::Consumer)
+                                .map(|c| (c.id.to_string(), c.name.clone()))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .filter(|found: &Vec<_>| !found.is_empty());
             let from_device = p.values_from.as_ref().and_then(|key| {
                 let found = rt.state_of(binding)?.get(key)?.as_array()?.clone();
                 let names: Vec<String> = found
@@ -556,7 +580,14 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
                 // Discovered beats declared, and declared is already narrowed to this device:
                 // offering a key the hardware does not have is how the assistant confidently
                 // asks for something that can only be refused.
-                values: from_device.unwrap_or_else(|| p.allowed(&caps)),
+                values: inputs
+                    .as_ref()
+                    .map(|found| found.iter().map(|(id, _)| id.clone()).collect())
+                    .or(from_device)
+                    .unwrap_or_else(|| p.allowed(&caps)),
+                titles: inputs
+                    .map(|found| found.into_iter().map(|(_, name)| name).collect())
+                    .unwrap_or_default(),
                 doc: p.doc.clone(),
             }
         })
@@ -598,6 +629,7 @@ pub fn event_params(rt: &Runtime, binding: BindingId, event: &str) -> Vec<Resolv
                 min,
                 max,
                 values: p.values.clone(),
+                titles: Vec::new(),
                 doc: p.doc.clone(),
             }
         })

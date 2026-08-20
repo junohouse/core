@@ -69,6 +69,43 @@ name = "Player"
 capabilities = { has_apps = true }
 "#;
 
+/// A television whose manifest claims four HDMI ports, because manifests describe a product
+/// line. This particular set has three and an unused jack.
+const TELEVISION: &str = r#"
+[driver]
+id = "test.tv"
+name = "Television"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "tv"
+name = "TV"
+capabilities = { has_discrete_input = true }
+
+[[connection]]
+id = 1001
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 1"
+
+[[connection]]
+id = 1002
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 2"
+
+[[connection]]
+id = 1010
+proxy = 1
+dir = "provider"
+class = "DIGITAL_OPTICAL"
+name = "Optical Out"
+"#;
+
 /// A thermostat that says what its own display shows, the way the ecobee driver does.
 struct Wall;
 impl DriverModule for Wall {
@@ -323,4 +360,29 @@ fn the_keys_offered_for_a_hold_are_the_ones_the_device_has() {
         .unwrap();
     assert!(what.values.contains(&"volume_up".to_string()));
     assert!(what.values.contains(&"up".to_string()));
+}
+
+#[test]
+fn choosing_an_input_offers_the_ones_this_set_has_by_name() {
+    // `set_input` takes a connection id, which is a number a project was wired against. Left
+    // as a bare u32 the control is a box to type 1002 into — nobody knows that, and the set
+    // three houses over numbers its ports differently. The choices are the inputs, named.
+    let mut rt = runtime(TELEVISION);
+    let dev = rt.add_device("test.tv", "Living Room TV").unwrap();
+    let tv = rt.project.binding_of(dev, 1).unwrap();
+
+    let connection = ai::params(&rt, tv, "set_input")
+        .into_iter()
+        .find(|p| p.name == "connection")
+        .expect("set_input takes a connection");
+
+    assert_eq!(connection.values, vec!["1001".to_string(), "1002".to_string()]);
+    assert_eq!(
+        connection.titles,
+        vec!["HDMI 1".to_string(), "HDMI 2".to_string()],
+        "an input the person picks by name, not by the id underneath it",
+    );
+    // Outputs are not inputs. Offering the optical out as somewhere to switch *to* would be
+    // offering to route the room through a jack.
+    assert!(!connection.values.contains(&"1010".to_string()));
 }

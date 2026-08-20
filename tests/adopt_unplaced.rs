@@ -389,6 +389,7 @@ fn an_existing_bridge_child_is_reclassified_without_replacing_project_state() {
                 .into_iter()
                 .collect(),
                 verified: "dimmable white".into(),
+                ..Default::default()
             },
             "test.hue.white",
             None,
@@ -416,5 +417,50 @@ fn an_existing_bridge_child_is_reclassified_without_replacing_project_state() {
         serde_json::to_value(&rt.project).unwrap(),
         expected,
         "only the driver's capability classification changes in project data"
+    );
+}
+
+/// A driver that ships one manifest for a product line still has to say what *this* unit does.
+///
+/// Philips sells one thing called a light and it comes in several shapes. Before candidates
+/// could carry capabilities the only per-device choice a setup could make was which manifest,
+/// so the Hue driver shipped five that differed in one capability line each. This is what
+/// replaced them — and it has to reach the resolved contract, not just a screen, because the
+/// contract is what refuses `set_color` to a fitting that has no color in it.
+#[test]
+fn a_candidate_says_what_that_one_device_can_do() {
+    let mut rt = rt_with_virtual_drivers();
+
+    let mut color = a_light("Reading Lamp");
+    color
+        .capabilities
+        .insert("supports_color".into(), json!(true));
+    let color = rt
+        .adopt_under(&color, "juno.virtual.light", None, None, None)
+        .expect("adopts");
+    let binding = rt.project.bindings_of(color.device).next().unwrap().id;
+    assert!(
+        rt.contract_of(binding)
+            .expect("a resolved contract")
+            .commands
+            .iter().any(|c| c == "set_color"),
+        "a light told it has color cannot be asked for one",
+    );
+
+    // And the manifest's own claim survives underneath: the candidate answers for what varies
+    // between units, not for everything.
+    assert!(
+        rt.contract_of(binding).unwrap().commands.iter().any(|c| c == "set_level"),
+        "`dimmer` is declared in the manifest and was dropped on the floor",
+    );
+
+    // The plain one on the same manifest, which is the whole point of doing this per device.
+    let plain = rt
+        .adopt_under(&a_light("Hall"), "juno.virtual.light", None, None, None)
+        .expect("adopts");
+    let binding = rt.project.bindings_of(plain.device).next().unwrap().id;
+    assert!(
+        !rt.contract_of(binding).unwrap().commands.iter().any(|c| c == "set_color"),
+        "every light on this manifest was offered color",
     );
 }

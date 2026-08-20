@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Binding, Command, Param } from "../api";
 import { Tip } from "./Dialogs";
+import { Picker } from "./fields";
 
 /** One command, and the widget for one of its parameters.
  *
@@ -103,18 +104,28 @@ export function Widget({ param, binding, busy, value, onCommit }: {
     if (param.values.length <= 4) {
       return (
         <div className="ctl-row wrap">
-          {param.values.map((v) => (
-            <button key={v} className="act" disabled={busy} onClick={() => onCommit(v)}>{v}</button>
+          {param.values.map((v, i) => (
+            <button key={v} className="act" disabled={busy}
+                    onClick={() => onCommit(NUMERIC.includes(param.type) ? Number(v) : v)}>
+              {param.titles?.[i] ?? v}
+            </button>
           ))}
         </div>
       );
     }
+    // A television's inputs are ids — 1002 is HDMI 2 — so the contract sends the names along
+    // with them. Everything else is already words and is its own label.
+    const named = (i: number) => param.titles?.[i] ?? param.values[i];
+    // And an id has to go back down the wire as the number it is: the contract says u32, and
+    // the controller refuses "1002" as the wrong type rather than guessing.
+    const numeric = NUMERIC.includes(param.type);
     return (
-      <select disabled={busy} defaultValue=""
-              onChange={(e) => e.target.value && onCommit(e.target.value)}>
-        <option value="" disabled>choose…</option>
-        {param.values.map((v) => <option key={v} value={v}>{v}</option>)}
-      </select>
+      <Picker
+        disabled={busy}
+        value={typeof live === "string" || typeof live === "number" ? String(live) : undefined}
+        options={param.values.map((v, i) => ({ id: v, label: named(i) }))}
+        onChange={(v) => onCommit(numeric ? Number(v) : v)}
+      />
     );
   }
 

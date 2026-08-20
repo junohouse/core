@@ -476,6 +476,7 @@ fn adopting_a_device_withdraws_the_prompt_that_offered_it() {
                 .collect(),
             verified: String::new(),
             room: String::new(),
+            capabilities: Default::default(),
         },
         "test.finder",
         None,

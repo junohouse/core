@@ -176,3 +176,30 @@
 .levelfield { display:flex; align-items:center; gap:8px; flex:1; }
 .levelfield input[type="range"] { flex:1; min-width:90px; }
 .levelfield-n { width:56px; }
+
+/* Our own dropdown. A native select is drawn by the operating system — grey, system-font, and
+   unable to carry a subtitle — which is wrong in every panel here. See `Picker`. */
+.picker-btn { display:inline-flex; align-items:center; justify-content:space-between; gap:8px;
+              min-width:150px; max-width:100%; font:inherit; font-size:13px;
+              color:var(--text); background:#ffffff08; border:1px solid var(--line);
+              border-radius:8px; padding:6px 9px; cursor:pointer; text-align:left; }
+.picker-btn:hover:not(:disabled) { background:#ffffff12; }
+.picker-btn.open { border-color:var(--accent); }
+.picker-btn:disabled { opacity:.45; cursor:default; }
+.picker-btn > span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.picker-btn .dim { color:var(--dim); }
+.picker-btn svg { flex:none; opacity:.7; }
+
+.picker-scrim { position:fixed; inset:0; z-index:100; }
+.picker-menu { position:fixed; z-index:101; max-height:260px; overflow:auto; padding:4px;
+               background:#1c1f26; border:1px solid var(--line); border-radius:8px;
+               box-shadow:0 12px 34px #000a; }
+.picker-menu button { display:flex; align-items:center; gap:7px; width:100%; text-align:left;
+                      background:transparent; border:0; color:var(--text); font:inherit;
+                      font-size:13px; padding:5px 7px; border-radius:5px; cursor:pointer; }
+.picker-menu button:hover { background:#2a4d80; }
+.picker-menu button.on { color:var(--accent); }
+.picker-menu button.on:hover { color:var(--text); }
+.picker-tick { width:13px; flex:none; display:grid; place-items:center; }
+.picker-label { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.picker-hint { color:var(--dim); font-size:11px; flex:none; }
