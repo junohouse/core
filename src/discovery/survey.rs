@@ -858,7 +858,19 @@ impl Runtime {
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))?;
 
-        Ok(std::iter::once(fetched.entry_id)
+        // Which build this is. Recorded against every driver the package carried, because they
+        // all came out of the same artifact and the question "is this current" is asked of each
+        // of them separately — see `Runtime::note_commit`.
+        let commit = fetched
+            .index
+            .drivers
+            .iter()
+            .flat_map(|d| &d.versions)
+            .find(|release| release.url == fetched.release_url)
+            .map(|release| release.commit.clone())
+            .unwrap_or_default();
+
+        let ids: Vec<String> = std::iter::once(fetched.entry_id.clone())
             .chain(
                 fetched
                     .index
@@ -870,7 +882,11 @@ impl Runtime {
             .filter(|id| self.driver_loaded(id))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .collect())
+            .collect();
+        for id in &ids {
+            self.note_commit(id, &commit);
+        }
+        Ok(ids)
     }
 }
 

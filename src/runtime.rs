@@ -1447,6 +1447,35 @@ impl Runtime {
     }
 
     /// Where extracted plugin payloads live. Set before installing packages.
+    /// Where the commit a driver was built from is kept.
+    ///
+    /// Beside the unpacked driver rather than in the project or the store, because it is a fact
+    /// about the *files on disk* — it has to be as replaceable as they are, and it has to
+    /// survive a restart without the project having to know anything about builds.
+    fn commit_marker(&self, driver_id: &str) -> std::path::PathBuf {
+        self.plugin_dir.join(driver_id).join(".commit")
+    }
+
+    /// Record which commit an installed driver came from. Best effort: a house whose plugin
+    /// directory is read-only still runs, it just cannot answer "is this current".
+    pub fn note_commit(&self, driver_id: &str, commit: &str) {
+        if commit.trim().is_empty() {
+            return;
+        }
+        let path = self.commit_marker(driver_id);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, commit.trim());
+    }
+
+    /// The commit an installed driver came from, if it is known.
+    pub fn commit_of(&self, driver_id: &str) -> String {
+        std::fs::read_to_string(self.commit_marker(driver_id))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn driver_dir(&self) -> std::path::PathBuf {
         self.driver_dir.clone()
     }
@@ -1734,6 +1763,7 @@ impl Runtime {
                     .filter(|x| x.driver_id == d.manifest.driver.id)
                     .count(),
                 readme: d.readme.clone(),
+                commit: self.commit_of(&d.manifest.driver.id),
             })
             .collect()
     }

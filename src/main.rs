@@ -462,6 +462,9 @@ fn main() -> Result<()> {
                         url: url.clone(),
                         sha256: sha256.clone(),
                         size,
+                        // Built by hand rather than by CI, which is the one place that knows
+                        // the commit. Unanswerable is the honest answer — see `Release::commit`.
+                        commit: String::new(),
                     }],
                 })
                 .collect();

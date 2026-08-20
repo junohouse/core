@@ -3225,14 +3225,40 @@ fn route(
             json!({ "ok": true, "job": started })
         }
 
+        // Everything installed, with what the catalog is offering for it. The comparison is
+        // by commit and not by version: nothing here is released, every driver tracks `main`,
+        // and so `version` reads the same on every build a house could be running.
         ("GET", "/drivers") => {
+            let channel = crate::driver::catalog::Channel::asked_for(param("channel").as_deref());
+            // Unreachable registry is not an error. What is installed is still worth listing;
+            // only "is it current" goes unanswered, and saying nothing beats guessing.
+            let offered: std::collections::BTreeMap<String, String> =
+                crate::driver::catalog::fetch_index(&channel.url())
+                    .ok()
+                    .map(|index| {
+                        let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+                        index
+                            .drivers
+                            .iter()
+                            .filter_map(|e| {
+                                let release = core.as_ref().and_then(|v| e.best_for(v))?;
+                                Some((e.id.clone(), release.commit.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
             let rt = rt.lock();
             let drivers: Vec<Value> = rt
                 .available_drivers()
                 .into_iter()
                 .map(|d| {
+                    let latest = offered.get(&d.driver_id).cloned().unwrap_or_default();
                     let findings = rt.driver_findings(&d.driver_id);
                     let mut out = serde_json::to_value(&d).unwrap_or(Value::Null);
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("latest_commit".into(), json!(latest));
+                    }
                     if let Some(obj) = out.as_object_mut()
                         && !findings.is_empty()
                     {
