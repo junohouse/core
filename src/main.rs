@@ -568,8 +568,17 @@ fn main() -> Result<()> {
                 let _ = rt.bind_all();
             }
 
+            // A URL to click, not the bind string: `http://0.0.0.0:7420` is not somewhere to
+            // go. Where it is listening is still said, because "every interface" is the part
+            // worth knowing when it is true.
             println!(
-                "Juno on http://{addr}  —  {} rooms, {devices} devices, house at {}",
+                "Juno on http://{}{}  —  {} rooms, {devices} devices, house at {}",
+                reachable(&addr),
+                if reachable(&addr) == addr {
+                    String::new()
+                } else {
+                    format!(" (listening on {addr} — every interface)")
+                },
                 rt.project.rooms.len(),
                 data.display()
             );
@@ -643,7 +652,16 @@ fn main() -> Result<()> {
                         return None;
                     }
                     match std::process::Command::new(&binary)
-                        .env("JUNO_CORE", format!("http://{addr}"))
+                        // Where the configurator should *reach* core, which is not the same
+                        // string as where core listens. `0.0.0.0` means "every interface" to a
+                        // listener and nothing at all to a client — forwarding to
+                        // `http://0.0.0.0:7420` is a 502 and reads as the controller being
+                        // down, seconds after it printed that it was up.
+                        .env("JUNO_CORE", format!("http://{}", reachable(&addr)))
+                        // And it listens wherever core does. Binding core to the LAN so a
+                        // screen elsewhere in the house can see it, while the pages stay on
+                        // loopback, gets that screen an API and no UI.
+                        .env("JUNO_LISTEN", ui_listen(&addr))
                         .spawn()
                     {
                         Ok(child) => Some(Child(child)),
@@ -660,6 +678,35 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// An address a client can connect to, from one a listener was given.
+///
+/// `0.0.0.0` and `::` mean "every interface" when binding and are not destinations: connecting
+/// to either is an error on some platforms and a surprise on the rest. Anything else is already
+/// somewhere to go.
+fn reachable(addr: &str) -> String {
+    match addr.rsplit_once(':') {
+        Some(("0.0.0.0", port)) => format!("127.0.0.1:{port}"),
+        Some(("[::]" | "::", port)) => format!("[::1]:{port}"),
+        _ => addr.to_string(),
+    }
+}
+
+/// Where the configurator should listen, given where core was told to.
+///
+/// The same host, its own port: one decision — should this controller be reachable from the
+/// rest of the house — should not have to be made twice, and a controller on the LAN whose
+/// pages are on loopback is the half that looks broken.
+fn ui_listen(addr: &str) -> String {
+    let port = std::env::var("JUNO_LISTEN")
+        .ok()
+        .and_then(|listen| listen.rsplit(':').next().map(str::to_string))
+        .unwrap_or_else(|| "7421".to_string());
+    match addr.rsplit_once(':') {
+        Some((host, _)) => format!("{host}:{port}"),
+        None => format!("127.0.0.1:{port}"),
+    }
 }
 
 /// Where a workspace member's artefacts land: up from `core/drivers/<name>` to the root.
@@ -688,5 +735,36 @@ impl Drop for Child {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::{reachable, ui_listen};
+
+    /// The bug this exists for: core bound to the LAN told the configurator to forward to
+    /// `http://0.0.0.0:7420`, which is not a destination. The pane said "Controller
+    /// unreachable" seconds after core printed that it was up.
+    #[test]
+    fn a_wildcard_bind_is_not_somewhere_to_connect() {
+        assert_eq!(reachable("0.0.0.0:7420"), "127.0.0.1:7420");
+        assert_eq!(reachable("[::]:7420"), "[::1]:7420");
+    }
+
+    /// And an address that names a host is already one to go to — including the loopback
+    /// default, which must come through untouched.
+    #[test]
+    fn anything_that_names_a_host_is_left_alone() {
+        assert_eq!(reachable("127.0.0.1:7420"), "127.0.0.1:7420");
+        assert_eq!(reachable("192.168.1.10:7420"), "192.168.1.10:7420");
+    }
+
+    /// The pages follow the API onto the LAN. Deciding a controller should be reachable from
+    /// the rest of the house is one decision; a controller answering on the LAN whose
+    /// configurator is on loopback is the half of it that looks broken.
+    #[test]
+    fn the_configurator_listens_where_core_does() {
+        assert_eq!(ui_listen("0.0.0.0:7420"), "0.0.0.0:7421");
+        assert_eq!(ui_listen("127.0.0.1:7420"), "127.0.0.1:7421");
     }
 }
