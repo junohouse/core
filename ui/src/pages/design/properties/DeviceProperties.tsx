@@ -19,7 +19,7 @@ import { Row } from "./PropertyRow";
 import { Simulate } from "./Simulate";
 
 export function DeviceProperties({ device, project, refresh, room, onBrowse, onPair, onAddDriver,
-                            onGone }: {
+                            onGone, onOpenDevice }: {
   device: Device; project: Project; refresh: () => void; room: Room | null;
   onBrowse: (device: number, driver: Driver) => void;
   /** Run the driver's own setup and write the answers onto this device. */
@@ -27,10 +27,12 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   /** Add a driver dropped onto the connections canvas — into this device's room. */
   onAddDriver: (driverId: string, room: Room | null) => void;
   onGone: () => void;
+  /** Show another device — the bridge whose settings this one inherits. */
+  onOpenDevice: (device: number) => void;
 }) {
   const [tab, setTab] =
     useState<
-      "properties" | "controls" | "info" | "connections" | "docs"
+      "properties" | "controls" | "connections" | "docs"
     >("properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
@@ -112,7 +114,6 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
     "properties",
     ...(hasControls ? ["controls"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
-    "info",
     // The driver's own documentation — how to pair it, what its properties mean, what it does
     // not do. It was a wall of unrendered Markdown at the bottom of Info, which is where
     // documentation goes to not be read.
@@ -208,27 +209,49 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
               <Simulate device={device} refresh={refresh} temporary={!device.dummy} />
             )}
 
-            {inherited.length > 0 && (
+            {/* What this device is, rather than what it is set to. Its own tab until now,
+                which split one short page in two and made "which tab was the version on"
+                a question. */}
+            <div className="section">Driver</div>
+            <table className="pg">
+              <thead><tr><th>Driver</th><th>Value</th></tr></thead>
+              <tbody>
+                <Row label="Driver" value={driver?.name ?? device.driver_id} readOnly />
+                <Row label="Id" value={device.driver_id} readOnly />
+                <Row label="Version" value={driver?.version ?? "—"} readOnly />
+                <Row label="Runtime" value={driver?.runtime ?? "—"} readOnly />
+                <Row label="Origin" value={driver?.origin ?? "—"} readOnly />
+                {device.simulated_from &&
+                  <Row label="Copied from driver" value={device.simulated_from} readOnly />}
+                <Row label="Provides" value={driver?.proxies.join(", ") ?? "—"} readOnly />
+                {bridge && <Row label="Behind" value={bridge.name} readOnly />}
+                {device.children.length > 0 &&
+                  <Row label="Devices behind it" value={String(device.children.length)} readOnly />}
+                {device.driver_id === "juno.zigbee" && device.bindings.flatMap((binding) =>
+                  zigbeeStats(binding.values).map(([label, value]) => (
+                    <Row key={`zigbee-${binding.id}-${label}`}
+                         label={device.bindings.length === 1 ? label : `${binding.name} ${label}`}
+                         value={value} readOnly />
+                  )),
+                )}
+              </tbody>
+            </table>
+
+            {/* Not a second copy of the bridge's settings. They are held once, on the bridge,
+                and were listed here read-only on every device behind it — so a Hue bulb's
+                properties page was mostly the bridge's address and application key, greyed
+                out, above the two fields that are actually the bulb's. Say where they live
+                and go there. */}
+            {inherited.length > 0 && bridge && (
               <>
-                <div className="section">From {bridge?.name ?? "its bridge"}</div>
+                <div className="section">Inherited</div>
                 <p className="hint">
-                  Held once on the bridge. Change it there and everything behind it follows —
-                  which is why these are not editable here.
+                  {inherited.length} setting{inherited.length === 1 ? "" : "s"} held on{" "}
+                  <button className="link" onClick={() => onOpenDevice(bridge.id)}>
+                    {bridge.name}
+                  </button>
+                  . Change them there and everything behind it follows.
                 </p>
-                <table className="pg">
-                  <tbody>
-                    {inherited.map(([k, v]) => (
-                      <tr key={k} className="inherited">
-                        <td className="k">{k}</td>
-                        <td className="v">
-                          <div className="ro">
-                            {/password|token|key/i.test(k) ? "••••••" : String(v)}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
               </>
             )}
 
@@ -359,34 +382,6 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                          onRemoved={() => { onGone(); refresh(); }} />
               </div>
             )}
-          </>
-        )}
-
-        {tab === "info" && (
-          <>
-            <table className="pg">
-              <thead><tr><th>Driver</th><th>Value</th></tr></thead>
-              <tbody>
-                <Row label="Driver" value={driver?.name ?? device.driver_id} readOnly />
-                <Row label="Id" value={device.driver_id} readOnly />
-                <Row label="Version" value={driver?.version ?? "—"} readOnly />
-                <Row label="Runtime" value={driver?.runtime ?? "—"} readOnly />
-                <Row label="Origin" value={driver?.origin ?? "—"} readOnly />
-                {device.simulated_from &&
-                  <Row label="Copied from driver" value={device.simulated_from} readOnly />}
-                <Row label="Provides" value={driver?.proxies.join(", ") ?? "—"} readOnly />
-                {bridge && <Row label="Behind" value={bridge.name} readOnly />}
-                {device.children.length > 0 &&
-                  <Row label="Devices behind it" value={String(device.children.length)} readOnly />}
-                {device.driver_id === "juno.zigbee" && device.bindings.flatMap((binding) =>
-                  zigbeeStats(binding.values).map(([label, value]) => (
-                    <Row key={`zigbee-${binding.id}-${label}`}
-                         label={device.bindings.length === 1 ? label : `${binding.name} ${label}`}
-                         value={value} readOnly />
-                  )),
-                )}
-              </tbody>
-            </table>
           </>
         )}
 

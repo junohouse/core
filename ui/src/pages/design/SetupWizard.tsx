@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { classIcon } from "../../components/icons";
 import { api, type Candidate, type Driver, type PickRow, type Project,
          type Session } from "../../api";
 
@@ -293,22 +294,24 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                     )}
                   </div>
                 )}
+                {/* The project's tree rows, because this is the same list a moment before it
+                    becomes that tree. It was a run of checkboxes with a kind chip and a
+                    sentence of prose per row: three lamps that differ only in name were three
+                    lines of "COLOUR LIGHT — bridge reports it on", which is a column of
+                    identical text either side of the one word that matters. */}
                 {g.rows.map(({ candidate: c, index: i }) => (
-                  <div className="row" key={i} style={{ marginBottom: 7 }}>
+                  <label className={"tw-row" + (picked.has(i) ? " sel" : "")} key={i}>
                     <input type="checkbox" checked={picked.has(i)} onChange={(e) => {
                       const next = new Set(picked);
                       if (e.target.checked) next.add(i); else next.delete(i);
                       setPicked(next);
                     }} />
-                    <span style={{ minWidth: 220 }}>{c.label}</span>
-                    {/* Already said by the heading when there is one. */}
-                    {all.length === 1 && <span className="tag">{c.kind}</span>}
-                    {/* Where the hub says it lives. Worth its own chip rather than being buried
-                        in `verified`: on a bridge full of "Hue color lamp 3" this is the only
-                        column that tells one row from another. */}
-                    {c.room && <span className="tag">{c.room}</span>}
-                    <span style={{ color: "var(--dim)", fontSize: 12 }}>{c.verified}</span>
-                  </div>
+                    <span className="tw-ic">{classIcon(c.kind)}</span>
+                    <span className="tw-label">{c.label}</span>
+                    {/* Where the hub says it lives — the only thing telling one row from
+                        another on a bridge full of "Hue color lamp 3". */}
+                    {c.room && <span className="tw-meta">{c.room}</span>}
+                  </label>
                 ))}
               </div>
             ))}
@@ -337,10 +340,10 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             )}
             <div className="wiz-list">
               {step.devices.map((d, i) => (
-                <div className="wiz-dev" key={i}>
-                  <span className="wiz-dev-name">{d.label}</span>
-                  {d.room && <span className="tag">{d.room}</span>}
-                  <span className="wiz-dev-note">{d.verified}</span>
+                <div className="tw-row" key={i}>
+                  <span className="tw-ic">{classIcon(d.kind)}</span>
+                  <span className="tw-label">{d.label}</span>
+                  {d.room && <span className="tw-meta">{d.room}</span>}
                 </div>
               ))}
             </div>

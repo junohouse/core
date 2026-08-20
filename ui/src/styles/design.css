@@ -205,6 +205,14 @@ table.announced td:first-child { opacity:.7; white-space:nowrap; }
 .wiz-wait { display:flex; align-items:center; gap:2px; color:var(--accent) !important;
             margin-top:12px !important; }
 .wiz-list { overflow-y:auto; min-height:0; margin-top:10px; }
+/* The wizard's rows are the project's rows — see SetupWizard. A checkbox needs the room to
+   sit beside the twisty the tree has and this one does not. */
+.wiz label.tw-row { cursor:pointer; padding-left:2px; }
+.wiz .tw-row input[type=checkbox] { flex:none; margin:0 2px 0 0; }
+/* A title and its explanation were touching: `.modal-body p` zeroes the margin so the wizard
+   can control its own spacing, and then nothing did. */
+.wiz h3 { margin:0 0 6px; }
+.wiz > p, .wiz p.wiz-body { margin:0 0 14px; line-height:1.5; }
 .wiz-dev { display:flex; align-items:center; gap:8px; padding:6px 0;
            border-bottom:1px solid var(--line); font-size:12.5px; }
 .wiz-dev-name { font-weight:600; }
@@ -221,7 +229,10 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 
 /* ---- driver docs -----------------------------------------------------------------------
    A readme is prose, so it gets prose measure — 74 characters, not the width of the pane. */
-.md { max-width:74ch; font-size:13px; line-height:1.6; padding-bottom:20px; }
+/* Padded on every side, not just the bottom. A driver's README is prose and it was set
+   flush against the frame — the Hue one runs to the border on the left and right, which is
+   the one thing that makes a wall of text unreadable. */
+.md { max-width:74ch; font-size:13px; line-height:1.6; padding:14px 16px 20px; }
 .md h1 { font-size:16px; margin:0 0 10px; }
 .md h2 { font-size:14px; margin:22px 0 8px; }
 .md h3 { font-size:13px; margin:18px 0 6px; }
@@ -248,3 +259,9 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
   opacity:0; transition:opacity .1s; }
 .tw-row:hover .tw-acts, .tw-row:focus-within .tw-acts { opacity:1; }
 .tw-acts .icon-btn { padding:2px; }
+
+/* A button that reads as a link: it navigates rather than acting, so it should not look like
+   something that changes the house. */
+.hint button.link { background:none; border:0; padding:0; font:inherit; color:var(--accent);
+  cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
+.hint button.link:hover { color:var(--text); }

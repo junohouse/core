@@ -129,8 +129,12 @@ export function DiscoveryPanel({
   // what it advertises rather than only what a driver declared, the second list is most of it —
   // a laptop's AirPlay receiver, a printer, a speaker. Worth being able to see; never worth
   // being what you read first when you came here to find a bridge.
-  const claimed = found?.filter((s) => s.installed || s.candidates.length > 0) ?? [];
-  const rest = found?.filter((s) => !s.installed && s.candidates.length === 0) ?? [];
+  // Anything already in the project is not something to discover. It was listed with an
+  // "added" pill, which is a row that exists to say it should not be acted on — and on a house
+  // that has been commissioned, that is most of the pane.
+  const here = (s: Sighting) => addresses?.has(s.address) ?? false;
+  const claimed = found?.filter((s) => !here(s) && (s.installed || s.candidates.length > 0)) ?? [];
+  const rest = found?.filter((s) => !here(s) && !s.installed && s.candidates.length === 0) ?? [];
 
   return (
     <>
@@ -222,23 +226,30 @@ export function DiscoveryPanel({
    *  row a state. */
   function row(s: Sighting) {
     const key = `${s.address}/${s.via}`;
-    const here = addresses?.has(s.address);
     const candidate = s.candidates[0];
+    const driverId = s.installed ?? candidate?.driver_id;
     return (
-      <div className="tw-row" key={key} style={{ paddingLeft: 14 }} role="treeitem">
+      <div className="tw-row" key={key} style={{ paddingLeft: 14 }} role="treeitem"
+           // Dropping it on a room is the decision — the same gesture as dragging a driver
+           // out of Items, and it carries where the thing is so the flow does not go looking
+           // for something already on screen.
+           draggable={!!driverId}
+           onDragStart={(e) => driverId &&
+             e.dataTransfer.setData("text/plain", `found:${driverId}@${s.address}`)}>
         <Twisty />
         <span className="tw-ic">
           <span className={"dot " + (s.installed ? "near" : "far")} />
         </span>
+        {/* No address column. It is the least useful thing on the row and it was taking the
+            width from the one thing that tells two bridges apart — what they are called. It
+            is on the Info dialog, where somebody looking for it will look. */}
         <span className="tw-label">{s.name}</span>
-        {here && <span className="tag accent">added</span>}
-        <span className="tw-meta">{s.address}</span>
 
         <span className="tw-acts">
           {/* Adding is one button whichever side of installed the driver is on. Which of the
               two happens is core's business, not something to make somebody read a label to
               find out. */}
-          {!here && (s.installed || candidate) && (
+          {(s.installed || candidate) && (
             <Tip text={s.installed
               ? `Add this — ${s.installed} is installed`
               : `Install ${candidate!.name} and add this`}>

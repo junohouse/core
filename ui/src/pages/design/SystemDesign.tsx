@@ -105,7 +105,16 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
   async function addTo(rawDriverId: string, room: Room | null) {
     setErr(null);
     const simulated = rawDriverId.startsWith("simulate:");
-    const driverId = simulated ? rawDriverId.slice("simulate:".length) : rawDriverId;
+    // Dragged out of Discovery, which knows where the thing is. Carried through so the flow
+    // does not open by searching the network for the device that was just dropped on a room.
+    const found = rawDriverId.startsWith("found:")
+      ? rawDriverId.slice("found:".length).split("@")
+      : null;
+    const driverId = simulated
+      ? rawDriverId.slice("simulate:".length)
+      : found
+        ? found[0]
+        : rawDriverId;
     let driver = project.drivers.find((d) => d.driver_id === driverId);
 
     // Dragged from the registry rather than from what is installed. Dropping it is the
@@ -156,7 +165,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     // Dropped onto a room, or added to the selected one. Either way the room is settled and
     // the wizard should not ask for it again on the last screen. With no room, the wizard's
     // last screen asks — and "Assign later" is one of the answers.
-    setWizard({ driver, room: room?.title ?? "", roomFixed: !!room });
+    setWizard({
+      driver,
+      room: room?.title ?? "",
+      roomFixed: !!room,
+      foundAt: found?.[1],
+    });
   }
 
   /** Every device the drag named, not just the one under the cursor. Sequential because each
@@ -411,7 +425,8 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                                 onPair={(d, driver) =>
                                   setWizard({ driver, room: "", applyTo: d })}
                                 onAddDriver={addTo}
-                                onGone={() => setSel({ kind: "project" })} />
+                                onGone={() => setSel({ kind: "project" })}
+                                onOpenDevice={(id) => setSel({ kind: "device", id })} />
             : <ProjectProperties project={project} refresh={refresh} />}
       </div>
 
@@ -468,8 +483,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
 
       {/* Setting a device up is a dialog over the project, not a replacement for it —
           losing sight of the tree while adding to it is disorienting. */}
+      {/* No dismiss-on-scrim. Setup is a conversation with hardware — a pairing code typed
+          into a form, a link button pressed thirty seconds ago — and losing it to a stray
+          click beside the dialog means starting the whole thing again. Escape and the close
+          button are the ways out, and both are deliberate. */}
       {wizard && (
-        <div className="scrim" onMouseDown={() => setWizard(null)}>
+        <div className="scrim">
           <div className="modal" onMouseDown={(e) => e.stopPropagation()} role="dialog"
                aria-modal="true" aria-label={`Set up ${wizard.driver.name}`}>
             <div className="modal-head">
