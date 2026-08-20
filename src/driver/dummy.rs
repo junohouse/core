@@ -22,15 +22,6 @@ use driver_sdk::proxy::schema::{Param, Proxy, ValueType};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Whether this controller is in dev mode.
-///
-/// One environment variable rather than a settings screen: dev mode decides whether fake
-/// devices exist, and a setting that can be flipped on a live controller is one that
-/// eventually will be.
-pub fn dev_mode() -> bool {
-    std::env::var("JUNO_DEV").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on" | "dev"))
-}
-
 /// The origin every dummy carries, so the configurator can label them and `/dev/set` can
 /// refuse anything else.
 pub const ORIGIN: &str = "dummy";

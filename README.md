@@ -70,10 +70,20 @@ oddly for a week.
 
 ## A house with no hardware in it
 
-There is nothing to drive in a container, so `JUNO_DEV=1` synthesises a driver for every proxy
-contract — plus the sensors a house is actually full of: motion, occupancy, door, window, water,
-smoke, CO, and the environmental ones. On by default in the image and in `docker-compose.yml`,
-off everywhere else, because a Dummy Lock that reports itself locked is worse than no lock.
+Every controller synthesises a driver for every proxy contract — plus the sensors a house is
+actually full of: motion, occupancy, door, window, water, smoke, CO, and the environmental ones.
+A house can be laid out and its rules watched firing before a single bulb exists.
+
+These load everywhere, not only in a container. There was a `JUNO_DEV` switch documented as
+keeping them out of a real house; it had stopped being read long before this was written —
+`load_simulators()` runs unconditionally — so the flag was removed rather than left in three
+files promising a guarantee nothing enforced. Simulators are not only a development convenience
+now: persistent contract-accurate device copies and whole-house Testing Mode are built on the
+same generic behaviour, which is why they are always present.
+
+If a controller in someone's house should not offer them, that is a real gate somebody has to
+write, in the runtime, with a test. An environment variable nothing consults is worse than
+nothing, because it reads as a control that has been thought about.
 
 They are ordinary drivers: same manifest validation, same contracts, same commands. A Dummy
 Light dims and takes a colour; a Dummy Lock locks. Sensors declare no commands — that is what a

@@ -41,10 +41,6 @@ services:
       # Where the catalog lives; point somewhere else to test against a staging index. The
       # address is a setting, not a build.
       JUNO_REGISTRY: https://driver.juno.house
-      # Fake hardware: a dummy driver per proxy contract, plus the sensors a house is full of,
-      # so rooms can be filled in and rules watched firing with nothing plugged in. Sensors are
-      # tripped by hand from the device's Simulate panel. Set to 0 for a real controller.
-      JUNO_DEV: "1"
     # The host user, so the bind-mounted project below stays yours to read and edit. The
     # image's own `juno` user is right for a real controller and wrong here.
     user: "${JUNO_UID:-501}:${JUNO_GID:-20}"
