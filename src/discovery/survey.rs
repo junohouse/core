@@ -33,6 +33,11 @@ pub struct Sighting {
     pub via: String,
     /// The service type or search target it answered to.
     pub service: String,
+    /// The advertised port, where one was advertised. Kept because it is half of what a
+    /// driver's setup flow needs, and re-finding it means another listen window — see
+    /// [`Runtime::seed_from_survey`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub port: u16,
     /// A driver already installed that claims this. Nothing to fetch.
     pub installed: Option<String>,
     /// Certified drivers that claim it but are not installed yet.
@@ -64,6 +69,10 @@ impl Sighting {
     pub fn actionable(&self) -> bool {
         self.installed.is_some() || !self.candidates.is_empty()
     }
+}
+
+fn is_zero(port: &u16) -> bool {
+    *port == 0
 }
 
 /// A driver the catalog says would claim this device, and what installing it would mean.
@@ -265,6 +274,34 @@ impl SurveyCache {
         before != serde_json::to_vec(&self.found).ok()
     }
 
+    /// What a driver's setup flow would have found, for one device the survey already found.
+    ///
+    /// The wizard opens by listening: four seconds of multicast to work out what is out there,
+    /// and then a list to pick from. Reaching it by pressing Add on a row means both halves
+    /// were already done — the device is on screen, and it is the one being pointed at — so
+    /// the flow re-ran a search whose answer was the thing that started it, and then asked
+    /// which of the results was meant.
+    ///
+    /// Shaped exactly like [`crate::discovery::mdns::Found`] because that is what the seed
+    /// already carries and what every driver's flow already reads. Nothing new to support on
+    /// the driver side; a flow that ignores the seed simply searches as it did before.
+    pub fn seed_for(&self, address: &str) -> Option<serde_json::Value> {
+        let sighting = self
+            .found
+            .iter()
+            .find(|s| s.address == address && s.via == "mdns")?;
+        Some(serde_json::json!({
+            "mdns_candidates": [{
+                "name": sighting.name,
+                "service": sighting.service,
+                "address": sighting.address,
+                "port": sighting.port,
+                "txt": sighting.announced,
+            }],
+            "ssdp_candidates": [],
+        }))
+    }
+
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "found": self.found,
@@ -356,9 +393,14 @@ impl Runtime {
                     address: f.address,
                     via: "mdns".into(),
                     service: f.service,
+                    port: f.port,
                     installed: None,
                     candidates: Vec::new(),
-                    announced: BTreeMap::new(),
+                    // The TXT, for the same reason SDDP keeps its fields: these are what a
+                    // `{ service, txt = { … } }` rule matches on, so somebody writing one reads
+                    // the row instead of running a packet capture. It was dropped here, which
+                    // left every mDNS row with nothing to show.
+                    announced: f.txt,
                 },
             ));
         }
@@ -404,6 +446,7 @@ impl Runtime {
                     address,
                     via: "sddp".into(),
                     service,
+                    port: 0,
                     installed: None,
                     candidates: Vec::new(),
                     announced,
@@ -429,6 +472,7 @@ impl Runtime {
                     address: f.address,
                     via: "ssdp".into(),
                     service: f.target,
+                    port: 0,
                     installed: None,
                     candidates: Vec::new(),
                     announced: BTreeMap::new(),
@@ -448,6 +492,7 @@ impl Runtime {
                 address: f.address,
                 via: "probe".into(),
                 service: format!("tcp/{}", f.port),
+                port: f.port,
                 installed: Some(f.driver_id),
                 candidates: Vec::new(),
                 // Whether it identified itself or merely had the port open. Shown rather than
@@ -479,8 +524,32 @@ impl Runtime {
                 .then(b.actionable().cmp(&a.actionable()))
                 .then(a.via.cmp(&b.via))
         });
-        out.dedup_by(|a, b| a.address == b.address);
-        out
+
+        // Merged rather than deduped. Dropping the later row silently threw away a *different
+        // driver's* claim on the same device: a Hisense Roku TV answers `roku:ecp` over SSDP
+        // and `_airplay._tcp` over mDNS, both matched, and `dedup_by` kept whichever sorted
+        // first — which is `mdns`, alphabetically, so the Roku driver that correctly claimed
+        // the television lost to one that should not have claimed it at all. Order decided
+        // which driver you were offered.
+        let mut merged: Vec<Sighting> = Vec::new();
+        for sighting in out {
+            let Some(kept) = merged.iter_mut().find(|kept| kept.address == sighting.address) else {
+                merged.push(sighting);
+                continue;
+            };
+            kept.installed = kept.installed.take().or(sighting.installed);
+            for candidate in sighting.candidates {
+                if !kept.candidates.contains(&candidate) {
+                    kept.candidates.push(candidate);
+                }
+            }
+            // What a device said about itself over one protocol is not what it said over
+            // another, and the pane shows this so somebody can write a matching rule from it.
+            for (key, value) in sighting.announced {
+                kept.announced.entry(key).or_insert(value);
+            }
+        }
+        merged
     }
 
     /// Fill in who could drive one sighting.

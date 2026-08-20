@@ -4760,7 +4760,14 @@ fn route(
                 let Some(driver) = req.get("driver_id").and_then(Value::as_str) else {
                     return json!({ "error": "driver_id or device is required" });
                 };
-                (driver.to_string(), Value::Null)
+                // Started from a row in Discovery, which means the search this flow opens with
+                // has already happened and its answer is the row that was pressed.
+                let found = req
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .and_then(|address| survey.lock().seed_for(address))
+                    .unwrap_or(Value::Null);
+                (driver.to_string(), found)
             };
 
             // A pairing is a conversation with hardware — "press the link button", then poll

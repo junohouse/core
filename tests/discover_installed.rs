@@ -116,6 +116,7 @@ fn only_new_and_actionable_sightings_are_announced() {
         address: address.to_string(),
         via: "mdns".into(),
         service: "_test-finder._tcp".into(),
+        port: 0,
         installed: installed.map(str::to_string),
         candidates: Vec::new(),
         announced: Default::default(),
@@ -190,6 +191,7 @@ fn a_device_that_misses_one_window_stays_listed() {
         address: address.to_string(),
         via: "mdns".into(),
         service: "_hue._tcp".into(),
+        port: 443,
         installed: Some("signify.hue.bridge".into()),
         candidates: Vec::new(),
         announced: Default::default(),
@@ -249,5 +251,104 @@ fn the_controllers_own_host_is_not_a_sighting() {
         seen.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(),
         ["192.168.1.174"],
         "only the device that is actually somewhere else",
+    );
+}
+
+/// A television answering two protocols keeps both drivers' claims.
+///
+/// A Hisense Roku TV answers `roku:ecp` over SSDP and advertises `_airplay._tcp` over mDNS.
+/// Collapsing to one row is right — it is one television — but collapsing by dropping meant
+/// the surviving claim was decided by which protocol name sorted first, and `mdns` beat
+/// `ssdp`, so the driver that correctly claimed it lost to one that did not.
+#[test]
+fn one_device_claimed_over_two_protocols_keeps_both_offers() {
+    let rt = rt();
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"roku.tv","name":"Roku TV","manufacturer":"Roku","repo":"junohouse/roku",
+             "discovery":{"ssdp":["roku:ecp"]},
+             "versions":[{"version":"1.0.0","core":"","url":"u","sha256":"a","size":1}]},
+            {"id":"apple.tv","name":"Apple TV","manufacturer":"Apple","repo":"junohouse/apple-tv",
+             "discovery":{"mdns":["_airplay._tcp"]},
+             "versions":[{"version":"1.0.0","core":"","url":"u","sha256":"a","size":1}]}
+        ]}"#,
+    )
+    .expect("parses");
+
+    let seen = rt.describe_scan(
+        &index,
+        junod::discovery::survey::RawScan {
+            mdns: vec![junod::discovery::mdns::Found {
+                name: "40in Hisense Roku TV._airplay._tcp.local.".into(),
+                service: "_airplay._tcp".into(),
+                address: "192.168.1.157".into(),
+                port: 7000,
+                txt: Default::default(),
+            }],
+            ssdp: vec![junod::discovery::ssdp::Found {
+                address: "192.168.1.157".into(),
+                target: "roku:ecp".into(),
+                server: "Roku UPnP/1.0".into(),
+                location: String::new(),
+                usn: String::new(),
+            }],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(seen.len(), 1, "one television, one row");
+    let mut offered = seen[0]
+        .candidates
+        .iter()
+        .map(|c| c.driver_id.as_str())
+        .collect::<Vec<_>>();
+    offered.sort();
+    assert_eq!(
+        offered,
+        ["apple.tv", "roku.tv"],
+        "both claims survive the collapse — whichever is right, order must not decide it",
+    );
+}
+
+/// Adding from Discovery must not re-run the search that found it.
+///
+/// The wizard opens by listening — four seconds of multicast, then a list to choose from.
+/// Reaching it by pressing Add on a row means both halves already happened: the device is on
+/// screen and it is the one being pointed at.
+#[test]
+fn a_row_seeds_the_setup_flow_it_starts() {
+    use junod::discovery::survey::SurveyCache;
+
+    let rt = rt();
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+    let mut cache = SurveyCache::default();
+    cache.merge(rt.describe_scan(
+        &empty,
+        junod::discovery::survey::RawScan {
+            mdns: vec![junod::discovery::mdns::Found {
+                name: "Hue Bridge - 6010C6._test-finder._tcp.local.".into(),
+                service: "_test-finder._tcp".into(),
+                address: "192.168.1.174".into(),
+                port: 443,
+                txt: [("bridgeid".to_string(), "001788fffe6010c6".to_string())]
+                    .into_iter()
+                    .collect(),
+            }],
+            ..Default::default()
+        },
+    ));
+
+    let seed = cache.seed_for("192.168.1.174").expect("the row that was pressed");
+    let candidate = &seed["mdns_candidates"][0];
+    assert_eq!(candidate["address"], "192.168.1.174");
+    assert_eq!(candidate["port"], 443, "the port the flow would have had to listen again for");
+    assert_eq!(
+        candidate["txt"]["bridgeid"], "001788fffe6010c6",
+        "and what it said about itself, which a flow uses to tell two of them apart",
+    );
+
+    assert!(
+        cache.seed_for("192.168.1.99").is_none(),
+        "an address nothing was found at seeds nothing, and the flow searches as before",
     );
 }

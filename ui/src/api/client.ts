@@ -550,7 +550,11 @@ export const api = {
   addRoom: (title: string, icon?: string) =>
     post<{ error?: string; id?: number }>("/room", { title, icon }),
 
-  setupStart: (driver_id: string) => setupJob("/setup/start", { driver_id }),
+  /** `address` is set when the flow was started from a row in Discovery: the controller
+   *  seeds the session with what it already found there, so the flow does not open by
+   *  searching the network for the device that is on screen. */
+  setupStart: (driver_id: string, address?: string) =>
+    setupJob("/setup/start", { driver_id, address }),
 
   /** Browse what is behind a bridge that is already set up — no pairing needed. */
   setupBrowse: (device: number) => setupJob("/setup/start", { device }),

@@ -58,6 +58,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
   const [wizard, setWizard] =
     useState<{
       driver: Driver; room: string; browse?: number; applyTo?: number; roomFixed?: boolean;
+      foundAt?: string;
     } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
 
@@ -421,12 +422,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                       refresh={refresh} onMenu={menu.show} showDiscovery={showDiscovery}
                       simulatedDrivers={simulatedDrivers}
                       onToggleSimulation={toggleSimulation}
-                      onAdd={(driverId) => {
+                      onAdd={(driverId, foundAt) => {
                         const driver = project.drivers.find((d) => d.driver_id === driverId);
                         // No room preselected: something just found on the network has not said
                         // where it lives, and the first room in the list is a guess dressed up
                         // as an answer.
-                        if (driver) setWizard({ driver, room: "" });
+                        if (driver) setWizard({ driver, room: "", foundAt });
                         else setErr(`${driverId} is not installed on this controller.`);
                       }} />
         <div className="toolbar">
@@ -481,7 +482,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
             <div className="modal-body">
               <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
                            roomFixed={wizard.roomFixed} browseDevice={wizard.browse}
-                           applyTo={wizard.applyTo}
+                           applyTo={wizard.applyTo} foundAt={wizard.foundAt}
                            onDone={() => { setWizard(null); refresh(); }}
                            onCancel={() => setWizard(null)} />
             </div>

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Router, Wifi } from "lucide-react";
+import { Info, Plus, Router, Wifi } from "lucide-react";
 import { api, type DriverCandidate, type Sighting } from "../../api";
 import { activate, useHouseEvents } from "../../lib/ui";
 import { Twisty } from "../../components/icons";
+import { Tip, useDialog } from "../../components/Dialogs";
 
 /** Kilobytes, so "how big is this download" is answerable at a glance. */
 function size(bytes: number): string {
@@ -31,9 +32,10 @@ export function DiscoveryPanel({
   refresh: () => void;
   /** Addresses already in the project, so a thing that is here is not offered again. */
   addresses?: Set<string>;
-  /** Start the driver's own setup flow for something found here. Absent means the panel is
-   *  being shown somewhere that cannot open a wizard, and it falls back to saying where to go. */
-  onAdd?: (driverId: string) => void;
+  /** Start the driver's own setup flow for something found here, at the address it was found
+   *  at — the controller seeds the flow with it rather than searching again. Absent means the
+   *  panel is being shown somewhere that cannot open a wizard. */
+  onAdd?: (driverId: string, address: string) => void;
 }) {
   const [found, setFound] = useState<Sighting[] | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -41,7 +43,6 @@ export function DiscoveryPanel({
   const [installing, setInstalling] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [shown, setShown] = useState<Set<string>>(new Set());
 
   const [age, setAge] = useState<number | null>(null);
   const [catalog, setCatalog] = useState<number | null>(null);
@@ -49,6 +50,7 @@ export function DiscoveryPanel({
   // rather than only what a driver declared, most of what answers is a laptop, a printer or a
   // speaker — worth being able to see, never worth being the first thing you read.
   const [showRest, setShowRest] = useState(false);
+  const { confirm } = useDialog();
   const polling = useRef<number | null>(null);
 
   // Read whatever the controller already knows, and keep reading while a scan is running.
@@ -212,86 +214,70 @@ export function DiscoveryPanel({
     </>
   );
 
-  /** One device, as a tree row that opens to show what it said and what can be done with it. */
+  /** One device: a name, where it is, and the two things you can do with it.
+   *
+   *  Not an expanding node. Every row carried a twisty that opened the same three lines, so
+   *  the pane was a list of identical disclosure triangles hiding what you came to read.
+   *  Adding it is a button, and what it said about itself is a button, and neither costs the
+   *  row a state. */
   function row(s: Sighting) {
     const key = `${s.address}/${s.via}`;
     const here = addresses?.has(s.address);
-    const open = shown.has(key);
+    const candidate = s.candidates[0];
     return (
-      <div key={key}>
-        <div className="tw-row" style={{ paddingLeft: 14 }}
-             role="treeitem" tabIndex={0} aria-expanded={open}
-             onKeyDown={(e) => activate(e, () => toggle(key))}
-             onClick={() => toggle(key)}>
-          <Twisty open={open} />
-          <span className="tw-ic">
-            <span className={"dot " + (s.installed ? "near" : "far")} />
-          </span>
-          <span className="tw-label">{s.name}</span>
-          {here && <span className="tag accent">added</span>}
-          <span className="tw-meta">{s.address}</span>
-        </div>
+      <div className="tw-row" key={key} style={{ paddingLeft: 14 }} role="treeitem">
+        <Twisty />
+        <span className="tw-ic">
+          <span className={"dot " + (s.installed ? "near" : "far")} />
+        </span>
+        <span className="tw-label">{s.name}</span>
+        {here && <span className="tag accent">added</span>}
+        <span className="tw-meta">{s.address}</span>
 
-        {open && (
-          <div className="disc-detail" style={{ paddingLeft: 34 }}>
-            <div className="found-addr">{s.via}{s.service && ` · ${s.service}`}</div>
-
-            {s.installed && !here && (
-              <div className="found-act">
-                <span className="sub">Driven by {s.installed}</span>
-                {/* Finding a thing and adding it are one intention, so they are one click.
-                    Telling somebody who just found a bridge to go and look for it again in
-                    another pane is asking them to do the search twice. */}
-                {onAdd
-                  ? <button className="act primary" onClick={() => onAdd(s.installed!)}>Add</button>
-                  : <span className="sub">Add it from its room.</span>}
-              </div>
-            )}
-
-            {!s.installed && s.candidates.map((c) => (
-              <div className="found-act" key={c.driver_id}>
-                <span className="sub">
-                  <b style={{ color: "var(--text)" }}>{c.name}</b><br />
-                  {/* The provenance behind the Certified badge, shown before the download
-                      rather than after it. */}
-                  v{c.version} · {size(c.size)} · {c.repo}
-                </span>
-                <button className="act primary" disabled={installing !== null}
-                        onClick={() => install(c)}>
-                  {installing === c.driver_id ? "Installing…" : "Install"}
-                </button>
-              </div>
-            ))}
-
-            {!s.installed && s.candidates.length === 0 && (
-              <div className="found-act">
-                <span className="sub">No certified driver claims this yet.</span>
-              </div>
-            )}
-
-            {/* The fields a `[[discovery.sddp]]` rule matches on, and the TXT a
-                `{ service, txt }` mDNS rule reads. Here so writing one is reading this table
-                rather than running a packet capture. */}
-            {s.announced && Object.keys(s.announced).length > 0 && (
-              <table className="announced">
-                <tbody>
-                  {Object.entries(s.announced).map(([k, v]) => (
-                    <tr key={k}><td>{k}</td><td>{v}</td></tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        )}
+        <span className="tw-acts">
+          {/* Adding is one button whichever side of installed the driver is on. Which of the
+              two happens is core's business, not something to make somebody read a label to
+              find out. */}
+          {!here && (s.installed || candidate) && (
+            <Tip text={s.installed
+              ? `Add this — ${s.installed} is installed`
+              : `Install ${candidate!.name} and add this`}>
+              <button className="icon-btn"
+                      aria-label={s.installed ? `Add ${s.name}` : `Install ${candidate!.name}`}
+                      disabled={installing !== null}
+                      onClick={() => (s.installed && onAdd
+                        ? onAdd(s.installed, s.address)
+                        : install(candidate!))}>
+                <Plus size={14} strokeWidth={2} />
+              </button>
+            </Tip>
+          )}
+          <Tip text="What it said about itself">
+            <button className="icon-btn" aria-label={`About ${s.name}`}
+                    onClick={() => about(s)}>
+              <Info size={14} strokeWidth={2} />
+            </button>
+          </Tip>
+        </span>
       </div>
     );
   }
 
-  function toggle(key: string) {
-    setShown((prev) => {
-      const next = new Set(prev);
-      next.has(key) ? next.delete(key) : next.add(key);
-      return next;
-    });
+  /** What one device announced, as a dialog rather than a third of the pane.
+   *
+   *  The fields here are the ones a discovery rule matches on, so somebody writing one reads
+   *  this instead of running a packet capture — which is why it is the whole TXT and not a
+   *  summary of it. */
+  function about(s: Sighting) {
+    const lines = [
+      `${s.address} · ${s.via}${s.service ? ` · ${s.service}` : ""}`,
+      s.installed
+        ? `Driven by ${s.installed}`
+        : s.candidates.length
+          ? s.candidates.map((c) => `${c.name} v${c.version} · ${size(c.size)} · ${c.repo}`).join("\n")
+          : "No driver claims this yet.",
+      ...Object.entries(s.announced ?? {}).map(([k, v]) => `${k} = ${v}`),
+    ];
+    void confirm({ title: s.name, description: lines.join("\n"), confirmLabel: "Close" });
   }
 }

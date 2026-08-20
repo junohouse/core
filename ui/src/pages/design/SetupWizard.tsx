@@ -6,7 +6,7 @@ import { api, type Candidate, type Driver, type PickRow, type Project,
 ///
 // Knows nothing about Hue, Lutron, or anything else — it renders steps and sends the answers
 // back. A driver that wants a link button pressed says so; this just draws it.
-export function SetupWizard({ driver, room: presetRoom, roomFixed, project, browseDevice,
+export function SetupWizard({ driver, room: presetRoom, roomFixed, project, browseDevice, foundAt,
                               applyTo, onDone, onCancel }: {
   driver: Driver; room: string; project: Project;
   /** The room was chosen deliberately — dropped onto it, or added to the selected one — so
@@ -16,6 +16,8 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   roomFixed?: boolean;
   /** Set when browsing a bridge that already exists rather than pairing a new one. */
   browseDevice?: number;
+  /** Where the device is, when this was opened from Discovery — see `api.setupStart`. */
+  foundAt?: string;
   /** Finish onto a device that is already in the project rather than adding one.
    *
    *  Pairing later has to fill *that* device in. Adopting would leave the first one sitting
@@ -43,7 +45,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     try {
       const r = browseDevice !== undefined
         ? await api.setupBrowse(browseDevice)
-        : await api.setupStart(driverId);
+        : await api.setupStart(driverId, foundAt);
       if (r.error) setErr(r.error); else setSession(r.session ?? null);
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }

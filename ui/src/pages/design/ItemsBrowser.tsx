@@ -105,7 +105,7 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   refresh: () => void;
   /** Start a driver's setup flow for something Discovery found. Owned by `SystemDesign`,
    *  which is where the wizard lives. */
-  onAdd: (driverId: string) => void;
+  onAdd: (driverId: string, address?: string) => void;
   simulatedDrivers: Set<string>;
   onToggleSimulation: (driverId: string) => void;
   /** Bumped when somebody pressed Show on a notification about something on the network. */

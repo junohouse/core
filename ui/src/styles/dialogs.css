@@ -62,7 +62,11 @@
   padding: 18px 20px; box-shadow: 0 14px 44px rgb(0 0 0 / 0.55);
 }
 .dlg-title { font-size: 1.05em; font-weight: 600; margin: 0; }
-.dlg-desc { color: var(--dim); font-size: 0.9em; margin: 6px 0 0; line-height: 1.5; }
+/* `pre-line`, so a caller can hand over a few labelled lines — what a device announced,
+   say — without either flattening them into one paragraph or needing a second dialog that
+   takes markup. Ordinary prose is unaffected: it has no newlines in it. */
+.dlg-desc { color: var(--dim); font-size: 0.9em; margin: 6px 0 0; line-height: 1.5;
+  white-space: pre-line; }
 .dlg-input {
   width: 100%; margin-top: 14px; padding: 8px 10px;
   background: var(--bg); color: var(--fg);
