@@ -714,6 +714,72 @@ primary = true
 capabilities = { supports_position = true, supports_stop = true }
 "#,
     },
+    // The three interface contracts. They have real builtin drivers — a Navigator screen, a
+    // voice endpoint — but a demo house could not show one, so `run --demo` was a demonstration
+    // of everything except the parts somebody stands in front of.
+    Kind {
+        id: "juno.virtual.navigator",
+        proxies: &[(1, "navigator")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.navigator"
+name = "Navigator (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "navigator"
+primary = true
+name = "Screen"
+capabilities = { has_cec = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.voice",
+        proxies: &[(1, "voice_speaker")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.voice"
+name = "Voice speaker (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "voice_speaker"
+primary = true
+name = "Speaker"
+capabilities = { has_adjustable_wake_word = true, has_route = true, has_monitor = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.remote",
+        proxies: &[(1, "remote")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.remote"
+name = "Remote (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+# A handset with the keys most of them have. `has_hold` and `has_repeat` are on because they
+# are what turns a volume step into a ramp, and a demo that cannot show a held key cannot show
+# the behaviour those two exist for.
+[[proxy]]
+id = 1
+type = "remote"
+primary = true
+name = "Handset"
+capabilities = { has_transport = true, has_dpad = true, has_menu = true, has_volume = true, has_channel = true, has_power = true, has_hold = true, has_repeat = true }
+"#,
+    },
     Kind {
         id: "juno.virtual.lock",
         proxies: &[(1, "lock")],

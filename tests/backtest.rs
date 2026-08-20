@@ -757,6 +757,12 @@ fn lamp_elsewhere(hall: &mut Hall, name: &str) -> u32 {
 }
 
 /// The sensor trips in the hall, and a light comes on in another room `hits` times out of `days`.
+/// Evenings where movement in the hall is followed by a light going on in another room.
+///
+/// The light is put back off before the night is out, and that is not decoration: a compiled
+/// routine carries a "only when it is off" guard, and the backtester reads the answer out of
+/// history. A fixture that only ever switches a light *on* describes a house where it has been
+/// on since the first evening, and the replay is right to say the rule would never have fired.
 fn cross_room_evenings(store: &Store, hall: &Hall, other: u32, days: i64, hits: i64) {
     for day in 0..days {
         let evening = MONDAY + day * 86_400 + 19 * 3600;
@@ -770,12 +776,13 @@ fn cross_room_evenings(store: &Store, hall: &Hall, other: u32, days: i64, hits: 
             store
                 .record_at(
                     evening + 20,
-                    &[state(
-                        other,
-                        "on",
-                        json!(true),
-                        Cause::Person(Surface::Voice),
-                    )],
+                    &[state(other, "on", json!(true), Cause::Person(Surface::Voice))],
+                )
+                .unwrap();
+            store
+                .record_at(
+                    evening + 3600,
+                    &[state(other, "on", json!(false), Cause::Person(Surface::Voice))],
                 )
                 .unwrap();
         }
@@ -877,6 +884,21 @@ fn the_same_evidence_inside_one_room_is_enough() {
                         hall.lamp,
                         "on",
                         json!(true),
+                        Cause::Person(Surface::Voice),
+                    )],
+                )
+                .unwrap();
+            // And off again before the night is out. Without it the light is on from the first
+            // evening onwards as far as history is concerned, and the routine's own "only when
+            // it is off" guard means the replay correctly reports it would never have fired —
+            // which is a fact about this fixture, not about the evidence being tested here.
+            store
+                .record_at(
+                    evening + 3600,
+                    &[state(
+                        hall.lamp,
+                        "on",
+                        json!(false),
                         Cause::Person(Surface::Voice),
                     )],
                 )
