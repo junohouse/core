@@ -429,8 +429,16 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
                       refresh={refresh} onMenu={menu.show} showDiscovery={showDiscovery}
                       onPlus={(driverId) => addTo(driverId, selectedRoom)}
-                      onAdd={(driverId, foundAt) => {
-                        const driver = project.drivers.find((d) => d.driver_id === driverId);
+                      onAdd={async (driverId, foundAt) => {
+                        // Read again when it is not in the copy this render is holding: a
+                        // driver installed a moment ago from the Discovery row is on the
+                        // controller before `refresh` has come back, and refusing then would
+                        // mean "not installed" about the thing just installed.
+                        let driver = project.drivers.find((d) => d.driver_id === driverId);
+                        if (!driver) {
+                          driver = (await api.project()).drivers
+                            .find((d) => d.driver_id === driverId);
+                        }
                         // No room preselected: something just found on the network has not said
                         // where it lives, and the first room in the list is a guess dressed up
                         // as an answer.

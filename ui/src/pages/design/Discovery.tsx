@@ -108,7 +108,12 @@ export function DiscoveryPanel({
 
   // Confirmed once, with the driver named. The survey is the only place the provenance of a
   // download is visible before it happens, so the answer to "install this?" has to carry it.
-  async function install(c: DriverCandidate) {
+  //
+  // Fetching it is not the point of pressing the button — adding the television is. This used
+  // to stop at the toast, so a VIZIO said "Installed vizio.tv" and then sat there: the row
+  // turned from "would drive it" into "driven by", and the pairing code the set was waiting to
+  // show needed a second press nothing had asked for.
+  async function install(c: DriverCandidate, at: string) {
     setErr(null); setMsg(null); setInstalling(c.driver_id);
     try {
       const r = await api.installFromRegistry(c.driver_id, beta ? "beta" : "stable");
@@ -117,6 +122,7 @@ export function DiscoveryPanel({
         toast.success(`Installed ${(r.installed ?? [c.driver_id]).join(", ")}`);
         refresh();
         await read();
+        onAdd?.(c.driver_id, at);
       }
     } catch (e) {
       setErr(String(e));
@@ -258,7 +264,7 @@ export function DiscoveryPanel({
                       disabled={installing !== null}
                       onClick={() => (s.installed && onAdd
                         ? onAdd(s.installed, s.address)
-                        : install(candidate!))}>
+                        : install(candidate!, s.address))}>
                 <Plus size={14} strokeWidth={2} />
               </button>
             </Tip>
