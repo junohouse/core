@@ -534,7 +534,11 @@ impl Runtime {
         // because all three find it, and after matching rather than before so the cost is one
         // interface enumeration per scan instead of one per sighting.
         out.retain(|sighting| {
-            !mine.contains(&sighting.address) && sighting.address != "127.0.0.1"
+            // Nowhere anybody can reach. `0.0.0.0` is what a resolve that has not finished
+            // looks like, and it made it as far as a notification offering to set up a
+            // television at it.
+            !mine.contains(&sighting.address)
+                && !matches!(sighting.address.as_str(), "127.0.0.1" | "0.0.0.0" | "::" | "")
         });
 
         // One physical device answers several times — a Roku speaks SSDP and mDNS both, and a

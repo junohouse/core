@@ -11,7 +11,8 @@
  * controller's revision stream already says when to re-read it.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
+import { useCallback, useEffect, useState } from "react";
 import { Bell } from "lucide-react";
 import { api, type Notification } from "../api";
 import { useHouseEvents } from "../lib/ui";
@@ -33,7 +34,6 @@ export function showDiscovery() {
 export function Notifications() {
   const [items, setItems] = useState<Notification[]>([]);
   const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
 
   const read = useCallback(() => {
     void api.notifications().then((r) => setItems(r.notifications ?? [])).catch(() => {});
@@ -41,36 +41,31 @@ export function Notifications() {
   useEffect(read, [read]);
   useHouseEvents(read);
 
-  // Clicking anywhere else closes it. A panel that only closes by pressing the same button
-  // again is the kind of thing you end up with three of.
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    window.addEventListener("mousedown", away);
-    return () => window.removeEventListener("mousedown", away);
-  }, [open]);
-
   const dismiss = async (id?: number) => {
     await api.dismissNotification(id);
     read();
   };
 
   return (
-    <div className="notify" ref={box}>
-      <button
-        className={`notify-bell${items.length ? " unread" : ""}`}
-        onClick={() => setOpen((o) => !o)}
-        title={items.length ? `${items.length} unread` : "Nothing new"}
-        aria-label={items.length ? `${items.length} unread notifications` : "Notifications"}
-      >
-        <Bell size={14} />
-        {items.length > 0 && <span className="notify-count">{items.length}</span>}
-      </button>
+    // Radix rather than a hand-rolled dropdown. The outside-click, Escape, focus trapping and
+    // return-focus-to-the-bell were all written here by hand — four behaviours nobody thinks
+    // about until one of them is missing, and the same four the dialogs beside it already get
+    // from a library.
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger asChild>
+        <button
+          className={`notify-bell${items.length ? " unread" : ""}`}
+          title={items.length ? `${items.length} unread` : "Nothing new"}
+          aria-label={items.length ? `${items.length} unread notifications` : "Notifications"}
+        >
+          <Bell size={14} />
+          {items.length > 0 && <span className="notify-count">{items.length}</span>}
+        </button>
+      </Popover.Trigger>
 
-      {open && (
-        <div className="notify-list" role="dialog" aria-label="Notifications">
+      <Popover.Portal>
+        <Popover.Content className="notify-list" align="end" sideOffset={6}
+                         aria-label="Notifications">
           {items.length === 0 ? (
             <p className="empty">Nothing new.</p>
           ) : (
@@ -80,11 +75,9 @@ export function Notifications() {
                   <b>{n.title}</b>
                   <p>{n.body}</p>
                   <div className="notify-actions">
-                    {/* Adopting is the existing wizard, seeded with the hub. Dismissing first
-                        so the prompt does not sit there unread behind the dialog it opened. */}
-                    {/* The controller found something on the network. Both the Install and
-                        the Add buttons for it already exist on the Discovery pane and the row
-                        is right there, so this opens that rather than growing a second, worse
+                    {/* The controller found something on the network. Both the Install and the
+                        Add buttons for it already exist on the Discovery pane and the row is
+                        right there, so this opens that rather than growing a second, worse
                         copy of them in a dropdown. */}
                     {n.kind === "device_found" && (
                       <button
@@ -98,6 +91,8 @@ export function Notifications() {
                         Show…
                       </button>
                     )}
+                    {/* Adopting is the existing wizard, seeded with the hub. Dismissing first
+                        so the prompt does not sit there unread behind the dialog it opened. */}
                     {n.kind === "device_added" && n.device !== undefined && (
                       <button
                         className="primary"
@@ -120,8 +115,8 @@ export function Notifications() {
               </button>
             </>
           )}
-        </div>
-      )}
-    </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }

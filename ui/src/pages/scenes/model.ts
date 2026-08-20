@@ -142,7 +142,11 @@ export function settingForLight(
       ? steps.some((step) => ["on", "off", "set_level", "set_color", "set_cct"].includes(step.command))
       : includeNew,
     level: Math.round(clamp(level, 0, 100)),
-    colourEnabled: !!(colourStep || cctStep),
+    // A new scene starts as the room is now, colour included. The level and the colour were
+    // both already read off the live bindings, and then colour was left switched off — so a
+    // scene captured from a room lit warm and low saved the brightness and dropped the warmth,
+    // and recalling it changed the room somebody had just set up by hand.
+    colourEnabled: scene ? !!(colourStep || cctStep) : includeNew,
     colour,
   };
 }
