@@ -73,13 +73,6 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     if (driver) setWizard({ driver, room: "", browse: adoptFrom });
     onAdoptOpened?.();
   }, [adoptFrom, project.devices, project.drivers, onAdoptOpened]);
-  // Simulation belongs to the driver being added, not to a parallel catalogue. Keeping the
-  // choice per row also makes a drag carry exactly what the switch showed when it started.
-  const [simulatedDrivers, setSimulatedDrivers] = useState<Set<string>>(new Set());
-  const toggleSimulation = (driverId: string) =>
-    setSimulatedDrivers((current) => toggleIn(current, driverId));
-  const chosenDriver = (driverId: string) =>
-    simulatedDrivers.has(driverId) ? `simulate:${driverId}` : driverId;
   // Whether what is highlighted in Items is a hub — the Add button needs no room for one.
   const pickedIsBridge = !!pickedDriver
     && (project.drivers.find((d) => d.driver_id === pickedDriver)?.proxies.includes("bridge")
@@ -315,7 +308,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
           } },
         { label: "Add a device…", icon: <Plus size={14} />, onSelect: () => {
             setSel({ kind: "room", id: room.id });
-            if (pickedDriver) addTo(chosenDriver(pickedDriver), room);
+            if (pickedDriver) addTo(pickedDriver, room);
             else setErr("Pick a driver in Items, then right-click the room again.");
           } },
         { divider: true, label: "" },
@@ -392,7 +385,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     const driver = target.driver;
     return [
       { label: `Add ${driver.name}…`, icon: <Plus size={14} />, disabled: !!driver.parent,
-        onSelect: () => addTo(chosenDriver(driver.driver_id), selectedRoom) },
+        onSelect: () => addTo(driver.driver_id, selectedRoom) },
       { label: "Show in Drivers", icon: <Cpu size={14} />,
         onSelect: () => setPicked(driver.driver_id) },
     ];
@@ -435,8 +428,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         <div className="panel-head"><span className="panel-title">Items</span></div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
                       refresh={refresh} onMenu={menu.show} showDiscovery={showDiscovery}
-                      simulatedDrivers={simulatedDrivers}
-                      onToggleSimulation={toggleSimulation}
+                      onPlus={(driverId) => addTo(driverId, selectedRoom)}
                       onAdd={(driverId, foundAt) => {
                         const driver = project.drivers.find((d) => d.driver_id === driverId);
                         // No room preselected: something just found on the network has not said
@@ -455,11 +447,11 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
             <span style={{ width: "100%" }}>
               <button className="act primary" style={{ width: "100%" }}
                       disabled={!pickedDriver || (!selectedRoom && !pickedIsBridge)}
-                      onClick={() => addTo(chosenDriver(pickedDriver!), selectedRoom)}>
+                      onClick={() => addTo(pickedDriver!, selectedRoom)}>
                 {selectedRoom
-                  ? `Add ${simulatedDrivers.has(pickedDriver!) ? "simulated " : ""}to ${selectedRoom.title}`
+                  ? `Add to ${selectedRoom.title}`
                  : pickedIsBridge
-                   ? `Add${simulatedDrivers.has(pickedDriver!) ? " simulated" : ""} — no room needed`
+                   ? "Add — no room needed"
                  : "Select a room"}
               </button>
             </span>

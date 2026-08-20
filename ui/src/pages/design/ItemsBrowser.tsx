@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { Info, Plus } from "lucide-react";
 import { api, type CatalogDriver, type Driver, type Project } from "../../api";
 import { activate, toggleIn } from "../../lib/ui";
-import { Tip } from "../../components/Dialogs";
+import { Tip, useDialog } from "../../components/Dialogs";
 import { Tabs } from "../../components/Tabs";
+import { classIcon, Twisty } from "../../components/icons";
 import { DiscoveryPanel } from "./Discovery";
 
 /** One driver in the catalogue: a top-level one, or a child that comes with its parent.
@@ -11,8 +12,7 @@ import { DiscoveryPanel } from "./Discovery";
  *  A child is not draggable and cannot be picked, because it is not something anybody adds —
  *  adding the bridge is what brings it. It is listed so that searching for "bulb" finds the
  *  bridge that has them. */
-function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
-                     simulated, toggleSimulation }: {
+function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids, onPlus }: {
   d: CatalogDriver;
   picked: string | null;
   setPicked: (id: string | null) => void;
@@ -21,23 +21,25 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
   child?: boolean;
   twisty?: { open: boolean; toggle: () => void };
   kids?: number;
-  simulated: boolean;
-  toggleSimulation: () => void;
+  /** Add this one, exactly as the button at the foot of the panel does. */
+  onPlus?: (driverId: string) => void;
 }) {
   const remote = d.where === "remote";
+  const { info } = useDialog();
   return (
     <Tip side="left"
          text={child ? `Comes with ${d.parent}`
                : remote ? "Drag onto a room — it will be fetched and added"
                : "Drag onto a room, or select and Add"}>
-      <div className={"item" + (picked === d.driver_id ? " sel" : "")
-                       + (child ? " child" : "")}
+      {/* The project's tree rows, and Discovery's. This list is the same question asked of a
+          catalog instead of a network, and it was a third kind of row with its own metadata
+          column and its own switch. */}
+      <div className={"tw-row" + (picked === d.driver_id ? " sel" : "")}
+           style={child ? { paddingLeft: 16 } : undefined}
            // Registry drivers drag too. Dropping one onto a room fetches it and then adds it —
            // the drop is the decision, so there is nothing to press first.
            draggable={!child}
-           onDragStart={(e) => e.dataTransfer.setData(
-             "text/plain", simulated ? `simulate:${d.driver_id}` : d.driver_id,
-           )}
+           onDragStart={(e) => e.dataTransfer.setData("text/plain", d.driver_id)}
            role="option" tabIndex={child ? -1 : 0}
            aria-selected={picked === d.driver_id}
            aria-disabled={!!child}
@@ -48,34 +50,52 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
            }}
            onClick={() => !child && setPicked(d.driver_id)}>
         {twisty
-          ? <button className="item-tw" aria-label={twisty.open ? "Collapse" : "Expand"}
-                    aria-expanded={twisty.open}
-                    onClick={(e) => { e.stopPropagation(); twisty.toggle(); }}>
-              {twisty.open ? <ChevronDown size={13} strokeWidth={2} />
-                           : <ChevronRight size={13} strokeWidth={2} />}
+          ? <Twisty open={twisty.open}
+                    onToggle={(e) => { e.stopPropagation(); twisty.toggle(); }} />
+          : <Twisty />}
+        {/* What it is, from the contract it declares — the same icon the tree will draw once
+            it has been added. It used to be a list of proxy names in a right-hand column,
+            which is a word for a thing that has a picture. */}
+        <span className="tw-ic">{classIcon(d.proxies[0] ?? "")}</span>
+        <span className="tw-label">{d.name}</span>
+        {/* One dot, not a word. Whether this is already here is worth knowing at a glance and
+            not worth a label on every row. */}
+        {!child && <i className={"dot " + (remote ? "far" : "near")}
+                      aria-label={remote ? "in the registry" : "installed"} />}
+        {d.devices > 0 && <span className="tw-meta">{d.devices}</span>}
+
+        <span className="tw-acts">
+          {!child && onPlus && (
+            <Tip text={remote ? "Fetch and add to the selected room" : "Add to the selected room"}>
+              <button className="icon-btn" aria-label={`Add ${d.name}`}
+                      onClick={(e) => { e.stopPropagation(); onPlus(d.driver_id); }}>
+                <Plus size={14} strokeWidth={2} />
+              </button>
+            </Tip>
+          )}
+          <Tip text="What this driver is">
+            <button className="icon-btn" aria-label={`About ${d.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      info({
+                        title: d.name,
+                        summary: remote
+                          ? `In the registry — adding it fetches ${d.driver_id}.`
+                          : `Installed${d.devices ? ` · ${d.devices} in the project` : ""}.`,
+                        rows: [
+                          ["Id", d.driver_id],
+                          ["Manufacturer", d.manufacturer],
+                          ["Version", d.version],
+                          ["Provides", d.proxies.join(", ") || "—"],
+                          ...(d.parent ? [["Behind", d.parent] as [string, string]] : []),
+                          ...(kids ? [["Comes with", `${kids}`] as [string, string]] : []),
+                        ],
+                      });
+                    }}>
+              <Info size={14} strokeWidth={2} />
             </button>
-          : <span className="item-tw" />}
-        <div className="item-name">
-          {d.name}
-          {/* One dot, not a word. Whether this is already here is worth knowing at a glance
-              and not worth a label on every row. */}
-          {!child && <i className={"dot " + (remote ? "far" : "near")}
-                        aria-label={remote ? "in the registry" : "installed"} />}
-        </div>
-        <div className="item-meta">
-          {d.proxies.join(", ")}
-          {kids ? ` · ${kids} behind it` : ""}
-          {d.devices > 0 && ` · ${d.devices} in use`}
-        </div>
-        {!child && (
-          <label className="driver-sim-switch" title="Add without touching real hardware"
-                 onClick={(event) => event.stopPropagation()}
-                 onDragStart={(event) => event.preventDefault()}>
-            <input type="checkbox" checked={simulated}
-                   onChange={() => { setPicked(d.driver_id); toggleSimulation(); }} />
-            <span>Simulated</span>
-          </label>
-        )}
+          </Tip>
+        </span>
       </div>
     </Tip>
   );
@@ -99,15 +119,15 @@ function matches(d: CatalogDriver, on: Set<Filter>): boolean {
 }
 
 export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd,
-                               simulatedDrivers, onToggleSimulation, showDiscovery }: {
+                               onPlus, showDiscovery }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
   refresh: () => void;
   /** Start a driver's setup flow for something Discovery found. Owned by `SystemDesign`,
    *  which is where the wizard lives. */
   onAdd: (driverId: string, address?: string) => void;
-  simulatedDrivers: Set<string>;
-  onToggleSimulation: (driverId: string) => void;
+  /** Add a driver straight from its row — the same thing the panel's Add button does. */
+  onPlus: (driverId: string) => void;
   /** Bumped when somebody pressed Show on a notification about something on the network. */
   showDiscovery?: number;
 }) {
@@ -239,9 +259,7 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
               return (
                 <div key={d.driver_id}>
                   <DriverRow d={d} picked={picked} setPicked={setPicked} project={project}
-                             onMenu={onMenu}
-                             simulated={simulatedDrivers.has(d.driver_id)}
-                             toggleSimulation={() => onToggleSimulation(d.driver_id)}
+                             onMenu={onMenu} onPlus={onPlus}
                              twisty={children.length > 0
                                ? { open,
                                    toggle: () =>
@@ -250,8 +268,7 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
                              kids={children.length} />
                   {open && children.map((c) => (
                     <DriverRow key={c.driver_id} d={c} picked={picked} setPicked={setPicked}
-                               project={project} onMenu={onMenu} child simulated={false}
-                               toggleSimulation={() => undefined} />
+                               project={project} onMenu={onMenu} child />
                   ))}
                 </div>
               );
