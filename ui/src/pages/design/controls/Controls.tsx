@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
@@ -245,13 +245,19 @@ function Activity({ binding }: { binding: Binding }) {
     }
   }
 
+  // Read when it opens *and* when the device under it changes. Loading only on the toggle
+  // meant selecting a second device while the panel was already open left the first device's
+  // rows on screen — or an empty box saying nothing had been recorded, about a device that had
+  // never been asked.
+  useEffect(() => {
+    if (open) void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, binding.id]);
+
   return (
     <div className="wide col">
-      <details onToggle={(e) => {
-        const isOpen = (e.target as HTMLDetailsElement).open;
-        setOpen(isOpen);
-        if (isOpen) load();
-      }}>
+      <details open={open}
+               onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
         <summary className="section" style={{ marginTop: 0, cursor: "pointer" }}>
           Recent activity
         </summary>

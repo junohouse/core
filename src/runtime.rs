@@ -367,6 +367,16 @@ pub struct Runtime {
     /// a loop with no request to answer and no save of its own — so without this the inputs a
     /// television reported are correct until the controller restarts and then silently are not.
     pub project_dirty: bool,
+    /// State keys a driver has reported itself, per binding — see [`Runtime::derive_state`].
+    ///
+    /// Core infers some state from other state: a light is on when its level is above zero.
+    /// That is right for hardware which cannot separate the two and wrong for hardware which
+    /// can, so a driver that reports the key directly takes it over. This is the record of
+    /// which ones it has.
+    ///
+    /// ponytail: in memory, and rebuilt by the driver's next report. A restart falls back to
+    /// inferring, which is the answer core would have given before the driver spoke anyway.
+    pub(crate) stated: BTreeMap<BindingId, std::collections::BTreeSet<String>>,
     /// One entry per *driver*, not per device. Five Roku TVs share one.
     pub(crate) drivers: BTreeMap<String, LoadedDriver>,
     /// One entry per device — the thing that makes those five TVs different.
@@ -606,6 +616,7 @@ impl Runtime {
     pub fn new(proxies: ProxyRegistry) -> Self {
         Runtime {
             proxies,
+            stated: BTreeMap::new(),
             project: Project::default(),
             project_dirty: false,
             drivers: BTreeMap::new(),
@@ -1202,6 +1213,14 @@ impl Runtime {
     /// tile, a rule, and the miner cannot each arrive at a different idea of what "on" means
     /// for a dimmer. Derivation is one level deep on purpose — a derived key that derives
     /// another is a contract nobody can read.
+    /// Remember that a driver stated this key itself, rather than core having worked it out.
+    ///
+    /// Not persisted. A restart forgets, and the first report from the driver says it again —
+    /// until then the fallback applies, which is the same answer core would have given anyway.
+    fn mark_stated(&mut self, binding: BindingId, key: &str) {
+        self.stated.entry(binding).or_default().insert(key.to_string());
+    }
+
     fn derive_state(&mut self, binding: BindingId, from: &str, events: &mut Vec<Event>) {
         let derived: Vec<(String, Value)> = {
             let Some(contract) = self.contract_of(binding) else {
@@ -1243,6 +1262,16 @@ impl Runtime {
         };
 
         for (key, value) in derived {
+            // The driver said this one itself, so core has nothing to work out. A Hue bulb
+            // reports `power_changed` and keeps its brightness while off; deriving `on` from
+            // that level would turn the light back on every time somebody switched it off.
+            if self
+                .stated
+                .get(&binding)
+                .is_some_and(|keys| keys.contains(&key))
+            {
+                continue;
+            }
             let entry = self.state.entry(binding).or_default();
             if entry.get(&key) == Some(&value) {
                 continue;
@@ -4457,6 +4486,7 @@ impl Runtime {
                         .project
                         .binding_of(device, proxy)
                         .ok_or(DispatchError::NoDriver(device))?;
+                    self.mark_stated(binding, &key);
                     let entry = self.state.entry(binding).or_default();
                     if entry.get(&key) != Some(&value) {
                         entry.insert(key.clone(), value.clone());
@@ -4690,12 +4720,19 @@ impl Runtime {
         // proxies are written so these line up: `level_changed{level}` -> state `level`.
         let entry = self.state.entry(binding).or_default();
         let mut changed = Vec::new();
+        let mut stated = Vec::new();
         for (key, param) in &state_keys {
             let Some(v) = args.get(param) else { continue };
+            // Said by the driver, whether or not it is a change: core must stop deriving this
+            // key even when the first thing the driver states matches what was inferred.
+            stated.push(key.clone());
             if entry.get(key) != Some(v) {
                 entry.insert(key.clone(), v.clone());
                 changed.push((key.clone(), v.clone()));
             }
+        }
+        for key in stated {
+            self.mark_stated(binding, &key);
         }
         let any_changed = !changed.is_empty();
         for (key, value) in changed {
