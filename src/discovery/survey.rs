@@ -51,6 +51,45 @@ pub struct Sighting {
     pub announced: BTreeMap<String, String>,
 }
 
+/// Fold what the network just said into what is already known about the same address.
+///
+/// The new sighting leads, because it is what answered this time. What it cannot be allowed to
+/// do is *unsay* things a previous window established, and it does not know it is doing that:
+/// one four-second listen is a sample, and a device answering on three services rarely answers
+/// on all three at once.
+///
+/// Replacing the row outright meant a VIZIO alternated between `Living Room`, claimed by its
+/// driver — the AirPlay answer — and `V505-H9-5a8aae4d0515af67d4f8a711ee2f17d6`, claimed by
+/// nothing, which is the Chromecast answer to the same television. Which one was on screen came
+/// down to which service happened to reply in the last four seconds.
+///
+/// ponytail: a claim carried forward outlives the driver being uninstalled, until the row ages
+/// out at [`GONE`]. The alternative is asking the runtime here, which this deliberately cannot
+/// reach — it holds no lock and touches no shared state.
+fn absorb(previous: &mut Sighting, incoming: Sighting) {
+    let was = std::mem::replace(previous, incoming);
+
+    // A driver being installed is not something a silent window disproves.
+    if previous.installed.is_none() {
+        previous.installed = was.installed;
+    }
+    for candidate in was.candidates {
+        if !previous.candidates.contains(&candidate) {
+            previous.candidates.push(candidate);
+        }
+    }
+    // The better of the two names, by the same test used within one scan.
+    if !named_well(&previous.name) && named_well(&was.name) {
+        previous.name = was.name;
+    }
+    if previous.port == 0 {
+        previous.port = was.port;
+    }
+    for (key, value) in was.announced {
+        previous.announced.entry(key).or_insert(value);
+    }
+}
+
 /// Whether a name reads as something a person chose.
 ///
 /// Not a guess at meaning — just whether it is an identifier wearing a name's clothes. A device
@@ -310,9 +349,7 @@ impl SurveyCache {
         for sighting in found {
             self.seen_at.insert(sighting.address.clone(), now);
             match kept.iter_mut().find(|k| k.address == sighting.address) {
-                // Replaced rather than merged field by field: the new one is what the network
-                // just said, and a driver installed since the last scan changes what it says.
-                Some(previous) => *previous = sighting,
+                Some(previous) => absorb(previous, sighting),
                 None => kept.push(sighting),
             }
         }

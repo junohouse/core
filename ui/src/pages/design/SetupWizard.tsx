@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { classIcon } from "../../components/icons";
+import { withDefaults } from "../../lib/setupform";
 import { api, type Candidate, type Driver, type PickRow, type Project,
          type Session } from "../../api";
 
@@ -168,6 +169,16 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
 
   const step = session.step;
 
+  // A field's default is an answer the driver already has — the address a VIZIO was found at,
+  // say. It has to be in `form` and not only on screen: what gets submitted is `form`, so a
+  // default that was merely displayed arrived at the driver as nothing, and the flow asked
+  // again for something it had just been handed.
+  useEffect(() => {
+    if (step.step !== "form") return;
+    setForm((current) => withDefaults(step.fields, current));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step]);
+
   return (
     <>
       {err && <p className="err" style={{ marginTop: 0 }}>{err}</p>}
@@ -213,7 +224,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 ) : (
                   <input type={f.kind === "password" ? "password" : "text"}
                          style={{ width: 320, maxWidth: "100%" }}
-                         value={form[f.name] ?? ""} placeholder={f.help}
+                         value={form[f.name] ?? String(f.default ?? "")} placeholder={f.help}
                          onChange={(e) => setForm({ ...form, [f.name]: e.target.value })} />
                 )}
                 {/* The text input already shows this as its placeholder — printing it again
