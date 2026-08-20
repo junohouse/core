@@ -100,22 +100,40 @@ impl Issued {
         let Issued { command, cause, at } = self;
         rt.at_time(at, |rt| {
             rt.as_caused_by(cause, |rt| match command {
+                // `command_and_fire`, not `command`. A device command changed the house and
+                // then did not run the rules that change should have set off: turning a lamp
+                // on from the UI wrote `on = true` to state and to history, and a rule reading
+                // "when this lamp comes on" never heard about it. Every door in — the
+                // configurator, the assistant, a keypad — arrives here, so every one of them
+                // was silently rule-less.
+                //
+                // Same reasoning as `Report` below for why the firing belongs *inside* the
+                // transition rather than at the callers: a replica replaying this command runs
+                // the same rules against the same state itself, so the rules must not also be
+                // recorded as separate commands in the stream.
                 Command::Device {
                     binding,
                     command,
                     args,
                 } => rt
-                    .command(binding, &command, &args)
-                    .map(|events| Outcome {
+                    .command_and_fire(binding, &command, &args)
+                    .map(|(events, fired)| Outcome {
                         events,
+                        fired,
                         ..Outcome::default()
                     })
                     .map_err(|e| e.to_string()),
+                // A room command fans out to several bindings and collects their events as it
+                // goes; the rules run once, at the end, on everything it did. Firing per step
+                // would run a rule against a room half-changed.
                 Command::Room {
                     room,
                     command,
                     args,
-                } => rt.room_command(room, &command, &args),
+                } => rt.room_command(room, &command, &args).map(|mut outcome| {
+                    outcome.fired = rt.fire(&outcome.events);
+                    outcome
+                }),
                 // The rules this wakes are *not* separately part of the stream, and must not
                 // be: a replica replaying this report runs the same rules against the same
                 // state and issues the same commands itself. Recording them too would apply
