@@ -51,6 +51,31 @@ pub struct Sighting {
     pub announced: BTreeMap<String, String>,
 }
 
+/// What to call a package holding more than one driver.
+///
+/// The words the names start with, which for a package is its product: `Roku TV` beside
+/// `Roku Player` is `Roku`; `Philips Hue Bridge` beside `Philips Hue Bulb` is `Philips Hue`.
+/// Whole words rather than characters, or two drivers called `Screen` and `Screenshot` would
+/// share a package called `Screen`.
+///
+/// Falls back to the first name when they share no leading word — better a name that is one
+/// of the things in the package than an empty label. That is also why this never returns
+/// something shorter than a word.
+fn shared_name(a: &str, b: &str) -> String {
+    let shared = a
+        .split_whitespace()
+        .zip(b.split_whitespace())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if shared.is_empty() {
+        a.to_string()
+    } else {
+        shared
+    }
+}
+
 /// What to call an mDNS hit on screen.
 ///
 /// `Hue Bridge - 6010C6._hue._tcp.local.` is the instance's identity and has to stay whole
@@ -615,28 +640,36 @@ impl Runtime {
             // television for a single download — and asked somebody to decide something the
             // driver settles for itself: its setup flow reads `is-tv` out of
             // `/query/device-info` and adopts as whichever it turns out to be.
-            let mut offered = std::collections::BTreeSet::new();
-            sighting.candidates = matches
-                .iter()
-                .filter(|e| !self.driver_loaded(&e.id))
-                .filter_map(|e| {
-                    // The build *this* controller can run, which is the honest thing to offer:
-                    // naming the newest published and then failing to install it is worse than
-                    // saying nothing.
-                    let release = core_version.and_then(|v| e.best_for(v))?;
-                    if !offered.insert(release.url.clone()) {
-                        return None;
-                    }
-                    Some(Candidate {
-                        driver_id: e.id.clone(),
-                        name: e.name.clone(),
-                        manufacturer: e.manufacturer.clone(),
-                        version: release.version.clone(),
-                        repo: e.repo.clone(),
-                        size: release.size,
-                    })
-                })
-                .collect();
+            let mut by_package: Vec<(String, Candidate)> = Vec::new();
+            for entry in matches.iter().filter(|e| !self.driver_loaded(&e.id)) {
+                // The build *this* controller can run, which is the honest thing to offer:
+                // naming the newest published and then failing to install it is worse than
+                // saying nothing.
+                let Some(release) = core_version.and_then(|v| entry.best_for(v)) else {
+                    continue;
+                };
+                match by_package
+                    .iter_mut()
+                    .find(|(url, _)| *url == release.url)
+                {
+                    // Already offered. Widen the name to what the package as a whole is,
+                    // rather than leaving whichever of its drivers happened to be matched
+                    // first — "Roku Player" on a television is worse than "Roku".
+                    Some((_, kept)) => kept.name = shared_name(&kept.name, &entry.name),
+                    None => by_package.push((
+                        release.url.clone(),
+                        Candidate {
+                            driver_id: entry.id.clone(),
+                            name: entry.name.clone(),
+                            manufacturer: entry.manufacturer.clone(),
+                            version: release.version.clone(),
+                            repo: entry.repo.clone(),
+                            size: release.size,
+                        },
+                    )),
+                }
+            }
+            sighting.candidates = by_package.into_iter().map(|(_, c)| c).collect();
         }
         sighting
     }

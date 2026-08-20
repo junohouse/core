@@ -350,6 +350,59 @@ fn drivers_shipping_in_one_package_are_offered_once() {
     );
 
     assert_eq!(seen[0].candidates.len(), 1, "one package, one Install");
+    assert_eq!(
+        seen[0].candidates[0].name, "Roku",
+        "named for the package, not for whichever of its drivers matched first — \
+         `Roku Player` on a television is worse than saying `Roku`",
+    );
+}
+
+/// The package name is whole words, and never nothing.
+#[test]
+fn a_package_name_is_what_its_drivers_agree_on() {
+    let rt = rt();
+    let entry = |id: &str, name: &str| {
+        format!(
+            r#"{{"id":"{id}","name":"{name}","manufacturer":"m","repo":"r",
+                 "discovery":{{"ssdp":["x:y"]}},
+                 "versions":[{{"version":"1.0.0","core":"","url":"https://x/p.junodrv","sha256":"a","size":1}}]}}"#
+        )
+    };
+    let claim = |a: &str, b: &str| {
+        let index = Index::parse(&format!(
+            r#"{{"schema":1,"drivers":[{},{}]}}"#,
+            entry("one", a),
+            entry("two", b)
+        ))
+        .expect("parses");
+        let seen = rt.describe_scan(
+            &index,
+            junod::discovery::survey::RawScan {
+                ssdp: vec![junod::discovery::ssdp::Found {
+                    address: "192.168.1.9".into(),
+                    target: "x:y".into(),
+                    server: String::new(),
+                    location: String::new(),
+                    usn: String::new(),
+                }],
+                ..Default::default()
+            },
+        );
+        seen[0].candidates[0].name.clone()
+    };
+
+    assert_eq!(claim("Philips Hue Bridge", "Philips Hue Bulb"), "Philips Hue");
+    assert_eq!(
+        claim("Screen", "Screenshot"),
+        "Screen",
+        "whole words — a shared prefix of characters would call these both `Screen`, which \
+         is only right by accident here and wrong the moment it is `Scr`",
+    );
+    assert_eq!(
+        claim("Denon AVR", "Marantz AVR"),
+        "Denon AVR",
+        "nothing in common, so one of the real names rather than an empty label",
+    );
 }
 
 /// Adding from Discovery must not re-run the search that found it.
