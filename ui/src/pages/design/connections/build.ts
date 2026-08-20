@@ -62,7 +62,11 @@ export function deviceData(
   project: Project,
   wired: DeviceWiring | undefined,
   d: Device,
-  opts: { onPick: (s: Socket) => void; focused?: boolean; preview?: boolean },
+  opts: {
+    onPick: (s: Socket) => void; focused?: boolean; preview?: boolean;
+    /** Edges a line already runs from — see `DeviceData.linked`. */
+    linked?: Set<string>;
+  },
 ): DeviceData {
   return {
     onPick: opts.onPick,
@@ -77,6 +81,10 @@ export function deviceData(
       const offering = d.bindings.filter((b) => sourceEdges(b).length > 0);
       return offering.flatMap((b) => sourceEdges(b, offering.length > 1));
     })(),
+    // Which of those a line already runs from, as `<binding>:<key>:<0|1>`. A socket somebody
+    // has wired must be on the block whatever else is hidden — the alternative is a line drawn
+    // to nothing.
+    linked: opts.linked ?? new Set<string>(),
     loads: d.bindings.filter((b) => DRIVABLE.has(b.kind))
       .map((b) => ({ id: b.id, name: b.name, kind: b.kind })),
     room: roomName(project, d),
@@ -170,11 +178,27 @@ export function buildGraph({
     }];
   });
 
+  // Every state edge a line already starts from, saved or half-drawn. A block hides the
+  // outputs nobody has asked for, and this is what it must never hide.
+  const edgeKey = (s: Source) =>
+    s.kind === "state" ? `${s.binding}:${s.key}:${s.to ? 1 : 0}` : null;
+  const linkedEdges = new Set<string>(
+    [
+      ...links.map((l) => l.source),
+      // A gate's own trigger counts too: it is a line from that socket like any other.
+      ...pending.map((g) => g.when).filter((w): w is Source => !!w),
+    ].flatMap((s) => {
+      const key = s ? edgeKey(s) : null;
+      return key ? [key] : [];
+    }),
+  );
+
   const nodes: Node[] = all.map((d) => ({
     id: String(d.id),
     type: "device",
     position: wiring.layout[String(d.id)] ?? nextFree(),
-    data: deviceData(project, wired.get(d.id), d, { onPick, focused: focus?.id === d.id }),
+    data: deviceData(project, wired.get(d.id), d,
+                     { onPick, focused: focus?.id === d.id, linked: linkedEdges }),
   }));
 
   const here = new Set(all.map((d) => d.id));

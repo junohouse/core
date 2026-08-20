@@ -1,9 +1,9 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, useState } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import {
   Antenna, AudioLines, Blinds, Braces, Cable, CircleDot, CircuitBoard, Cpu, House, Lamp,
   Lightbulb, Lock, MonitorPlay, Network, Parentheses, Plug, RadioTower, Slash, Speaker,
-  ToggleRight, Waves,
+  Plus, ToggleRight, Waves,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { Gate } from "../../../lib/doc";
@@ -73,6 +73,26 @@ export function DeviceNode({ id, data }: NodeProps) {
   const drawing = useContext(Drawing);
   const ins = d.signal.filter((s) => s.dir === "consumer");
   const outs = d.signal.filter((s) => s.dir === "provider");
+
+  // Which event outputs this block is showing.
+  //
+  // Every boolean state used to be a socket, both ways, always: a television arrived with ten
+  // of them — muted, not muted, on, off, and the same again for its other binding — and the
+  // one somebody wanted was in a column of near-identical rows. So the block shows power,
+  // because that is what a line is nearly always drawn from, plus anything already wired,
+  // because hiding one of those would leave a line ending at nothing. The rest are added by
+  // asking.
+  //
+  // Deliberately not persisted. What matters is which lines exist, and those are rules that
+  // already save themselves — this is only which unused sockets are on screen, and it costing
+  // one click after a reload is better than a project file that records window dressing.
+  const [added, setAdded] = useState<Set<string>>(new Set());
+  const [picking, setPicking] = useState(false);
+  const edgeKey = (e: { binding: number; key: string; to: boolean }) =>
+    `${e.binding}:${e.key}:${e.to ? 1 : 0}`;
+  const shown = (e: { binding: number; key: string; to: boolean }) =>
+    e.key === "on" || d.linked.has(edgeKey(e)) || added.has(edgeKey(e));
+  const hidden = d.edges.filter((e) => !shown(e));
 
   // The label is a button, so a socket can be reached with Tab and opened with Enter — the
   // handle beside it stays the thing you drag. Everything drawable by dragging is drawable
@@ -152,7 +172,7 @@ export function DeviceNode({ id, data }: NodeProps) {
           {/* A key is an output: the press leaves the keypad and arrives at the load. */}
           {/* A sensor's edges: two sockets a state, because "motion" and "clear" are two
               lines an installer draws, not one line with a setting. */}
-          {d.edges.map((e) => (
+          {d.edges.filter(shown).map((e) => (
             <div className={"gport out btn"
                            + mark({ device, kind: "edge", id: e.binding, name: e.label,
                                     cls: `${e.key}:${e.to ? 1 : 0}` })}
@@ -164,6 +184,32 @@ export function DeviceNode({ id, data }: NodeProps) {
               {grip("source", `edge-${e.binding}-${e.key}-${e.to ? 1 : 0}`)}
             </div>
           ))}
+          {/* What else this device could be wired from. A menu rather than a wall of sockets:
+              the ones nobody has asked for are noise until the moment somebody wants one. */}
+          {hidden.length > 0 && (
+            <div className="gport out add">
+              <button className="gadd" onClick={() => setPicking(!picking)}
+                      aria-expanded={picking}
+                      aria-label={`Add an output to ${d.label}`}>
+                <Plus size={11} strokeWidth={2.2} />
+                <span>{picking ? "Close" : `${hidden.length} more`}</span>
+              </button>
+              {picking && (
+                <div className="gadd-list" role="menu">
+                  {hidden.map((e) => (
+                    <button key={edgeKey(e)} role="menuitem"
+                            onClick={() => {
+                              setAdded(new Set([...added, edgeKey(e)]));
+                              setPicking(false);
+                            }}>
+                      <i className="gclass">{e.to ? "on" : "off"}</i>
+                      <span>{e.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {d.keys.map((k) => (
             <div className={"gport out btn"
                            + mark({ device, kind: "btn", id: k.key, name: k.label,

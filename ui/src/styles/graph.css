@@ -159,3 +159,17 @@ button.wire-opt:focus-visible { outline:1px solid var(--accent); outline-offset:
    room boxes clipped to their titles — zoom reflows, so the wrapper is the size you see. */
 .block-node { display:block; zoom:.75; pointer-events:none; }
 .block-node .gnode { box-shadow:none; }
+
+/* "Three more" — the outputs a block is not showing until somebody wants one. Sits in the
+   socket column so it reads as the end of that list rather than as a control on the box. */
+.gport.out.add { justify-content:flex-end; position:relative; }
+.gadd { display:flex; align-items:center; gap:4px; background:none; border:0; padding:2px 4px;
+  color:var(--dim); font:inherit; font-size:10.5px; cursor:pointer; border-radius:5px; }
+.gadd:hover { color:var(--text); background:#ffffff0d; }
+.gadd-list { position:absolute; top:100%; right:0; z-index:5; min-width:180px; max-height:220px;
+  overflow-y:auto; background:var(--side); border:1px solid var(--line); border-radius:8px;
+  box-shadow:0 12px 32px #0009; padding:3px; }
+.gadd-list button { display:flex; align-items:center; gap:7px; width:100%; text-align:left;
+  background:none; border:0; color:var(--text); font:inherit; font-size:11.5px; padding:4px 7px;
+  border-radius:5px; cursor:pointer; }
+.gadd-list button:hover { background:#2a4d80; }

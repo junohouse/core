@@ -38,6 +38,9 @@ export type DeviceData = {
   label: string;
   keys: { key: number; label: string; binding: number }[];
   edges: { key: string; to: boolean; label: string; binding: number }[];
+  /** Of those, the ones a line already runs from — `<binding>:<key>:<0|1>`. Always drawn,
+   *  whatever else the block is hiding, or a line would end at nothing. */
+  linked: Set<string>;
   loads: { id: number; name: string; kind: string }[];
   room: string;
   focused: boolean;
