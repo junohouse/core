@@ -531,9 +531,13 @@ async fn serve_async(
         let (rt, survey) = (Arc::clone(&rt), Arc::clone(&app.survey));
         std::thread::spawn(move || {
             loop {
-                // Stable channel: a background scan must not offer beta builds to somebody who
-                // did not ask for them. The pane's own toggle still fetches the beta index.
-                start_scan_with(&rt, &survey, false, true);
+                // Whatever this controller was started on. Beta is opt-in and never the
+                // default, but a controller that opted in has opted the survey in too — the
+                // alternative is a house whose background discovery quietly reads a different
+                // catalog from the one its installer chose.
+                let beta =
+                    crate::driver::catalog::Channel::configured() == crate::driver::catalog::Channel::Beta;
+                start_scan_with(&rt, &survey, beta, true);
                 std::thread::sleep(crate::discovery::survey::EVERY);
             }
         });

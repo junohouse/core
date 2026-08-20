@@ -92,6 +92,31 @@ pub struct RawScan {
     pub probed: Vec<super::probe::Found>,
 }
 
+/// Every address this machine holds.
+///
+/// A responder answers on every interface it has, so a controller running on somebody's laptop
+/// finds *itself*: the Mac being configured from turned up as `Joey's MacBook Pro` over
+/// `_raop._tcp` and `_airplay._tcp`, on a Parallels address, above the bridge somebody had
+/// come to the pane to add.
+///
+/// The machine you are configuring from is not a thing to add to the house. Neither is the Pi
+/// a controller runs on — the same filter covers both, and it is the controller's own idea of
+/// its addresses rather than a guess from the subnet.
+///
+/// ponytail: this also hides anything genuinely running on the controller — a simulator, a
+/// bridge daemon on the same box. Nothing needs that today; when something does, it wants to
+/// be a label on the row rather than an absent row.
+fn own_addresses() -> std::collections::BTreeSet<String> {
+    if_addrs::get_if_addrs()
+        .map(|interfaces| {
+            interfaces
+                .into_iter()
+                .map(|interface| interface.addr.ip().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Listen, and knock. Holds no lock and touches no shared state, which is the point.
 ///
 /// The three listens run at once, which is what makes [`WINDOW`] the wait rather than three
@@ -270,7 +295,7 @@ impl Runtime {
     ) -> (Vec<String>, Vec<String>, Vec<super::probe::Want>) {
         let (mut mdns_types, mut ssdp_targets) = (Vec::new(), Vec::new());
         for entry in &index.drivers {
-            mdns_types.extend(entry.discovery.mdns.iter().cloned());
+            mdns_types.extend(entry.discovery.mdns.iter().map(|m| m.service.clone()));
             ssdp_targets.extend(entry.discovery.ssdp.iter().cloned());
         }
         // Probes are the exception to the rule above: the index is not consulted, only what is
@@ -278,7 +303,7 @@ impl Runtime {
         // on every door in the house on behalf of one is not. Installing is the consent.
         let mut probes = Vec::new();
         for m in self.manifests() {
-            mdns_types.extend(m.discovery.mdns.iter().cloned());
+            mdns_types.extend(m.discovery.mdns.iter().map(|m| m.service.clone()));
             ssdp_targets.extend(m.discovery.ssdp.iter().cloned());
             for t in &m.transport {
                 let (Some(port), Some(probe)) = (t.port, t.probe.as_ref()) else {
@@ -311,10 +336,13 @@ impl Runtime {
             probed,
         } = raw;
         let mut out = Vec::new();
+        let mine = own_addresses();
 
         for f in mdns {
             let seen = Discovered {
                 mdns: vec![f.service.clone()],
+                // What it said about itself, which is what a `txt = { … }` rule reads.
+                mdns_txt: f.txt.clone(),
                 mac: f.txt.get("id").cloned(),
                 ..Default::default()
             };
@@ -429,6 +457,13 @@ impl Runtime {
             });
         }
 
+        // The controller's own host, dropped. Filtered here rather than in each listener
+        // because all three find it, and after matching rather than before so the cost is one
+        // interface enumeration per scan instead of one per sighting.
+        out.retain(|sighting| {
+            !mine.contains(&sighting.address) && sighting.address != "127.0.0.1"
+        });
+
         // One physical device answers several times — a Roku speaks SSDP and mDNS both, and a
         // Hue bridge advertises `_hap._tcp` beside its own `_hue._tcp`. Collapsing on address
         // keeps it one row on screen, which is what a person expects to see.
@@ -473,7 +508,14 @@ impl Runtime {
             let hit = |theirs: &[String], ours: &[String]| {
                 theirs.iter().any(|t| ours.iter().any(|o| o == t))
             };
-            hit(&h.mdns, &seen.mdns) || hit(&h.ssdp, &seen.ssdp)
+            // The same rules the catalog is matched by, so an installed driver and a published
+            // one claim exactly the same hardware — including the TXT constraint, or an Apple
+            // TV driver sitting right here would claim the television the catalog just declined
+            // to claim.
+            h.mdns
+                .iter()
+                .any(|rule| seen.mdns.iter().any(|s| rule.matches(s, &seen.mdns_txt)))
+                || hit(&h.ssdp, &seen.ssdp)
         });
 
         sighting.installed = installed_match.map(|m| m.driver.id.clone()).or_else(|| {

@@ -131,6 +131,19 @@ enum Cmd {
         /// saved, and `--data` is how you keep more than one of these.
         #[arg(long)]
         demo: bool,
+        /// Do not start the configurator alongside the controller.
+        ///
+        /// For a controller that is not being configured from this machine — an appliance, or
+        /// a test run — and for running `juno-ui` yourself against a Vite dev server.
+        #[arg(long)]
+        no_ui: bool,
+        /// Which catalog this controller follows.
+        ///
+        /// Beta is opt-in per controller and never the default. It is a flag rather than a
+        /// mode: everything else — the continuous survey, what it offers, what it notifies
+        /// about — behaves identically, it is only reading a different index.
+        #[arg(long, value_enum, default_value = "stable")]
+        channel: ChannelArg,
     },
 }
 
@@ -461,11 +474,15 @@ fn main() -> Result<()> {
             data,
             drivers,
             demo,
+            no_ui,
+            channel,
         } => {
             use junod::house::store::Store;
             use junod::runtime::Runtime;
             use parking_lot::Mutex;
             use std::sync::Arc;
+
+            junod::driver::catalog::Channel::from(channel).set_configured();
 
             let reg = registry(proxies.as_deref())?;
             let store = Store::open(&data)
@@ -601,6 +618,40 @@ fn main() -> Result<()> {
                 );
             }
 
+            // The configurator, alongside the controller rather than instead of it.
+            //
+            // Still a separate process — see `bin/juno-ui.rs`: the controller holds the
+            // pairing keys and is the thing that must stay up, and a static file server has no
+            // business in that address space. What was wrong was making somebody *start* two
+            // things, which meant a second terminal, a second thing to forget, and a blank page
+            // when they forgot it.
+            //
+            // ponytail: the child is left in this process group, so a Ctrl-C at a terminal
+            // reaches both. A `kill` aimed only at junod leaves the configurator up; if that
+            // starts mattering, this wants a signal handler rather than a bigger spawn.
+            let _configurator = (!no_ui)
+                .then(|| {
+                    let binary = std::env::current_exe().ok()?.with_file_name("juno-ui");
+                    if !binary.exists() {
+                        // Not an error. A controller built with `--bin junod` alone is a legal
+                        // thing to run, and refusing to start over a missing page server would
+                        // be the wrong end of the stick entirely.
+                        println!("  no configurator beside this binary — build `juno-ui` for a UI");
+                        return None;
+                    }
+                    match std::process::Command::new(&binary)
+                        .env("JUNO_CORE", format!("http://{addr}"))
+                        .spawn()
+                    {
+                        Ok(child) => Some(Child(child)),
+                        Err(e) => {
+                            println!("  configurator did not start: {e}");
+                            None
+                        }
+                    }
+                })
+                .flatten();
+
             // Carry out whatever `bind_all` queued before the first request arrives.
             junod::api::serve_with(rt, &addr, Some(store))?;
         }
@@ -621,4 +672,18 @@ fn workspace_release(dir: &Path) -> PathBuf {
         }
     }
     dir.join("target/release")
+}
+
+/// A child process that does not outlive this one.
+///
+/// The configurator is started by the controller and has no reason to survive it: a page
+/// server forwarding to a controller that has gone is a blank screen with no explanation,
+/// which is worse than no page at all.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

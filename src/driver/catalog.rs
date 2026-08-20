@@ -76,7 +76,29 @@ pub enum Channel {
     Beta,
 }
 
+/// What this controller follows when nobody asked for anything else.
+///
+/// A process-wide setting rather than a parameter threaded down from `main`: every other
+/// caller here is a request with a `?channel=` on it and is already deciding for itself. The
+/// one thing with nobody to ask is the survey running on its own timer, and before this it
+/// followed stable unconditionally — so a controller deliberately started on beta discovered
+/// against an index it was not using, and on a registry whose stable channel is empty that
+/// meant discovering against nothing at all.
+static BETA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Channel {
+    /// Set once, at startup, from `--channel`.
+    pub fn set_configured(self) {
+        BETA.store(self == Channel::Beta, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn configured() -> Self {
+        match BETA.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Channel::Beta,
+            false => Channel::Stable,
+        }
+    }
+
     /// The file this channel reads, under whichever registry this controller follows.
     ///
     /// `JUNO_REGISTRY` overrides the base, so a container points at a staging catalog with an

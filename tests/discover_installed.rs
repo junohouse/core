@@ -210,3 +210,44 @@ fn a_device_that_misses_one_window_stays_listed() {
         "still listed, so Install is still there to press",
     );
 }
+
+/// The machine the controller runs on is not a device to add to the house.
+///
+/// It answers every browse — a Mac advertises AirPlay, RAOP and companion-link at itself — and
+/// before this it sat at the top of the Discovery pane, above the bridge somebody came to add.
+#[test]
+fn the_controllers_own_host_is_not_a_sighting() {
+    let rt = rt();
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+
+    let mut mine = if_addrs::get_if_addrs()
+        .expect("this machine has interfaces")
+        .into_iter()
+        .map(|i| i.addr.ip().to_string())
+        .filter(|a| a != "127.0.0.1" && !a.contains(':'))
+        .collect::<Vec<_>>();
+    mine.sort();
+    let ours = mine.first().expect("at least one non-loopback address").clone();
+
+    let at = |address: &str| junod::discovery::mdns::Found {
+        name: format!("thing._test-finder._tcp.local."),
+        service: "_test-finder._tcp".into(),
+        address: address.to_string(),
+        port: 1234,
+        txt: Default::default(),
+    };
+
+    let seen = rt.describe_scan(
+        &empty,
+        junod::discovery::survey::RawScan {
+            mdns: vec![at(&ours), at("127.0.0.1"), at("192.168.1.174")],
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(
+        seen.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(),
+        ["192.168.1.174"],
+        "only the device that is actually somewhere else",
+    );
+}

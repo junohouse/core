@@ -169,9 +169,13 @@ impl Runtime {
             crate::discovery::ssdp::scan(&ssdp_targets, std::time::Duration::from_secs(3))
         };
 
-        let types = manifest
+        let rules = manifest
             .map(|m| m.discovery.mdns.clone())
             .unwrap_or_default();
+        let types = rules
+            .iter()
+            .map(|rule| rule.service.clone())
+            .collect::<Vec<_>>();
         if types.is_empty() {
             return if ssdp.is_empty() {
                 Value::Null
@@ -183,7 +187,13 @@ impl Runtime {
         // address is a second exchange. A real Hue bridge routinely takes three. This runs
         // once when someone opens the wizard, so the wait is affordable and a miss is not —
         // it sends them off to find an IP address by hand.
-        let found = crate::discovery::mdns::scan(&types, std::time::Duration::from_secs(5));
+        // Filtered by the same rules, not just the service types they name. A wizard that
+        // browsed `_airplay._tcp` and offered everything back would seed an Apple TV setup with
+        // whichever television answered first.
+        let found = crate::discovery::mdns::scan(&types, std::time::Duration::from_secs(5))
+            .into_iter()
+            .filter(|f| rules.iter().any(|rule| rule.matches(&f.service, &f.txt)))
+            .collect::<Vec<_>>();
         if found.is_empty() && ssdp.is_empty() {
             return Value::Null;
         }
