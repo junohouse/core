@@ -5,6 +5,7 @@ import { activate, toggleIn } from "../../lib/ui";
 import { Tip, useDialog } from "../../components/Dialogs";
 import { Tabs } from "../../components/Tabs";
 import { classIcon, Twisty } from "../../components/icons";
+import { byVendor, withoutPrefix } from "../../lib/vendors";
 import { DiscoveryPanel } from "./Discovery";
 
 /** One driver in the catalog: a top-level one, or a child that comes with its parent.
@@ -12,7 +13,8 @@ import { DiscoveryPanel } from "./Discovery";
  *  A child is not draggable and cannot be picked, because it is not something anybody adds —
  *  adding the bridge is what brings it. It is listed so that searching for "bulb" finds the
  *  bridge that has them. */
-function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids, onPlus }: {
+function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids, depth, under,
+                     onPlus }: {
   d: CatalogDriver;
   picked: string | null;
   setPicked: (id: string | null) => void;
@@ -21,6 +23,10 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
   child?: boolean;
   twisty?: { open: boolean; toggle: () => void };
   kids?: number;
+  /** How deep the row sits: inside a vendor group, and again under a parent driver. */
+  depth?: number;
+  /** The group's heading, taken off the front of the name — see `withoutPrefix`. */
+  under?: string;
   /** Add this one, exactly as the button at the foot of the panel does. */
   onPlus?: (driverId: string) => void;
 }) {
@@ -35,7 +41,7 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
           catalog instead of a network, and it was a third kind of row with its own metadata
           column and its own switch. */}
       <div className={"tw-row" + (picked === d.driver_id ? " sel" : "")}
-           style={child ? { paddingLeft: 16 } : undefined}
+           style={{ paddingLeft: (depth ?? 0) * 16 }}
            // Registry drivers drag too. Dropping one onto a room fetches it and then adds it —
            // the drop is the decision, so there is nothing to press first.
            draggable={!child}
@@ -57,7 +63,7 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
             it has been added. It used to be a list of proxy names in a right-hand column,
             which is a word for a thing that has a picture. */}
         <span className="tw-ic">{classIcon(d.proxies[0] ?? "")}</span>
-        <span className="tw-label">{d.name}</span>
+        <span className="tw-label">{withoutPrefix(d.name, under ?? "")}</span>
         {/* One dot, not a word. Whether this is already here is worth knowing at a glance and
             not worth a label on every row. */}
         {!child && <i className={"dot " + (remote ? "far" : "near")}
@@ -215,9 +221,13 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
       // appears under nothing, or not at all.
       if (parent) node(parent).children.push(d); else node(d);
     }
-    return [...out.values()]
+    const entries = [...out.values()]
       .map((entry) => ({ key: entry.driver.driver_id, ...entry }))
       .sort((a, b) => a.driver.name.localeCompare(b.driver.name));
+    // One row per vendor rather than per driver. A Hue bridge brings eleven of them, and they
+    // sat between the Ecobee ones and the Lutron ones as eleven equal rows — a flat inventory
+    // where the list is really a handful of products.
+    return byVendor(entries, (e) => e.driver.driver_id, (e) => e.driver.name);
   }, [shown, catalog]);
 
 
@@ -255,23 +265,26 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
             )}
           </div>
           <div className="panel-body">
-            {tree.map((entry) => {
-              const open = expandAll || openDrivers.has(entry.key);
-              const { driver: d, children } = entry;
+            {tree.map((group) => {
+              // A vendor with one product is left where it is: a heading over a single row is
+              // a level of nesting that hides something rather than organising it.
+              if (group.entries.length === 1) return driverRow(group.entries[0], 0);
+              const open = expandAll || openDrivers.has(`vendor:${group.vendor}`);
               return (
-                <div key={d.driver_id}>
-                  <DriverRow d={d} picked={picked} setPicked={setPicked} project={project}
-                             onMenu={onMenu} onPlus={onPlus}
-                             twisty={children.length > 0
-                               ? { open,
-                                   toggle: () =>
-                                     setOpenDrivers((prev) => toggleIn(prev, d.driver_id)) }
-                               : undefined}
-                             kids={children.length} />
-                  {open && children.map((c) => (
-                    <DriverRow key={c.driver_id} d={c} picked={picked} setPicked={setPicked}
-                               project={project} onMenu={onMenu} child />
-                  ))}
+                <div key={`vendor:${group.vendor}`}>
+                  <div className="tw-row" role="treeitem" tabIndex={0} aria-expanded={open}
+                       onKeyDown={(e) => activate(e, () =>
+                         setOpenDrivers((prev) => toggleIn(prev, `vendor:${group.vendor}`)))}
+                       onClick={() =>
+                         setOpenDrivers((prev) => toggleIn(prev, `vendor:${group.vendor}`))}>
+                    <Twisty open={open} />
+                    <span className="tw-ic">
+                      {classIcon(group.entries[0].driver.proxies[0] ?? "")}
+                    </span>
+                    <span className="tw-label">{group.label}</span>
+                    <span className="tw-meta">{group.entries.length}</span>
+                  </div>
+                  {open && group.entries.map((entry) => driverRow(entry, 1, group.label))}
                 </div>
               );
             })}
@@ -283,4 +296,31 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
       )}
     </>
   );
+
+  /** One driver and whatever comes with it, at `depth` inside its vendor's group. */
+  function driverRow(
+    entry: { key: string; driver: CatalogDriver; children: CatalogDriver[] },
+    depth: number,
+    under?: string,
+  ) {
+              const open = expandAll || openDrivers.has(entry.key);
+              const { driver: d, children } = entry;
+              return (
+                <div key={d.driver_id}>
+                  <DriverRow d={d} picked={picked} setPicked={setPicked} project={project}
+                             onMenu={onMenu} onPlus={onPlus} depth={depth} under={under}
+                             twisty={children.length > 0
+                               ? { open,
+                                   toggle: () =>
+                                     setOpenDrivers((prev) => toggleIn(prev, d.driver_id)) }
+                               : undefined}
+                             kids={children.length} />
+                  {open && children.map((c) => (
+                    <DriverRow key={c.driver_id} d={c} picked={picked} setPicked={setPicked}
+                               project={project} onMenu={onMenu} child depth={depth + 1}
+                               under={under} />
+                  ))}
+                </div>
+              );
+  }
 }
