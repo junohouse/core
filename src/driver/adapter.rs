@@ -128,6 +128,7 @@ impl Adapter {
         args: &[String],
         cwd: &std::path::Path,
         state: &std::path::Path,
+        decoders: &std::path::Path,
         on_up: impl Fn(Up) + Send + 'static,
     ) -> std::io::Result<Adapter> {
         use std::process::{Command, Stdio};
@@ -173,6 +174,13 @@ impl Adapter {
         // the caller's house-relative layout on disk.
         let state = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
         cmd.env("JUNO_ADAPTER_STATE", state);
+
+        // Every installed driver's declarative decoders. An adapter that meets a device nothing
+        // in its own database describes looks here — the driver that owns that device shipped the
+        // description, and this is where core put it. Absolute for the same reason the state path
+        // is: the child's working directory is its package, which is rewritten on every start.
+        let decoders = std::fs::canonicalize(decoders).unwrap_or_else(|_| decoders.to_path_buf());
+        cmd.env("JUNO_DECODERS", decoders);
 
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped");
@@ -637,6 +645,7 @@ impl Adapters {
         decl: &crate::driver::manifest::AdapterDecl,
         cwd: &std::path::Path,
         state: &std::path::Path,
+        decoders: &std::path::Path,
         on_up: impl Fn(Up) + Send + 'static,
     ) -> Option<Arc<Mutex<Adapter>>> {
         {
@@ -692,7 +701,7 @@ impl Adapters {
             .find(|p| p.is_file())
             .unwrap_or_else(|| std::path::PathBuf::from(&decl.exec));
 
-        match Adapter::spawn(driver_id, &exec, &decl.args, cwd, state, on_up) {
+        match Adapter::spawn(driver_id, &exec, &decl.args, cwd, state, decoders, on_up) {
             Ok(mut adapter) => {
                 adapter.restarts = restarts;
                 adapter.send(&Down::Configure { protocol: PROTOCOL });

@@ -82,6 +82,18 @@ name = "MAC"
 type = "string"
 tooltip = "Burned-in address. What the room assignment is keyed on, so it survives a reflash."
 
+# CEC is a *second* way to reach the television, separate from the television's own driver, and
+# the two are not equally good on every set. A VIZIO with working IP control should be driven by
+# its own driver; a set with no network control at all can only be reached this way. Which is why
+# this is a switch rather than something inferred from `has_cec`: whether the screen *can* speak
+# CEC is a fact about the hardware, and whether it *should* be the control path is a decision
+# about this installation. Off means the screen is only ever a screen.
+[[property]]
+name = "Control the television over CEC"
+type = "bool"
+default = true
+tooltip = "Use this screen's HDMI-CEC link to power the television and switch its input. Turn off where the set has its own driver, or where its CEC misbehaves."
+
 [discovery]
 # Juno's own service type, published by the OSD image. Deliberately not `_http._tcp`, which half
 # a house answers to.

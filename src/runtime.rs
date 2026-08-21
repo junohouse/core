@@ -1381,6 +1381,15 @@ impl Runtime {
             crate::driver::Package::unpack(path, &dir)?;
         }
 
+        // Declarative decoders the package brought with it, collected where the adapter that
+        // needs them will look. A driver owns the description of its own device's frames — see
+        // `Package::build` — but the process that applies it is somebody else's, so the two are
+        // introduced here rather than by either of them knowing about the other.
+        // Best effort: a package whose decoders could not be written is still a working driver
+        // for everything that does not need one, and failing the whole install over a data file
+        // would be the wrong trade.
+        let brought_decoders = self.collect_decoders(path).unwrap_or(false);
+
         // Each driver is built from the runtime *its own* manifest declares, against the
         // payload `Package::read` resolved for it.
         //
@@ -1443,6 +1452,12 @@ impl Runtime {
             )
             .map_err(|e| anyhow::anyhow!("{this}: {}", e.join("; ")))?;
         }
+        // The device this package describes may already be sitting on a mesh, unrecognized,
+        // because it joined before its driver existed. Now that the description is installed,
+        // ask whoever holds it to look again.
+        if brought_decoders {
+            self.refresh_adapter_decoders();
+        }
         Ok(id)
     }
 
@@ -1492,6 +1507,63 @@ impl Runtime {
     /// network keys. Set beside the house so it is backed up and restored with it.
     pub fn set_adapter_state_dir(&mut self, dir: std::path::PathBuf) {
         self.adapter_state_dir = dir;
+    }
+
+    /// Every installed driver's decoders, in one directory for the adapters that read them.
+    ///
+    /// One directory rather than a path per driver because an adapter matches an unknown device
+    /// against all of them at once — it is asking "does anybody describe this?", and that question
+    /// has no driver in it.
+    pub fn decoder_dir(&self) -> std::path::PathBuf {
+        self.plugin_dir.join(".decoders")
+    }
+
+    /// Copy a package's decoders into [`Runtime::decoder_dir`].
+    ///
+    /// Named by driver id so reinstalling a driver replaces its own and touches nobody else's,
+    /// and so a decoder left behind by a removed driver is identifiable.
+    fn collect_decoders(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        let file = std::fs::File::open(path)?;
+        let Ok(mut zip) = zip::ZipArchive::new(file) else {
+            return Ok(false);
+        };
+        let mut wrote = false;
+        let out = self.decoder_dir();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            let Some(name) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(file_name) = name.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                continue;
+            };
+            if !name.starts_with("decoders/") || !file_name.ends_with(".json") {
+                continue;
+            }
+            std::fs::create_dir_all(&out)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+            std::fs::write(out.join(&file_name), bytes)?;
+            wrote = true;
+        }
+        Ok(wrote)
+    }
+
+    /// Ask every running adapter to read its decoders again and re-describe what it holds.
+    ///
+    /// Installing the driver for a device already sitting on a mesh is the case this exists for:
+    /// the device joined, nothing could describe it, and it has been sitting there as "no mapping"
+    /// ever since. The decoder that explains it has just arrived, so the adapter is asked to look
+    /// again rather than being restarted — a restart would drop the radio link and every device
+    /// behind it to deliver one file.
+    pub fn refresh_adapter_decoders(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        for (_, device) in self.coordinators() {
+            // Not every adapter offers this, and one that does not is not an error — it simply
+            // has nothing to re-read.
+            let _ = self.action(device, "rediscover", &Args::new(), &mut events);
+        }
+        events
     }
 
     /// Install every `.junodrv` in a directory. Returns what loaded and what did not.
@@ -4064,11 +4136,12 @@ impl Runtime {
             // Beside the house, not inside the package: the package tree is replaced at every
             // start, and an adapter's identity and device database have to survive that.
             let state = self.adapter_state_dir.join(driver_id);
+            let decoders = self.decoder_dir();
             let inbox = Arc::clone(&self.inbox);
             let wake = Arc::clone(&self.adapter_wake);
             let started = self
                 .adapters
-                .ensure(driver_id, &decl, &cwd, &state, move |frame| {
+                .ensure(driver_id, &decl, &cwd, &state, &decoders, move |frame| {
                     inbox.lock().push_back(frame);
                     // The frame is in the queue before notifying, so the worker can never wake
                     // to an empty queue because of this reader. Coalescing is intentional: one

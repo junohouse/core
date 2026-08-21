@@ -104,14 +104,14 @@ export function AdapterTab({ device, project, refresh }: {
       )}
 
       {nodes.length > 0 && (
-        <>
-          <div className="panel-head" style={{ paddingLeft: 0 }}>
-            <span className="panel-title">Found, not yet added</span>
+        <div className="card">
+          <h3>
+            Found, not yet added
             <span className="grow" />
-            <span className="sub">{wanted.length} of {nodes.length}</span>
-          </div>
+            <span className="tag accent">{wanted.length} of {nodes.length}</span>
+          </h3>
 
-          <div className="ctl-row" style={{ gap: 8, alignItems: "center", marginBottom: 8 }}>
+          <div className="ctl-row" style={{ gap: 8, alignItems: "center", margin: "10px 0 8px" }}>
             <label className="k" htmlFor="adapter-room">Rooms not named by the system</label>
             <select id="adapter-room" value={fallbackRoom}
                     onChange={(e) => setRoom(e.target.value)}>
@@ -144,7 +144,7 @@ export function AdapterTab({ device, project, refresh }: {
               </div>
             ))}
           </div>
-        </>
+        </div>
       )}
 
       {adapter?.has_ui && <DriverUi driverId={device.driver_id} device={device.id} />}
@@ -165,16 +165,20 @@ function JoinStatus({ coordinator }: {
   const waiting = coordinator?.online === true && coordinator.detail === "join:open";
   const unavailable = coordinator?.online === false;
   return (
-    <div className="ctl-row" style={{ gap: 10, alignItems: "center", marginBottom: 14 }}>
-      <span className={"dot " + (waiting ? "near" : unavailable ? "far" : "")} />
-      <b>{waiting ? "Waiting for devices" : unavailable ? "Zigbee unavailable" : "Network closed"}</b>
-      <span className="sub">
+    <div className="card">
+      <h3>
+        <span className="ctl-row" style={{ gap: 8 }}>
+          <span className={"dot " + (waiting ? "near" : unavailable ? "far" : "")} />
+          {waiting ? "Waiting for devices" : unavailable ? "Radio unavailable" : "Network closed"}
+        </span>
+      </h3>
+      <p>
         {waiting
-          ? "Put devices into pairing mode"
+          ? "Put devices into pairing mode and they appear below."
           : unavailable
-            ? "Reconnecting to the coordinator"
-            : "Open the network to pair devices"}
-      </span>
+            ? "Reconnecting to the coordinator."
+            : "Open the network from the controls below to pair a device."}
+      </p>
     </div>
   );
 }
@@ -185,19 +189,25 @@ function Health({ adapter, coordinators }: { adapter: Adapter | null; coordinato
   // is the fault, and those two must not look the same.
   const idle = !adapter.running && coordinators === 0;
   return (
-    <div className="ctl-row" style={{ gap: 10, alignItems: "center", marginBottom: 10 }}>
-      <span className={"dot " + (adapter.running ? "near" : idle ? "" : "far")} />
-      <b>{adapter.running ? "Running" : idle ? "Idle" : "Not running"}</b>
-      <span className="sub">{adapter.name} {adapter.version}</span>
-      <span className="grow" />
-      {adapter.restarts > 0 && (
-        <Tip text="A process that keeps dying and coming back looks healthy in a snapshot.
-                   This is how you see it.">
-          <span className="tag warn">{adapter.restarts} restarts</span>
-        </Tip>
-      )}
-      {adapter.dropped > 0 && <span className="tag">{adapter.dropped} dropped</span>}
-      <span className="sub">{adapter.devices} devices</span>
+    <div className="card">
+      <h3>
+        <span className="ctl-row" style={{ gap: 8 }}>
+          <span className={"dot " + (adapter.running ? "near" : idle ? "" : "far")} />
+          {adapter.running ? "Running" : idle ? "Idle" : "Not running"}
+        </span>
+        <span className="grow" />
+        {adapter.restarts > 0 && (
+          <Tip text="A process that keeps dying and coming back looks healthy in a snapshot.
+                     This is how you see it.">
+            <span className="tag warn">{adapter.restarts} restarts</span>
+          </Tip>
+        )}
+        {adapter.dropped > 0 && <span className="tag">{adapter.dropped} dropped</span>}
+      </h3>
+      <p>
+        {adapter.name} {adapter.version} · {adapter.devices} device
+        {adapter.devices === 1 ? "" : "s"}
+      </p>
     </div>
   );
 }

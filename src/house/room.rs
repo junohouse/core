@@ -155,9 +155,15 @@ impl Runtime {
                 if let Some(source) = source {
                     args.insert("source".into(), source);
                 }
-                self.room_command(room, "watch", &args).ok()
+                let mut outcome = self.room_command(room, "watch", &args).unwrap_or_default();
+                self.cec_fallback(room, &mut outcome, true);
+                Some(outcome)
             }
-            "power_off" => self.room_command(room, "off", &Args::new()).ok(),
+            "power_off" => {
+                let mut outcome = self.room_command(room, "off", &Args::new()).ok()?;
+                self.cec_fallback(room, &mut outcome, false);
+                Some(outcome)
+            }
             "power_toggle" => {
                 let on = self.room_state(room).get("on").and_then(Value::as_bool) == Some(true);
                 let command = if on { "off" } else { "watch" };
@@ -226,6 +232,65 @@ impl Runtime {
             Err(e) => outcome.problems.push(e.to_string()),
         }
         Some(outcome)
+    }
+
+    /// Reach the television over CEC when the room's own route could not do it.
+    ///
+    /// A fallback and not a first choice: a set with a working driver is driven by that driver,
+    /// and this runs only where that left problems behind — no route, or a television that refused.
+    /// Sending both would make a set that answers to each toggle itself back off.
+    fn cec_fallback(&mut self, room: RoomId, outcome: &mut Outcome, on: bool) {
+        if outcome.problems.is_empty() {
+            return;
+        }
+        let Some(screen) = self.cec_controller(room) else {
+            return;
+        };
+        let mut args = Args::new();
+        args.insert("on".into(), json!(on));
+        if let Ok(events) = self.command(screen, "tv_power", &args) {
+            outcome.steps.push("tv_power".into());
+            outcome.events.extend(events);
+            // Waking the set is only half of it: CEC's Active Source is what puts the television
+            // on the input this screen is plugged into, which is the whole reason it is here.
+            if on && let Ok(more) = self.command(screen, "tv_select", &Args::new()) {
+                outcome.steps.push("tv_select".into());
+                outcome.events.extend(more);
+            }
+            // The route failing is why this ran; saying so twice would make a working power key
+            // look broken.
+            outcome.problems.clear();
+        }
+    }
+
+    /// A screen in this room that can drive the television over CEC, if one is switched on for it.
+    ///
+    /// Two conditions, and they are different questions: `has_cec` is whether the hardware can
+    /// speak CEC at all, and the property is whether this installation wants it to be the control
+    /// path. A set with its own working driver should be driven by that driver, so the switch
+    /// defaults on but is the first thing to turn off when a television answers twice.
+    pub fn cec_controller(&self, room: RoomId) -> Option<BindingId> {
+        let here = self.project.room(room)?;
+        here.bindings.iter().copied().find(|b| {
+            let Some(contract) = self.contract_of(*b) else {
+                return false;
+            };
+            if contract.proxy_type != "navigator" || !contract.supports("tv_power") {
+                return false;
+            }
+            self.project
+                .binding(*b)
+                .map(|binding| binding.device)
+                .and_then(|device| self.instance(device))
+                .map(|inst| {
+                    // Absent means on: a screen wired into a set is the common case, and a
+                    // property nobody has touched should behave the way the tooltip says.
+                    inst.property("Control the television over CEC")
+                        .as_bool()
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false)
+        })
     }
 
     /// What the room is watching: the source it was last put on, or the one thing it could be.

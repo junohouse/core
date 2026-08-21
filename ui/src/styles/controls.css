@@ -25,6 +25,9 @@
    and width cap but not its tiling grid, which boxed every status line into a 320px card. */
 .ctl-adapter { padding:12px 14px 16px; display:flex; flex-direction:column; gap:10px;
                max-width:1040px; }
+/* Cards here carry their own frame, so they must not also inherit the tiling grid's box. */
+.ctl-adapter > .card { margin:0; }
+.ctl-adapter > .empty { padding:10px 0; }
 .ctl-block + .ctl-block { border-top:1px solid var(--line); margin-top:6px; }
 .ctl-block .section { display:flex; align-items:center; gap:6px; }
 .ctl-row { display:flex; align-items:center; gap:8px; }

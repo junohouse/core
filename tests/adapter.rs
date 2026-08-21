@@ -18,6 +18,7 @@ fn spawn() -> (Adapter, mpsc::Receiver<Up>) {
         // State goes beside the house, not in the package tree — the package is replaced at
         // every start. A temp dir stands in for it here.
         &std::env::temp_dir().join("juno-test-adapter-state"),
+        &std::env::temp_dir().join("juno-test-decoders"),
         move |frame| {
             let _ = tx.send(frame);
         },
@@ -167,12 +168,13 @@ fn an_adapter_runs_only_while_something_wants_it() {
         "nothing runs by default"
     );
 
-    let handle = adapters.ensure("juno.zigbee", &decl(), cwd, &state, |_| {});
+    let decoders = std::env::temp_dir().join("juno-test-decoders");
+    let handle = adapters.ensure("juno.zigbee", &decl(), cwd, &state, &decoders, |_| {});
     assert!(handle.is_some(), "wanted, so it starts");
     assert!(adapters.get("juno.zigbee").is_some());
 
     // Asking twice is not two processes.
-    let again = adapters.ensure("juno.zigbee", &decl(), cwd, &state, |_| {});
+    let again = adapters.ensure("juno.zigbee", &decl(), cwd, &state, &decoders, |_| {});
     assert!(again.is_some());
     assert_eq!(adapters.health().len(), 1, "one process, not two");
 
@@ -203,6 +205,7 @@ fn a_failing_adapter_backs_off_rather_than_spinning() {
                 &missing,
                 std::path::Path::new("."),
                 &std::env::temp_dir().join("juno-test-adapter-state"),
+                &std::env::temp_dir().join("juno-test-decoders"),
                 |_| {},
             )
             .is_none()
@@ -215,6 +218,7 @@ fn a_failing_adapter_backs_off_rather_than_spinning() {
                 &missing,
                 std::path::Path::new("."),
                 &std::env::temp_dir().join("juno-test-adapter-state"),
+                &std::env::temp_dir().join("juno-test-decoders"),
                 |_| {},
             )
             .is_none()

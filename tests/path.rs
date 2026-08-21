@@ -495,3 +495,53 @@ fn power_on_runs_the_whole_chain_and_switches_the_inputs() {
         "the room came back on"
     );
 }
+
+// --- CEC as a second, switchable way to reach the television ----------------------------------
+
+const SCREEN: &str = r#"
+[driver]
+id = "test.screen"
+name = "Screen"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "navigator"
+capabilities = { has_cec = true, has_control = true }
+
+[[property]]
+name = "Control the television over CEC"
+type = "bool"
+default = true
+"#;
+
+fn with_screen(r: &mut Rack) -> u32 {
+    r.rt.load_driver(Manifest::parse(SCREEN).unwrap(), Arc::new(Obedient))
+        .unwrap();
+    let screen = r.rt.add_device("test.screen", "OSD").unwrap();
+    let binding = r.rt.project.binding_of(screen, 1).unwrap();
+    r.rt.project.assign(r.room, binding);
+    binding
+}
+
+#[test]
+fn a_screen_with_cec_is_offered_as_a_control_path_until_it_is_switched_off() {
+    let mut r = rack();
+    let screen = with_screen(&mut r);
+    assert_eq!(
+        r.rt.cec_controller(r.room),
+        Some(screen),
+        "a screen that speaks CEC is a way to reach the set, and the switch defaults on"
+    );
+
+    // Turning it off is what somebody does when the television answers twice — to its own
+    // driver and to CEC — and it has to actually stop being a control path.
+    let device = r.rt.project.binding(screen).unwrap().device;
+    r.rt.set_property(device, "Control the television over CEC", json!(false));
+    assert_eq!(
+        r.rt.cec_controller(r.room),
+        None,
+        "switched off, the screen is only a screen"
+    );
+}
