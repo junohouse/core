@@ -363,6 +363,13 @@ pub(crate) struct LoadedDriver {
     pub(crate) source: Option<std::path::PathBuf>,
 }
 
+/// How soon to ask again a device that could not answer at startup, and the ceiling its backoff
+/// stops at. Five seconds is about how long the rest of a house takes to finish coming up after
+/// the controller does; five minutes is long enough for something that has been unplugged not to
+/// be asked all afternoon.
+const RETRY_BIND: std::time::Duration = std::time::Duration::from_secs(5);
+const RETRY_BIND_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub struct Runtime {
     pub proxies: ProxyRegistry,
     pub project: Project,
@@ -445,6 +452,15 @@ pub struct Runtime {
     outbox: Vec<Event>,
     /// When each polled device is next due. See [`Runtime::poll_due`].
     next_poll: BTreeMap<DeviceId, std::time::Instant>,
+    /// Devices whose last `on_bind` failed, and when to ask them again.
+    ///
+    /// Startup asks every device where it stands rather than trusting saved state, because the
+    /// house kept running while the controller was down. Some of them cannot answer at that
+    /// moment: a bridge whose network is still coming up, a television that is asleep. Only
+    /// devices declaring a `Poll interval` were ever asked a second time, so everything else
+    /// kept whatever it happened to report before the restart — shown as fact, with nothing
+    /// saying it was hours old.
+    rebind_at: BTreeMap<DeviceId, (std::time::Instant, u32)>,
     /// The wall-clock minute [`Runtime::tick_schedules`] last looked at, so a rule set for
     /// 07:00 runs once and not five times a second.
     pub(crate) last_schedule_minute: Option<i64>,
@@ -669,6 +685,7 @@ impl Runtime {
             next_session: 0,
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
+            rebind_at: BTreeMap::new(),
             last_schedule_minute: None,
             journal: VecDeque::new(),
             logs: VecDeque::new(),
@@ -2558,15 +2575,34 @@ impl Runtime {
                 continue;
             };
             let calls = module.on_bind(inst);
-            if let Err(error) = self.process(device, calls, 0, &mut events)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+            match self.process(device, calls, 0, &mut events) {
+                // Ask again shortly. Nothing else would: a device with no poll interval is
+                // asked exactly once, at startup, and that is the moment most likely to catch
+                // a house that is not up yet.
+                Err(error) => {
+                    self.rebind_at
+                        .insert(device, (std::time::Instant::now() + RETRY_BIND, 1));
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Ok(()) => {
+                    self.rebind_at.remove(&device);
+                }
             }
         }
         match first_error {
             Some(error) => Err(error),
             None => Ok(events),
+        }
+    }
+
+    /// Make every pending re-bind due now. For tests, which cannot wait five seconds, and for
+    /// anything that knows the house just changed underneath it.
+    pub fn retry_binds_now(&mut self) {
+        let now = std::time::Instant::now();
+        for (at, _) in self.rebind_at.values_mut() {
+            *at = now;
         }
     }
 
@@ -2615,6 +2651,30 @@ impl Runtime {
             .collect();
 
         let mut events = Vec::new();
+        // Anything that could not answer at startup, once its moment has come. Backed off so a
+        // bridge that is genuinely gone is not asked every few seconds for the rest of the day,
+        // and dropped from the list as soon as it answers.
+        let retries: Vec<DeviceId> = self
+            .rebind_at
+            .iter()
+            .filter(|(_, (at, _))| *at <= now)
+            .map(|(device, _)| *device)
+            .collect();
+        for device in retries {
+            let tries = self.rebind_at.get(&device).map(|(_, n)| *n).unwrap_or(1);
+            match self.attributed(Cause::Device, |rt| rt.bind_device(device)) {
+                Ok(e) => {
+                    events.extend(e);
+                    self.rebind_at.remove(&device);
+                }
+                Err(_) => {
+                    let wait = RETRY_BIND * 3u32.saturating_pow(tries.min(4));
+                    self.rebind_at
+                        .insert(device, (now + wait.min(RETRY_BIND_MAX), tries + 1));
+                }
+            }
+        }
+
         for (device, seconds) in due {
             self.next_poll
                 .insert(device, now + std::time::Duration::from_secs(seconds));

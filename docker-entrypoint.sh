@@ -10,8 +10,11 @@
 # reachable by nothing, which looks exactly like a crash from the outside.
 set -uo pipefail
 
+# `--no-ui` because this script starts the configurator itself. The controller starts one on
+# its own otherwise, and two of them is not a harmless duplicate: they bind different addresses
+# on the same port, both succeed, and a browser gets whichever listener is more specific.
 JUNO_LISTEN="${JUNO_LISTEN:-0.0.0.0:7421}" juno-ui & ui=$!
-junod run "$@" & core=$!
+junod run --no-ui "$@" & core=$!
 
 # `docker stop` sends SIGTERM here, not to the children — without this it would wait out the
 # grace period and then kill them, turning every restart into a ten-second pause.

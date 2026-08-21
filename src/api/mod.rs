@@ -584,7 +584,35 @@ async fn serve_async(
         .with_state(app);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await
+    // Stops on Ctrl-C or `docker stop` rather than being killed where it stands.
+    //
+    // What that buys is not a tidier log line: `main` holds a guard whose `Drop` kills the
+    // configurator it started, and a process terminated by a signal never runs it. The
+    // configurator then outlives its controller, goes on holding port 7421, and forwards to
+    // something that is gone — so the *next* controller starts beside a listener that answers
+    // every request with a 502. Returning from here is what lets the guard run.
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let interrupt = tokio::signal::ctrl_c();
+            #[cfg(unix)]
+            {
+                let mut term =
+                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        Ok(term) => term,
+                        // No handler is worse than no shutdown, but not by much: fall back to
+                        // waiting on Ctrl-C alone rather than refusing to serve.
+                        Err(_) => return { let _ = interrupt.await; },
+                    };
+                tokio::select! {
+                    _ = interrupt => {}
+                    _ = term.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = interrupt.await;
+        })
+        .await
 }
 
 /// Everything that reads or writes the house happens on a blocking thread.
@@ -6146,8 +6174,8 @@ fn start_scan_with(
             })
         });
 
-        let (mdns, ssdp, probes) = { rt.lock().survey_targets(&index) };
-        let raw = crate::discovery::survey::scan(&mdns, &ssdp, &probes);
+        let (mdns, ssdp, probes, udp) = { rt.lock().survey_targets(&index) };
+        let raw = crate::discovery::survey::scan(&mdns, &ssdp, &probes, &udp);
         let found = { rt.lock().describe_scan(&index, raw) };
 
         // Read once, off the runtime, before the cache lock: which addresses the house already

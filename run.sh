@@ -34,4 +34,46 @@ has --demo || has --channel || args+=(--channel beta)
 # it first is what stops the controller coming up next to a configurator from last week — or
 # printing "no configurator beside this binary" on a fresh checkout.
 cargo build --bin juno-ui
-cargo run --bin junod -- run "${args[@]}"
+
+# Take over from whatever is already on these ports.
+#
+# A controller left running from an earlier terminal does not conflict loudly — it holds the
+# port, the new one fails to bind, and what is on screen is served by the old one. Every fix
+# then looks like it did not land. Killing it is what somebody means by running this again.
+#
+# Only our own: matched by the binary path, so a stray `node` or somebody else's service on
+# 7420 is reported and left alone rather than killed by a script they ran to start a house.
+port_of() { echo "${1##*:}"; }
+for port in "$(port_of "$(printf %s "${args[*]}" | sed -n 's/.*--addr \([^ ]*\).*/\1/p')")" \
+            "$(port_of "${JUNO_LISTEN:-127.0.0.1:7421}")"; do
+    [ -n "$port" ] || continue
+    for pid in $(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null); do
+        what=$(ps -o comm= -p "$pid" 2>/dev/null)
+        case "$what" in
+            *junod|*juno-ui)
+                echo "stopping the $(basename "$what") already on port $port (pid $pid)"
+                kill -TERM "$pid" 2>/dev/null
+                # It has a graceful shutdown to run — which is what takes its configurator
+                # with it — so give it a moment before insisting.
+                for _ in 1 2 3 4 5 6 7 8 9 10; do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 0.3
+                done
+                kill -KILL "$pid" 2>/dev/null
+                ;;
+            "") ;;
+            *) echo "⚠ port $port is held by $what (pid $pid), which is not ours — leaving it" ;;
+        esac
+    done
+done
+
+# Ctrl-C has to take the whole tree with it, and there are three processes in it: this script,
+# the controller, and the configurator the controller starts. `exec` removes the first — the
+# script *becomes* the controller, so the signal a terminal sends its foreground process group
+# arrives at the thing that matters with nothing in between to swallow it.
+#
+# The other two are handled where they are, which is the only place it can be done properly:
+# `junod` shuts down gracefully on SIGINT and SIGTERM, which runs the guard that kills the
+# configurator, and the configurator exits by itself if it is ever orphaned anyway. Nothing
+# here has to know their pids, and none of it depends on being run from a terminal.
+exec cargo run --bin junod -- run "${args[@]}"

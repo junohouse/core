@@ -451,6 +451,7 @@ fn main() -> Result<()> {
                         ssdp: m.discovery.ssdp.clone(),
                         sddp: m.discovery.sddp.clone(),
                         mac_oui: m.discovery.mac_oui.clone(),
+                        udp: m.discovery.udp.clone(),
                     },
                     versions: vec![junod::driver::catalog::Release {
                         // Every driver in a package ships at the package's version. Letting
@@ -590,9 +591,17 @@ fn main() -> Result<()> {
                 rt.project.rooms.len(),
                 data.display()
             );
-            // No pages here at all. Said in the terminal somebody is looking at when they
-            // wonder where the configurator went.
-            println!("  API only — the configurator is `cargo run --bin juno-ui`");
+            // Only when there really are no pages here. It said this unconditionally, four
+            // lines above announcing the configurator it had just started — so the terminal
+            // told you to start a second one, and a second one is not harmless: it binds
+            // 127.0.0.1:7421 while the real one binds the wildcard, both listeners coexist,
+            // and a browser asking for `localhost` gets whichever is more specific. Which is
+            // the one nobody is maintaining, forwarding wherever it was told to when it
+            // started. That is the 502 that looks like the controller is down while the
+            // controller is plainly up in the terminal beside it.
+            if no_ui {
+                println!("  API only — the configurator is `cargo run --bin juno-ui`");
+            }
 
             let rt = Arc::new(Mutex::new(rt));
             let store = Arc::new(Mutex::new(store));
