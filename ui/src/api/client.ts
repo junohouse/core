@@ -645,6 +645,15 @@ export const api = {
     post<{ ok?: boolean; error?: string; video_sink?: number; audio_sink?: number }>(
       "/room/endpoints", { room, ...patch }),
 
+  /** Whether a spoken reply may wake this room's audio, or comes out of the endpoint instead. */
+  setRoomVoice: (room: number, wake: boolean) =>
+    post<{ ok?: boolean; error?: string }>("/room/voice", { room, wake }),
+
+  /** Tick an output as somewhere voice may come out, and say what it does to the music.
+   *  `null` unticks it. */
+  setBindingVoice: (binding: number, over_media: "duck" | "pause" | null) =>
+    post<{ ok?: boolean; error?: string }>("/binding/voice", { binding, over_media }),
+
   updateRoom: (room: number, patch: Record<string, unknown>) =>
     post<{ ok?: boolean; error?: string }>("/room/update", { room, ...patch }),
 

@@ -34,7 +34,7 @@
 //! the advert has not already said.
 
 use crate::driver::{Args, DriverModule, HostCall, Instance};
-use driver_sdk::{Candidate, Field, LocalId, PickRow, SetupStep, Value, json};
+use driver_sdk::{Candidate, Field, HttpRequest, LocalId, PickRow, SetupStep, Value, json};
 use std::collections::BTreeMap;
 
 pub const DRIVER_ID: &str = "juno.ui.navigator";
@@ -55,6 +55,21 @@ type = "navigator"
 primary = true
 name = "Screen"
 capabilities = { has_cec = true, has_control = true }
+
+# The Pi's HDMI audio, which is a different thing from the screen it draws on and belongs to a
+# different contract: what a room wants to know about a navigator is where it is, and what it
+# wants to know about this is whether a reply can be played here without stopping the music.
+#
+# `has_mixing` is true because the sound card is arranged as two streams — see `pi-osd-os`'s
+# `asound.conf`, where a `dmix` gives the music client and the voice player one HDMI output each.
+# `has_pause` is false and honest: a stream can be ducked to silence but nothing here can resume
+# a music client where it left off, because there is no music client yet. It becomes true with
+# the media server, and until then a `pause` tick resolves to ducking rather than to a lie.
+[[proxy]]
+id = 2
+type = "media_output"
+name = "Audio"
+capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = false, has_volume = true }
 
 # The screen's video output. Wired in the connections graph to a TV's HDMI input; the pathfinder
 # then knows which input to switch the set to when this screen is the room's active source.
@@ -81,6 +96,16 @@ tooltip = "IP or hostname of the screen, e.g. junoui-b827eba77295.local"
 name = "MAC"
 type = "string"
 tooltip = "Burned-in address. What the room assignment is keyed on, so it survives a reflash."
+
+# Where the audio player answers, as opposed to where the screen does. A property rather than a
+# constant because a Pi serving two displays, or one with the port moved out of the way of
+# something else, is a thing somebody can fix here instead of by rebuilding an image. Empty
+# switches the audio half off entirely — which is right for a tablet in a dock.
+[[property]]
+name = "Audio port"
+type = "string"
+default = "9020"
+tooltip = "Port the screen's audio player listens on. Blank if it has none."
 
 # CEC is a *second* way to reach the television, separate from the television's own driver, and
 # the two are not equally good on every set. A VIZIO with working IP control should be driven by
@@ -118,6 +143,33 @@ impl DriverModule for Navigator {
         }
     }
 
+    /// Say where the audio half of this screen can be reached, and that it is there at all.
+    ///
+    /// Reported rather than left for core to build out of two properties, because the contract
+    /// says the driver answers this — a Sonos or a media-server player reached some other way
+    /// has to be able to answer it too, and core assembling an HTTP URL from an address and a
+    /// port would only ever be right for this one device.
+    ///
+    /// A blank port is a screen with no audio player: a tablet in a dock draws the house and
+    /// plays nothing. It reports an empty endpoint rather than staying quiet, so a room looking
+    /// for somewhere to answer from skips it instead of sending a reply into the dark.
+    fn on_bind(&self, inst: &mut Instance) -> Vec<HostCall> {
+        let address = inst.property("Address").as_str().unwrap_or_default().trim().to_string();
+        let port = inst.property("Audio port").as_str().unwrap_or_default().trim().to_string();
+        let endpoint = if address.is_empty() || port.is_empty() {
+            String::new()
+        } else {
+            format!("http://{address}:{port}")
+        };
+        let mut args = Args::new();
+        args.insert("endpoint".into(), json!(endpoint));
+        vec![HostCall::Notify {
+            proxy: 2,
+            name: "endpoint_changed".into(),
+            args,
+        }]
+    }
+
     /// Nothing to send.
     ///
     /// The contract has no commands — see `navigator.toml`, and `keypad` for the same shape. A
@@ -125,11 +177,15 @@ impl DriverModule for Navigator {
     /// than silently swallowing a command somebody added later.
     fn on_command(
         &self,
-        _inst: &mut Instance,
-        _proxy: LocalId,
+        inst: &mut Instance,
+        proxy: LocalId,
         cmd: &str,
-        _args: &Args,
+        args: &Args,
     ) -> Vec<HostCall> {
+        // The audio half does take commands. The screen still does not — see `navigator.toml`.
+        if proxy == 2 {
+            return audio_command(inst, cmd, args);
+        }
         vec![HostCall::Log {
             level: "warn".into(),
             msg: format!("a navigator takes no commands, and was sent `{cmd}`"),
@@ -235,6 +291,44 @@ fn offer_screens(state: &Value) -> (SetupStep, Value) {
     )
 }
 
+/// Drive the audio player behind the screen.
+///
+/// Only what a *house* asks of an output: stop, volume, mute. Playing something is not here and
+/// should not be — audio reaches this player from the voice switch or from a media server, and a
+/// command that carried a stream through core would put every byte of it through the one process
+/// the house cannot afford to have busy.
+fn audio_command(inst: &mut Instance, cmd: &str, args: &Args) -> Vec<HostCall> {
+    let address = inst.property("Address").as_str().unwrap_or_default().trim().to_string();
+    let port = inst.property("Audio port").as_str().unwrap_or_default().trim().to_string();
+    if address.is_empty() || port.is_empty() {
+        return vec![HostCall::Log {
+            level: "warn".into(),
+            msg: "this screen has no audio player; set its `Audio port` if it does".into(),
+        }];
+    }
+    let base = format!("http://{address}:{port}");
+    let post = |path: &str, body: Value| {
+        vec![HostCall::Http(
+            HttpRequest::new("POST", format!("{base}{path}")).json(body.to_string()),
+        )]
+    };
+    match cmd {
+        "stop" => post("/stop", json!({})),
+        "set_volume" => post(
+            "/volume",
+            json!({ "level": args.get("level").and_then(Value::as_u64).unwrap_or(0) }),
+        ),
+        "set_mute" => post(
+            "/mute",
+            json!({ "mute": args.get("mute").and_then(Value::as_bool).unwrap_or(false) }),
+        ),
+        _ => vec![HostCall::Log {
+            level: "warn".into(),
+            msg: format!("unknown audio command {cmd}"),
+        }],
+    }
+}
+
 /// Adopt the chosen screen, keeping the MAC the advert carried.
 fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     let address = input
@@ -287,6 +381,19 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     let mut properties: BTreeMap<String, Value> = BTreeMap::new();
     properties.insert("Address".into(), json!(address));
     properties.insert("MAC".into(), json!(mac));
+    // Where the audio player answers, when the advert says. A tablet in a dock has none and says
+    // so with `audio=0`, which is a different statement from an older image that does not mention
+    // audio at all — that one keeps the manifest's default rather than being switched off by a
+    // field it was written before. Same for an address somebody typed, which has no advert to read.
+    match txt("audio").as_str() {
+        "" => {}
+        "0" => {
+            properties.insert("Audio port".into(), json!(""));
+        }
+        port => {
+            properties.insert("Audio port".into(), json!(port));
+        }
+    }
 
     // The mDNS instance address (junoui-…) is a machine id, not a name anyone wants on a device
     // card — it stays a property. A friendly TXT name is worth showing; the address is not.

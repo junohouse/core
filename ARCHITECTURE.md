@@ -1342,11 +1342,58 @@ Tomorrow it could be a second switch per floor, or `ai` directly on a small hous
 reaches the firmware, which is the point: the endpoint speaks one protocol for its whole service
 life while what answers it is replaced.
 
-**The reply goes back to the device.** Not to a speaker on the machine running the switch. That is
-not a preference — the ReSpeaker's echo canceller subtracts whatever it is fed over I2S as its
-far-end reference, so a reply that reaches the room by any other path is a reply it cannot remove
-from its own microphone, and interruption stops working. The endpoint plays what it is sent, which
-makes cancellation the hardware's problem rather than a heuristic's.
+**The reply goes back to the device, unless the room has somewhere better.** By default, out of
+the speaker that heard it, and never out of a speaker on the machine running the switch. That
+default is not a preference — the ReSpeaker's echo canceller subtracts whatever it is fed over I2S
+as its far-end reference, so a reply that reaches the room by any other path is a reply it cannot
+remove from its own microphone, and interruption stops working. The endpoint plays what it is sent,
+which makes cancellation the hardware's problem rather than a heuristic's.
+
+It is also the wrong answer in a room where somebody is listening to something. A house that
+answers a question out of a 40 mm speaker under a film has not answered it. So at every wake the
+switch asks `GET /voice/output?device=…`, and core answers with one of three things: play it
+yourself, play it at this output in this mode, or there is nowhere. **Core decides because core is
+the only party that can** — the switch has no project, does not know what is in the room, and
+cannot see that the television is off.
+
+The rules are in `Runtime::voice_output`, and the two settings behind them are deliberately in
+different places:
+
+- **A tick per output** (`Binding::voice_out`), because a room can have more than one place sound
+  comes out of and they are not equally suitable to be spoken to from. It carries what happens to
+  the media already playing — duck under it, or pause and resume — narrowed by what the output
+  says it can actually do. An output with one audio slot can only pause however it was ticked.
+- **A switch per room** (`Room::voice_wake`), for whether a reply is worth waking the room's audio
+  for. Off by default, and that default is the point: somebody in a dark bedroom at one in the
+  morning asking what time it is does not want the television to come on to answer them, and the
+  speaker they asked has one in it. It is yes in a kitchen with a soundbar that is never off, and
+  no in every bedroom in the house — which is why it is per room rather than a house setting.
+
+The one case that overrides the room's wishes is a **microphone-only array** (`has_speaker =
+false`): there is nothing to fall back to, so the room gets woken rather than the question going
+unanswered. A house that hears you and says nothing reads as broken in a way a television coming
+on does not.
+
+**A routed reply cannot be interrupted**, and that is a real limitation. The array cancels what it
+is *fed*; a reply coming out of the television is a reply it hears as clearly as it hears a person,
+so loudness alone would interrupt every answer within a second. The word-overlap check still runs
+when the transcript comes back. Feeding the endpoint a far-end reference for audio it is not
+playing needs a second stream down its socket, and is worth doing when somebody actually wants to
+talk over the television.
+
+**`media_output` is where sound ends up.** A separate contract from the device it belongs to —
+the Pi behind a television is a `navigator` *and* a `media_output`; a Juno speaker with an amp in
+it is a `voice_speaker` with `has_speaker`. One proxy is one question ("which bindings in this room
+can be given audio, and what happens to what is already playing"), rather than the same four
+capabilities written into five contracts and drifting apart. It carries no audio: the driver
+reports where its output is reachable and the switching layer delivers, on the same terms
+`set_route` does not name a transport.
+
+**The switch reports where a conversation is** — `POST /voice/state`, on every edge. Core turns it
+into `activity_changed` on the speaker's binding, which is what puts "Listening" on the television
+in the room. Nothing else can report it: the endpoint knows it was woken and nothing more, and
+whether a reply is still playing is a fact only the switch holds. Best effort — a controller that
+is down costs the indicator, not the conversation.
 
 **One process holds the sockets.** The switch, and only the switch. `ai` used to hold a connection per
 speaker as well — it ran wake-word inference, endpointed turns and posted them to its own `/voice` —

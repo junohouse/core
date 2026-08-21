@@ -1678,6 +1678,7 @@ mod stream_tests {
             local: 1,
             proxy_type: "light".into(),
             name: "Kitchen lamp".into(),
+            voice_out: None,
         });
         assert!(is_hue_bridge(&rt, 1));
 

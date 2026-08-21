@@ -405,6 +405,19 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     // address is not a substitute — two speakers behind one NAT share one.
     properties.insert("Device".into(), json!(host));
 
+    // Whether there is an amplifier behind the array, which is what decides whether a room may
+    // answer out of the endpoint itself rather than waking the television. Absent means yes: every
+    // board that exists today has one, and firmware old enough not to mention it is an XVF3800.
+    // A microphone-only board says `"speaker": false` and is believed.
+    //
+    // ponytail: read from the status rather than from a per-model table here, so a new board needs
+    // no driver change — but the field is new, so until firmware ships with it this is the
+    // manifest's answer for every unit. `seeed-respeaker`'s `web.c` reports it.
+    let has_speaker = status
+        .get("speaker")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     (
         SetupStep::Done {
             devices: vec![Candidate {
@@ -417,6 +430,7 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
                 kind: "speaker".into(),
                 driver_id: DRIVER_ID.into(),
                 properties,
+                capabilities: BTreeMap::from([("has_speaker".into(), json!(has_speaker))]),
                 // What was actually confirmed, not what was hoped for. An installer reading this
                 // should be able to tell it was really reached.
                 verified: format!(

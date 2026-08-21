@@ -515,6 +515,16 @@ impl Virtual {
                     pair("moving", json!(false)),
                 ));
             }
+            // Where a reply would be delivered. A demo house has no player behind it, and saying
+            // so plainly — an empty endpoint — is what makes a room fall back to answering out of
+            // the speaker rather than posting audio at an address that is not there.
+            "media_output" => {
+                calls.push(HostCall::notify(
+                    proxy,
+                    "endpoint_changed",
+                    pair("endpoint", json!("")),
+                ));
+            }
             "lock" => {
                 let locked = Self::flag(inst, proxy, "locked");
                 calls.push(HostCall::notify(
@@ -719,7 +729,7 @@ capabilities = { supports_position = true, supports_stop = true }
     // of everything except the parts somebody stands in front of.
     Kind {
         id: "juno.virtual.navigator",
-        proxies: &[(1, "navigator")],
+        proxies: &[(1, "navigator"), (2, "media_output")],
         sensor: None,
         manifest: r#"
 [driver]
@@ -735,6 +745,16 @@ type = "navigator"
 primary = true
 name = "Screen"
 capabilities = { has_cec = true }
+
+# The audio half, as the real one has it: a screen behind a television is also a place sound
+# comes out. Carried here rather than given a virtual device of its own, because nobody buys a
+# media output — it arrives attached to something, and a demo house with a free-floating one
+# would teach the wrong shape.
+[[proxy]]
+id = 2
+type = "media_output"
+name = "Audio"
+capabilities = { has_media = true, has_voice = true, has_mixing = true, has_volume = true }
 "#,
     },
     Kind {

@@ -2704,7 +2704,14 @@ impl Runtime {
     /// Unlike [`report_as_device`](Self::report_as_device), this is a physical device report,
     /// so it is attributed to [`Cause::Device`]. It is intentionally narrow: transports use it
     /// only for a standard wire vocabulary that an installed driver did not yet understand.
-    pub(crate) fn report_from_device(
+    ///
+    /// Public because the voice switch is in the same position and reports through the same door:
+    /// it holds the endpoint's socket, and whether a conversation is still going is a fact only it
+    /// has. What arrives that way really is the house speaking for itself, which is what separates
+    /// it from `report_as_device` — that one is somebody at a screen, and says so, because a
+    /// fortnight of rehearsals attributed to a device would teach the habit miner a routine
+    /// nobody has.
+    pub fn report_from_device(
         &mut self,
         binding: BindingId,
         name: &str,

@@ -11,7 +11,7 @@ use crate::driver::{
     Args, DeviceId, GroupDisposition, SceneOperation, SceneRecall,
 };
 use crate::house::path::{self, Plan, Signal};
-use crate::house::project::{BindingId, RoomId};
+use crate::house::project::{BindingId, OverMedia, RoomId};
 use crate::runtime::{Event, Runtime};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,6 +29,33 @@ pub struct Outcome {
     /// the report of that change coming back that triggers rules. Empty for a room command,
     /// which is why it is here rather than in a type of its own.
     pub fired: Vec<crate::house::automation::Fired>,
+}
+
+/// Where a voice endpoint's reply is to be played. The answer to one turn's question — see
+/// [`Runtime::voice_output`].
+///
+/// Deliberately not a binding id on its own. The switch that asked has no project and cannot
+/// look one up, so everything it needs to act travels with the answer: where to send the audio,
+/// what to do about the music, and whether it may wake the room to be heard.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "target", rename_all = "snake_case")]
+pub enum VoiceTarget {
+    /// Out of the endpoint that heard it. What a house does when nothing else is playing.
+    Endpoint,
+    /// Out of something else in the room.
+    Output {
+        binding: BindingId,
+        /// As the output reported it. Empty means it has not said, and the switch should fall
+        /// back rather than guess.
+        endpoint: String,
+        over_media: OverMedia,
+        /// The room is not on, and this output has been asked to make itself heard anyway.
+        wake: bool,
+    },
+    /// There is nowhere to answer from: a microphone-only array in a room with no voice output.
+    /// Worth saying rather than silently choosing the endpoint, because "it heard me and said
+    /// nothing" is otherwise indistinguishable from a broken assistant.
+    Nowhere,
 }
 
 #[derive(Clone, Copy)]
@@ -99,7 +126,9 @@ impl Runtime {
         self.rooms.get(&room).cloned().unwrap_or_default()
     }
 
-    fn set_room_state(&mut self, room: RoomId, key: &str, value: Value) {
+    /// Public for the same reason [`Runtime::set_state`] is: a test that needs a room already on
+    /// should not have to solve a route through a rack it does not care about to get there.
+    pub fn set_room_state(&mut self, room: RoomId, key: &str, value: Value) {
         self.rooms
             .entry(room)
             .or_default()
@@ -232,6 +261,114 @@ impl Runtime {
             Err(e) => outcome.problems.push(e.to_string()),
         }
         Some(outcome)
+    }
+
+    /// Where a voice endpoint's reply should come out, decided at the moment somebody speaks.
+    ///
+    /// Called by the voice switch once per turn, while the person is still talking, because every
+    /// input to the answer moves: what is playing, whether the room is on, which outputs are
+    /// reachable. Deciding it when a speaker is adopted and pushing the answer at the switch
+    /// would mean a reply arriving at a television that was turned off an hour ago.
+    ///
+    /// The rules, in order:
+    ///
+    /// 1. An output in the room that somebody ticked for voice, **if the room is already on**.
+    ///    Answering out of the speakers somebody is listening to is the point of the feature.
+    /// 2. The same output when the room is off but somebody asked for it to be woken — see
+    ///    [`Room::voice_wake`](crate::house::project::Room::voice_wake).
+    /// 3. Otherwise the endpoint's own speaker, leaving the room alone. That is the default,
+    ///    and the bedroom at one in the morning is what it is for.
+    /// 4. Failing all three, a ticked output anyway, waking it. A microphone-only array in a
+    ///    dark room has nowhere else to answer from, and a house that cannot answer at all
+    ///    reads as broken in a way a television coming on does not.
+    ///
+    /// An output that has not said where it can be reached is not a candidate at any step: a
+    /// blank address is a failed request in the middle of a turn, when falling back to the
+    /// speaker was available all along.
+    ///
+    /// The mix mode is the installer's choice narrowed by what the output can actually do. An
+    /// output that cannot mix can only pause however the box was ticked, and one that can mix
+    /// but cannot resume a stream where it left off can only duck — a paused internet radio
+    /// station resumes four seconds into the future, which is worse than being talked over.
+    pub fn voice_output(&self, endpoint: BindingId) -> VoiceTarget {
+        let has_speaker = self
+            .contract_of(endpoint)
+            .is_some_and(|c| c.cap("has_speaker").as_bool() == Some(true));
+        let fallback = || {
+            if has_speaker {
+                VoiceTarget::Endpoint
+            } else {
+                VoiceTarget::Nowhere
+            }
+        };
+
+        let Some(room) = self.project.room_of(endpoint) else {
+            return fallback();
+        };
+        let Some(here) = self.project.room(room) else {
+            return fallback();
+        };
+
+        // Ticked, willing to take voice, not known to be offline, and — the one that catches
+        // most of them — having said where it can be reached. A driver that has not reported an
+        // endpoint has nowhere to send audio, and offering it would mean a failed HTTP request
+        // in the middle of a turn instead of a clean fall back to the speaker.
+        //
+        // `online` is only believed when the driver has said something about it: an output that
+        // has never reported is not thereby offline.
+        let ticked: Vec<(BindingId, crate::house::project::OverMedia, String)> = here
+            .bindings
+            .iter()
+            .filter_map(|b| Some((*b, self.project.binding(*b)?.voice_out?)))
+            .filter(|(b, _)| {
+                self.contract_of(*b)
+                    .is_some_and(|c| c.cap("has_voice").as_bool() == Some(true))
+                    && self
+                        .state_of(*b)
+                        .and_then(|s| s.get("online"))
+                        .and_then(Value::as_bool)
+                        != Some(false)
+            })
+            .filter_map(|(b, mode)| {
+                let at = self
+                    .state_of(b)
+                    .and_then(|s| s.get("endpoint"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                (!at.is_empty()).then_some((b, mode, at))
+            })
+            .collect();
+
+        let Some((binding, wanted, at)) = ticked.first().cloned() else {
+            return fallback();
+        };
+
+        let room_on = self.room_state(room).get("on").and_then(Value::as_bool) == Some(true);
+        if !room_on && !here.voice_wake && has_speaker {
+            return VoiceTarget::Endpoint;
+        }
+
+        let contract = self.contract_of(binding);
+        let can_mix = contract.is_some_and(|c| c.cap("has_mixing").as_bool() == Some(true));
+        let can_pause = contract.is_some_and(|c| c.cap("has_pause").as_bool() == Some(true));
+        let over_media = match wanted {
+            _ if !can_mix => OverMedia::Pause,
+            OverMedia::Pause if !can_pause => OverMedia::Duck,
+            chosen => chosen,
+        };
+
+        VoiceTarget::Output {
+            binding,
+            // As the output itself reported it. Core never builds this: a Sonos or a media-server
+            // player is reached some other way, and an address assembled here out of a property
+            // and a port would only ever be right for the one device it was written for.
+            endpoint: at,
+            over_media,
+            // Whether the output has to bring the room up before anything is audible. The Pi
+            // behind a television has a CEC link and can; saying so here is what lets it.
+            wake: !room_on,
+        }
     }
 
     /// Work out where a room's picture and sound end up, from what is in it and how it is wired.

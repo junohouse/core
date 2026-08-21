@@ -50,6 +50,10 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
                      refresh={refresh} />
             <SinkRow label="Sound ends at" room={room} project={project} field="audio_sink"
                      refresh={refresh} />
+            {/* Where the house speaks, which is a different question from where it plays music:
+                the answer changes with whether anybody is in the room and whether anything is
+                already on. */}
+            <VoiceRows room={room} project={project} refresh={refresh} />
             <tr>
               <td className="k">Icon</td>
               <td className="v">
@@ -130,5 +134,68 @@ function SinkRow({ label, room, project, field, refresh }: {
         </select>
       </td>
     </tr>
+  );
+}
+
+/** Which outputs in this room may carry a spoken reply, and whether one is worth waking it for.
+ *
+ *  Two settings that only make sense together, so they are drawn together. The tick is per output
+ *  because a room can have more than one and they are not equally suitable — the Pi behind the
+ *  television is right for an answer while somebody is watching; ceiling speakers a media server
+ *  drives are somewhere nobody wants to be spoken to from. The switch below is per room, because
+ *  the answer to "is a reply worth turning the television on for" really is per room: yes in a
+ *  kitchen with a soundbar that is never off, no in every bedroom in the house.
+ *
+ *  Ducking is only offered where the output can actually mix. An output with one audio slot has
+ *  to stop the music to be heard, and offering a choice it cannot honour would be a setting that
+ *  silently does something else. */
+function VoiceRows({ room, project, refresh }: {
+  room: Room; project: Project; refresh: () => void;
+}) {
+  const outputs = project.devices
+    .flatMap((d) => d.bindings.map((b) => ({ device: d, binding: b })))
+    .filter(({ binding }) => room.bindings.includes(binding.id)
+      && binding.capabilities?.has_voice === true);
+
+  async function tick(binding: number, value: "duck" | "pause" | "") {
+    const r = await api.setBindingVoice(binding, value === "" ? null : value);
+    if (r.error) toast.error(r.error); else refresh();
+  }
+
+  async function wake(on: boolean) {
+    const r = await api.setRoomVoice(room.id, on);
+    if (r.error) toast.error(r.error); else refresh();
+  }
+
+  return (
+    <>
+      {outputs.map(({ device, binding }) => (
+        <tr key={binding.id}>
+          <td className="k">Voice out of {device.name}</td>
+          <td className="v">
+            <select value={binding.voice_out ?? ""}
+                    onChange={(e) => void tick(binding.id, e.target.value as "duck" | "pause" | "")}>
+              <option value="">Not used for voice</option>
+              {binding.capabilities?.has_mixing === true && (
+                <option value="duck">Speak over the music</option>
+              )}
+              <option value="pause">Pause the music, then speak</option>
+            </select>
+          </td>
+        </tr>
+      ))}
+      {outputs.length > 0 && (
+        <tr>
+          <td className="k">When the room is off</td>
+          <td className="v">
+            <select value={room.voice_wake ? "wake" : "endpoint"}
+                    onChange={(e) => void wake(e.target.value === "wake")}>
+              <option value="endpoint">Answer from the speaker that heard it</option>
+              <option value="wake">Turn the room on to answer</option>
+            </select>
+          </td>
+        </tr>
+      )}
+    </>
   );
 }

@@ -98,6 +98,9 @@ export type Binding = {
   /** The contract as resolved for this device: how many keys a keypad has, what is printed
    *  on them, whether a bulb does color. What button links and controls are built from. */
   capabilities?: Record<string, unknown>;
+  /** Ticked as somewhere voice and announcements may come out, and what happens to the media
+   *  already playing there. Absent means not ticked — see `POST /binding/voice`. */
+  voice_out?: "duck" | "pause" | null;
   /** The last page this binding was asked to list.
    *
    *  Results come back as a notification rather than as an answer to the `browse` that asked
@@ -229,6 +232,9 @@ export type Room = {
    *  when a device is added and settable by hand; see `POST /room/endpoints`. */
   video_sink?: number | null;
   audio_sink?: number | null;
+  /** Whether a spoken reply may wake this room's audio. Off means it comes out of the endpoint
+   *  that heard it, and the room is left alone — see `POST /room/voice`. */
+  voice_wake?: boolean;
   /** A chosen icon. Empty or absent means the tree reads it off the name. */
   icon?: string;
   floor: string;

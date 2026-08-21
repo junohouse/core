@@ -144,6 +144,33 @@ pub struct Binding {
     pub local: LocalId,
     pub proxy_type: String,
     pub name: String,
+    /// Ticked when replies and announcements may come out of here, and what happens to whatever
+    /// is already playing when they do. `None` — the default — means this output carries media
+    /// and nothing else.
+    ///
+    /// Per binding rather than per room because a room can have more than one place sound comes
+    /// out of and they are not equally suitable: the Pi behind the television is right for a
+    /// reply while somebody is watching, and the ceiling speakers a media server drives are
+    /// somewhere nobody wants to be spoken to from. Which of the ticked ones a room actually uses
+    /// is worked out at the moment somebody speaks — see [`crate::Runtime::voice_output`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_out: Option<OverMedia>,
+}
+
+/// What a voice reply does to media already playing at the same output.
+///
+/// Which of these an output *can* do is the contract's answer — `has_mixing` and `has_pause` on
+/// `media_output` — and this is the one somebody chose. Stored rather than derived because
+/// neither is right everywhere: under a film at volume a ducked track still buries a short
+/// answer, and a paused internet radio station resumes four seconds into the future.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverMedia {
+    /// Quieten the media and speak over it. Needs `has_mixing`.
+    Duck,
+    /// Stop the media, speak, start it again. The only thing an output with one audio slot can
+    /// do, and a legitimate choice on one that could mix.
+    Pause,
 }
 
 /// A driver's control connection wired to a provider binding — the relay, IR port, or serial
@@ -267,6 +294,19 @@ pub struct Room {
     /// a second kind of room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub av_zone: Option<BindingId>,
+    /// Whether a voice reply is worth waking this room's audio for.
+    ///
+    /// Off by default, and that default is the whole point of the setting. Somebody standing in a
+    /// dark bedroom at one in the morning asking what time it is does not want the television to
+    /// come on to answer them — and the speaker they asked has one in it. So when nothing in the
+    /// room is playing, the reply comes out of the endpoint that heard it and the room is left
+    /// alone. Turn this on where the endpoint is a microphone-only array, or where the room's
+    /// audio is always on anyway and the small speaker is the worse one.
+    ///
+    /// Per room because the answer really is per room: it is yes in a kitchen with a soundbar
+    /// that is never off, and no in every bedroom in the house.
+    #[serde(default)]
+    pub voice_wake: bool,
 }
 
 impl Room {
@@ -486,6 +526,7 @@ impl Project {
                 local: decl.id,
                 proxy_type: decl.ty.clone(),
                 name: decl.name.clone().unwrap_or_else(|| device_name.clone()),
+                voice_out: None,
             });
         }
         device
@@ -533,6 +574,7 @@ impl Project {
             local: 1,
             proxy_type: kind.to_string(),
             name: name.to_string(),
+            voice_out: None,
         });
         (device, binding)
     }
@@ -576,6 +618,7 @@ impl Project {
                 local: *local,
                 proxy_type: proxy_type.clone(),
                 name: binding_name.clone(),
+                voice_out: None,
             });
             added.push(id);
         }
@@ -635,6 +678,7 @@ impl Project {
             video_sink: None,
             audio_sink: None,
             av_zone: None,
+            voice_wake: false,
         });
         id
     }

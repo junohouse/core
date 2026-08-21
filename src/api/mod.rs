@@ -79,6 +79,7 @@ pub mod mcp;
 pub mod site;
 pub mod terminal;
 
+use crate::house::project::OverMedia;
 use crate::runtime::Runtime;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -707,6 +708,11 @@ async fn json_route(
                 | "/conversation/context"
                 | "/conversation/turn"
                 | "/conversation/forget"
+                // A voice endpoint moving between listening and speaking several times a turn is
+                // live state, not a change to the house. It still bumps the revision — that is
+                // what puts it on the screen in the room — but rewriting the project for it would
+                // put a SQLite write under every sentence anybody says.
+                | "/voice/state"
         );
         let changed = method != "GET" && !non_project_post;
         settle(&app.rt, &app.io, app.store.as_ref(), changed);
@@ -1312,6 +1318,29 @@ fn benchmark_case(value: &Value) -> Result<Value, String> {
     clean.remove("result");
     clean.remove("verdict");
     Ok(Value::Object(clean))
+}
+
+/// The adopted voice endpoint the switch calls `name`.
+///
+/// Matched on the `Device` property rather than on a device or binding name, because those are
+/// whatever an installer typed and this is what the endpoint says in its hello. Two speakers
+/// behind one NAT share an address and cannot be told apart any other way.
+fn voice_endpoint(rt: &Runtime, name: &str) -> Option<crate::house::project::BindingId> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    rt.project
+        .bindings
+        .iter()
+        .filter(|b| b.proxy_type == "voice_speaker")
+        .find(|b| {
+            rt.project
+                .resolved_properties(b.device)
+                .into_iter()
+                .any(|(key, value)| key == "Device" && value.as_str() == Some(name))
+        })
+        .map(|b| b.id)
 }
 
 fn route(
@@ -4500,6 +4529,134 @@ fn route(
             })
         }
 
+        // Where this turn's reply should come out. Asked by the voice switch once per turn,
+        // while somebody is still speaking — see `Runtime::voice_output` for why it is asked
+        // then rather than pushed when a speaker is adopted.
+        //
+        // `device` is the name the endpoint gave in its hello, which is what the switch knows it
+        // by and what adoption stored as the `Device` property. Not a binding id: the switch has
+        // no project and has never seen one.
+        ("GET", "/voice/output") => {
+            let Some(name) = param("device").filter(|d| !d.trim().is_empty()) else {
+                return json!({ "error": "device is required" });
+            };
+            let rt = rt.lock();
+            let Some(binding) = voice_endpoint(&rt, &name) else {
+                return json!({ "error": format!("no adopted voice endpoint called `{name}`") });
+            };
+            let mut answer = serde_json::to_value(rt.voice_output(binding))
+                .unwrap_or_else(|_| json!({ "target": "nowhere" }));
+            // The room, for the switch to pass to `ai` as context. It already accepts one; until
+            // now it could only be told by an environment variable, which works for a bench with
+            // one room in it and nowhere else.
+            if let Some(room) = rt
+                .project
+                .room_of(binding)
+                .and_then(|r| rt.project.room(r))
+                .map(|r| r.title.clone())
+                && let Some(obj) = answer.as_object_mut()
+            {
+                obj.insert("room".into(), json!(room));
+            }
+            answer
+        }
+
+        // How far into a conversation an endpoint is. Reported by whatever is running that
+        // conversation, because the device knows only that it was woken — whether a reply is
+        // still playing is a fact the switching layer holds and nothing else does.
+        //
+        // The point of it is the screen in the room: a television showing that the house is
+        // listening has to know both edges, and `woke` plus a guess at how long a sentence takes
+        // is not a second edge.
+        ("POST", "/voice/state") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let name = req.get("device").and_then(Value::as_str).unwrap_or_default();
+            let state = req.get("state").and_then(Value::as_str).unwrap_or_default();
+            let mut rt = rt.lock();
+            let Some(binding) = voice_endpoint(&rt, name) else {
+                return json!({ "error": format!("no adopted voice endpoint called `{name}`") });
+            };
+            let mut args = crate::driver::Args::new();
+            args.insert("state".into(), json!(state));
+            // `woke` as well as `activity_changed` on the way in, so a rule written against
+            // "somebody spoke to the kitchen speaker" fires from the same report. The contract
+            // has always had `woke`; nothing has ever been able to send it.
+            if state == "listening" {
+                let mut woke = crate::driver::Args::new();
+                woke.insert(
+                    "model".into(),
+                    json!(req.get("wakeword").and_then(Value::as_str).unwrap_or("")),
+                );
+                let _ = rt.report_from_device(binding, "woke", &woke);
+            }
+            match rt.report_from_device(binding, "activity_changed", &args) {
+                Ok(_) => json!({ "ok": true, "binding": binding }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
+        // The tick that says a place sound comes out of may also carry voice, and what it does
+        // to the music when it has to. Null unticks it.
+        //
+        // Per binding rather than per room: a room can have more than one output and they are
+        // not equally suitable to be spoken to from. Which of the ticked ones a given turn uses
+        // is decided at the moment somebody speaks.
+        ("POST", "/binding/voice") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("binding").and_then(Value::as_u64).map(|b| b as u32) else {
+                return json!({ "error": "binding is required" });
+            };
+            let over_media = match req.get("over_media") {
+                None | Some(Value::Null) => None,
+                Some(v) => match serde_json::from_value::<OverMedia>(v.clone()) {
+                    Ok(m) => Some(m),
+                    Err(_) => return json!({ "error": "over_media must be `duck` or `pause`" }),
+                },
+            };
+            let mut rt = rt.lock();
+            // Refused rather than stored on anything else, because a tick on a light is not a
+            // harmless no-op: it would show in the room's list of places to answer from and
+            // resolve to an output that can never play a sound.
+            if over_media.is_some()
+                && !rt
+                    .contract_of(id)
+                    .is_some_and(|c| c.cap("has_voice").as_bool() == Some(true))
+            {
+                return json!({
+                    "error": "that binding is not an output that can play voice",
+                });
+            }
+            let Some(binding) = rt.project.bindings.iter_mut().find(|b| b.id == id) else {
+                return json!({ "error": format!("no binding {id}") });
+            };
+            binding.voice_out = over_media;
+            json!({ "ok": true, "over_media": over_media })
+        }
+
+        // Whether a reply is worth waking this room's audio for. Off by default — see
+        // `Room::voice_wake`, and the bedroom at one in the morning it exists for.
+        ("POST", "/room/voice") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("room").and_then(Value::as_u64).map(|r| r as u32) else {
+                return json!({ "error": "room is required" });
+            };
+            let Some(wake) = req.get("wake").and_then(Value::as_bool) else {
+                return json!({ "error": "wake must be true or false" });
+            };
+            let mut rt = rt.lock();
+            let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id) else {
+                return json!({ "error": format!("no room {id}") });
+            };
+            room.voice_wake = wake;
+            json!({ "ok": true, "wake": wake })
+        }
+
         ("POST", "/room/remove") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -6221,6 +6378,9 @@ fn project_json(rt: &Runtime) -> Value {
                         "room": rt.project.rooms.iter()
                             .find(|r| r.bindings.contains(&b.id))
                             .map(|r| r.title.clone()),
+                        // Ticked as somewhere voice may come out, and what it does to the music
+                        // when it does. Absent means not ticked, which is most bindings.
+                        "voice_out": b.voice_out,
                     })
                 })
                 .collect();
@@ -6288,6 +6448,14 @@ fn project_json(rt: &Runtime) -> Value {
                 "learned": r.context.learned,
                 "facts": r.context.facts,
                 "bindings": r.bindings,
+                // Where the picture and the sound end up. The configurator has drawn a picker for
+                // these since they existed and never had a value to draw it at, so it always read
+                // "Work it out" however the room was actually set.
+                "video_sink": r.video_sink,
+                "audio_sink": r.audio_sink,
+                // Whether a spoken reply may wake this room's audio, or should come out of the
+                // endpoint that heard it.
+                "voice_wake": r.voice_wake,
             })
         })
         .collect();
