@@ -1621,55 +1621,92 @@ impl Runtime {
     pub fn install_unpacked(&mut self, dir: &std::path::Path) -> anyhow::Result<String> {
         use anyhow::Context;
 
-        let staging = std::env::temp_dir().join(format!(
-            "juno-dev-{}",
-            dir.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let _ = std::fs::remove_dir_all(&staging);
-        std::fs::create_dir_all(staging.join("manifests"))?;
+        let out = std::env::temp_dir();
 
-        let mut manifests = 0;
-        if dir.join("manifest.toml").is_file() {
-            std::fs::copy(dir.join("manifest.toml"), staging.join("manifest.toml"))?;
-            manifests += 1;
+        // An adapter ships a whole tree — its `exec` (e.g. `node src/main.mjs`) with its source and
+        // node_modules — not a manifest plus a compiled library. `Package::build` already packs an
+        // adapter's tree in place, so build straight from the working copy: there is nothing to
+        // build for this machine, and the manifest-only staging below would leave its code behind.
+        let is_adapter = std::fs::read_to_string(dir.join("manifest.toml"))
+            .unwrap_or_default()
+            .contains("runtime = \"adapter\"");
+
+        let (built, staging) = if is_adapter {
+            let built = crate::driver::Package::build(dir, &out)
+                .with_context(|| format!("packaging adapter {}", dir.display()))?;
+            (built, None)
+        } else {
+            let staging = std::env::temp_dir().join(format!(
+                "juno-dev-{}",
+                dir.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let _ = std::fs::remove_dir_all(&staging);
+            std::fs::create_dir_all(staging.join("manifests"))?;
+
+            let mut manifests = 0;
+            if dir.join("manifest.toml").is_file() {
+                std::fs::copy(dir.join("manifest.toml"), staging.join("manifest.toml"))?;
+                manifests += 1;
+            }
+            if dir.join("README.md").is_file() {
+                std::fs::copy(dir.join("README.md"), staging.join("README.md"))?;
+            }
+            if let Ok(entries) = std::fs::read_dir(dir.join("manifests")) {
+                for entry in entries.filter_map(std::result::Result::ok) {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|x| x == "toml") {
+                        std::fs::copy(&path, staging.join("manifests").join(entry.file_name()))?;
+                        manifests += 1;
+                    }
+                }
+            }
+            if manifests == 0 {
+                anyhow::bail!("no manifest.toml and no manifests/*.toml");
+            }
+
+            // Whatever cargo last built, under the name this platform looks for. This is the step
+            // that makes the loop "cargo build, restart": cargo writes `libjuno_driver_roku.so`
+            // and the package format wants `driver-linux-aarch64.so`.
+            let payload = crate::driver::package::platform_payload();
+            if dir.join(&payload).is_file() {
+                std::fs::copy(dir.join(&payload), staging.join(&payload))?;
+            } else if let Some(built) = Self::newest_built_library(dir) {
+                std::fs::copy(&built, staging.join(&payload))?;
+            } else {
+                anyhow::bail!(
+                    "nothing built for this machine — expected {payload}, or a cdylib in \
+                     target/release. Has `cargo build --release` run for this platform?"
+                );
+            }
+
+            let built = crate::driver::Package::build(&staging, &out)
+                .with_context(|| format!("packaging {}", dir.display()))?;
+            (built, Some(staging))
+        };
+
+        let id = self.install_package(&built, "sideloaded");
+        let _ = std::fs::remove_file(&built);
+        if let Some(staging) = staging {
+            let _ = std::fs::remove_dir_all(&staging);
         }
-        if dir.join("README.md").is_file() {
-            std::fs::copy(dir.join("README.md"), staging.join("README.md"))?;
-        }
-        if let Ok(entries) = std::fs::read_dir(dir.join("manifests")) {
-            for entry in entries.filter_map(std::result::Result::ok) {
-                let path = entry.path();
-                if path.extension().is_some_and(|x| x == "toml") {
-                    std::fs::copy(&path, staging.join("manifests").join(entry.file_name()))?;
-                    manifests += 1;
+
+        // `node_modules` is excluded from every package (it is bloat, never payload), but an
+        // interpreted adapter cannot start without it. For a sideloaded working copy the deps are
+        // already installed beside the source, so link the run dir at them — no network fetch, and
+        // it tracks the source as the dev edits it. Re-made each start because the unpack above
+        // replaces the run dir.
+        #[cfg(unix)]
+        if is_adapter {
+            if let Ok(installed) = &id {
+                let dest = self.plugin_dir.join(installed).join("node_modules");
+                let src = dir.join("node_modules");
+                if src.is_dir() && !dest.exists() {
+                    if let Ok(src) = src.canonicalize() {
+                        let _ = std::os::unix::fs::symlink(&src, &dest);
+                    }
                 }
             }
         }
-        if manifests == 0 {
-            anyhow::bail!("no manifest.toml and no manifests/*.toml");
-        }
-
-        // Whatever cargo last built, under the name this platform looks for. This is the step
-        // that makes the loop "cargo build, restart": cargo writes `libjuno_driver_roku.so`
-        // and the package format wants `driver-linux-aarch64.so`.
-        let payload = crate::driver::package::platform_payload();
-        if dir.join(&payload).is_file() {
-            std::fs::copy(dir.join(&payload), staging.join(&payload))?;
-        } else if let Some(built) = Self::newest_built_library(dir) {
-            std::fs::copy(&built, staging.join(&payload))?;
-        } else {
-            anyhow::bail!(
-                "nothing built for this machine — expected {payload}, or a cdylib in \
-                 target/release. Has `cargo build --release` run for this platform?"
-            );
-        }
-
-        let out = std::env::temp_dir();
-        let built = crate::driver::Package::build(&staging, &out)
-            .with_context(|| format!("packaging {}", dir.display()))?;
-        let id = self.install_package(&built, "sideloaded");
-        let _ = std::fs::remove_file(&built);
-        let _ = std::fs::remove_dir_all(&staging);
         id
     }
 

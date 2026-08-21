@@ -267,9 +267,11 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     properties.insert("Address".into(), json!(address));
     properties.insert("MAC".into(), json!(mac));
 
+    // The mDNS instance address (junoui-…) is a machine id, not a name anyone wants on a device
+    // card — it stays a property. A friendly TXT name is worth showing; the address is not.
     let label = match (name.as_str(), model.as_str()) {
-        ("", "") => format!("Navigator ({address})"),
-        ("", m) => format!("{m} ({address})"),
+        ("", "") => "Navigator".to_string(),
+        ("", m) => m.to_string(),
         (n, _) => format!("Navigator ({n})"),
     };
 

@@ -90,11 +90,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "  no build at {} — run `npm run build` in ui/",
             configurator.display()
         );
+    } else if let Some(age) = stale_by(&configurator) {
+        // A built bundle, silently older than the source it was built from, is the most
+        // expensive kind of wrong here: every fix looks like it did not work, and nothing on
+        // screen says which build is on screen. This is a whole evening's debugging avoided by
+        // one line at startup.
+        println!(
+            "  ⚠ this build is {age} older than ui/src — run `npm run build` in ui/ \
+             or you are looking at an old configurator"
+        );
     }
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     axum::serve(listener, router(&configurator, core, control)).await?;
     Ok(())
+}
+
+
+/// How far behind the sources the built bundle is, if it is behind at all.
+///
+/// Compared against the newest file under `src`, which is what was built from. Returns `None`
+/// when the bundle is current, when there is nothing to compare against, or when either side
+/// cannot be read — an unreadable tree is not evidence of anything.
+fn stale_by(configurator: &std::path::Path) -> Option<String> {
+    let built = std::fs::metadata(configurator.join("index.html"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    let sources = configurator.parent()?.join("src");
+    let newest = newest_under(&sources)?;
+    let behind = newest.duration_since(built).ok()?;
+    // Under a minute is a build that finished while something was being saved, not a stale one.
+    (behind.as_secs() > 60).then(|| match behind.as_secs() {
+        s if s < 3600 => plural(s / 60, "minute"),
+        s if s < 86400 => plural(s / 3600, "hour"),
+        s => plural(s / 86400, "day"),
+    })
+}
+
+fn plural(n: u64, unit: &str) -> String {
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+fn newest_under(dir: &std::path::Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(at).ok()?.filter_map(Result::ok) {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => stack.push(path),
+                Ok(_) => {
+                    if let Ok(when) = entry.metadata().and_then(|m| m.modified())
+                        && newest.is_none_or(|had| when > had)
+                    {
+                        newest = Some(when);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    newest
 }
 
 /// Everything this serves, in one place so it can be exercised without a socket.
@@ -219,6 +275,54 @@ async fn upgrade(host: Host, mut request: Request) -> Response {
     // The `101` itself, with the controller's headers, so the browser completes its handshake
     // against the accept key it is expecting.
     Response::from_parts(parts, Body::empty())
+}
+
+
+#[cfg(test)]
+mod staleness_tests {
+    use super::stale_by;
+
+    /// The trap this exists for: a bundle served from disk, older than the source it was built
+    /// from, with nothing anywhere saying so. Every fix then looks like it did not land.
+    #[test]
+    fn an_old_bundle_is_called_out() {
+        let root = std::env::temp_dir().join(format!("juno-stale-{}", std::process::id()));
+        let (dist, src) = (root.join("dist"), root.join("src"));
+        std::fs::create_dir_all(&dist).expect("dist");
+        std::fs::create_dir_all(src.join("pages")).expect("src");
+
+        std::fs::write(dist.join("index.html"), "<html>").expect("bundle");
+        // Written after the bundle, which is what editing a file after building looks like.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(src.join("pages").join("Thing.tsx"), "// edited").expect("source");
+
+        // Under a minute is a save racing a build, not a stale bundle.
+        assert_eq!(stale_by(&dist), None);
+
+        // Age the bundle by an hour and it is unmistakably behind.
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3700);
+        set_mtime(&dist.join("index.html"), hour_ago);
+        assert_eq!(stale_by(&dist).as_deref(), Some("1 hour"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nothing to compare against is not evidence of a stale build.
+    #[test]
+    fn a_tree_it_cannot_read_says_nothing() {
+        assert_eq!(stale_by(std::path::Path::new("/nowhere/at/all")), None);
+    }
+
+    /// No `filetime` dependency for one test: set it through the platform call the crate wraps.
+    fn set_mtime(path: &std::path::Path, when: std::time::SystemTime) {
+        let secs = when
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs() as i64;
+        let times = [libc::timeval { tv_sec: secs, tv_usec: 0 }; 2];
+        let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).expect("path");
+        assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
+    }
 }
 
 #[cfg(test)]
