@@ -1110,6 +1110,12 @@ fn room_digest_from(
         let Some(binding) = rt.project.binding(b) else {
             continue;
         };
+        // A shelf is not a device to a model — there is nothing to command and nothing to read.
+        // What it holds is written out below as "Apps here", which is the useful half; listing it
+        // here as well costs a line to say a list is read-only.
+        if binding.proxy_type == "app_shelf" {
+            continue;
+        }
         let device = rt.project.device(binding.device);
         let aliases = device
             .filter(|device| !device.context.aliases.is_empty())
@@ -1242,6 +1248,22 @@ fn room_digest_from(
                 let _ = writeln!(out, "    About this item: {}", context.join("; "));
             }
         }
+    }
+
+    // What this room is meant to watch, if somebody has said. Short by construction — a shelf is
+    // a handful of services — and worth every one of those tokens: without it the model knows
+    // there is a television in here and nothing about what plays on it, so "put something on"
+    // has no answer and "is Netflix here?" is a guess.
+    //
+    // Only the shelf. A Roku's full channel list is fifty lines and would crowd out the room, so
+    // it is a tool call away instead — see `list_apps`, and the line below that says so.
+    if let Some(shelf) = rt.shelved_apps(room).filter(|shelf| !shelf.is_empty()) {
+        let _ = writeln!(out, "Apps here: {}", shelf.join(", "));
+        let _ = writeln!(
+            out,
+            "  (what this room is set up to watch. Other apps may still be installed on a box in \
+             here — list_apps shows those.)"
+        );
     }
     out
 }
@@ -1481,6 +1503,16 @@ pub const TOOLS: &[Tool] = &[
                 "required": ["room"] })
         },
         run: get_room,
+    },
+    Tool {
+        name: "list_apps",
+        description: "What one room can watch. The room's shelf first — the services it is set                       up for — and then, per box, everything that box says it has installed.                       Use when the shelf does not have what was asked for, or to answer \"what                       can I watch in here\". launch_app does not need this: it searches the                       boxes itself.",
+        schema: || {
+            json!({ "type": "object",
+                "properties": { "room": { "type": "string", "description": "Room name or alias" } },
+                "required": ["room"] })
+        },
+        run: list_apps,
     },
     Tool {
         name: "get_world_model",
@@ -1933,6 +1965,7 @@ pub fn is_reading_tool(name: &str) -> bool {
         name,
         "list_rooms"
             | "get_room"
+            | "list_apps"
             | "get_world_model"
             | "preview_automation"
             | "verify_automation"
@@ -2177,6 +2210,54 @@ fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         Err(e) => json!({ "error": e.to_string() }),
         Ok(id) => json!({ "room": room_digest(rt, id) }),
     }
+}
+
+/// The room's shelf, then each box's own list.
+///
+/// Two lists rather than one merged one, because they are different claims and the difference is
+/// what makes this useful. The shelf is what the household set this room up to watch; a box's
+/// list is everything somebody ever installed on it, which is long, full of things nobody opens,
+/// and spelled the way that vendor spells it.
+///
+/// Shelf first for the same reason it is first on the screen: it is the answer almost every time,
+/// and the boxes are where you look when it is not.
+fn list_apps(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+    let Some(q) = str_arg(a, "room") else {
+        return json!({ "error": "no room given" });
+    };
+    let room = match resolve_room(&rt.project, &q) {
+        Ok(id) => id,
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+
+    let players: Vec<Value> = rt
+        .room_players(room)
+        .into_iter()
+        .filter_map(|player| {
+            let listed = rt.reported_apps(player.binding);
+            // A box that will not say what it has — a SmartCast set — is left out rather than
+            // listed as empty. "The VIZIO has no apps" is false and is the kind of thing a model
+            // repeats to somebody standing in front of a television full of them.
+            (!listed.is_empty()).then(|| {
+                json!({
+                    "device": player.binding,
+                    "name": player.name,
+                    "busy": player.busy,
+                    "apps": listed,
+                })
+            })
+        })
+        .collect();
+
+    json!({
+        "room": rt.project.room(room).map(|r| r.title.clone()),
+        // `null` where nobody has curated this room: it offers whatever its boxes have, and there
+        // is no shorter answer than the lists below.
+        "shelf": rt.shelved_apps(room),
+        "on_each_box": players,
+        "note": "Prefer the shelf. Spell an app to launch_app however it appears here; \
+                 room_command launch_app will find a box that has it.",
+    })
 }
 
 fn get_world_model(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
@@ -4179,6 +4260,12 @@ const LOCAL_BODY: &str = "ACTING\n\
          need to know which box is in there. Use device_command launch_app only when the \
          person named a particular device, and spell the app exactly as that device lists \
          it.\n\
+         The room card lists \"Apps here\" where somebody has set the room up — that is what \
+         this room is for, and it is what you offer when asked what is on. It is not the \
+         limit: a box in the room may have more installed, and launch_app finds those by \
+         itself, so never say a room cannot play something because it is not on that list. \
+         Call list_apps when the shelf misses and you need to know what the boxes have, or \
+         when somebody asks what they can watch in here and the shelf is not enough.\n\
          room_command watch/listen is for choosing a source and routing it through a room. \
          set_input takes an input NUMBER on a television, never the name of an app: it is \
          for HDMI 2, not for Netflix. There is no room command called set_input.\n\

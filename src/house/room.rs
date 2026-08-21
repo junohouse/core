@@ -65,6 +65,14 @@ pub struct PoolPlayer {
     /// room — so a screen drawing this room's devices has no state for it at all, and a channel
     /// rail with nothing marked as playing is a rail that looks broken.
     pub app: Option<String>,
+    /// How many apps this box says it has installed, which is not the same as what the room
+    /// offers: the room shows its shelf, and this is the long list behind it.
+    ///
+    /// A count rather than the list. Every screen in the house polls this, and a rack of four
+    /// Rokus is two hundred channel names on every poll to draw four tiles that say "All apps".
+    /// The list itself is one request when somebody opens one — see the `/player/apps` route.
+    /// Zero for a box that will not say, such as a SmartCast set.
+    pub app_count: usize,
 }
 
 /// Which player has an app, and where it sits in that player's own list.
@@ -1317,6 +1325,7 @@ impl Runtime {
                     .and_then(|s| s.get("app"))
                     .and_then(Value::as_str)
                     .map(|a| self.app_catalog().canonical(a)),
+                app_count: self.reported_apps(b).len(),
             });
         }
 
@@ -1336,9 +1345,16 @@ impl Runtime {
     ///
     /// Order is stable: first appearance walking the pool, which is itself stably ordered. A rail
     /// of channel artwork that reshuffles between polls is unusable.
+    ///
+    /// # A room with a shelf shows its shelf
+    ///
+    /// Everything below builds what the room *could* play, which is the honest answer and a bad
+    /// menu: a Roku brings fifty channels and a SmartCast set brings its platform's whole column.
+    /// Where somebody has put a shelf in the room, that is the menu instead — see
+    /// [`Self::shelved_apps`] — and the long lists are still one press away, per box, under their
+    /// own artwork. A room with no shelf is unchanged, which is what every house had before.
     pub fn room_apps(&self, room: RoomId) -> Vec<RoomApp> {
         let catalog = self.app_catalog();
-        let shelf = self.shelved_apps();
         let mut out: Vec<RoomApp> = Vec::new();
 
         for player in self.room_players(room) {
@@ -1370,19 +1386,6 @@ impl Runtime {
                     .and_then(|d| self.manifest_of(d))
                     .and_then(|m| m.driver.app_platform.clone())
                 {
-                    // The shelf narrows the guess, and only the guess. A box that reported its
-                    // own list is above, untouched — the shelf is a preference there and this is
-                    // a whitelist, because the two lists are not the same kind of claim. One is
-                    // what a box says it has; this is what a *platform* can run, and the only
-                    // thing that can turn "a SmartCast set can open thirty-three of these" into
-                    // "this house watches six" is somebody saying so.
-                    //
-                    // Shelf order, not catalog order, for the same reason the shelf exists.
-                    Some(platform) if !shelf.is_empty() => shelf
-                        .iter()
-                        .filter(|app| self.app_catalog().launch_id(app, &platform).is_some())
-                        .map(|app| Value::from(app.clone()))
-                        .collect(),
                     Some(platform) => self
                         .app_catalog()
                         .on_platform(&platform)
@@ -1423,36 +1426,70 @@ impl Runtime {
             }
         }
 
-        // Shelved first, in the order somebody shelved them; everything else keeps the order it
-        // was found in. A stable sort is load-bearing — the rail is artwork, and one that
-        // reshuffles between polls is unusable.
-        let rank = |app: &RoomApp| {
-            shelf
-                .iter()
-                .position(|s| catalog.same(s, &app.reported))
-                .unwrap_or(usize::MAX)
+        // No shelf in this room: everything it could play, in the order the pool was walked.
+        let Some(shelf) = self.shelved_apps(room) else {
+            return out;
         };
-        out.sort_by_key(rank);
-        out
+
+        // A shelf, so the shelf is the menu — in the order somebody shelved it, and only the
+        // entries a player in this room can actually reach. A shelved app with nothing to play
+        // it is dropped rather than drawn: pressing a tile that cannot work is worse than not
+        // being offered it, and the shelf is a statement about the house, not about this room's
+        // wiring.
+        //
+        // An empty shelf offers nothing, deliberately. Emptying the den's shelf means the den
+        // offers nothing; putting the den back on automatic is deleting the shelf, which is the
+        // same gesture as deleting any other device.
+        shelf
+            .iter()
+            .filter_map(|want| {
+                out.iter()
+                    .find(|app| catalog.same(&app.reported, want))
+                    .cloned()
+            })
+            .collect()
     }
 
-    /// Every app somebody put on a shelf, in shelf order, each one once.
+    /// What one box says it has installed, in its own spelling and its own order.
     ///
-    /// Pooled across every shelf in the house rather than scoped to the room the shelf sits in.
-    /// A shelf is a statement about what the household watches, and there is nothing yet that
-    /// wants a different answer in the den — a shelf bound to one room would look like it meant
-    /// something here and does not.
+    /// Its own spelling on purpose. This is the list a person is shown when they open that box's
+    /// apps, beside that box's own artwork, and both have to be indexed by position in the list
+    /// the device gave us — so canonicalising here would rename tiles away from the pictures
+    /// beside them. The catalog's spelling is what [`Self::room_apps`] is for.
+    ///
+    /// Empty for a box that cannot list what it has, which is not the same as a box with nothing.
+    pub fn reported_apps(&self, player: BindingId) -> Vec<String> {
+        self.state_of(player)
+            .and_then(|s| s.get("apps"))
+            .and_then(Value::as_array)
+            .map(|apps| {
+                apps.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// What this room's shelf says it offers, in shelf order, each service once.
+    ///
+    /// `None` where the room has no shelf at all, which is not the same as an empty one: no shelf
+    /// means nobody has curated this room and it falls back to everything its players can do; an
+    /// empty shelf is somebody having taken everything off it.
+    ///
+    /// Scoped to the room because that is what a device in a room means, and because a house is
+    /// not one menu — the den watches something the kitchen never does. `add everywhere` is a
+    /// separate gesture on top, not the model: see [`Self::shelve`].
     ///
     /// See [`crate::builtin_drivers::shelf`] for what a shelf is and why it is a device.
-    pub fn shelved_apps(&self) -> Vec<String> {
+    pub fn shelved_apps(&self, room: RoomId) -> Option<Vec<String>> {
         let catalog = self.app_catalog();
+        let mut found = false;
         let mut out: Vec<String> = Vec::new();
-        for binding in &self.project.bindings {
-            if binding.proxy_type != "app_shelf" {
-                continue;
-            }
+        for binding in self.shelf_bindings(room) {
+            found = true;
             let listed = self
-                .state_of(binding.id)
+                .state_of(binding)
                 .and_then(|s| s.get("apps"))
                 .and_then(Value::as_array)
                 .cloned()
@@ -1466,7 +1503,118 @@ impl Runtime {
                 }
             }
         }
-        out
+        found.then_some(out)
+    }
+
+    /// Put an app on — or take it off — the shelves of several rooms at once.
+    ///
+    /// The gesture the shelf model would otherwise be missing. Per-room is right for what a room
+    /// *shows*: the den watches something the kitchen never does, and a house that could only
+    /// have one menu would have the wrong one everywhere. But almost every edit starts life
+    /// house-wide — a new subscription belongs in every room that has a screen — and doing that
+    /// one room at a time is the kind of chore that ends with three rooms out of date.
+    ///
+    /// So: add everywhere, then go and take it off the two rooms that should not have it. That is
+    /// this, twice, and there is deliberately no inheritance behind it — no "this room overrides
+    /// the house", nothing to explain when a room stops matching, and what a room offers is only
+    /// ever what is written on its own shelf.
+    ///
+    /// Adding to a room with no shelf **creates** one, because otherwise "add Netflix everywhere"
+    /// would silently skip exactly the rooms nobody has curated yet. Removing never creates one:
+    /// a room with no shelf is not offering the app *from* a shelf, and giving it an empty shelf
+    /// would turn its whole rail off as a side effect of tidying somewhere else.
+    ///
+    /// Returns the rooms it actually changed, so a caller can say what happened rather than
+    /// claiming the house was edited when nothing moved.
+    pub fn shelve(&mut self, app: &str, rooms: &[RoomId], add: bool) -> Vec<String> {
+        // The catalog's spelling, so a shelf reads the same however it was asked for and two
+        // spellings of one service cannot both end up on it.
+        let wanted = self.app_catalog().canonical(app);
+        let mut changed = Vec::new();
+
+        for &room in rooms {
+            let mut shelves = self.shelf_bindings(room);
+            if shelves.is_empty() {
+                if !add {
+                    continue;
+                }
+                match self.new_shelf(room) {
+                    Some(binding) => shelves.push(binding),
+                    None => continue,
+                }
+            }
+
+            let mut touched = false;
+            for binding in shelves {
+                let Some(device) = self.project.binding(binding).map(|b| b.device) else {
+                    continue;
+                };
+                let listed = crate::builtin_drivers::shelf::parse(
+                    self.project
+                        .device(device)
+                        .and_then(|d| d.properties.get("Apps"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+                let mut next: Vec<String> = listed
+                    .iter()
+                    .filter(|have| !self.app_catalog().same(have, &wanted))
+                    .cloned()
+                    .collect();
+                // Appended rather than inserted: a shelf is in the order somebody built it, and
+                // the newest subscription is not automatically the one they reach for first.
+                if add {
+                    next.push(wanted.clone());
+                }
+                if next == listed {
+                    continue;
+                }
+                self.set_property(device, "Apps", Value::from(next.join(", ")));
+                // The property is the shelf and `on_bind` is what publishes it. Same path as an
+                // edit in the configurator, so there is one way a shelf changes rather than two.
+                let _ = self.bind_device(device);
+                touched = true;
+
+                // Added to the first shelf in the room and no further. Removing walks all of
+                // them, because an app has to come off every shelf to be gone from the room.
+                if add {
+                    break;
+                }
+            }
+
+            if touched && let Some(r) = self.project.room(room) {
+                changed.push(r.title.clone());
+            }
+        }
+        changed
+    }
+
+    /// A shelf for a room that has none, named after it. `None` if the built-in driver is not
+    /// loaded, which cannot happen in a running controller and is not worth a panic.
+    fn new_shelf(&mut self, room: RoomId) -> Option<BindingId> {
+        let title = self.project.room(room)?.title.clone();
+        let device = self
+            .add_device(crate::builtin_drivers::shelf::DRIVER_ID, &format!("{title} Apps"))
+            .ok()?;
+        let binding = self.project.binding_of(device, 1)?;
+        self.project.assign(room, binding);
+        Some(binding)
+    }
+
+    /// The shelves in a room. More than one is legal and simply concatenates — nothing stops an
+    /// installer adding a second, and refusing one would be a rule to explain for no gain.
+    fn shelf_bindings(&self, room: RoomId) -> Vec<BindingId> {
+        self.project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| {
+                self.project
+                    .binding(*b)
+                    .is_some_and(|x| x.proxy_type == "app_shelf")
+            })
+            .collect()
     }
 
     /// Put something on in a room without knowing — or caring — which box plays it.

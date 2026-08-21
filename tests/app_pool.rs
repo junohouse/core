@@ -628,14 +628,100 @@ capabilities = { has_apps = true }
     );
 }
 
-/// A shelf narrows what a set that cannot list its own apps is offered.
+/// A room with a shelf shows its shelf.
 ///
 /// The other half of the test above. The catalog knows a SmartCast set *can* open thirty-three
 /// things; nobody has an account for thirty-three things. A shelf is somebody saying which ones
-/// this house watches, and for a platform guess that is a whitelist — in shelf order, because a
-/// shelf is a statement about what should be offered first.
+/// this room watches, and once there is one it is the menu — the long list a box can produce is
+/// still there, per box, behind its own tile.
 #[test]
-fn a_shelf_narrows_the_platform_guess_and_leads_the_rail() {
+fn a_room_with_a_shelf_shows_its_shelf() {
+    let mut h = shelf_house();
+
+    // Nothing shelved yet: everything the platform can open, which is the old behaviour and what
+    // a room nobody has curated still gets.
+    assert!(
+        h.rt.room_apps(h.den).len() > 20,
+        "an uncurated room offers the whole platform column"
+    );
+
+    let shelf = h.rt.add_device("juno.apps.shelf", "Den Apps").unwrap();
+    let b = h.rt.project.binding_of(shelf, 1).unwrap();
+    h.rt.project.assign(h.den, b);
+    h.rt.set_property(shelf, "Apps", json!("Max, netflix, BBC iPlayer"));
+    h.rt.bind_device(shelf).unwrap();
+
+    let names: Vec<String> = h.rt.room_apps(h.den).into_iter().map(|a| a.name).collect();
+    assert_eq!(
+        names,
+        ["Max", "Netflix"],
+        "shelf order, catalog spelling, and nothing a VIZIO cannot open — iPlayer has no VIZIO id"
+    );
+
+    // A box that lists its own apps does not widen the rail. What it has beyond the shelf is
+    // reachable per box, and putting it back here is what the shelf exists to stop.
+    h.rt.deliver(
+        h.tv,
+        "apps_changed",
+        &[("apps".to_string(), json!(["Hulu", "Netflix"]))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let names: Vec<String> = h.rt.room_apps(h.den).into_iter().map(|a| a.name).collect();
+    assert_eq!(
+        names,
+        ["Netflix"],
+        "Max is gone because the television says it does not have it; Hulu is not on the shelf"
+    );
+}
+
+/// Add everywhere, then take it off the one room that should not have it.
+#[test]
+fn a_shelf_edit_can_be_house_wide_and_then_local() {
+    let mut h = shelf_house();
+    let kitchen = h.rt.project.add_room("kitchen", "Kitchen");
+    let rooms = vec![h.den, kitchen];
+
+    // Neither room has a shelf, so adding makes them — otherwise "everywhere" would skip exactly
+    // the rooms nobody has curated.
+    let changed = h.rt.shelve("netflix", &rooms, true);
+    assert_eq!(changed, ["Den", "Kitchen"]);
+    assert_eq!(h.rt.shelved_apps(h.den), Some(vec!["Netflix".to_string()]));
+    assert_eq!(h.rt.shelved_apps(kitchen), Some(vec!["Netflix".to_string()]));
+
+    // Twice is not two entries, and the catalog's spelling is what lands on the shelf.
+    h.rt.shelve("NETFLIX", &rooms, true);
+    assert_eq!(h.rt.shelved_apps(h.den), Some(vec!["Netflix".to_string()]));
+
+    let changed = h.rt.shelve("Netflix", &[kitchen], false);
+    assert_eq!(changed, ["Kitchen"]);
+    assert_eq!(h.rt.shelved_apps(kitchen), Some(Vec::new()));
+    assert_eq!(
+        h.rt.shelved_apps(h.den),
+        Some(vec!["Netflix".to_string()]),
+        "taking it off one room leaves the others alone"
+    );
+
+    // An emptied shelf is not the same as no shelf: it offers nothing, rather than falling back
+    // to everything the room's players could do.
+    assert!(h.rt.room_apps(kitchen).is_empty());
+
+    // And removing from a room that never had a shelf does not give it one, which would turn its
+    // whole rail off as a side effect of tidying somewhere else.
+    let hall = h.rt.project.add_room("hall", "Hall");
+    assert!(h.rt.shelve("Netflix", &[hall], false).is_empty());
+    assert_eq!(h.rt.shelved_apps(hall), None);
+}
+
+/// A den with one television that can launch apps and cannot list them — the VIZIO shape.
+struct ShelfHouse {
+    rt: Runtime,
+    den: RoomId,
+    tv: u32,
+}
+
+fn shelf_house() -> ShelfHouse {
     const CANNOT_LIST: &str = r#"
 [driver]
 id = "test.mute2"
@@ -661,37 +747,9 @@ capabilities = { has_apps = true }
     )
     .unwrap();
 
-    let room = rt.project.add_room("den", "Den");
+    let den = rt.project.add_room("den", "Den");
     let tv = rt.add_device("test.mute2", "Silent Set").unwrap();
     let b = rt.project.binding_of(tv, 1).unwrap();
-    rt.project.assign(room, b);
-
-    // Not in the room, and deliberately so: a shelf is what the household watches, not what one
-    // room can reach.
-    let shelf = rt.add_device("juno.apps.shelf", "App Shelf").unwrap();
-    rt.set_property(shelf, "Apps", json!("Max, netflix, BBC iPlayer"));
-    rt.bind_device(shelf).unwrap();
-
-    let names: Vec<String> = rt.room_apps(room).into_iter().map(|a| a.name).collect();
-    assert_eq!(
-        names,
-        ["Max", "Netflix"],
-        "shelf order, catalog spelling, and nothing a VIZIO cannot open — iPlayer has no VIZIO id"
-    );
-
-    // A box that says what it has is still believed. The shelf only reorders it.
-    rt.deliver(
-        tv,
-        "apps_changed",
-        &[("apps".to_string(), json!(["Hulu", "Netflix"]))]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
-    let names: Vec<String> = rt.room_apps(room).into_iter().map(|a| a.name).collect();
-    assert_eq!(
-        names,
-        ["Netflix", "Hulu"],
-        "what the television reported, shelved first — a shelf never hides an app a box really has"
-    );
+    rt.project.assign(den, b);
+    ShelfHouse { rt, den, tv }
 }
