@@ -853,6 +853,35 @@ impl Runtime {
     /// Runtime`. Doing both under one lock meant installing a driver stopped every room in the
     /// house until somebody else's CDN answered — see ARCHITECTURE.md §0, invariant 1, and
     /// `tests/install.rs`, which measures it.
+    /// Delete other packages in the same directory that provide any of `ids`.
+    ///
+    /// Only the directory this controller downloads into, and only files it can read as
+    /// packages carrying a driver the one just installed also carries. A `.junodrv` somebody
+    /// put there by hand for a different driver is not touched.
+    pub fn retire_superseded(&self, keeping: &std::path::Path, ids: &[String]) {
+        let Some(dir) = keeping.parent() else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let ids: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        for path in entries
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path != keeping)
+            .filter(|path| path.extension().is_some_and(|x| x == "junodrv"))
+        {
+            let Ok(package) = crate::driver::Package::open(&path, &self.proxies) else {
+                continue;
+            };
+            let provides = std::iter::once(&package.manifest)
+                .chain(package.extra.iter())
+                .any(|m| ids.contains(m.driver.id.as_str()));
+            if provides {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
     pub fn install_fetched(&mut self, fetched: Fetched) -> Result<Vec<String>, String> {
         self.install_package(&fetched.package, "package")
             .map(|_| ())
@@ -886,6 +915,15 @@ impl Runtime {
         for id in &ids {
             self.note_commit(id, &commit);
         }
+
+        // Take the build this one replaces off the disk.
+        //
+        // A package is saved under the release's own asset name — `vizio-1.0.0-beta.11` — so
+        // every update lands as a *new file* beside the last one, and nothing ever removed the
+        // one it superseded. A house updated twice had three builds of the same driver sitting
+        // in its drivers directory, and which one it actually ran came down to how the loader
+        // happened to order them.
+        self.retire_superseded(&fetched.package, &ids);
         Ok(ids)
     }
 }

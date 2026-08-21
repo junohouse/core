@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { classIcon } from "../../components/icons";
 import { withDefaults } from "../../lib/setupform";
 import { api, type Candidate, type Driver, type PickRow, type Project,
@@ -97,7 +97,33 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     setForm((current) => withDefaults(fields, current));
   }, [session]);
 
-  async function adopt() {
+  // Nothing left to decide, so stop asking.
+  //
+  // A pairing that ends in one device, on a driver that was dropped onto a room, has had every
+  // question answered already: which device (there is one), where it goes (the room it was
+  // dropped on), whether to add it (they pressed Add, watched a code come up on the set, and
+  // typed it in). It still drew a screen listing that one device with an Add button, and then
+  // a second screen saying it had been added — four screens after the code, for a flow with
+  // nothing in it.
+  //
+  // Deliberately narrow. Several devices is a real choice; an unsettled room is a real
+  // question; rules and scenes brought over from a hub are somebody else's automations and
+  // must be seen. Any of those and the screens stay.
+  const settled = session?.step.step === "done"
+    && session.step.devices.length === 1
+    && (roomFixed || !!session.step.devices[0].room)
+    && !session.step.rules?.length
+    && !session.step.scenes?.length
+    && applyTo === undefined;
+  const adopting = useRef(false);
+  useEffect(() => {
+    if (!settled || adopting.current) return;
+    adopting.current = true;
+    void adopt(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settled]);
+
+  async function adopt(quietly = false) {
     if (!session || session.step.step !== "done") return;
     setBusy(true); setErr(null);
     try {
@@ -123,7 +149,10 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
         session.step.rules, session.step.scenes,
       );
       if (r.error) setErr(r.error);
-      else {
+      else if (quietly && !r.problems?.length) {
+        // Straight out. The device is in the tree, which is where they were looking.
+        onDone();
+      } else {
         setAdded(r.added ?? []);
         setImported(r.imported ?? []);
         setScenes(r.scenes ?? []);
@@ -382,7 +411,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
             <div className="wiz-foot">
               <button className="act" onClick={() => onCancel()}>Cancel</button>
               <button className="act primary" disabled={busy || step.devices.length === 0}
-                      onClick={adopt}>
+                      onClick={() => void adopt()}>
                 {busy
                   ? <><i className="spin" />Adding…</>
                   : (room ? `Add to ${room}` : "Add unplaced")}

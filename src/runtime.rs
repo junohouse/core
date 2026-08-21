@@ -1504,13 +1504,55 @@ impl Runtime {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return (loaded, failed);
         };
+        // Oldest first, so that when a directory holds several builds of the same driver the
+        // newest is loaded last and wins.
+        //
+        // This was sorted by name, and a name is not a version: `vizio-1.0.0-beta.6` sorts
+        // after `beta.11`, so a house that had been updated twice ran the *oldest* build it
+        // had ever downloaded. Every symptom of that is a fix apparently not working —
+        // a television asking for an address after the change that stopped it doing so, an
+        // extra screen after the pairing code, five Hue bulb drivers that had been merged into
+        // one. Nothing about it is visible from the UI, which lists what loaded and not what
+        // lost.
+        //
+        // By modification time rather than by parsing the version out of a file name: the
+        // file's age is what "which of these did we fetch most recently" actually means, and
+        // it does not depend on a naming convention the registry is free to change.
         let mut paths: Vec<_> = entries
             .filter_map(std::result::Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "junodrv"))
+            .map(|path| {
+                let when = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (when, path)
+            })
             .collect();
         paths.sort();
+        let paths: Vec<std::path::PathBuf> = paths.into_iter().map(|(_, path)| path).collect();
         for path in paths {
+            // Say so when one package takes over a driver another already provided. It is not
+            // an error — it is how an update lands — but a silent one is how somebody spends
+            // an evening deciding a fix did not work.
+            if let Ok(package) = crate::driver::Package::open(&path, &self.proxies) {
+                for id in std::iter::once(&package.manifest)
+                    .chain(package.extra.iter())
+                    .map(|m| m.driver.id.clone())
+                    .filter(|id| self.drivers.contains_key(id))
+                    .collect::<Vec<_>>()
+                {
+                    self.record_log(
+                        None,
+                        "warn",
+                        format!(
+                            "`{id}` comes from more than one package here — using {}. \
+                             Delete the older ones from this directory.",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                        ),
+                    );
+                }
+            }
             match self.install_package(&path, origin) {
                 Ok(id) => loaded.push(id),
                 Err(e) => failed.push(format!("{}: {e}", path.display())),
