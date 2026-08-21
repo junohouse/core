@@ -1064,6 +1064,7 @@ impl Runtime {
     /// of channel artwork that reshuffles between polls is unusable.
     pub fn room_apps(&self, room: RoomId) -> Vec<RoomApp> {
         let catalog = self.app_catalog();
+        let shelf = self.shelved_apps();
         let mut out: Vec<RoomApp> = Vec::new();
 
         for player in self.room_players(room) {
@@ -1095,6 +1096,19 @@ impl Runtime {
                     .and_then(|d| self.manifest_of(d))
                     .and_then(|m| m.driver.app_platform.clone())
                 {
+                    // The shelf narrows the guess, and only the guess. A box that reported its
+                    // own list is above, untouched — the shelf is a preference there and this is
+                    // a whitelist, because the two lists are not the same kind of claim. One is
+                    // what a box says it has; this is what a *platform* can run, and the only
+                    // thing that can turn "a SmartCast set can open thirty-three of these" into
+                    // "this house watches six" is somebody saying so.
+                    //
+                    // Shelf order, not catalog order, for the same reason the shelf exists.
+                    Some(platform) if !shelf.is_empty() => shelf
+                        .iter()
+                        .filter(|app| self.app_catalog().launch_id(app, &platform).is_some())
+                        .map(|app| Value::from(app.clone()))
+                        .collect(),
                     Some(platform) => self
                         .app_catalog()
                         .on_platform(&platform)
@@ -1131,6 +1145,50 @@ impl Runtime {
                         }],
                         available: !player.busy,
                     }),
+                }
+            }
+        }
+
+        // Shelved first, in the order somebody shelved them; everything else keeps the order it
+        // was found in. A stable sort is load-bearing — the rail is artwork, and one that
+        // reshuffles between polls is unusable.
+        let rank = |app: &RoomApp| {
+            shelf
+                .iter()
+                .position(|s| catalog.same(s, &app.reported))
+                .unwrap_or(usize::MAX)
+        };
+        out.sort_by_key(rank);
+        out
+    }
+
+    /// Every app somebody put on a shelf, in shelf order, each one once.
+    ///
+    /// Pooled across every shelf in the house rather than scoped to the room the shelf sits in.
+    /// A shelf is a statement about what the household watches, and there is nothing yet that
+    /// wants a different answer in the den — a shelf bound to one room would look like it meant
+    /// something here and does not.
+    ///
+    /// See [`crate::builtin_drivers::shelf`] for what a shelf is and why it is a device.
+    pub fn shelved_apps(&self) -> Vec<String> {
+        let catalog = self.app_catalog();
+        let mut out: Vec<String> = Vec::new();
+        for binding in &self.project.bindings {
+            if binding.proxy_type != "app_shelf" {
+                continue;
+            }
+            let listed = self
+                .state_of(binding.id)
+                .and_then(|s| s.get("apps"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for entry in listed {
+                let Some(app) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !out.iter().any(|have| catalog.same(have, app)) {
+                    out.push(app.to_string());
                 }
             }
         }

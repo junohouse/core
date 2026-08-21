@@ -63,6 +63,7 @@
 //!         read it, and it was bytes on the path a screen polls most)
 //!   GET  /events                server-sent events: one line whenever the house changes
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
+//!   GET  /artwork?app=Netflix       the same service's own artwork, whichever box is playing it
 //!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
 //!
@@ -5394,12 +5395,34 @@ async fn artwork_route(
         .get("i")
         .and_then(|i| i.parse::<usize>().ok())
         .unwrap_or(0);
+    // The other kind of artwork: a service the *catalog* has a picture for, asked for by name.
+    //
+    // It comes first when both are given, and that ordering is the point. A rail draws one tile
+    // per *service*, and a service's picture must not change with whichever box in the rack
+    // happens to have it — a Roku serves its own channel art, an Apple TV its own, and a VIZIO
+    // none at all, so a house that took the picture off the player drew a different Netflix in
+    // every room. The catalog is the one place that knows a service rather than a box.
+    //
+    // A device's own artwork is still the fallback, and still earns its place: it is all there is
+    // for a sideloaded player or a regional channel the catalog has never seen.
+    //
+    // Not an open proxy either way. What a caller supplies is a service's name and a position in
+    // a list some device published; the URLs are ours and the device's, never theirs.
+    let app_name = q.get("app").cloned();
 
     let fetched = in_the_house(move || {
         // Resolve under the lock, fetch outside it. Holding the runtime across a network call
         // would stop the whole house every time a slow device is asked for a picture.
-        let url = binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?;
-        Some(crate::transport::Http::fetch_binary(&url))
+        let published = app_name
+            .as_deref()
+            .and_then(|name| app.rt.lock().app_catalog().icon(name).map(str::to_string));
+        Some(match published {
+            Some(url) => crate::transport::Http::fetch_published_binary(&url),
+            None => {
+                let url = binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?;
+                crate::transport::Http::fetch_binary(&url)
+            }
+        })
     })
     .await;
 
