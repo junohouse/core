@@ -61,15 +61,15 @@ capabilities = { has_cec = true, has_control = true }
 # wants to know about this is whether a reply can be played here without stopping the music.
 #
 # `has_mixing` is true because the sound card is arranged as two streams — see `pi-osd-os`'s
-# `asound.conf`, where a `dmix` gives the music client and the voice player one HDMI output each.
-# `has_pause` is false and honest: a stream can be ducked to silence but nothing here can resume
-# a music client where it left off, because there is no music client yet. It becomes true with
-# the media server, and until then a `pause` tick resolves to ducking rather than to a lie.
+# `asound.conf`, where a `dmix` gives the music player and the voice player one HDMI output each.
+# `has_pause` is true now that there is something to pause: `juno-audio` holds an mpv and can stop
+# and restart it in place. A live stream resumed after a long pause is behind where it would have
+# been, which is what a stream is rather than a fault in the pause.
 [[proxy]]
 id = 2
 type = "media_output"
 name = "Audio"
-capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = false, has_volume = true }
+capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = true, has_volume = true }
 
 # The screen's video output. Wired in the connections graph to a TV's HDMI input; the pathfinder
 # then knows which input to switch the set to when this screen is the room's active source.
@@ -130,6 +130,20 @@ type = "bool"
 default = true
 tooltip = "Let the set's own remote navigate this screen over HDMI-CEC. Off means only Juno remotes drive it."
 
+# How often to ask the audio player where it is. Declaring this at all is what opts a device into
+# polling — see `Runtime::poll_due` — and this is the one thing on a screen that changes without
+# anybody asking: a track ends, a stream drops, a station names a new song. Ten seconds is a
+# progress bar that is never more than ten seconds stale, which is fine because whoever draws one
+# has a clock and can move it between reports.
+[[property]]
+name = "Poll interval"
+type = "ranged_int"
+min = 0
+max = 300
+default = 10
+unit = "s"
+tooltip = "Seconds between asking the audio player what it is playing. 0 turns polling off."
+
 [discovery]
 # Juno's own service type, published by the OSD image. Deliberately not `_http._tcp`, which half
 # a house answers to.
@@ -173,12 +187,97 @@ impl DriverModule for Navigator {
             format!("http://{address}:{port}")
         };
         let mut args = Args::new();
-        args.insert("endpoint".into(), json!(endpoint));
-        vec![HostCall::Notify {
+        args.insert("endpoint".into(), json!(endpoint.clone()));
+        let mut calls = vec![HostCall::Notify {
             proxy: 2,
             name: "endpoint_changed".into(),
             args,
-        }]
+        }];
+        // And ask what it is playing. `on_bind` is also what a poll calls — see
+        // `Runtime::poll_due` — so this one request is both "where do you stand" at startup and
+        // the ten-second heartbeat that notices a track ending. A stream ending is the one thing
+        // about a screen that changes with nobody having asked, and nothing else would see it.
+        if !endpoint.is_empty() {
+            calls.push(HostCall::Http(HttpRequest::new(
+                "GET",
+                format!("{endpoint}/status"),
+            )));
+        }
+        calls
+    }
+
+    /// The audio player's answer to `/status`, as notifications.
+    ///
+    /// Reported rather than assumed from what was asked for, which is the whole reason this round
+    /// trip exists: a URL redirects, a station renames the track every four minutes, and a
+    /// duration is only known once the headers have arrived. A driver that echoed its own `play`
+    /// back would put the wrong title on every screen in the house.
+    fn on_event(
+        &self,
+        _inst: &mut Instance,
+        _control: LocalId,
+        note: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        if note != "http_response" {
+            return Vec::new();
+        }
+        // Only `/status` answers with anything worth reading. Every other request here is a
+        // command whose reply is an acknowledgement, and treating one as a status would report
+        // an empty url and stop the music on every screen in the house.
+        if !args
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.ends_with("/status"))
+        {
+            return Vec::new();
+        }
+        let Some(body) = args.get("body") else {
+            return Vec::new();
+        };
+        let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or_default();
+        let flag = |key: &str| body.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let count = |key: &str| body.get(key).and_then(Value::as_u64).unwrap_or(0);
+
+        let mut playing = Args::new();
+        playing.insert("media".into(), json!(flag("media")));
+        playing.insert("voice".into(), json!(flag("voice")));
+
+        let mut now = Args::new();
+        now.insert("url".into(), json!(text("url")));
+        for (key, value) in [
+            ("title", text("title")),
+            ("artist", text("artist")),
+            ("artwork", text("artwork")),
+        ] {
+            if !value.is_empty() {
+                now.insert(key.into(), json!(value));
+            }
+        }
+        // Absent rather than zero for a live stream, which genuinely has no length. Zero would
+        // draw a progress bar that is permanently full.
+        if count("duration") > 0 {
+            now.insert("duration".into(), json!(count("duration")));
+        }
+
+        let mut position = Args::new();
+        position.insert("seconds".into(), json!(count("position")));
+
+        // Volume and mute come back too, because the player is what actually holds them: a box
+        // that was restarted, or one somebody changed some other way, would otherwise show the
+        // level core last set rather than the level coming out of the speakers.
+        let mut volume = Args::new();
+        volume.insert("level".into(), json!(count("volume")));
+        let mut mute = Args::new();
+        mute.insert("mute".into(), json!(flag("mute")));
+
+        vec![
+            HostCall::notify(2, "playing_changed", playing),
+            HostCall::notify(2, "now_playing_changed", now),
+            HostCall::notify(2, "position_changed", position),
+            HostCall::notify(2, "volume_changed", volume),
+            HostCall::notify(2, "mute_changed", mute),
+        ]
     }
 
     /// Onto the screen's own control channel, and nowhere else.
@@ -390,6 +489,29 @@ fn audio_command(inst: &mut Instance, cmd: &str, args: &Args) -> Vec<HostCall> {
         )]
     };
     match cmd {
+        // A URL and a moment, straight through. Core never sees the audio and neither does this
+        // driver — the player fetches for itself, which is the whole arrangement `media_output`'s
+        // `play` describes.
+        //
+        // `wake` is always on for media, and that asymmetry with voice is deliberate. A reply is
+        // something the house says back and may not be worth turning a television on for; music is
+        // something a person just asked for, and playing it into a set that is off is answering a
+        // request with silence.
+        "play" => {
+            // Copied across rather than rebuilt, so a title that was not given arrives absent
+            // rather than as an empty string. "There is no artwork" and "the artwork is the empty
+            // string" are different claims, and only one of them is true.
+            let mut body = serde_json::Map::new();
+            for key in ["url", "at", "title", "artist", "artwork"] {
+                if let Some(value) = args.get(key).and_then(Value::as_str).filter(|v| !v.is_empty())
+                {
+                    body.insert(key.into(), json!(value));
+                }
+            }
+            post("/play?wake=1", Value::Object(body))
+        }
+        "pause" => post("/pause", json!({})),
+        "resume" => post("/resume", json!({})),
         "stop" => post("/stop", json!({})),
         "set_volume" => post(
             "/volume",

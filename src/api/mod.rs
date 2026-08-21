@@ -62,6 +62,10 @@
 //!        (no `sensors`: it existed for the deleted dashboard's Simulate button, nothing
 //!         read it, and it was bytes on the path a screen polls most)
 //!   GET  /events                server-sent events: one line whenever the house changes
+//!   GET  /media                 what is playing, and in which rooms
+//!   POST /media/play            play a URL in one room or several together
+//!   POST /media/join|leave      add a room to a session, or take one out
+//!   POST /media/transport       pause, resume or stop a whole session
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   GET  /artwork?app=Netflix       the same service's own artwork, whichever box is playing it
 //!   GET  /apps/shelf            every room's shelf; POST adds or removes one app across rooms
@@ -1380,6 +1384,41 @@ fn benchmark_case(value: &Value) -> Result<Value, String> {
     clean.remove("result");
     clean.remove("verdict");
     Ok(Value::Object(clean))
+}
+
+/// Rooms named by id or by what people call them, in one place.
+///
+/// Both, because both callers are real: a screen holds ids and an assistant holds the word
+/// somebody said out loud. A single value is accepted as well as a list — "play this in the
+/// kitchen" is the common case and should not have to be written as a list of one.
+fn resolve_rooms(
+    rt: &Runtime,
+    value: Option<&Value>,
+) -> Result<Vec<crate::house::project::RoomId>, String> {
+    let items: Vec<&Value> = match value {
+        None => return Err("rooms is required".into()),
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(one) => vec![one],
+    };
+    let mut rooms = Vec::new();
+    for item in items {
+        let id = match item {
+            Value::Number(n) => n.as_u64().map(|n| n as u32),
+            Value::String(name) => ai::resolve_room(&rt.project, name).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("no room matching {item}"))?;
+        if rt.project.room(id).is_none() {
+            return Err(format!("no room {id}"));
+        }
+        if !rooms.contains(&id) {
+            rooms.push(id);
+        }
+    }
+    if rooms.is_empty() {
+        return Err("rooms is empty".into());
+    }
+    Ok(rooms)
 }
 
 /// The adopted voice endpoint the switch calls `name`.
@@ -4688,6 +4727,144 @@ fn route(
                 "video_sink": room.and_then(|r| r.video_sink),
                 "audio_sink": room.and_then(|r| r.audio_sink),
             })
+        }
+
+        // What is playing, and where. Live state rather than project — see `Runtime::media`.
+        ("GET", "/media") => {
+            let rt = rt.lock();
+            let sessions: Vec<Value> = rt
+                .media_sessions()
+                .into_iter()
+                .map(|s| {
+                    let mut v = serde_json::to_value(s).unwrap_or(json!({}));
+                    // Room titles beside the ids, because everything drawing this is drawing a
+                    // list of rooms and nothing else here would let it name them.
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "room_titles".into(),
+                            json!(
+                                s.rooms
+                                    .iter()
+                                    .filter_map(|r| rt.project.room(*r).map(|x| x.title.clone()))
+                                    .collect::<Vec<_>>()
+                            ),
+                        );
+                    }
+                    v
+                })
+                .collect();
+            json!({ "sessions": sessions })
+        }
+
+        // Play something, in one room or several together. `rooms` are names or ids, because the
+        // callers are a screen holding ids and an assistant holding the word somebody said.
+        ("POST", "/media/play") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let mut rt = rt.lock();
+            let rooms = match resolve_rooms(&rt, req.get("rooms").or_else(|| req.get("room"))) {
+                Ok(rooms) => rooms,
+                Err(e) => return json!({ "error": e }),
+            };
+            let text = |key: &str| {
+                req.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let source = crate::house::media::Source {
+                url: text("url"),
+                title: text("title"),
+                artist: text("artist"),
+                artwork: text("artwork"),
+            };
+            match rt.media_play(&rooms, source) {
+                Ok(started) => json!({
+                    "ok": started.problems.is_empty(),
+                    "session": started.session,
+                    "rooms": started.rooms,
+                    "problems": started.problems,
+                }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // Add a room to something already playing. Live streams join in sync; a track four minutes
+        // in does not — see `Runtime::media_join`.
+        ("POST", "/media/join") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(session) = req.get("session").and_then(Value::as_u64).map(|s| s as u32) else {
+                return json!({ "error": "session is required" });
+            };
+            let mut rt = rt.lock();
+            let rooms = match resolve_rooms(&rt, req.get("rooms").or_else(|| req.get("room"))) {
+                Ok(rooms) => rooms,
+                Err(e) => return json!({ "error": e }),
+            };
+            let mut problems = Vec::new();
+            let mut joined = Vec::new();
+            for room in rooms {
+                match rt.media_join(session, room) {
+                    Ok(started) => {
+                        joined.push(room);
+                        problems.extend(started.problems);
+                    }
+                    Err(e) => problems.push(e),
+                }
+            }
+            json!({ "ok": problems.is_empty(), "rooms": joined, "problems": problems })
+        }
+
+        // Take a room out of whatever it is playing. The last one out ends the session.
+        ("POST", "/media/leave") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let mut rt = rt.lock();
+            let rooms = match resolve_rooms(&rt, req.get("rooms").or_else(|| req.get("room"))) {
+                Ok(rooms) => rooms,
+                Err(e) => return json!({ "error": e }),
+            };
+            for room in &rooms {
+                rt.media_leave(*room);
+            }
+            json!({ "ok": true, "rooms": rooms })
+        }
+
+        // Pause, resume or stop a whole session. Per session because that is what somebody means:
+        // pausing for the doorbell should not leave the kitchen playing to nobody.
+        ("POST", "/media/transport") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let action = req
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut rt = rt.lock();
+            // A room is accepted in place of a session id, because whoever is holding a remote in
+            // the kitchen knows which room they are standing in and not which session it is part of.
+            let session = match req.get("session").and_then(Value::as_u64) {
+                Some(s) => s as u32,
+                None => {
+                    let rooms = match resolve_rooms(&rt, req.get("rooms").or_else(|| req.get("room"))) {
+                        Ok(rooms) => rooms,
+                        Err(e) => return json!({ "error": e }),
+                    };
+                    match rooms.first().and_then(|r| rt.media_session_of(*r)).map(|s| s.id) {
+                        Some(s) => s,
+                        None => return json!({ "error": "nothing is playing there" }),
+                    }
+                }
+            };
+            match rt.media_transport(session, &action) {
+                Ok(_) => json!({ "ok": true, "session": session, "action": action }),
+                Err(e) => json!({ "error": e }),
+            }
         }
 
         // Where this turn's reply should come out. Asked by the voice switch once per turn,

@@ -391,6 +391,17 @@ pub struct Runtime {
     /// Room-level state. Rooms have no driver, so this is core's own bookkeeping: which
     /// source is selected, which device owns the volume, whether the room is on.
     pub(crate) rooms: BTreeMap<crate::house::project::RoomId, Args>,
+    /// What is playing where. Live state like `rooms` and deliberately not in the project: a
+    /// controller that came back up and resumed four rooms of music nobody is in the house for
+    /// would be worse than one that came back quiet.
+    pub(crate) media: BTreeMap<
+        crate::house::media::SessionId,
+        crate::house::media::Session,
+    >,
+    /// A counter, not a project id. Sessions are not things the house owns — they last as long as
+    /// somebody is listening — so they have no business in the numbering an installer's wiring is
+    /// remembered by.
+    pub(crate) next_media_session: crate::house::media::SessionId,
     /// Private, and it has to stay that way: the compiled program below is derived from this,
     /// and the only thing keeping the two in step is that [`Runtime::rules_mut`] is the sole
     /// way in. Make this `pub(crate)` again and the next mutation site will be the one that
@@ -637,6 +648,8 @@ impl Runtime {
             instances: BTreeMap::new(),
             state: BTreeMap::new(),
             rooms: BTreeMap::new(),
+            media: BTreeMap::new(),
+            next_media_session: 0,
             automations: Vec::new(),
             program: crate::house::program::Program::default(),
             topology: crate::house::path::TopologyCache::default(),
@@ -3172,7 +3185,7 @@ impl Runtime {
         hit
     }
 
-    fn bump_revision(&mut self) {
+    pub(crate) fn bump_revision(&mut self) {
         self.revision += 1;
         if let Some(listener) = &self.revision_listener {
             listener(self.revision);

@@ -8,6 +8,7 @@
 //! - [`room`] — the unit of intent: "watch the Roku" is a request to a room, not a device
 //! - [`path`] — AV pathfinding, so nobody programs a button sequence by hand
 //! - [`apps`] — which box's "Prime Video" is the same service as which, and how each opens it
+//! - [`media`] — what is playing where, and how four rooms come to be playing it together
 //! - [`automation`] — rules, in one format three different authors can write
 //! - [`backtest`] — what a routine would have done, replayed against history
 //! - [`insight`] — reading history back as rules the household already follows by hand
@@ -27,6 +28,7 @@ pub mod command;
 pub mod context_graph;
 pub mod conversation;
 pub mod insight;
+pub mod media;
 pub mod memory;
 pub mod moment;
 pub mod path;

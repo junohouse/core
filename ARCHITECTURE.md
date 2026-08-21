@@ -1426,6 +1426,64 @@ today (wake word, route, restart) rather than everything the XVF3800 chip can do
 
 ---
 
+## 9b. Playing something, in one room or four
+
+Two ways to make sound in a room, and they are not variations of each other.
+
+**`listen` is the signal graph.** A Roku cabled to a receiver cabled to the speakers; the
+pathfinder powers the chain on and switches each box to the right input. Nothing is fetched,
+nothing is a URL, and the audio is on a wire somebody ran. §5.
+
+**The media engine is the network.** An output is a `media_output` binding, it fetches what it is
+told to, and there is no chain to switch — which is exactly why four of them can play the same
+thing and a matrix cannot be in four places at once. `src/house/media.rs`.
+
+Both live in one house and often in one room. Keeping them separate is what stops either becoming
+a special case of the other, and the seam is visible in what they are addressed by: `listen` names
+a *source binding*, and `media_play` names a *URL*.
+
+**Core coordinates; it never carries audio.** The same rule that keeps a microphone's stream out
+of this process — a controller with an album running through it is a controller that stops
+answering doors while somebody listens to one. `play` hands an output a URL and it fetches for
+itself, which also means a source too fast for the controller's link is not thereby too fast for
+the house.
+
+**Core does not own a library either.** What to play arrives as a URL and some metadata; the thing
+that turns "play the Beatles" into that is a media server that has not been written. This is what
+it will hand its answer to, and the boundary is deliberate — a controller that indexed a music
+collection would be a controller that has to be restarted to re-index one.
+
+**Sessions are sets of rooms, not zones.** There is no zone object and there should not be:
+"kitchen and living room" is a fact a person says, "zone 3" is a fact a system made up. A room
+resolves to whatever outputs are in it, so a room that gains a second speaker gains it in every
+session it is part of with nobody re-drawing a group. A room is in at most one session, because
+two things playing in one room would mean deciding which of them the volume control refers to.
+
+**One instant, handed to everybody.** `play` carries `at` — an RFC 3339 moment about a second and
+a half out. Every output loads, waits for its own clock, and starts together; without it each room
+starts when its own download finished, which on an open-plan floor is an echo. It is a wall clock
+rather than a countdown because a countdown is wrong by however long the request took, which is
+precisely the error being removed. Everything here runs NTP, and an output whose clock is wrong
+plays early — which is worth fixing rather than working around, and which the endpoint bounds so a
+badly wrong clock cannot make a room silent.
+
+**Rough, not sample-locked.** This lines rooms up to within whatever NTP and a network give,
+which is fine through a doorway and is not what Snapcast or AirPlay do. There is no drift
+correction: a long track will separate. Doing it properly means a shared clock and a resampling
+buffer in the endpoint, and it is worth doing when somebody complains rather than before.
+
+**A room joining late joins now**, not where the others are. Catching up mid-track needs a `seek`
+the contract does not have and a source that supports one; live streams — radio, an announcement —
+join in sync because there is only one place in them to be.
+
+**The first endpoint is the Pi behind the television.** It was already wired into the room's
+speakers to answer questions; `pi-osd-os`'s `juno-audio` holds an mpv on a unix socket and plays
+what it is handed. Two ALSA streams out of one HDMI port, so a reply can duck or pause the music
+without either owning the card — which is the same arrangement §9a needed and the reason
+`media_output` carries `has_mixing` at all.
+
+---
+
 ## 10. Two front ends, deliberately
 
 Control4 ships Composer Pro and Navigator, and the split is right: the person who *wires* the
