@@ -43,6 +43,13 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
             <Row label="Name" value={room.title} onSave={(v) => save({ title: v })} />
             <Row label="Floor" value={room.floor} onSave={(v) => save({ floor: v })} />
             <Row label="Devices" value={String(devices.length)} readOnly />
+            {/* Where the room's picture and sound end up. Worked out from what is in the room and
+                how it is wired — a receiver in the chain owns the sound, ARC or not — and stated
+                here when that guess has a choice to make, which is any room with two televisions. */}
+            <SinkRow label="Picture ends at" room={room} project={project} field="video_sink"
+                     refresh={refresh} />
+            <SinkRow label="Sound ends at" room={room} project={project} field="audio_sink"
+                     refresh={refresh} />
             <tr>
               <td className="k">Icon</td>
               <td className="v">
@@ -75,5 +82,53 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
         </div>
       </div>
     </>
+  );
+}
+
+/** One end of the room's AV: which binding in it the picture, or the sound, arrives at.
+ *
+ *  Only bindings actually in this room are offered, because a sink outside it is a route the
+ *  signal has no way of completing — core refuses it, and an option that cannot be chosen should
+ *  not be in the list. "Work it out" clears the choice and hands the room back to inference. */
+function SinkRow({ label, room, project, field, refresh }: {
+  label: string;
+  room: Room;
+  project: Project;
+  field: "video_sink" | "audio_sink";
+  refresh: () => void;
+}) {
+  const current = room[field] ?? "";
+  // A sink is a thing a signal can end at: a screen, or a box that can still set a volume.
+  const wanted = field === "video_sink"
+    ? ["tv", "navigator", "media_player"]
+    : ["receiver", "tv", "media_player"];
+  const options = project.devices
+    .flatMap((d) => d.bindings.map((b) => ({ device: d, binding: b })))
+    .filter(({ binding }) => room.bindings.includes(binding.id)
+      && wanted.includes(binding.kind));
+
+  async function pick(value: string) {
+    const r = await api.setRoomEndpoints(room.id, {
+      [field]: value === "" ? null : Number(value),
+    });
+    if (r.error) toast.error(r.error); else refresh();
+  }
+
+  return (
+    <tr>
+      <td className="k">{label}</td>
+      <td className="v">
+        <select value={current} onChange={(e) => void pick(e.target.value)}>
+          <option value="">Work it out</option>
+          {options.map(({ device, binding }) => (
+            <option key={binding.id} value={binding.id}>
+              {options.some((o) => o.device.id !== device.id)
+                ? device.name
+                : `${device.name} · ${binding.name}`}
+            </option>
+          ))}
+        </select>
+      </td>
+    </tr>
   );
 }

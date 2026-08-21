@@ -234,6 +234,63 @@ impl Runtime {
         Some(outcome)
     }
 
+    /// Work out where a room's picture and sound end up, from what is in it and how it is wired.
+    ///
+    /// A room with no sinks has nowhere to route to — `path::route` answers `NoSink` and every
+    /// "watch this" fails — and until now nothing ever set them outside the demo house. They are
+    /// inferrable, so they are inferred: a television is where the picture ends, and sound ends at
+    /// the receiver when there is one because that is the last box that can set a volume.
+    ///
+    /// ARC needs no special case, and that is the point of deriving this from the graph rather
+    /// than from a list of classes: a set wired back to a receiver over `HDMI_ARC` is a set whose
+    /// audio leaves it again, and the receiver is found as the audio sink for exactly the same
+    /// reason it would be if the cable ran the other way.
+    ///
+    /// Only ever fills a blank. Somebody who has said which television is the room's has said
+    /// something this cannot work out, and re-deriving over it would undo that on the next device
+    /// added.
+    pub fn infer_room_endpoints(&mut self, room: RoomId) {
+        let Some(here) = self.project.room(room) else {
+            return;
+        };
+        let (mut video, mut audio) = (here.video_sink, here.audio_sink);
+        if video.is_some() && audio.is_some() {
+            return;
+        }
+        let bindings = here.bindings.clone();
+        let kind = |b: &BindingId| {
+            self.project
+                .binding(*b)
+                .map(|x| x.proxy_type.clone())
+                .unwrap_or_default()
+        };
+
+        // The picture ends at a screen. `tv` before `navigator`: a navigator is usually plugged
+        // *into* the television rather than being the thing somebody looks at.
+        if video.is_none() {
+            video = bindings
+                .iter()
+                .find(|b| kind(b) == "tv")
+                .or_else(|| bindings.iter().find(|b| kind(b) == "navigator"))
+                .copied();
+        }
+
+        // Sound ends at whatever can still set a volume after it. A receiver in the room is that
+        // box; failing one, the television is.
+        if audio.is_none() {
+            audio = bindings
+                .iter()
+                .find(|b| kind(b) == "receiver")
+                .copied()
+                .or(video);
+        }
+
+        if let Some(r) = self.project.rooms.iter_mut().find(|r| r.id == room) {
+            r.video_sink = video;
+            r.audio_sink = audio;
+        }
+    }
+
     /// Reach the television over CEC when the room's own route could not do it.
     ///
     /// A fallback and not a first choice: a set with a working driver is driven by that driver,

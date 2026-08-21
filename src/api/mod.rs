@@ -4441,6 +4441,64 @@ fn route(
             json!({ "ok": true, "av_zone": binding })
         }
 
+        // Which device in a room the picture and the sound end at. Inferred when a device is
+        // added — see `Runtime::infer_room_endpoints` — and settable here, because a room with two
+        // televisions is a choice no rule can make. Explicit null hands it back to inference.
+        ("POST", "/room/endpoints") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("room").and_then(Value::as_u64).map(|r| r as u32) else {
+                return json!({ "error": "room is required" });
+            };
+            let pick = |key: &str| -> Result<Option<Option<u32>>, String> {
+                match req.get(key) {
+                    None => Ok(None),
+                    Some(Value::Null) => Ok(Some(None)),
+                    Some(v) => match v.as_u64() {
+                        Some(b) => Ok(Some(Some(b as u32))),
+                        None => Err(format!("{key} must be a number or null")),
+                    },
+                }
+            };
+            let (video, audio) = match (pick("video_sink"), pick("audio_sink")) {
+                (Ok(v), Ok(a)) => (v, a),
+                (Err(e), _) | (_, Err(e)) => return json!({ "error": e }),
+            };
+
+            let mut rt = rt.lock();
+            // A sink has to be something in that room, or a route would be planned to a device
+            // the signal has no way of reaching.
+            for candidate in [video, audio].into_iter().flatten().flatten() {
+                match rt.project.room(id) {
+                    Some(room) if room.bindings.contains(&candidate) => {}
+                    Some(_) => {
+                        return json!({
+                            "error": format!("binding {candidate} is not in this room"),
+                        });
+                    }
+                    None => return json!({ "error": format!("no room {id}") }),
+                }
+            }
+            let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id) else {
+                return json!({ "error": format!("no room {id}") });
+            };
+            if let Some(v) = video {
+                room.video_sink = v;
+            }
+            if let Some(a) = audio {
+                room.audio_sink = a;
+            }
+            // Anything just cleared is inferred again rather than left blank.
+            rt.infer_room_endpoints(id);
+            let room = rt.project.room(id);
+            json!({
+                "ok": true,
+                "video_sink": room.and_then(|r| r.video_sink),
+                "audio_sink": room.and_then(|r| r.audio_sink),
+            })
+        }
+
         ("POST", "/room/remove") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });

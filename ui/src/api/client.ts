@@ -640,6 +640,11 @@ export const api = {
   renameDevice: (device: number, name: string) =>
     post<{ ok?: boolean; error?: string }>("/device/rename", { device, name }),
 
+  /** Which binding in a room the picture and the sound end at. `null` re-derives it. */
+  setRoomEndpoints: (room: number, patch: Record<string, number | null>) =>
+    post<{ ok?: boolean; error?: string; video_sink?: number; audio_sink?: number }>(
+      "/room/endpoints", { room, ...patch }),
+
   updateRoom: (room: number, patch: Record<string, unknown>) =>
     post<{ ok?: boolean; error?: string }>("/room/update", { room, ...patch }),
 

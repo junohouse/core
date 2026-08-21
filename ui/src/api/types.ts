@@ -225,6 +225,10 @@ export type Room = {
   id: number;
   key: string;
   title: string;
+  /** Which binding in the room the picture ends at, and which the sound does. Inferred by core
+   *  when a device is added and settable by hand; see `POST /room/endpoints`. */
+  video_sink?: number | null;
+  audio_sink?: number | null;
   /** A chosen icon. Empty or absent means the tree reads it off the name. */
   icon?: string;
   floor: string;

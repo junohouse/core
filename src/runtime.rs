@@ -2147,6 +2147,7 @@ impl Runtime {
             for binding in bindings {
                 self.project.assign(room, binding);
             }
+            self.infer_room_endpoints(room);
         }
         self.instances.insert(device, Instance::new(device));
         Ok(device)
@@ -4081,6 +4082,9 @@ impl Runtime {
         );
         if let Some(target) = target {
             self.project.assign(target, binding);
+            // A room that has just gained a television or a receiver may now have somewhere for
+            // its picture and sound to end up. See `infer_room_endpoints`.
+            self.infer_room_endpoints(target);
         }
 
         // An offered node already said whether the coordinator can reach it. Keep that answer

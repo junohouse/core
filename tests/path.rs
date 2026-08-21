@@ -545,3 +545,41 @@ fn a_screen_with_cec_is_offered_as_a_control_path_until_it_is_switched_off() {
         "switched off, the screen is only a screen"
     );
 }
+
+#[test]
+fn a_room_works_out_where_its_picture_and_sound_end_up() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    for src in [SOURCE, RECEIVER, TV] {
+        rt.load_driver(Manifest::parse(src).unwrap(), Arc::new(Obedient))
+            .unwrap();
+    }
+    let receiver = rt.add_device("test.receiver", "Denon").unwrap();
+    let tv = rt.add_device("test.tv", "Living Room TV").unwrap();
+    let room = rt.project.add_room("living_room", "Living Room");
+    let tv_binding = rt.project.binding_of(tv, 1).unwrap();
+    let receiver_binding = rt.project.binding_of(receiver, 1).unwrap();
+    for b in [tv_binding, receiver_binding] {
+        rt.project.assign(room, b);
+    }
+
+    // Nothing has been said about this room, and it still has to be routable.
+    rt.infer_room_endpoints(room);
+    let here = rt.project.room(room).unwrap();
+    assert_eq!(here.video_sink, Some(tv_binding), "the picture ends at the set");
+    assert_eq!(
+        here.audio_sink,
+        Some(receiver_binding),
+        "the sound ends at the receiver — which is also the ARC answer, and for the same reason: \
+         it is the last box the audio reaches"
+    );
+}
+
+#[test]
+fn a_chosen_endpoint_is_not_re_derived_over() {
+    let mut r = rack();
+    // The rack names its own sinks. Inference must leave a stated choice alone, or adding one
+    // more device to the room would quietly move the room's television.
+    let chosen = r.rt.project.room(r.room).unwrap().video_sink;
+    r.rt.infer_room_endpoints(r.room);
+    assert_eq!(r.rt.project.room(r.room).unwrap().video_sink, chosen);
+}
