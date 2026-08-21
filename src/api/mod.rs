@@ -64,6 +64,8 @@
 //!   GET  /events                server-sent events: one line whenever the house changes
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   GET  /artwork?app=Netflix       the same service's own artwork, whichever box is playing it
+//!   GET  /apps/shelf            every room's shelf; POST adds or removes one app across rooms
+//!   GET  /player/apps?binding=  one box's own installed apps, for the per-box browser
 //!   POST /simulate              make a sensor report, for demonstrating a rule
 //! ```
 //!
@@ -4255,6 +4257,105 @@ fn route(
         }
 
         // Move one device in or out of a group. `group: null` takes it out.
+        // Everything one box says it has installed, in its own words and its own order.
+        //
+        // Not in `/snapshot`. A rack of four Rokus is two hundred channel names, and every screen
+        // in the house polls that snapshot every couple of seconds to draw a rail of six. This is
+        // asked for once, when somebody opens that box's apps, which is the only time it matters.
+        //
+        // `i` is a position in the device's own list, which is what `/artwork?binding=..&i=..`
+        // takes — so a tile here is drawn with that box's artwork rather than the catalog's. That
+        // is the point of opening it: the Roku's Netflix, as the Roku draws it.
+        ("GET", "/player/apps") => {
+            let Some(binding) = param("binding").and_then(|b| b.parse::<u32>().ok()) else {
+                return json!({ "error": "binding is required" });
+            };
+            let rt = rt.lock();
+            let Some(player) = rt.project.binding(binding) else {
+                return json!({ "error": format!("no binding {binding}") });
+            };
+            let icons = rt
+                .state_of(binding)
+                .and_then(|s| s.get("app_icons").cloned())
+                .unwrap_or(Value::Null);
+            let has_icon = |i: usize| {
+                icons
+                    .as_array()
+                    .and_then(|a| a.get(i))
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.trim().is_empty())
+            };
+            json!({
+                "binding": binding,
+                "name": player.name,
+                "apps": rt.reported_apps(binding).into_iter().enumerate()
+                    .map(|(i, name)| json!({ "name": name, "i": i, "icon": has_icon(i) }))
+                    .collect::<Vec<_>>(),
+            })
+        }
+
+        // Every room's shelf, including the empty ones and the rooms that have none — which
+        // `/snapshot`'s `apps` cannot say, because that is what a room can *play* and drops a
+        // shelved app no box in the room can reach. An editor has to be able to show the thing
+        // it is editing.
+        ("GET", "/apps/shelf") => {
+            let rt = rt.lock();
+            json!({
+                "rooms": rt.project.rooms.iter().map(|r| json!({
+                    "room": r.id,
+                    "title": r.title,
+                    // `null` is a room nobody has curated, which offers everything its players
+                    // can do. An empty list is a shelf somebody emptied, which offers nothing.
+                    "shelf": rt.shelved_apps(r.id),
+                })).collect::<Vec<_>>(),
+            })
+        }
+
+        // Put one app on, or take it off, several rooms at once — see `Runtime::shelve`.
+        //
+        // `rooms` omitted means every room in the house, which is the common edit: a new
+        // subscription belongs everywhere there is a screen, and the two rooms it should not be
+        // in are a second call rather than a different model.
+        ("POST", "/apps/shelf") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(app) = req.get("app").and_then(Value::as_str).map(str::trim) else {
+                return json!({ "error": "app is required" });
+            };
+            if app.is_empty() {
+                return json!({ "error": "app is required" });
+            }
+            let add = match req.get("action").and_then(Value::as_str).unwrap_or("add") {
+                "add" => true,
+                "remove" => false,
+                other => return json!({ "error": format!("action is add or remove, not `{other}`") }),
+            };
+
+            let mut rt = rt.lock();
+            let rooms: Vec<u32> = match req.get("rooms").and_then(Value::as_array) {
+                None => rt.project.rooms.iter().map(|r| r.id).collect(),
+                Some(named) => {
+                    let mut out = Vec::new();
+                    for q in named {
+                        let Some(q) = q.as_str() else {
+                            return json!({ "error": "rooms is a list of room names or ids" });
+                        };
+                        // A named room that does not exist is a typo, not a decision to skip it —
+                        // the same rule `/setup/adopt` applies.
+                        match ai::resolve_room(&rt.project, q) {
+                            Ok(r) => out.push(r),
+                            Err(_) => return json!({ "error": format!("no room matching `{q}`") }),
+                        }
+                    }
+                    out
+                }
+            };
+
+            let changed = rt.shelve(app, &rooms, add);
+            json!({ "ok": true, "changed": changed })
+        }
+
         ("POST", "/device/group") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -5594,6 +5695,61 @@ pub fn artwork_url(rt: &Runtime, binding: u32, index: usize) -> Option<String> {
     (!url.is_empty() && url.starts_with("http://")).then_some(url)
 }
 
+/// Artwork already fetched, so the second screen to ask does not go out for it again.
+///
+/// A house has several screens and they all draw the same rail. Without this, opening a room on
+/// the OSD and on a phone is two fetches per tile, every time either of them is opened — thirty
+/// of them at once for a shelf, out over the internet for a catalog icon, and off a streaming box
+/// on the LAN for the rest. Browsers cache it too, but a Pi's does not survive a reboot and a
+/// phone's does not help the Pi.
+///
+/// In memory rather than on disk. What it has to survive is a screen being opened, not the
+/// controller being restarted, and a restart refetching thirty small images once is not worth a
+/// cache directory to keep tidy, invalidate and ship.
+static ARTWORK: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Artwork>>> =
+    std::sync::OnceLock::new();
+
+#[derive(Clone)]
+struct Artwork {
+    at: std::time::Instant,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+/// Long enough that nothing refetches in normal use, short enough that a logo somebody re-issued
+/// arrives without anyone being told to restart a controller.
+const ARTWORK_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Bounded so a house with a rack of boxes cannot grow this without limit. Well above the few
+/// hundred distinct pictures any real house has, and the oldest goes first when it is reached.
+const ARTWORK_MAX: usize = 512;
+
+fn artwork_cached(url: &str) -> Option<(String, Vec<u8>)> {
+    let cache = ARTWORK.get_or_init(Default::default).lock();
+    let hit = cache.get(url)?;
+    (hit.at.elapsed() < ARTWORK_TTL).then(|| (hit.mime.clone(), hit.bytes.clone()))
+}
+
+fn artwork_store(url: &str, mime: &str, bytes: &[u8]) {
+    let mut cache = ARTWORK.get_or_init(Default::default).lock();
+    if cache.len() >= ARTWORK_MAX
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, v)| v.at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(
+        url.to_string(),
+        Artwork {
+            at: std::time::Instant::now(),
+            mime: mime.to_string(),
+            bytes: bytes.to_vec(),
+        },
+    );
+}
+
 /// Serve one piece of artwork, fetched by the controller.
 ///
 /// The point of it being here at all: the browser is not necessarily on the same network as
@@ -5631,13 +5787,24 @@ async fn artwork_route(
         let published = app_name
             .as_deref()
             .and_then(|name| app.rt.lock().app_catalog().icon(name).map(str::to_string));
-        Some(match published {
-            Some(url) => crate::transport::Http::fetch_published_binary(&url),
-            None => {
-                let url = binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?;
-                crate::transport::Http::fetch_binary(&url)
-            }
-        })
+        let (url, published) = match published {
+            Some(url) => (url, true),
+            None => (binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?, false),
+        };
+        if let Some((mime, bytes)) = artwork_cached(&url) {
+            return Some(Ok((200, mime, bytes)));
+        }
+        let got = match published {
+            true => crate::transport::Http::fetch_published_binary(&url),
+            false => crate::transport::Http::fetch_binary(&url),
+        };
+        // Only a 200 is kept. Caching a 404 for a week would outlive the reason for it — a box
+        // that was rebooting, a logo not published yet — and there is nothing to serve from it
+        // anyway.
+        if let Ok((200, mime, bytes)) = &got {
+            artwork_store(&url, mime, bytes);
+        }
+        Some(got)
     })
     .await;
 
