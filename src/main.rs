@@ -662,6 +662,9 @@ fn main() -> Result<()> {
                         // screen elsewhere in the house can see it, while the pages stay on
                         // loopback, gets that screen an API and no UI.
                         .env("JUNO_LISTEN", ui_listen(&addr))
+                        // Tells it to stop when this process does, however this process ends.
+                        // The `Drop` below covers an orderly exit; this covers a kill.
+                        .env("JUNO_PARENT", std::process::id().to_string())
                         .spawn()
                     {
                         Ok(child) => Some(Child(child)),

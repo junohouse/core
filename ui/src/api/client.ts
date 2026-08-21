@@ -21,7 +21,13 @@ import { enrolmentForm } from "../lib/people";
 
 async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, init);
-  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  if (!r.ok) {
+    // The body, when there is one. A 502 from the configurator's proxy says which controller
+    // address it could not reach, and that sentence is the whole answer — `/project: 502` on
+    // its own sends somebody looking for a bug in the page they are staring at.
+    const said = await r.text().catch(() => "");
+    throw new Error(said.trim() ? said.trim().slice(0, 300) : `${path}: ${r.status}`);
+  }
   return r.json() as Promise<T>;
 }
 

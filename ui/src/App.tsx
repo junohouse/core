@@ -64,7 +64,9 @@ export default function App() {
       setProject(await api.project());
       setError(null);
     } catch (e) {
-      setError(String(e));
+      // `String(new Error(…))` prefixes "Error: ", which is noise in front of a sentence that
+      // already reads as one.
+      setError(String(e).replace(/^Error:\s*/, ""));
     }
   }, []);
 
@@ -121,15 +123,7 @@ export default function App() {
     }
   };
 
-  if (error && !project) {
-    return (
-      <div className="pane">
-        <h1>Controller unreachable</h1>
-        <p className="lede">{error}</p>
-        <p className="mono">docker compose up -d core</p>
-      </div>
-    );
-  }
+  if (error && !project) return <Unreachable says={error} retry={refresh} />;
   if (!project) return <div className="pane"><p className="empty">Loading…</p></div>;
 
   return (
@@ -215,5 +209,54 @@ export default function App() {
       <Toaster theme="dark" richColors position="bottom-right" closeButton />
     </div>
     </Dialogs>
+  );
+}
+
+/** The whole screen when there is no controller behind it.
+ *
+ *  This is the first thing anybody sees when something is wrong, and it used to be a heading, a
+ *  raw error string, and a docker command that is not how most people here start it — which
+ *  reads as "you did something wrong" while saying nothing about what.
+ *
+ *  It retries by itself. The app loads once and then lives off the controller's event stream,
+ *  so a first fetch that lost a race with a controller still coming up left this on screen
+ *  until somebody thought to reload the page. Now the page that says it cannot reach the
+ *  controller is the page that notices when it can.
+ */
+function Unreachable({ says, retry }: { says: string; retry: () => Promise<void> }) {
+  const [tries, setTries] = useState(0);
+  useEffect(() => {
+    // Every two seconds. A controller comes back in the time a build takes, and nothing here
+    // costs anything while it is down — one request against a socket that is refusing.
+    const t = setInterval(() => { setTries((n) => n + 1); void retry(); }, 2000);
+    return () => clearInterval(t);
+  }, [retry]);
+
+  return (
+    <div className="downed">
+      <div className="downed-card">
+        <img className="downed-logo" src={logo} alt="Juno" />
+        <h1>No controller behind this page</h1>
+        <p className="lede">
+          The configurator is running — it is what drew this. What it forwards to did not
+          answer.
+        </p>
+        <p className="downed-said">{says}</p>
+        <p className="downed-how">Start one from the repository:</p>
+        <pre className="downed-cmd">./run.sh</pre>
+        <p className="downed-how">
+          or, if this house runs in Docker: <code>docker compose up -d core</code>
+        </p>
+        <div className="downed-foot">
+          <span className="downed-spin"><i className="spin" />Retrying…</span>
+          <button className="act" onClick={() => { setTries((n) => n + 1); void retry(); }}>
+            Try now
+          </button>
+        </div>
+        {/* Counted, because "retrying" that has been saying so for five minutes is a different
+            situation from one that started ten seconds ago, and only the number says which. */}
+        {tries > 0 && <p className="downed-tries">{tries} attempt{tries === 1 ? "" : "s"}</p>}
+      </div>
+    </div>
   );
 }

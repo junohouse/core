@@ -101,6 +101,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // Outlive nothing. `junod` starts this and kills it on the way out, but a controller that
+    // is killed rather than asked to stop never gets to — and an orphaned configurator goes on
+    // holding port 7421 and forwarding to a controller that is gone. The next one to start
+    // binds the wildcard, both listeners coexist, and a browser asking for `localhost` gets
+    // whichever is more specific: the dead one. That is a 502 nobody can explain from the
+    // outside, and it cost an evening once.
+    if std::env::var("JUNO_PARENT").is_ok() {
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                // Reparented to init: whoever started us is gone.
+                if unsafe { libc::getppid() } == 1 {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     axum::serve(listener, router(&configurator, core, control)).await?;
     Ok(())

@@ -128,7 +128,7 @@ impl Runtime {
                         );
                     }
                     crate::driver::host::Candidate {
-                        label: format!("{} AP · {endpoint}", manifest.driver.name),
+                        label: format!("{} AP", manifest.driver.name),
                         kind: kind.clone(),
                         driver_id: driver_id.to_string(),
                         properties,
