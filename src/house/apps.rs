@@ -48,6 +48,15 @@ pub struct App {
     /// The spellings that differ from `name` and `slug`, which are matched anyway.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// A link to the brand's own published artwork. Empty for most of them.
+    ///
+    /// Only ever consulted for a platform that cannot list what it has installed, because a box
+    /// that lists its own apps reports its own artwork with them and that is a fact about *this*
+    /// box rather than a guess about its platform. Dereferenced in exactly one place — the
+    /// controller's `/artwork` endpoint — so that a screen which is not on the house network
+    /// still gets a picture, and so nothing here is ever asked to fetch a URL a caller supplied.
+    #[serde(default)]
+    pub icon: String,
     /// Per platform, the string that opens this app. Sparse, and opaque to core — only the
     /// driver for that platform knows whether it is a channel number or a package name.
     #[serde(default)]
@@ -174,6 +183,13 @@ impl Catalog {
         }
     }
 
+    /// Artwork for this service, when the catalog has a link to any.
+    pub fn icon(&self, spelling: &str) -> Option<&str> {
+        self.find(spelling)
+            .map(|a| a.icon.trim())
+            .filter(|u| u.starts_with("https://"))
+    }
+
     /// The string this platform needs to open this app, when the catalog has one.
     ///
     /// Never interpreted here. Core's whole job is knowing which platform a device is and handing
@@ -181,6 +197,11 @@ impl Catalog {
     /// protocol.
     pub fn launch_id(&self, spelling: &str, platform: &str) -> Option<&str> {
         self.find(spelling)?.launch.get(platform).map(String::as_str)
+    }
+
+    /// Everything in it, in the order the file lists them.
+    pub fn iter(&self) -> impl Iterator<Item = &App> {
+        self.apps.iter()
     }
 
     /// Every app the catalog can launch on this platform.
@@ -207,6 +228,10 @@ mod tests {
         let c = Catalog::bundled();
         assert!(c.len() > 20, "the bundled catalog looks empty: {}", c.len());
         assert_eq!(c.canonical("netflix"), "Netflix");
+        assert!(
+            c.icon("Netflix").is_some_and(|u| u.starts_with("https://")),
+            "the bundled catalog lost its artwork links"
+        );
     }
 
     #[test]

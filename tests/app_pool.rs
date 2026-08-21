@@ -627,3 +627,71 @@ capabilities = { has_apps = true }
         "the payload is opaque and goes through whole — MESSAGE is load-bearing on some apps"
     );
 }
+
+/// A shelf narrows what a set that cannot list its own apps is offered.
+///
+/// The other half of the test above. The catalog knows a SmartCast set *can* open thirty-three
+/// things; nobody has an account for thirty-three things. A shelf is somebody saying which ones
+/// this house watches, and for a platform guess that is a whitelist — in shelf order, because a
+/// shelf is a statement about what should be offered first.
+#[test]
+fn a_shelf_narrows_the_platform_guess_and_leads_the_rail() {
+    const CANNOT_LIST: &str = r#"
+[driver]
+id = "test.mute2"
+name = "Silent Set"
+version = "1.0.0"
+runtime = "wasm"
+app_platform = "vizio"
+
+[[proxy]]
+id = 1
+type = "media_player"
+primary = true
+capabilities = { has_apps = true }
+"#;
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    junod::builtin_drivers::shelf::load(&mut rt).unwrap();
+    rt.load_driver(
+        Manifest::parse(CANNOT_LIST).unwrap(),
+        Arc::new(Spy {
+            who: "silent".into(),
+            seen: Arc::default(),
+        }),
+    )
+    .unwrap();
+
+    let room = rt.project.add_room("den", "Den");
+    let tv = rt.add_device("test.mute2", "Silent Set").unwrap();
+    let b = rt.project.binding_of(tv, 1).unwrap();
+    rt.project.assign(room, b);
+
+    // Not in the room, and deliberately so: a shelf is what the household watches, not what one
+    // room can reach.
+    let shelf = rt.add_device("juno.apps.shelf", "App Shelf").unwrap();
+    rt.set_property(shelf, "Apps", json!("Max, netflix, BBC iPlayer"));
+    rt.bind_device(shelf).unwrap();
+
+    let names: Vec<String> = rt.room_apps(room).into_iter().map(|a| a.name).collect();
+    assert_eq!(
+        names,
+        ["Max", "Netflix"],
+        "shelf order, catalog spelling, and nothing a VIZIO cannot open — iPlayer has no VIZIO id"
+    );
+
+    // A box that says what it has is still believed. The shelf only reorders it.
+    rt.deliver(
+        tv,
+        "apps_changed",
+        &[("apps".to_string(), json!(["Hulu", "Netflix"]))]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let names: Vec<String> = rt.room_apps(room).into_iter().map(|a| a.name).collect();
+    assert_eq!(
+        names,
+        ["Netflix", "Hulu"],
+        "what the television reported, shelved first — a shelf never hides an app a box really has"
+    );
+}

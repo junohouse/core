@@ -176,11 +176,24 @@ impl Http {
             Some(_) => host_of(url)?,
             None => return Err(format!("`{url}` is not an http:// URL")),
         };
+        Self::binary(url, device(&host))
+    }
 
-        let mut response = device(&host)
-            .get(url)
-            .call()
-            .map_err(|e| format!("{url}: {e}"))?;
+    /// The same, for artwork that is published rather than served by a device: an app catalog
+    /// entry's logo. Verified TLS and no host exception, exactly like [`Self::fetch_url`] —
+    /// [`Self::fetch_binary`]'s agent is the one that tolerates a device's self-signed
+    /// certificate, and tolerating one from the open internet is a different thing entirely.
+    pub fn fetch_published_binary(url: &str) -> Result<(u16, String, Vec<u8>), String> {
+        let url = url.trim();
+        if !url.starts_with("https://") {
+            return Err(format!("`{url}` is not an https:// URL"));
+        }
+        host_of(url)?;
+        Self::binary(url, registry())
+    }
+
+    fn binary(url: &str, agent: &ureq::Agent) -> Result<(u16, String, Vec<u8>), String> {
+        let mut response = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
         let status = response.status().as_u16();
         let mime = response
             .headers()
