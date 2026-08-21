@@ -59,7 +59,7 @@ runtime = "wasm"
 [[proxy]]
 id = 1
 type = "media_player"
-capabilities = { is_video_source = true, is_audio_source = true }
+capabilities = { is_video_source = true, is_audio_source = true, has_dpad = true }
 
 [[connection]]
 id = 1
@@ -393,5 +393,105 @@ fn a_reported_input_list_replaces_the_manifests_guess_and_reroutes() {
         path::route(&r.rt, r.roku, r.room, Signal::Video).is_err(),
         "the cable now lands on a jack this set does not have, and the cached topology must \
          not still be answering from the manifest"
+    );
+}
+
+// --- a remote, routed through its room --------------------------------------------------------
+//
+// The rack above is the case that makes role-based routing worth having: three boxes, and a
+// press belongs to a different one depending on which key it was. Nothing below binds the
+// remote to anything — it is added to the room and that is the whole of the configuration.
+
+const REMOTE: &str = r#"
+[driver]
+id = "test.remote"
+name = "Handset"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "remote"
+capabilities = { has_dpad = true, has_volume = true, has_power = true, has_transport = true }
+"#;
+
+/// Add a remote to the rack's room and hand back its binding.
+fn with_remote(r: &mut Rack) -> u32 {
+    r.rt.load_driver(Manifest::parse(REMOTE).unwrap(), Arc::new(Obedient))
+        .unwrap();
+    let remote = r.rt.add_device("test.remote", "Handset").unwrap();
+    let binding = r.rt.project.binding_of(remote, 1).unwrap();
+    r.rt.project.assign(r.room, binding);
+    binding
+}
+
+fn press(rt: &mut Runtime, remote: u32, command: &str) -> junod::house::room::Outcome {
+    let mut args = Args::new();
+    args.insert("command".into(), json!(command));
+    args.insert("action".into(), json!("click"));
+    rt.route_remote(remote, "command", &args)
+        .expect("this key routes")
+}
+
+#[test]
+fn the_d_pad_steers_the_source_not_the_television() {
+    let mut r = rack();
+    let remote = with_remote(&mut r);
+    // Watching the Roku: the d-pad belongs to the Roku, which is the thing being steered.
+    r.rt.room_command(r.room, "watch", &{
+        let mut a = Args::new();
+        a.insert("source".into(), json!(r.rt.project.binding_of(r.roku, 1).unwrap()));
+        a
+    })
+    .expect("the room can watch the Roku");
+
+    let out = press(&mut r.rt, remote, "select");
+    assert_eq!(out.steps, ["dpad"], "select is a dpad on the source");
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+}
+
+#[test]
+fn volume_lands_on_the_receiver_and_not_the_set() {
+    let mut r = rack();
+    let remote = with_remote(&mut r);
+    r.rt.room_command(r.room, "watch", &{
+        let mut a = Args::new();
+        a.insert("source".into(), json!(r.rt.project.binding_of(r.roku, 1).unwrap()));
+        a
+    })
+    .unwrap();
+
+    // The receiver is the last thing on the audio path that can set a volume, so it owns it —
+    // the television in the same chain must not be the one that moves.
+    let receiver_binding = r.rt.project.binding_of(r.receiver, 1).unwrap();
+    assert_eq!(
+        r.rt.room_state(r.room).get("volume_owner").and_then(|v| v.as_u64()),
+        Some(receiver_binding as u64),
+        "the receiver owns the room's volume"
+    );
+    let out = press(&mut r.rt, remote, "volume_up");
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+}
+
+#[test]
+fn power_on_runs_the_whole_chain_and_switches_the_inputs() {
+    let mut r = rack();
+    let remote = with_remote(&mut r);
+    r.rt.room_command(r.room, "watch", &{
+        let mut a = Args::new();
+        a.insert("source".into(), json!(r.rt.project.binding_of(r.roku, 1).unwrap()));
+        a
+    })
+    .unwrap();
+    r.rt.room_command(r.room, "off", &Args::new()).unwrap();
+
+    // Power is not one box: it re-runs the route, so every hop powers on and every input along
+    // the way is set — nobody ever said "HDMI 1" anywhere.
+    let out = press(&mut r.rt, remote, "power_on");
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+    assert_eq!(
+        r.rt.room_state(r.room).get("on").and_then(|v| v.as_bool()),
+        Some(true),
+        "the room came back on"
     );
 }

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { Download, Trash2, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Download, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Driver } from "../../api";
 import { useDialog } from "../../components/Dialogs";
@@ -24,6 +24,44 @@ export function DriversPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const dialog = useDialog();
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  // Upload a hand-built or third-party .junodrv without leaving this page. Same path as the
+  // window-wide drop zone: core inspects the package before anything is written, and the
+  // third-party warning is said out loud, because a driver runs with the controller's privileges.
+  async function upload(file: File) {
+    if (!file.name.endsWith(".junodrv")) {
+      toast.error(`${file.name} is not a .junodrv package`);
+      return;
+    }
+    let found;
+    try {
+      found = await api.inspectPackage(file);
+    } catch (e) {
+      toast.error(String(e));
+      return;
+    }
+    if (found.error) { toast.error(`${file.name}: ${found.error}`); return; }
+    if (!await dialog.confirm({
+      title: `Install ${found.name}?`,
+      description: `${found.manufacturer ? `${found.manufacturer} · ` : ""}v${found.version} — `
+        + `${found.drivers.map((d) => d.driver_id).join(", ")}. It will be marked third-party: `
+        + "nobody certified this build and the controller will never update it for you. A driver "
+        + "runs with the controller's own privileges — install packages you trust.",
+      confirmLabel: "Install",
+    })) return;
+    setBusy("upload");
+    const t = toast.loading(`Installing ${found.name}…`);
+    try {
+      const r = await api.uploadPackage(file);
+      if (r.error) toast.error(`${file.name}: ${r.error}`, { id: t });
+      else { toast.success(`Installed ${(r.installed ?? []).join(", ")}`, { id: t }); await load(); }
+    } catch (e) {
+      toast.error(String(e), { id: t });
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -87,10 +125,23 @@ export function DriversPage() {
 
   return (
     <div className="pane">
-      <h1>Drivers</h1>
+      <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
+        <h1>Drivers</h1>
+        <button className="act" disabled={busy === "upload"}
+                onClick={() => fileRef.current?.click()}>
+          <Upload size={13} strokeWidth={2} /> Upload driver…
+        </button>
+        <input ref={fileRef} type="file" accept=".junodrv" style={{ display: "none" }}
+               onChange={(e) => {
+                 const f = e.target.files?.[0];
+                 e.target.value = "";
+                 if (f) void upload(f);
+               }} />
+      </div>
       <p className="lede">
         What this controller has, and which build. {drivers.length} installed
-        {stale > 0 && <> · <b>{stale} with an update</b></>}.
+        {stale > 0 && <> · <b>{stale} with an update</b></>}. Drop a <code>.junodrv</code> anywhere,
+        or use Upload.
       </p>
 
       {groups.map((g) => (

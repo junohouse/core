@@ -97,6 +97,21 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
 
   async function addTo(rawDriverId: string, room: Room | null) {
     setErr(null);
+    // A radio device dragged out of Discovery's "Paired" group. It is already joined to a
+    // coordinator, so there is no driver setup to run — dropping it on a room just adopts it
+    // there, through the adapter. Payload is `zbnode:<coordinator device id>:<node ieee>`.
+    if (rawDriverId.startsWith("zbnode:")) {
+      const [, coord, node] = rawDriverId.split(":");
+      const t = toast.loading("Adding…");
+      try {
+        const r = await api.adapterAdopt(Number(coord), room?.title, [node]);
+        if (r.error || r.ok === false) toast.error(r.error ?? r.problems?.join("; ") ?? "Could not add it.", { id: t });
+        else { toast.success(`Added ${r.added?.[0]?.name ?? "device"}`, { id: t }); refresh(); }
+      } catch (e) {
+        toast.error(String(e), { id: t });
+      }
+      return;
+    }
     const simulated = rawDriverId.startsWith("simulate:");
     // Dragged out of Discovery, which knows where the thing is. Carried through so the flow
     // does not open by searching the network for the device that was just dropped on a room.

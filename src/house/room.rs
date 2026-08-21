@@ -106,6 +106,151 @@ impl Runtime {
             .insert(key.into(), value);
     }
 
+    /// A remote's press, routed through the room it is in.
+    ///
+    /// A remote addresses a room, never a device — see `remote.toml`. Nothing here is bound to
+    /// anything: which box a key reaches is derived, per press, from where the remote is and what
+    /// the room is currently doing. Add a remote to a room and it works; re-cable the room and it
+    /// keeps working.
+    ///
+    /// The split is by **role along the signal chain**, not by device class, because in
+    /// navigator -> receiver -> tv the three roles are three different boxes:
+    ///
+    /// * **transport** (d-pad, select, back, menu, transport keys) goes to the *source* — the
+    ///   thing being watched, which is what those keys are steering.
+    /// * **volume** goes to the room's volume owner: the last device on the audio path that can
+    ///   actually set one (`path::volume_owner`). With a receiver in the chain that is the
+    ///   receiver, and with a bare television it is the television — the same rule either way, so
+    ///   ARC needs no special case here: it is a `HDMI_ARC` edge the audio route already walks.
+    /// * **power** is the whole chain, not one box: `watch` powers on every hop and switches each
+    ///   to the input the next one is wired to, which is what makes "power on" land on the right
+    ///   HDMI without anybody having programmed the input number.
+    ///
+    /// Returns `None` when the press is not one this routes, leaving it to automation rules.
+    pub fn route_remote(&mut self, binding: BindingId, name: &str, args: &Args) -> Option<Outcome> {
+        let room = self.project.room_of(binding)?;
+        // Digits and the keys with no home on an AV contract stay rule-only rather than being
+        // mapped to something approximate. A wrong target is worse than an unhandled key.
+        let key = match name {
+            "command" => args.get("command").and_then(Value::as_str)?,
+            _ => return None,
+        };
+        // A held or released key is a ramp, and only the classes that declare `hold` can take it.
+        // Sending the click form on release would fire every step twice.
+        match args.get("action").and_then(Value::as_str) {
+            None | Some("click") | Some("repeat") => {}
+            _ => return None,
+        }
+
+        match key {
+            // The chain, in one command each. `watch` re-runs the route, which powers on every
+            // hop and sets every input along the way.
+            "power_on" => {
+                let state = self.room_state(room);
+                let source = state
+                    .get("video_source")
+                    .or_else(|| state.get("last_video_source"))
+                    .cloned();
+                let mut args = Args::new();
+                if let Some(source) = source {
+                    args.insert("source".into(), source);
+                }
+                self.room_command(room, "watch", &args).ok()
+            }
+            "power_off" => self.room_command(room, "off", &Args::new()).ok(),
+            "power_toggle" => {
+                let on = self.room_state(room).get("on").and_then(Value::as_bool) == Some(true);
+                let command = if on { "off" } else { "watch" };
+                self.room_command(room, command, &Args::new()).ok()
+            }
+
+            // The room already owns "which box is the volume" — see `select_source`.
+            "volume_up" | "volume_down" | "mute_toggle" => {
+                let command = if key == "mute_toggle" { "set_mute" } else { key };
+                self.room_command(room, command, args).ok()
+            }
+
+            // Lights, not AV. A remote's dim keys are the room's, exactly as a keypad's are.
+            "dim_up" | "dim_down" => self.room_command(room, key, args).ok(),
+
+            // Everything else steers whatever is being watched.
+            _ => self.route_to_source(room, key),
+        }
+    }
+
+    /// Send a navigation or transport key to the room's current source.
+    ///
+    /// `dpad` for the direction and selection keys because that is how both `navigator` and
+    /// `media_player` spell them; the transport keys are their own commands and pass through under
+    /// their own names. A source that does not declare the command is left alone rather than being
+    /// sent something it never claimed.
+    fn route_to_source(&mut self, room: RoomId, key: &str) -> Option<Outcome> {
+        let (command, args) = match key {
+            "up" | "down" | "left" | "right" | "select" | "back" | "menu" | "home" | "info" => {
+                let mut a = Args::new();
+                a.insert("key".into(), json!(key));
+                ("dpad", a)
+            }
+            "play" | "pause" | "play_pause" | "stop" | "record" | "skip_forward" | "skip_back"
+            | "scan_forward" | "scan_reverse" => (key, Args::new()),
+            _ => return None,
+        };
+
+        let source = self.source_binding(room)?;
+        let contract = self.contract_of(source)?;
+        // `play_pause` on a source that only has the two separate commands is still answerable,
+        // and answering it is the difference between a working key and a dead one.
+        let command = match (command, contract.supports(command)) {
+            (c, true) => c,
+            ("play_pause", false) => {
+                let playing = self
+                    .state_of(source)
+                    .and_then(|s| s.get("state"))
+                    .and_then(Value::as_str)
+                    .map(|s| s == "playing")
+                    .unwrap_or(false);
+                if playing { "pause" } else { "play" }
+            }
+            _ => return None,
+        };
+        if !self.contract_of(source)?.supports(command) {
+            return None;
+        }
+
+        let mut outcome = Outcome::default();
+        match self.command(source, command, &args) {
+            Ok(events) => {
+                outcome.steps.push(command.to_string());
+                outcome.events = events;
+            }
+            Err(e) => outcome.problems.push(e.to_string()),
+        }
+        Some(outcome)
+    }
+
+    /// What the room is watching: the source it was last put on, or the one thing it could be.
+    ///
+    /// The fallback matters on a room nobody has pressed `watch` in yet — a d-pad press there
+    /// would otherwise do nothing at all, which reads as a broken remote rather than as an
+    /// unmade choice. With exactly one navigable source in the room there is no choice to make.
+    fn source_binding(&self, room: RoomId) -> Option<BindingId> {
+        if let Some(b) = self
+            .room_state(room)
+            .get("video_source")
+            .and_then(Value::as_u64)
+        {
+            return Some(b as BindingId);
+        }
+        let here = self.project.room(room)?;
+        let mut navigable = here.bindings.iter().copied().filter(|b| {
+            self.contract_of(*b)
+                .map(|c| c.supports("dpad"))
+                .unwrap_or(false)
+        });
+        let only = navigable.next()?;
+        navigable.next().is_none().then_some(only)
+    }
+
     /// Run a room command. The single entry point for keypads, the UI, automations, and the
     /// assistant.
     pub fn room_command(
@@ -450,8 +595,15 @@ impl Runtime {
         }
 
         self.set_room_state(room, "on", json!(false));
-        self.rooms.entry(room).or_default().remove("video_source");
-        self.rooms.entry(room).or_default().remove("audio_source");
+        // What it was watching, kept across the off so turning the room back on resumes it. The
+        // live keys still clear — nothing is selected while the room is off, and every reader of
+        // `video_source` means "on and showing this" — but a remote's power key would otherwise
+        // have nothing to go back to and would turn the room on to a blank input.
+        for key in ["video_source", "audio_source"] {
+            if let Some(was) = self.rooms.entry(room).or_default().remove(key) {
+                self.set_room_state(room, &format!("last_{key}"), was);
+            }
+        }
         outcome
     }
 

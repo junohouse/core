@@ -1,6 +1,6 @@
 import {
   Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, ChevronDown, ChevronRight, CircleDot,
-  Cpu, Dumbbell, Gamepad2,
+  Cpu, Dumbbell, Gamepad, Gamepad2,
   Gauge, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, RadioTower, Router, Sofa,
   ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine,
   Warehouse,
@@ -22,6 +22,7 @@ export function classIcon(kind: string, size = 14) {
     case "security_partition": return <ShieldCheck {...p} />;
     case "media_player": return <MonitorSpeaker {...p} />;
     case "tv": return <Tv {...p} />;
+    case "remote": return <Gamepad {...p} />;
     case "receiver": return <Volume2 {...p} />;
     case "relay": case "contact": return <Link2 {...p} />;
     case "ir_out": return <RadioTower {...p} />;

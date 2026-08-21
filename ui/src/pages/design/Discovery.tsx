@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Info, Plus, Router, Wifi } from "lucide-react";
-import { api, type DriverCandidate, type Sighting } from "../../api";
+import { api, type AdapterNode, type DriverCandidate, type Sighting } from "../../api";
 import { activate, useHouseEvents } from "../../lib/ui";
 import { Twisty } from "../../components/icons";
 import { Tip, useDialog } from "../../components/Dialogs";
@@ -11,6 +11,14 @@ function size(bytes: number): string {
   return bytes >= 1024 * 1024
     ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
     : `${Math.round(bytes / 1024)} KB`;
+}
+
+/** The display name without the serial an mDNS instance tacks on — `Hue Bridge - 6010C6`
+ *  reads as `Hue Bridge`. Only a trailing ` - HEX` / ` (HEX)` of four or more hex digits is
+ *  stripped, so a real name that merely ends in a word is left alone. Display only: the full
+ *  name stays the sighting's identity and shows in About, where the serial is worth reading. */
+function cleanName(name: string): string {
+  return name.replace(/\s*[-–(]\s*[0-9A-Fa-f]{4,}\)?\s*$/, "").trim() || name;
 }
 
 /** What is on the network, and what could drive it.
@@ -51,6 +59,21 @@ export function DiscoveryPanel({
   const [showRest, setShowRest] = useState(false);
   const { info } = useDialog();
   const polling = useRef<number | null>(null);
+
+  // Radio devices already paired to a coordinator but not yet in the project. They do not answer
+  // mDNS/SSDP — core learns them from the adapter — so they arrive on a separate channel and are
+  // shown as their own group. Dragging one onto a room adopts it there, the same gesture the mDNS
+  // rows use (handled in SystemDesign's drop). Re-read on the house-event stream, like the survey.
+  const [nodes, setNodes] = useState<AdapterNode[]>([]);
+  const readNodes = useCallback(async () => {
+    try {
+      setNodes((await api.adapterNodes()).nodes ?? []);
+    } catch {
+      // The coordinator being momentarily unreachable is not a discovery error — keep the list.
+    }
+  }, []);
+  useEffect(() => { void readNodes(); }, [readNodes]);
+  useHouseEvents(readNodes);
 
   // Read whatever the controller already knows, and keep reading while a scan is running.
   // The scan happens on the controller's own thread — asking never waits on the network, so
@@ -188,6 +211,30 @@ export function DiscoveryPanel({
             </p>
           )}
 
+          {nodes.length > 0 && (
+            <>
+              <div className="tw-row" role="treeitem" aria-expanded>
+                <Twisty open />
+                <span className="tw-ic"><Router size={14} strokeWidth={1.8} /></span>
+                <span className="tw-label">Paired, not yet added</span>
+                <span className="tw-meta">{nodes.length}</span>
+              </div>
+              {nodes.map((n) => (
+                <div className="tw-row" key={n.node} style={{ paddingLeft: 14 }} role="treeitem"
+                     draggable
+                     onDragStart={(e) =>
+                       e.dataTransfer.setData("text/plain", `zbnode:${n.coordinator}:${n.node}`)}>
+                  <Twisty />
+                  <span className="tw-ic">
+                    <span className={"dot " + (n.online ? "near" : "far")} />
+                  </span>
+                  <span className="tw-label">{n.name}</span>
+                  <span className="tw-meta">{n.kind}</span>
+                </div>
+              ))}
+            </>
+          )}
+
           {claimed.length > 0 && (
             <>
               <div className="tw-row" role="treeitem" aria-expanded>
@@ -254,7 +301,7 @@ export function DiscoveryPanel({
         {/* No address column. It is the least useful thing on the row and it was taking the
             width from the one thing that tells two bridges apart — what they are called. It
             is on the Info dialog, where somebody looking for it will look. */}
-        <span className="tw-label">{s.name}</span>
+        <span className="tw-label">{cleanName(s.name)}</span>
 
         <span className="tw-acts">
           {/* The slot is held open when there is nothing to add, so Info sits in the same place

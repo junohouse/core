@@ -54,7 +54,16 @@ id = 1
 type = "navigator"
 primary = true
 name = "Screen"
-capabilities = { has_cec = true }
+capabilities = { has_cec = true, has_control = true }
+
+# The screen's video output. Wired in the connections graph to a TV's HDMI input; the pathfinder
+# then knows which input to switch the set to when this screen is the room's active source.
+[[connection]]
+id = 1
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
 
 [[transport]]
 kind = "network"

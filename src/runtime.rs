@@ -1700,8 +1700,15 @@ impl Runtime {
             if let Ok(installed) = &id {
                 let dest = self.plugin_dir.join(installed).join("node_modules");
                 let src = dir.join("node_modules");
-                if src.is_dir() && !dest.exists() {
+                if src.is_dir() {
                     if let Ok(src) = src.canonicalize() {
+                        // Clear any stale link or leftover first: a broken symlink reads as absent
+                        // yet still refuses `symlink` with EEXIST, which left the run dir with no
+                        // deps and the adapter crash-looping on a missing import until something
+                        // happened to replace it. Unconditional, so the link is correct the instant
+                        // install returns — before the adapter is ever spawned.
+                        let _ = std::fs::remove_file(&dest);
+                        let _ = std::fs::remove_dir_all(&dest);
                         let _ = std::os::unix::fs::symlink(&src, &dest);
                     }
                 }
@@ -5095,6 +5102,23 @@ impl Runtime {
         });
         if is_event {
             self.journal_notification(binding, name, args);
+        }
+
+        // A remote press is routed to the room it was pressed in — see `Runtime::route_remote`.
+        //
+        // Here rather than in `deliver_and_fire` because this is the one point every report door
+        // passes: a real press, a commissioning test, and a notification decoded straight off the
+        // wire all arrive here, so all three route the same way. Derived from a report that is
+        // already in the command stream, so it is deliberately not journalled again — a replica
+        // replaying the report re-derives these commands, exactly as it re-derives rule firings.
+        if depth < MAX_DEPTH
+            && self
+                .contract_of(binding)
+                .is_some_and(|c| c.proxy_type == "remote")
+        {
+            if let Some(outcome) = self.route_remote(binding, name, args) {
+                events.extend(outcome.events);
+            }
         }
 
         // A notification parameter whose name matches a state key updates that state. The
