@@ -96,7 +96,7 @@ export function AdapterTab({ device, project, refresh }: {
   }, [nodes]);
 
   return (
-    <div className="ctl">
+    <div className="ctl-adapter">
       <Health adapter={adapter} coordinators={adapter?.coordinators.length ?? 0} />
 
       {device.driver_id === "juno.zigbee" && (

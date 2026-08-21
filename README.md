@@ -8,12 +8,22 @@ assistant and the dashboards talk to.
   system, and public, because drivers are checked against them too.
 
 ```bash
+./run.sh                    # the controller, everything it serves rebuilt first. No arguments needed.
 cargo test                  # every shipped proxy validates, every doc TOML example parses
 cargo run -- list           # what device classes exist
 cargo run -- validate       # check the proxy contracts
 cargo run -- validate-driver path/to/manifest.toml   # against the contracts in this build
 cargo run -- validate-index  ../registry/index.json  # against the contracts in this build
 ```
+
+### `./run.sh`
+
+Three copies of this project on a disk can each go stale on their own: the `junod` binary, the
+driver packages in `drivers/`, and the configurator bundle in `ui/dist` that `juno-ui` serves.
+Any one of them being behind looks identical from a browser — a fix that was written, tested,
+committed, and is not running. `./run.sh` builds all of it and then starts the controller on
+every interface, with `data`, `drivers` and the beta channel, so there is nothing to remember
+and nothing to get wrong. Anything passed to it overrides the matching default.
 
 ## What the house notices
 
