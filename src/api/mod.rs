@@ -865,6 +865,10 @@ fn housekeeping_loop(
             // A person-requested one-shot action has the same clock owner, but is durable and
             // deliberately not represented as a standing automation.
             let scheduled_changed = rt.tick_scheduled_actions();
+            // Which outputs should be offering Spotify and AirPlay. Reconciled here rather
+            // than pushed when a service is added, because the answer depends on three things
+            // that move independently and there is no one event that means "one of them did".
+            rt.publish_services();
             // Adapters: start what the project asks for, and turn whatever their reader
             // threads parked into ordinary state. Reader threads never take this lock, so
             // this is the only place their traffic lands.

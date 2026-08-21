@@ -62,7 +62,7 @@ runtime = "wasm"
 id = 1
 type = "media_output"
 primary = true
-capabilities = { has_media = true, has_voice = true, has_pause = true, has_volume = true }
+capabilities = { has_media = true, has_voice = true, has_pause = true, has_volume = true, services = "url,spotify,airplay" }
 "#;
 
 /// A room with nothing in it that can play. Its own driver so the room is genuinely empty of
@@ -92,6 +92,8 @@ struct House {
 fn house() -> House {
     let said = Arc::new(Mutex::new(Vec::new()));
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    // The house's own service driver, so `add_service` can adopt one.
+    junod::builtin_drivers::service::load(&mut rt).unwrap();
     rt.load_driver(
         Manifest::parse(OUTPUT).unwrap(),
         Arc::new(Speaker { said: said.clone() }),
@@ -140,6 +142,23 @@ fn source() -> Source {
         artist: "Radiohead".into(),
         ..Default::default()
     }
+}
+
+/// Add a media service to the house, the way its setup flow does.
+fn add_service(rt: &mut Runtime, protocol: &str) -> u32 {
+    let device = rt.add_device("juno.media.service", protocol).unwrap();
+    rt.set_property(device, "Protocol", json!(protocol));
+    device
+}
+
+/// The most recent time this command was sent, if it was.
+fn last(said: &Arc<Mutex<Vec<(String, Args)>>>, cmd: &str) -> Option<Args> {
+    said.lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(name, _)| name == cmd)
+        .map(|(_, args)| args.clone())
 }
 
 fn plays(said: &Arc<Mutex<Vec<(String, Args)>>>) -> Vec<Args> {
@@ -308,6 +327,135 @@ fn an_output_that_has_not_said_where_it_is_is_not_playable() {
 
     assert!(h.rt.media_outputs_in(h.kitchen).is_empty());
     assert!(h.rt.media_play(&[h.kitchen], source()).is_err());
+}
+
+#[test]
+fn an_output_is_told_the_services_the_house_has_and_it_can_host() {
+    // The intersection is the whole rule. A house that has added Spotify and AirPlay gets both
+    // wherever the box can run them, and neither where it cannot — an output told to run a daemon
+    // it has never heard of is a house with a room that silently does nothing.
+    let mut h = house();
+    add_service(&mut h.rt, "spotify");
+    add_service(&mut h.rt, "airplay");
+    h.said.lock().unwrap().clear();
+
+    h.rt.publish_services();
+    let told: Vec<Args> = h
+        .said
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(cmd, _)| cmd == "set_services")
+        .map(|(_, args)| args.clone())
+        .collect();
+    assert_eq!(told.len(), 2, "both outputs should have been told");
+    for args in &told {
+        let mut got: Vec<&str> = args
+            .get("services")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .split(',')
+            .collect();
+        got.sort();
+        assert_eq!(got, vec!["airplay", "spotify"]);
+    }
+    // Each under its own room's name, because nobody picking a speaker from a sofa knows which
+    // box is behind which television — and two rooms sharing one name is a picker nobody can use.
+    let names: Vec<&str> = told
+        .iter()
+        .filter_map(|a| a.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names, vec!["Kitchen", "Living Room"]);
+}
+
+#[test]
+fn a_service_the_box_cannot_host_is_dropped_here_rather_than_there() {
+    let mut h = house();
+    add_service(&mut h.rt, "spotify");
+    add_service(&mut h.rt, "tidal");
+    h.said.lock().unwrap().clear();
+
+    h.rt.publish_services();
+    let told = last(&h.said, "set_services").unwrap();
+    assert_eq!(told.get("services"), Some(&json!("spotify")));
+}
+
+#[test]
+fn an_output_is_told_once_and_then_only_when_something_changes() {
+    // It runs on every housekeeping tick — twenty times a second — so anything but "only on a
+    // change" would be an HTTP request per output per tick, for ever.
+    let mut h = house();
+    add_service(&mut h.rt, "spotify");
+    h.rt.publish_services();
+    h.said.lock().unwrap().clear();
+
+    h.rt.publish_services();
+    h.rt.publish_services();
+    assert!(last(&h.said, "set_services").is_none(), "nothing changed");
+
+    add_service(&mut h.rt, "airplay");
+    h.rt.publish_services();
+    assert!(last(&h.said, "set_services").is_some(), "a service was added");
+}
+
+#[test]
+fn a_house_with_no_services_takes_them_all_away() {
+    // The empty list is meaningful — it is how a room leaves the Spotify picker — so removing the
+    // last service has to send it rather than saying nothing.
+    let mut h = house();
+    let service = add_service(&mut h.rt, "spotify");
+    h.rt.publish_services();
+    h.said.lock().unwrap().clear();
+
+    h.rt.project.devices.retain(|d| d.id != service);
+    h.rt.project.bindings.retain(|b| b.device != service);
+    h.rt.publish_services();
+    assert_eq!(
+        last(&h.said, "set_services").and_then(|a| a.get("services").cloned()),
+        Some(json!(""))
+    );
+}
+
+#[test]
+fn a_phone_taking_the_speakers_takes_the_room_out_of_its_session() {
+    // A pushed service does not ask. Core would otherwise go on listing a session that is not
+    // audible, and pausing it would pause an mpv that stopped playing ten minutes ago.
+    let mut h = house();
+    h.rt.media_play(&[h.kitchen, h.living], source()).unwrap();
+    let binding = h.rt.media_outputs_in(h.kitchen)[0];
+    h.said.lock().unwrap().clear();
+
+    let mut a = Args::new();
+    a.insert("url".into(), json!("spotify:track:x"));
+    a.insert("source".into(), json!("spotify"));
+    h.rt.report_from_device(binding, "now_playing_changed", &a).unwrap();
+    h.rt.publish_services();
+
+    assert!(h.rt.media_session_of(h.kitchen).is_none(), "the kitchen was taken");
+    assert!(h.rt.media_session_of(h.living).is_some(), "the living room plays on");
+    // Not stopped: what is playing there is somebody's phone, and only the house's claim on the
+    // room is given up.
+    assert!(last(&h.said, "stop").is_none());
+}
+
+#[test]
+fn a_pause_does_not_evict_a_room_from_its_own_session() {
+    // An output reports an empty source between tracks and while paused. Evicting on that would
+    // take a room out of its own session every time somebody pressed pause.
+    let mut h = house();
+    let started = h.rt.media_play(&[h.kitchen], source()).unwrap();
+    let binding = h.rt.media_outputs_in(h.kitchen)[0];
+
+    let mut a = Args::new();
+    a.insert("url".into(), json!(""));
+    a.insert("source".into(), json!(""));
+    h.rt.report_from_device(binding, "now_playing_changed", &a).unwrap();
+    h.rt.publish_services();
+
+    assert_eq!(
+        h.rt.media_session_of(h.kitchen).map(|s| s.id),
+        Some(started.session)
+    );
 }
 
 #[test]

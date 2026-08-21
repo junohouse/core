@@ -1476,6 +1476,48 @@ buffer in the endpoint, and it is worth doing when somebody complains rather tha
 the contract does not have and a source that supports one; live streams — radio, an announcement —
 join in sync because there is only one place in them to be.
 
+### Services — Spotify Connect, AirPlay, and whatever is next
+
+**A service is a device**, added like anything else: `juno.media.service`, a built-in beside the
+shelf and for the same reason — configuration wearing a device's clothes, with nothing of anybody
+else's to certify. A house that has Spotify has a Spotify in its item list, with a settings page
+and a project that remembers it.
+
+**There is nothing behind one.** What a service *is*, technically, is one word: the protocol an
+output has to speak. The daemon that answers Spotify Connect — `librespot` — runs on the box the
+speakers are wired to, because that is where the audio has to arrive and there is no sense
+carrying it twice. So `media_output` declares a `services` capability (what its software can host)
+and takes `set_services` (what to run, and what to advertise it as).
+
+**Which outputs offer it is not stored.** Every output that can host the protocol does. A house
+that has added Spotify wants Spotify wherever it can play, and a tick per room would be a screen
+of switches that are all on.
+
+**Reconciled, not pushed.** `Runtime::publish_services` runs on the housekeeping tick and sends
+only when the answer differs from what that output was last told. The set is a function of three
+things that move independently — which services the project has, what the output says it can host,
+what room it is in — and there is no single event meaning "one of those changed". A driver
+reporting late, a room renamed, a screen back from a reboot: each would need its own hook, and the
+one nobody wires is the one where a room silently vanishes from the Spotify picker.
+
+**Nobody asks Juno to play these.** `is_pushed` is true for both, and it is the thing about them
+that most surprises a controller: somebody picks a room in the Spotify app and audio arrives. The
+house learns what is playing by the output telling it, after the fact. That is why `media_service`
+has no `play` — a service Juno could drive, one with an API behind it, would say `is_pushed =
+false` and grow commands, and the distinction is on the contract so whoever writes the second kind
+finds it rather than discovers it.
+
+**A phone takes the room.** When an output reports a source that is not `url`, the reconcile drops
+that room from whatever session core thought it was in — without stopping anything, because what
+is playing there is somebody's phone. Core would otherwise list a session that is not audible.
+Only a *named* other source counts: empty is what an output reports between tracks and while
+paused.
+
+**One session per box, so multi-room Spotify is Spotify's.** Each room appears in the picker as
+its own device; grouping them is Spotify's own feature. `has_multiroom` is the capability that
+would say otherwise, and nothing sets it yet. The way to get there is one daemon feeding several
+boxes — which is Snapcast, and is the same missing piece as sample-accurate sync above.
+
 **The first endpoint is the Pi behind the television.** It was already wired into the room's
 speakers to answer questions; `pi-osd-os`'s `juno-audio` holds an mpv on a unix socket and plays
 what it is handed. Two ALSA streams out of one HDMI port, so a reply can duck or pause the music

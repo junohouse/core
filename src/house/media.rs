@@ -137,6 +137,157 @@ impl Runtime {
         self.media.values().find(|s| s.rooms.contains(&room))
     }
 
+    /// Tell every output which services to host, when that has changed.
+    ///
+    /// Reconciled rather than pushed at the moment somebody adds a service, and the difference is
+    /// what makes it work in a house rather than in a demonstration. The set an output should be
+    /// hosting is a function of three things that all move independently — which services the
+    /// project has, what that output says it can host, and what room it is in — and there is no
+    /// single event that means "one of those changed". A driver reporting its capabilities late,
+    /// a room being renamed, a screen coming back after a reboot: each of them would need its own
+    /// hook, and the one nobody wired is the one where a room silently stops appearing in the
+    /// Spotify picker.
+    ///
+    /// So it is computed on the housekeeping tick and sent only when it differs from what this
+    /// output was last told. Idempotent, self-healing, and one call site instead of six.
+    ///
+    /// A whole list every time, never a delta — see `set_services`. After a controller restart
+    /// `last_services` is empty, so every output is told once and reaches the same state whatever
+    /// it was doing before.
+    pub fn publish_services(&mut self) {
+        self.drop_rooms_taken_over();
+        // What the house has. Read from the *properties* rather than the capability so that
+        // editing a service's protocol on its settings page takes effect: `apply_candidate_
+        // capabilities` runs at adoption and nothing rewrites it afterwards.
+        let mut wanted: Vec<String> = Vec::new();
+        let mut house_name = String::new();
+        for device in &self.project.devices {
+            if !self
+                .project
+                .bindings_of(device.id)
+                .any(|b| b.proxy_type == "media_service")
+            {
+                continue;
+            }
+            let properties = self.project.resolved_properties(device.id);
+            let protocol = crate::builtin_drivers::service::protocol_of(&properties);
+            if protocol.is_empty() || wanted.contains(&protocol) {
+                continue;
+            }
+            wanted.push(protocol);
+            // One name for the whole house is the unusual case — see the property's tooltip — and
+            // the first service that states one wins, because two disagreeing is not a question
+            // worth an answer.
+            if house_name.is_empty() {
+                house_name = properties
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+        }
+
+        let outputs: Vec<BindingId> = self
+            .project
+            .bindings
+            .iter()
+            .filter(|b| b.proxy_type == "media_output")
+            .map(|b| b.id)
+            .collect();
+
+        for binding in outputs {
+            // What this box's software can host. Everything else is dropped here rather than at
+            // the far end, so an output is never told to run a daemon it has never heard of.
+            let can: Vec<String> = self
+                .contract_of(binding)
+                .and_then(|c| c.cap("services").as_str().map(str::to_string))
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let services: Vec<String> = wanted
+                .iter()
+                .filter(|protocol| can.contains(protocol))
+                .cloned()
+                .collect();
+
+            // The name somebody sees in the picker on their phone. The room's, because nobody
+            // choosing a speaker from a sofa knows which Pi is behind which television.
+            let name = if house_name.is_empty() {
+                self.project
+                    .room_of(binding)
+                    .and_then(|room| self.project.room(room))
+                    .map(|room| room.title.clone())
+                    .unwrap_or_default()
+            } else {
+                house_name.clone()
+            };
+
+            let now = (services.join(","), name.clone());
+            if self.last_services.get(&binding) == Some(&now) {
+                continue;
+            }
+            let mut args = Args::new();
+            args.insert("services".into(), json!(now.0));
+            args.insert("name".into(), json!(name));
+            match self.command(binding, "set_services", &args) {
+                Ok(_) => {
+                    self.last_services.insert(binding, now);
+                }
+                // Left out of `last_services` on purpose, so the next tick tries again. An output
+                // that was unreachable for a moment must not be left hosting nothing until
+                // somebody edits something.
+                Err(e) => self.record_log(
+                    self.project.binding(binding).map(|b| b.device),
+                    "warn",
+                    format!("could not set services: {e}"),
+                ),
+            }
+        }
+    }
+
+    /// Drop a room from its session when somebody's phone has taken the speakers.
+    ///
+    /// A pushed service does not ask. Somebody picks the kitchen in the Spotify app while the
+    /// house is playing something there, and the box gives Spotify the stream — see `claim` in
+    /// `juno-audio`. Core would otherwise go on listing a session that is not audible, and
+    /// pausing it would pause an mpv that stopped playing ten minutes ago.
+    ///
+    /// Only on a *named* other source. Empty is what an output reports between tracks and while
+    /// paused, and evicting on that would take a room out of its own session every time somebody
+    /// pressed pause.
+    fn drop_rooms_taken_over(&mut self) {
+        let taken: Vec<RoomId> = self
+            .media
+            .values()
+            .flat_map(|s| s.rooms.clone())
+            .filter(|room| {
+                self.media_outputs_in(*room).iter().any(|b| {
+                    self.state_of(*b)
+                        .and_then(|s| s.get("source"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|source| !source.is_empty() && source != "url")
+                })
+            })
+            .collect();
+        for room in taken {
+            // Not `media_leave`: that would stop the output, and what is playing there is
+            // somebody's phone. Only the house's claim on the room is given up.
+            let Some(session) = self.media_session_of(room).map(|s| s.id) else {
+                continue;
+            };
+            if let Some(s) = self.media.get_mut(&session) {
+                s.rooms.retain(|r| *r != room);
+                if s.rooms.is_empty() {
+                    self.media.remove(&session);
+                }
+            }
+            self.bump_revision();
+        }
+    }
+
     /// Play something in these rooms, together.
     ///
     /// Any room already listening to something else is taken out of that first. Stealing is right

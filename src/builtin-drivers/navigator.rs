@@ -65,11 +65,15 @@ capabilities = { has_cec = true, has_control = true }
 # `has_pause` is true now that there is something to pause: `juno-audio` holds an mpv and can stop
 # and restart it in place. A live stream resumed after a long pause is behind where it would have
 # been, which is what a stream is rather than a fault in the pause.
+#
+# `services` is what this box's software can host, not what it is hosting: `url` is core handing it
+# something to fetch, and the other two are daemons it runs for somebody's phone to push to. A
+# house that has added none of them still gets `url`, which is the half core drives.
 [[proxy]]
 id = 2
 type = "media_output"
 name = "Audio"
-capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = true, has_volume = true }
+capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = true, has_volume = true, services = "url,spotify,airplay" }
 
 # The screen's video output. Wired in the connections graph to a TV's HDMI input; the pathfinder
 # then knows which input to switch the set to when this screen is the room's active source.
@@ -245,6 +249,10 @@ impl DriverModule for Navigator {
 
         let mut now = Args::new();
         now.insert("url".into(), json!(text("url")));
+        // Which of the things this box hosts is making the sound. A screen needs it to know
+        // whether it may offer a pause button at all: on a pushed service somebody else's phone
+        // is the remote, and the answer is no.
+        now.insert("source".into(), json!(text("source")));
         for (key, value) in [
             ("title", text("title")),
             ("artist", text("artist")),
@@ -510,6 +518,16 @@ fn audio_command(inst: &mut Instance, cmd: &str, args: &Args) -> Vec<HostCall> {
             }
             post("/play?wake=1", Value::Object(body))
         }
+        // The whole list, every time. `juno-audio` starts what is named and stops what is not,
+        // so one message is the state rather than a change to it — which is what makes a
+        // reconnect, a restart and a controller replacement all the same event.
+        "set_services" => post(
+            "/services",
+            json!({
+                "services": args.get("services").and_then(Value::as_str).unwrap_or_default(),
+                "name": args.get("name").and_then(Value::as_str).unwrap_or_default(),
+            }),
+        ),
         "pause" => post("/pause", json!({})),
         "resume" => post("/resume", json!({})),
         "stop" => post("/stop", json!({})),

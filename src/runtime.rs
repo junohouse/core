@@ -402,6 +402,11 @@ pub struct Runtime {
     /// somebody is listening — so they have no business in the numbering an installer's wiring is
     /// remembered by.
     pub(crate) next_media_session: crate::house::media::SessionId,
+    /// What each output was last told to host, and under what name — see
+    /// [`Runtime::publish_services`]. Live rather than saved: after a restart every output is
+    /// told once and lands in the same place, which is cheaper than a stored belief that could
+    /// be wrong.
+    pub(crate) last_services: BTreeMap<crate::house::project::BindingId, (String, String)>,
     /// Private, and it has to stay that way: the compiled program below is derived from this,
     /// and the only thing keeping the two in step is that [`Runtime::rules_mut`] is the sole
     /// way in. Make this `pub(crate)` again and the next mutation site will be the one that
@@ -650,6 +655,7 @@ impl Runtime {
             rooms: BTreeMap::new(),
             media: BTreeMap::new(),
             next_media_session: 0,
+            last_services: BTreeMap::new(),
             automations: Vec::new(),
             program: crate::house::program::Program::default(),
             topology: crate::house::path::TopologyCache::default(),

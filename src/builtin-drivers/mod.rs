@@ -10,6 +10,10 @@
 //!   what it cannot know is *which room it is in*, and putting a device in a room is how that is
 //!   said everywhere else in Juno. Built in because a fresh house should not have to download a
 //!   driver before it can assign the screen already showing on the television.
+//! - [`service`] — Spotify Connect and AirPlay, as things a house *has*. There is nothing behind
+//!   one: a service is the name of a protocol an output has to speak, and the daemon that speaks
+//!   it runs on the box the speakers are wired to. Built in for the same reason a shelf is —
+//!   configuration wearing a device's clothes, with nothing of anybody else's to certify.
 //! - [`shelf`] — a list of streaming apps somebody wants offered, with nothing behind it. Built
 //!   in because it is a list rather than a device: there is no protocol to speak and nothing to
 //!   certify, and a house should not download a driver to type in the word Netflix.
@@ -29,6 +33,7 @@
 
 pub mod group;
 pub mod navigator;
+pub mod service;
 pub mod shelf;
 pub mod voice;
 
@@ -39,6 +44,7 @@ pub mod voice;
 pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
     group::load(rt)?;
     navigator::load(rt)?;
+    service::load(rt)?;
     shelf::load(rt)?;
     voice::load(rt)?;
     Ok(())
