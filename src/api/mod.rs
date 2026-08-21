@@ -549,6 +549,7 @@ async fn serve_async(
 
     let router = axum::Router::new()
         .route("/events", axum::routing::get(events_route))
+        .route("/control", axum::routing::get(control_route))
         .route("/artwork", axum::routing::get(artwork_route))
         .route("/export", axum::routing::get(export_route))
         // Bytes, not JSON, so it cannot live in `route` — and a GET, so bypassing `settle` is
@@ -1215,6 +1216,65 @@ async fn events_route(
             sent = now;
             yield Ok(axum::response::sse::Event::default()
                 .data(json!({ "revision": now }).to_string()));
+        }
+    };
+
+    cors(axum::response::Sse::new(stream).into_response())
+}
+
+/// One screen's live control channel: what it is being told to do, as it happens.
+///
+/// Deliberately a second stream rather than more traffic on `/events`. That one is the house's
+/// state, and it coalesces by design — it says "something changed, read again", which is right
+/// for a light's level and wrong for a d-pad, where two presses in a tick are two presses and a
+/// re-read would move the cursor once. So this carries each frame through in order and holds no
+/// state at all: a screen that reconnects has missed what happened while it was away, which is
+/// the correct answer for input.
+///
+/// Scoped to one device, because a house with a screen in every room should not have each of
+/// them reading everybody else's presses.
+async fn control_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let device: Option<u32> = q.get("device").and_then(|d| d.parse().ok());
+    // Which of that device's channels. Absent means all of them, which is what a diagnostic
+    // wants and never what a real subscriber does — a page cannot act on a CEC message and the
+    // CEC service cannot move a cursor.
+    let channel = q.get("channel").cloned();
+    let mut frames = app.rt.lock().control_stream();
+
+    let stream = async_stream::stream! {
+        yield Ok::<_, std::convert::Infallible>(
+            axum::response::sse::Event::default()
+                .retry(std::time::Duration::from_secs(2))
+                .comment("control"),
+        );
+        loop {
+            match frames.recv().await {
+                Ok(frame) => {
+                    // A screen asks for its own device. Anything else on the bus is another
+                    // room's and is none of its business.
+                    if let Some(want) = device
+                        && frame.get("device").and_then(Value::as_u64) != Some(u64::from(want))
+                    {
+                        continue;
+                    }
+                    if let Some(want) = &channel
+                        && frame.get("channel").and_then(Value::as_str) != Some(want.as_str())
+                    {
+                        continue;
+                    }
+                    let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+                    yield Ok(axum::response::sse::Event::default().data(payload.to_string()));
+                }
+                // Fell behind. Skipping to the present is right for input: the presses it
+                // missed are stale, and replaying them would move a cursor somebody has since
+                // moved themselves.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
         }
     };
 

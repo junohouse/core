@@ -804,7 +804,7 @@ dependencies = [
 [[package]]
 name = "driver-sdk"
 version = "0.15.1"
-source = "git+https://github.com/junohouse/driver-sdk?branch=main#7194e514f243a5b98fbd8828042cdfc122a567c7"
+source = "git+https://github.com/junohouse/driver-sdk?branch=main#58425f29d3a48f6fc1b2baa6288e57380c12f333"
 dependencies = [
  "anyhow",
  "semver",

@@ -549,6 +549,14 @@ fn main() -> Result<()> {
             // (from the drivers) are in place. That is here, and nowhere earlier.
             rt.refresh_all_groups();
 
+            // A house commissioned before rooms had endpoints has none, and nothing would ever
+            // give it any: they are only worked out when a device is added, and its devices were
+            // added long ago. Without them every `watch` fails with nowhere to route to, so the
+            // gap is closed on the way up. Only ever fills a blank — a stated choice is left be.
+            for room in rt.project.rooms.iter().map(|r| r.id).collect::<Vec<_>>() {
+                rt.infer_room_endpoints(room);
+            }
+
             // Only when there is nothing there. A dummy house is seeded once and then
             // belongs to whoever is using it — re-seeding on every start would throw away
             // the floorplan they drew against it, which is the entire reason it exists.

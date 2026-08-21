@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast, Toaster } from "sonner";
-import { api, type Project, type SpatialPreview } from "./api";
+import { api, type LogEntry, type Project, type SpatialPreview } from "./api";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
@@ -196,12 +196,11 @@ export default function App() {
       </div>
 
       <footer className="status">
-        <span>{project.rooms.length} rooms</span>
-        <span>{project.devices.length} devices</span>
-        <span>{project.drivers.length} drivers</span>
-        <span>{project.automations.length} automations</span>
-        <span>{project.scenes.length} scenes</span>
-        <span>{project.memory_count ?? 0} memories</span>
+        {/* What the house just did, rather than how much of it there is. The counts that were
+            here answered a question nobody asks twice — a house does not change size while you
+            watch it — and the thing you actually want while wiring something up is whether the
+            press you just made arrived. */}
+        <LatestEvent project={project} />
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
       <PackageDropZone refresh={refresh} />
@@ -258,5 +257,46 @@ function Unreachable({ says, retry }: { says: string; retry: () => Promise<void>
         {tries > 0 && <p className="downed-tries">{tries} attempt{tries === 1 ? "" : "s"}</p>}
       </div>
     </div>
+  );
+}
+
+/** The most recent thing the controller recorded: a button arriving, a state changing, a command
+ *  going out.
+ *
+ *  Read from the same journal the Logs page shows, on the house's own event stream rather than a
+ *  timer — a press has to appear the moment it lands, and a house that is doing nothing should
+ *  cost nothing. The device is named where the entry names one, because "on → true" is only
+ *  useful once you know what turned on.
+ */
+function LatestEvent({ project }: { project: Project }) {
+  const [latest, setLatest] = useState<LogEntry | null>(null);
+
+  const read = useCallback(async () => {
+    try {
+      // Skip `debug`: that level is the raw adapter frames, and one `present` inventory is a
+      // screenful of JSON that would sit here hiding the button press underneath it. What is
+      // wanted is what the house *did* — a press arriving, a state changing, a command going out.
+      const r = await api.logs(40);
+      setLatest(r.entries?.find((e) => e.level !== "debug") ?? null);
+    } catch {
+      // The footer already says "reconnecting…" beside this. Keep the last line rather than
+      // blanking it, so a brief hiccup does not erase what you were watching for.
+    }
+  }, []);
+  useEffect(() => { void read(); }, [read]);
+  useHouseEvents(read);
+
+  if (!latest) return <span className="sub">waiting for the house to do something</span>;
+  const device = project.devices.find((d) => d.id === latest.device);
+  return (
+    <span className="sub" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis",
+                                   whiteSpace: "nowrap" }}
+          title={`${new Date(latest.at * 1000).toLocaleTimeString()} · ${latest.message}`}>
+      <span style={{ opacity: 0.6 }}>{new Date(latest.at * 1000).toLocaleTimeString()}</span>
+      {device && <> · <b style={{ fontWeight: 600 }}>{device.name}</b></>}
+      {" · "}{latest.message.length > 120
+        ? `${latest.message.slice(0, 120)}…`
+        : latest.message}
+    </span>
   );
 }

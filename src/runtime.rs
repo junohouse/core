@@ -406,6 +406,14 @@ pub struct Runtime {
     pub topology: crate::house::path::TopologyCache,
     pub(crate) next_automation: u32,
     plugin_dir: std::path::PathBuf,
+    /// Live control frames for devices somebody is looking at — see [`HostCall::Control`].
+    ///
+    /// A broadcast rather than the revision watch every screen subscribes to, because the two
+    /// have opposite requirements: state coalesces (only the latest matters) and input must not
+    /// (every press matters, in order). Lagging subscribers lose frames rather than holding the
+    /// house up, which is the right failure for input nobody is watching.
+    control: tokio::sync::broadcast::Sender<Value>,
+
     /// Where adapters keep state that must outlive their package. See `Adapter::spawn`.
     adapter_state_dir: std::path::PathBuf,
     /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
@@ -635,6 +643,9 @@ impl Runtime {
             next_automation: 0,
             plugin_dir: std::env::temp_dir().join("juno-plugins"),
             adapter_state_dir: std::env::temp_dir().join("juno-adapter-state"),
+            // Bounded: a screen that stops reading must not grow this without limit. 64 is far
+            // more than a finger can produce between polls and small enough to be free.
+            control: tokio::sync::broadcast::channel(64).0,
             driver_dir: std::path::PathBuf::from("dist"),
             next_session: 0,
             outbox: Vec::new(),
@@ -1507,6 +1518,11 @@ impl Runtime {
     /// network keys. Set beside the house so it is backed up and restored with it.
     pub fn set_adapter_state_dir(&mut self, dir: std::path::PathBuf) {
         self.adapter_state_dir = dir;
+    }
+
+    /// Watch the live control channel — see [`HostCall::Control`].
+    pub fn control_stream(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.control.subscribe()
     }
 
     /// Every installed driver's decoders, in one directory for the adapters that read them.
@@ -4861,6 +4877,17 @@ impl Runtime {
                         .control_target(device, control)
                         .ok_or(DispatchError::UnwiredControl { device, control })?;
                     self.dispatch(target, &cmd, &args, depth + 1, events)?;
+                }
+                HostCall::Control { channel, payload } => {
+                    // Straight out to whoever is watching this device, and deliberately not
+                    // through `emit`: this is not a notification, it leaves no state behind and
+                    // earns no journal row. `send` fails only when nobody is subscribed, which
+                    // is the normal case for a screen that is switched off.
+                    let _ = self.control.send(serde_json::json!({
+                        "device": device,
+                        "channel": channel,
+                        "payload": payload,
+                    }));
                 }
                 HostCall::Notify { proxy, name, args } => {
                     let binding = self
