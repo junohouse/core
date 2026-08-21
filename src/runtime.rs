@@ -4315,7 +4315,19 @@ impl Runtime {
                 // set it off. Attribution is what the habit miner runs on.
                 let before = self.cause;
                 self.cause = Cause::Device;
-                let _ = self.process(device, calls, 0, events);
+                // Said out loud when it fails. This was `let _ =`, and a node whose frames core
+                // could not apply looked identical to a node that had said nothing: every press
+                // on a paired remote arrived here and was dropped in silence, while the mesh, the
+                // decoder and the contract all read as healthy. An adapter getting this wrong is
+                // a bug in the adapter, and the only way anybody finds out is if core says so.
+                if let Err(e) = self.process(device, calls, 0, events) {
+                    let name = self
+                        .project
+                        .device(device)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| node.clone());
+                    self.record_log(Some(device), "warn", format!("{name}: dropped a pushed report — {e}"));
+                }
                 self.cause = before;
             }
         }

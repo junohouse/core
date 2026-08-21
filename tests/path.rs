@@ -583,3 +583,30 @@ fn a_chosen_endpoint_is_not_re_derived_over() {
     r.rt.infer_room_endpoints(r.room);
     assert_eq!(r.rt.project.room(r.room).unwrap().video_sink, chosen);
 }
+
+#[test]
+fn power_on_picks_a_source_when_the_room_has_never_watched_anything() {
+    let mut r = rack();
+    let remote = with_remote(&mut r);
+
+    // Deliberately no `watch` first. This is a freshly commissioned room: the installer wired it
+    // up, put a remote in it, and the first thing anybody does is press power. There is nothing
+    // to resume, and answering "watch/listen needs a source" to the first press is how a working
+    // install reads as broken — the press arrived, decoded and routed, and the room sat there.
+    assert!(
+        r.rt.room_state(r.room).get("video_source").is_none(),
+        "nothing watched yet, which is the whole point of this test"
+    );
+
+    let out = press(&mut r.rt, remote, "power_on");
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+    assert_eq!(
+        r.rt.room_state(r.room).get("on").and_then(|v| v.as_bool()),
+        Some(true),
+        "power on a room that has never been used still turns it on"
+    );
+    assert!(
+        r.rt.room_state(r.room).get("video_source").is_some(),
+        "and it settled on something to show"
+    );
+}

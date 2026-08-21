@@ -187,7 +187,11 @@ impl Runtime {
                 let source = state
                     .get("video_source")
                     .or_else(|| state.get("last_video_source"))
-                    .cloned();
+                    .cloned()
+                    // Nothing remembered, which is every room until somebody has watched
+                    // something once. Power is the first button anybody presses on a new
+                    // install, and "watch/listen needs a source" is not an answer to it.
+                    .or_else(|| self.default_source(room).map(|b| json!(b)));
                 let mut args = Args::new();
                 if let Some(source) = source {
                     args.insert("source".into(), source);
@@ -219,6 +223,45 @@ impl Runtime {
             // Everything else steers whatever is being watched.
             _ => self.route_to_source(room, key),
         }
+    }
+
+    /// What this room shows when nobody has said yet.
+    ///
+    /// A navigator first, and that ordering is the point: the house's own screen is what a Juno
+    /// remote is for, and on a set whose apps are also a `media_player` the two are otherwise
+    /// indistinguishable to a first press. Whatever is chosen has to actually be reachable —
+    /// asked of the pathfinder rather than assumed — so a box nobody has wired up is skipped
+    /// instead of becoming a source that fails every time it is selected.
+    fn default_source(&self, room: RoomId) -> Option<BindingId> {
+        // A navigator in the room first. The house's own screen is what a Juno remote is for, and
+        // on a set whose apps are also a `media_player` the two are otherwise indistinguishable
+        // to a first press. Checked against the pathfinder rather than assumed, so a screen
+        // nobody has wired up is skipped instead of becoming a source that fails every time.
+        let here = self.project.room(room).map(|r| r.bindings.clone()).unwrap_or_default();
+        let navigator = here.iter().copied().find(|b| {
+            let Some(binding) = self.project.binding(*b) else {
+                return false;
+            };
+            binding.proxy_type == "navigator"
+                && crate::house::path::route(
+                    self,
+                    binding.device,
+                    room,
+                    crate::house::path::Signal::Video,
+                )
+                .is_ok()
+        });
+        if navigator.is_some() {
+            return navigator;
+        }
+
+        // Otherwise whatever the room can actually play, which is not the same question as what
+        // is *in* the room: on a distributed-video house the players live in a rack and reach the
+        // room through the wiring. `room_players` already answers exactly that, including which
+        // of them somebody else is currently watching through.
+        let mut pool = self.room_players(room);
+        pool.sort_by_key(|p| (p.busy, !p.here));
+        pool.into_iter().find(|p| !p.busy).map(|p| p.binding)
     }
 
     /// Send a navigation or transport key to the room's current source.
