@@ -701,8 +701,12 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         let mut writes: Vec<(DeviceId, &[u8])> = Vec::new();
         let mut says: Vec<(DeviceId, &str, Option<&str>)> = Vec::new();
         let mut wols: Vec<(DeviceId, &str)> = Vec::new();
+        let mut images: Vec<(DeviceId, &str, &str, u32, u32, &str)> = Vec::new();
         for event in &pending {
             match event {
+                Event::Image { device, url, tag, width, height, format } => {
+                    images.push((*device, url, tag, *width, *height, format));
+                }
                 Event::Http { device, request } => requests.push((*device, request)),
                 Event::Tx {
                     device,
@@ -763,6 +767,25 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // Whether each device answered at all, which is a different question from what it
         // said. An HTTP error counts as reached: a television replying 403 is plugged in.
         let mut reached: Vec<(DeviceId, bool)> = Vec::new();
+        for (device, tag, result) in convert_all(&images) {
+            let mut args = Args::new();
+            args.insert("tag".into(), json!(tag));
+            match result {
+                Ok((bytes, w, h)) => {
+                    args.insert("bytes".into(), json!(bytes));
+                    args.insert("width".into(), json!(w));
+                    args.insert("height".into(), json!(h));
+                }
+                Err(e) => {
+                    // Named rather than dropped: a driver waiting on a picture that never comes
+                    // has no way to tell "still fetching" from "that URL is a 404".
+                    problems.push(format!("{tag}: {e}"));
+                    args.insert("error".into(), json!(e));
+                }
+            }
+            replies.push((device, "image_response", args));
+        }
+
         for (device, result, url, method) in fetch_all(&requests) {
             match result {
                 Ok(response) => {
@@ -1802,5 +1825,86 @@ mod stream_tests {
             "a bridge clock slightly ahead remains fresh"
         );
         assert_eq!(hue_button_age_seconds("not-a-time", 0), None);
+    }
+}
+
+/// Fetch, decode, scale and repack the pictures a driver asked for.
+///
+/// The host half of [`HostCall::Image`]. A driver says what its device draws — a 48-pixel square
+/// in RGB565, say — and gets back exactly that, with none of the image library anywhere near the
+/// sandbox. Sequential rather than parallel: this runs a handful of icons when a room's apps
+/// change, not continuously, and a thread pool for that would be machinery for nothing.
+fn convert_all(
+    wanted: &[(DeviceId, &str, &str, u32, u32, &str)],
+) -> Vec<(DeviceId, String, Result<(Vec<u8>, u32, u32), String>)> {
+    wanted
+        .iter()
+        .map(|(device, url, tag, w, h, format)| {
+            (*device, (*tag).to_string(), convert_one(url, *w, *h, format))
+        })
+        .collect()
+}
+
+fn convert_one(url: &str, w: u32, h: u32, format: &str) -> Result<(Vec<u8>, u32, u32), String> {
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return Err(format!("{w}x{h} is not a sensible icon size"));
+    }
+    let body = Http::fetch_url(url)?;
+    convert_bytes(&body, w, h, format).map_err(|e| format!("{url}: {e}"))
+}
+
+/// The half that is only pixels, so it can be tested without a network.
+pub(crate) fn convert_bytes(
+    body: &[u8],
+    w: u32,
+    h: u32,
+    format: &str,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = image::load_from_memory(body).map_err(|e| e.to_string())?;
+    // Exact, not fitted. An icon grid is a grid, and a driver that asked for a square and got a
+    // letterboxed one would have to pad it itself — with the image library it does not have.
+    let img = img.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+
+    match format {
+        "rgba" => Ok((img.to_rgba8().into_raw(), w, h)),
+        // Little-endian RGB565, which is what every small display in this house wants and what
+        // LVGL calls its native order. Flattened onto black rather than carrying alpha: these are
+        // drawn on dark chrome, and the channel would double the bytes over the wire for an edge
+        // nobody can see against it.
+        "rgb565" => {
+            let rgba = img.to_rgba8();
+            let mut out = Vec::with_capacity((w * h * 2) as usize);
+            for p in rgba.pixels() {
+                let a = u32::from(p[3]);
+                let mix = |c: u8| ((u32::from(c) * a) / 255) as u8;
+                let (r, g, b) = (mix(p[0]), mix(p[1]), mix(p[2]));
+                let v = (u16::from(r & 0xF8) << 8)
+                    | (u16::from(g & 0xFC) << 3)
+                    | u16::from(b >> 3);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok((out, w, h))
+        }
+        other => Err(format!("`{other}` is not a picture format core can produce")),
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    /// Real artwork, at the size a T2i draws. The check that matters is the byte count: RGB565 is
+    /// exactly two per pixel, and a conversion that quietly kept an alpha channel or fitted rather
+    /// than filled would come back the wrong length — which the device would render as a smear.
+    #[test]
+    fn artwork_comes_back_as_the_square_a_screen_asked_for() {
+        let png = include_bytes!("../../tests/fixtures/netflix.png");
+        let (bytes, w, h) = super::convert_bytes(png, 48, 48, "rgb565").expect("converts");
+        assert_eq!((w, h), (48, 48));
+        assert_eq!(bytes.len(), 48 * 48 * 2, "two bytes a pixel, no alpha, no padding");
+
+        let (rgba, _, _) = super::convert_bytes(png, 32, 32, "rgba").expect("converts");
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+
+        assert!(super::convert_bytes(png, 48, 48, "tiff").is_err(), "and says so when it cannot");
+        assert!(super::convert_bytes(b"not a picture", 48, 48, "rgb565").is_err());
     }
 }

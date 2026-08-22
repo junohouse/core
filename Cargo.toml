@@ -61,6 +61,14 @@ wasmtime = { version = "47.0.3", default-features = false, features = [
     "parallel-compilation",
 ] }
 
+# Decoding and scaling pictures for devices that draw them — see `HostCall::Image`. Default
+# features off: the full crate carries a decoder for every format anybody ever wrote, and a
+# controller needs the two the web actually serves artwork in.
+# `webp` is not optional in practice: the artwork CDNs actually serve is WebP whatever the URL
+# ends in — the first real icon this was pointed at came back "The image format WebP is not
+# supported" from a file called netflix.png.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
 zip = "8.6.0"
 rustls = { version = "0.23.42", features = ["ring"] }
 rustls-pki-types = { version = "1.15.1", features = ["std"] }

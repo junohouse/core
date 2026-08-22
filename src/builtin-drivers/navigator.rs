@@ -304,6 +304,14 @@ impl DriverModule for Navigator {
         match cmd {
             // The d-pad carries which key in an argument; the transport keys are their own
             // commands. Flattened to one `key` on the wire so the screen has one thing to read.
+            // The transport row, straight through under its own name. A set-top box running our
+            // UI is the thing playing, so these are its keys as much as the d-pad is.
+            "play" | "pause" | "play_pause" | "stop" | "skip_forward" | "skip_back" => {
+                vec![HostCall::Control {
+                    channel: "ui".into(),
+                    payload: serde_json::json!({ "key": cmd }),
+                }]
+            }
             "dpad" => {
                 let key = args.get("key").and_then(|k| k.as_str()).unwrap_or_default();
                 if key.is_empty() {
@@ -317,10 +325,6 @@ impl DriverModule for Navigator {
                     payload: serde_json::json!({ "key": key }),
                 }]
             }
-            "play" | "pause" | "stop" => vec![HostCall::Control {
-                channel: "ui".into(),
-                payload: serde_json::json!({ "key": cmd }),
-            }],
             // The television on the other end of the HDMI lead, and a different process on the
             // Pi entirely: `juno-cec` owns the CEC adapter and speaks HTTP. So these do not go
             // near the page's control channel — the browser could not act on a CEC message, and

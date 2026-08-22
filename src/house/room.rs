@@ -282,6 +282,11 @@ impl Runtime {
             _ => return None,
         };
 
+        // Both kinds of key go to whatever the room is showing. A navigator is a set-top box
+        // running Juno's own UI, not a menu floating over somebody else's picture — it is the
+        // source, so Play is as much its business as Down is. Where the source genuinely cannot
+        // take a transport key, the `supports` check below leaves it alone rather than guessing
+        // at another box.
         let source = self.source_binding(room)?;
         let contract = self.contract_of(source)?;
         // `play_pause` on a source that only has the two separate commands is still answerable,

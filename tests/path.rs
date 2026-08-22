@@ -610,3 +610,30 @@ fn power_on_picks_a_source_when_the_room_has_never_watched_anything() {
         "and it settled on something to show"
     );
 }
+
+#[test]
+fn the_transport_keys_go_to_the_screen_that_is_playing() {
+    let mut r = rack();
+    let remote = with_remote(&mut r);
+    let screen = with_screen(&mut r);
+
+    // A navigator is a set-top box running Juno's own UI — it *is* the source, not a menu over
+    // somebody else's picture. So the whole handset drives it: the d-pad steers it and the
+    // transport row is its own, exactly as they would be on any other box in the room.
+    r.rt.room_command(r.room, "watch", &{
+        let mut a = Args::new();
+        a.insert("source".into(), json!(screen));
+        a
+    })
+    .ok();
+
+    for key in ["up", "select", "play_pause", "stop", "skip_forward"] {
+        let out = press(&mut r.rt, remote, key);
+        assert!(
+            out.problems.is_empty() && !out.steps.is_empty(),
+            "`{key}` did not reach the screen: steps={:?} problems={:?}",
+            out.steps,
+            out.problems
+        );
+    }
+}

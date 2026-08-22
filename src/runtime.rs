@@ -278,6 +278,15 @@ pub enum Event {
     },
     /// An HTTP request a driver wants made. The I/O layer performs these; the routing logic
     /// does not change when it does.
+    /// A picture to fetch and convert for a device that draws it — see `HostCall::Image`.
+    Image {
+        device: DeviceId,
+        url: String,
+        tag: String,
+        width: u32,
+        height: u32,
+        format: String,
+    },
     Http {
         device: DeviceId,
         request: HttpRequest,
@@ -5098,6 +5107,14 @@ impl Runtime {
                     self.forget(device, &reason);
                     events.push(Event::Gone { device, reason });
                     break;
+                }
+                HostCall::Image { url, tag, width, height, format } => {
+                    // Queued exactly like an HTTP request, because that is what it starts as —
+                    // a fetch, then a decode and a resize, all far too slow to do while the
+                    // runtime lock is held. The answer comes back as an `image_response` event.
+                    let e = Event::Image { device, url, tag, width, height, format };
+                    self.outbox.push(e.clone());
+                    events.push(e);
                 }
                 HostCall::Http(request) => {
                     let e = Event::Http { device, request };
