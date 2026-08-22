@@ -131,12 +131,21 @@ pub struct RoomApp {
     /// Where to get this service's picture, as a path on this controller.
     ///
     /// Core's own `/artwork`, not the brand's URL: a screen is not necessarily on a network that
-    /// can reach the internet, and core can already fetch it. Empty for a service the catalog has
-    /// no artwork for — which a screen draws as its own placeholder rather than a broken image.
+    /// can reach the internet, and core can already fetch it. Empty where there is no picture to
+    /// be had — an HDMI input, a channel nobody has artwork for — which a screen draws as its own
+    /// placeholder rather than as a broken image.
     ///
     /// Carried here because a room's apps are drawn as pictures. The list said `{name, slug}` and
     /// nothing else, so every screen showing a room's shelf had a name and no way to find the
     /// artwork for it, and drew rows of empty tiles.
+    ///
+    /// It carries *both* sources — the catalog's picture for the service and a box's own, in that
+    /// order — so a client never has to choose between them or discover the second exists. See
+    /// [`Runtime::artwork_path`].
+    ///
+    /// **A path, not a URL.** Resolve it against the controller you are talking to. A screen is
+    /// not always on core's origin — a Pi serves its own bundle from loopback — and pasting this
+    /// straight into an `<img src>` there asks the wrong host and draws nothing.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub icon: String,
     /// One device's spelling of it, kept so another device's different spelling can be matched
@@ -1791,20 +1800,10 @@ impl Runtime {
                     None => out.push(RoomApp {
                         name: catalog.canonical(spelling),
                         slug: catalog.find(spelling).map(|a| a.slug.clone()),
-                        // Asked for by name, which is what `/artwork` matches on, and escaped
-                        // because plenty of them have a `+` in the name and one is literally
-                        // "Paramount+".
-                        icon: if catalog.icon(spelling).is_some() {
-                            format!(
-                                "/artwork?app={}",
-                                form_urlencoded::byte_serialize(
-                                    catalog.canonical(spelling).as_bytes()
-                                )
-                                .collect::<String>()
-                            )
-                        } else {
-                            String::new()
-                        },
+                        // Filled in below, once `on` is complete: the fallback is a picture off
+                        // one of the boxes, and which box has one is not known until every player
+                        // has been walked.
+                        icon: String::new(),
                         // Kept so a second box's different spelling can be matched against this
                         // entry — `same` compares what devices said, and the canonical name is
                         // not always one of those spellings.
@@ -1819,7 +1818,63 @@ impl Runtime {
             }
         }
 
+        for app in &mut out {
+            app.icon = self.artwork_path(app);
+        }
         out
+    }
+
+    /// Where to get one app's picture, as a path on this controller.
+    ///
+    /// Both halves in one query, because core is what decides between them and a client that had
+    /// to try one and fall back to the other would need a round trip to find out. The catalog
+    /// first — one tile per *service*, so a house's Netflix looks the same whichever box ends up
+    /// playing it — and a box's own artwork second, which is all there is for a sideloaded player
+    /// or a regional channel the catalog has never seen. See the `/artwork` route, which reads
+    /// them in that order.
+    ///
+    /// A **path**, not a URL, and every caller has to resolve it against the controller it is
+    /// talking to. That is not a detail: a screen is not always on core's origin — a Pi serves its
+    /// own bundle from loopback and core is somewhere else entirely — and an artwork path pasted
+    /// into an `<img src>` there asks the wrong host and draws nothing. Empty when there is no
+    /// picture to be had, which is an HDMI input or a channel nobody has artwork for.
+    fn artwork_path(&self, app: &RoomApp) -> String {
+        let catalog = self.app_catalog();
+        // The slug where the catalog knows this service, because it is short and stable; the name
+        // otherwise, which is all an uncatalogued app has. Escaped either way — plenty of these
+        // have a `+` in them and one is literally "Paramount+".
+        let service = catalog.icon(&app.reported).is_some().then(|| {
+            let key = app
+                .slug
+                .clone()
+                .unwrap_or_else(|| catalog.canonical(&app.reported));
+            format!(
+                "app={}",
+                form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
+            )
+        });
+        // The first box that has a picture for it. Any would do; the first is stable, which is
+        // what stops a rail flickering between polls.
+        let device = app.on.iter().find_map(|o| {
+            let has = self
+                .state_of(o.player)
+                .and_then(|s| s.get("app_icons").cloned())
+                .and_then(|icons| icons.as_array()?.get(o.index)?.as_str().map(str::to_string))
+                .is_some_and(|url| !url.trim().is_empty());
+            has.then(|| format!("binding={}&i={}", o.player, o.index))
+        });
+
+        match (service, device) {
+            (None, None) => String::new(),
+            (service, device) => format!(
+                "/artwork?{}",
+                [service, device]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("&")
+            ),
+        }
     }
 
     /// What one box says it has installed, in its own spelling and its own order.
