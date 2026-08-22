@@ -114,3 +114,29 @@
        border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font-size: 11.5px;
        line-height: 1.45; box-shadow: 0 6px 20px rgb(0 0 0 / .45); }
 .tip-arrow { fill: #0d0e11; }
+
+/* ------------------------------------------------------------------- picking a device */
+/* The tree, in a dialog. Rooms as headings and one row per binding, because that is the shape
+   the house is already drawn in three feet to the left — and because a `<select>` cannot show an
+   icon, a kind and a state on one line, which is what tells two identical televisions apart. */
+.picker { width:min(560px, 92vw); max-height:min(70vh, 620px); display:flex;
+          flex-direction:column; gap:8px; }
+.picker-search { background:var(--bg); color:var(--text); border:1px solid var(--line);
+                 border-radius:6px; padding:6px 10px; font:inherit; }
+.picker-search:focus { outline:none; border-color:var(--accent); }
+.picker-list { overflow-y:auto; min-height:0; margin:0 -6px; padding:0 6px; }
+.picker-room { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim);
+               font-weight:600; padding:10px 4px 4px; position:sticky; top:0;
+               background:var(--side); }
+.picker-row { display:flex; align-items:center; gap:8px; width:100%; text-align:left;
+              background:transparent; border:0; border-radius:6px; color:inherit; font:inherit;
+              padding:6px 8px; cursor:pointer; }
+.picker-row:hover { background:#ffffff0d; }
+.picker-row.on { background:var(--accent); color:#0d1420; }
+.picker-row.on .tag, .picker-row.on .picker-state { color:#0d1420cc; }
+.picker-ic { display:flex; color:var(--dim); }
+.picker-row.on .picker-ic { color:#0d1420; }
+.picker-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.picker-state { color:var(--dim); font-size:11.5px; white-space:nowrap; }
+/* The closed control: a button that reads like the value it holds rather than like a button. */
+.picker-value { display:flex; align-items:center; gap:6px; }

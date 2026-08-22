@@ -4,6 +4,7 @@ import { api, type HouseSnapshot, type Project, type Room } from "../../../api";
 import { useDialog } from "../../../components/Dialogs";
 import { Tabs, titled } from "../../../components/Tabs";
 import { useHouseEvents } from "../../../lib/ui";
+import { DevicePicker } from "../../../components/DevicePicker";
 import { Channels, DPad, Transport } from "../../../components/blocks";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
@@ -120,37 +121,30 @@ function SinkRow({ label, room, project, field, refresh }: {
   field: "video_sink" | "audio_sink";
   refresh: () => void;
 }) {
-  const current = room[field] ?? "";
   // A sink is a thing a signal can end at: a screen, or a box that can still set a volume.
-  const wanted = field === "video_sink"
+  const kinds = field === "video_sink"
     ? ["tv", "navigator", "media_player"]
     : ["receiver", "tv", "media_player"];
-  const options = project.devices
-    .flatMap((d) => d.bindings.map((b) => ({ device: d, binding: b })))
-    .filter(({ binding }) => room.bindings.includes(binding.id)
-      && wanted.includes(binding.kind));
-
-  async function pick(value: string) {
-    const r = await api.setRoomEndpoints(room.id, {
-      [field]: value === "" ? null : Number(value),
-    });
-    if (r.error) toast.error(r.error); else refresh();
-  }
 
   return (
     <tr>
       <td className="k">{label}</td>
       <td className="v">
-        <select value={current} onChange={(e) => void pick(e.target.value)}>
-          <option value="">Work it out</option>
-          {options.map(({ device, binding }) => (
-            <option key={binding.id} value={binding.id}>
-              {options.some((o) => o.device.id !== device.id)
-                ? device.name
-                : `${device.name} · ${binding.name}`}
-            </option>
-          ))}
-        </select>
+        <DevicePicker
+          project={project}
+          kinds={kinds}
+          label={label}
+          // Only bindings in this room. A sink outside it is a route the signal has no way of
+          // completing — core refuses it, and an option that cannot be chosen should not be in
+          // the list.
+          only={(binding) => room.bindings.includes(binding.id)}
+          value={room[field] ?? null}
+          clearable
+          onPick={async (binding) => {
+            const r = await api.setRoomEndpoints(room.id, { [field]: binding });
+            if (r.error) toast.error(r.error); else refresh();
+          }}
+        />
       </td>
     </tr>
   );
