@@ -73,7 +73,10 @@ capabilities = { has_cec = true, has_control = true }
 id = 2
 type = "media_output"
 name = "Audio"
-capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = true, has_volume = true, services = "url,spotify,airplay" }
+# `has_mute` because it does: `set_mute` is handled below and every report carries a mute
+# flag. Without it declared, core rejected the `mute_changed` in that report as a notification
+# the device had not said it could make — correctly, and several times a second, forever.
+capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = true, has_volume = true, has_mute = true, services = "url,spotify,airplay" }
 
 # The screen's video output. Wired in the connections graph to a TV's HDMI input; the pathfinder
 # then knows which input to switch the set to when this screen is the room's active source.
