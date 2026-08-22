@@ -152,15 +152,19 @@ impl Runtime {
     /// the LAN is scanned for it first — a bridge that is already announcing itself should
     /// never require someone to go find its IP address and type it in.
     pub fn setup_start(&mut self, driver_id: &str) -> Result<Session, String> {
-        let seed = self.mdns_seed(driver_id);
+        let seed = self.discovery_seed(driver_id);
         self.setup_start_with(driver_id, seed)
     }
 
-    /// Look for whatever this driver says it answers to, over both protocols.
+    /// Look for whatever this driver says it answers to, over every protocol it declares.
     ///
-    /// Hue announces itself over mDNS and Roku over SSDP; a controller that only spoke one
-    /// would leave half the house needing an IP address typed in by hand.
-    fn mdns_seed(&self, driver_id: &str) -> Value {
+    /// Hue announces itself over mDNS, Roku over SSDP, and a Tapo dimmer over nothing at all
+    /// until it is asked — a controller that spoke only one of the three would leave that much
+    /// of the house needing an IP address found and typed in by hand.
+    ///
+    /// Named for mDNS because that was once all it did. It is the wizard's opening scan, and
+    /// what it scans is whatever the driver's manifest declares.
+    fn discovery_seed(&self, driver_id: &str) -> Value {
         let manifest = self.manifest_of_driver(driver_id);
         let ssdp_targets = manifest
             .map(|m| m.discovery.ssdp.clone())
@@ -171,6 +175,30 @@ impl Runtime {
             crate::discovery::ssdp::scan(&ssdp_targets, std::time::Duration::from_secs(3))
         };
 
+        // The broadcast, for hardware that answers nothing else — see `discovery::udp`. Only
+        // this driver's own queries: the survey sweeps the whole catalog because it is drawing
+        // a list of everything, and a wizard already knows which driver it is opening for.
+        let udp_rules = manifest.map(|m| m.discovery.udp.clone()).unwrap_or_default();
+        let udp_wants: Vec<crate::discovery::udp::Want> = udp_rules
+            .iter()
+            .filter_map(|rule| {
+                Some(crate::discovery::udp::Want {
+                    port: rule.port,
+                    payload: rule.payload().filter(|_| rule.port != 0)?,
+                })
+            })
+            .collect();
+        let udp: Vec<driver_sdk::udp::Found> = if udp_wants.is_empty() {
+            Vec::new()
+        } else {
+            crate::discovery::udp::scan(&udp_wants, std::time::Duration::from_secs(3))
+                .into_iter()
+                // The same rules the survey matches by. Without this a Tapo wizard opened on a
+                // network with Kasa plugs on it would seed itself with the plugs.
+                .filter(|found| udp_rules.iter().any(|rule| rule.matches(found)))
+                .collect()
+        };
+
         let rules = manifest
             .map(|m| m.discovery.mdns.clone())
             .unwrap_or_default();
@@ -179,10 +207,10 @@ impl Runtime {
             .map(|rule| rule.service.clone())
             .collect::<Vec<_>>();
         if types.is_empty() {
-            return if ssdp.is_empty() {
+            return if ssdp.is_empty() && udp.is_empty() {
                 Value::Null
             } else {
-                json!({ "ssdp_candidates": ssdp })
+                json!({ "ssdp_candidates": ssdp, "udp_candidates": udp })
             };
         }
         // Two seconds is not enough: browsing finds the service, and resolving it into an
@@ -196,10 +224,10 @@ impl Runtime {
             .into_iter()
             .filter(|f| rules.iter().any(|rule| rule.matches(&f.service, &f.txt)))
             .collect::<Vec<_>>();
-        if found.is_empty() && ssdp.is_empty() {
+        if found.is_empty() && ssdp.is_empty() && udp.is_empty() {
             return Value::Null;
         }
-        json!({ "mdns_candidates": found, "ssdp_candidates": ssdp })
+        json!({ "mdns_candidates": found, "ssdp_candidates": ssdp, "udp_candidates": udp })
     }
 
     /// Begin a flow already knowing something — used to browse a bridge that is set up
@@ -256,11 +284,8 @@ impl Runtime {
         if matches!(
             session.step,
             SetupStep::Instruct { .. } | SetupStep::Form { .. } | SetupStep::Wait { .. }
-        ) && let Some(found) = self.mdns_seed(&session.driver_id).get("mdns_candidates")
-        {
-            let mut state = session.state.as_object().cloned().unwrap_or_default();
-            state.insert("mdns_candidates".into(), found.clone());
-            session.state = Value::Object(state);
+        ) {
+            refresh_candidates(&mut session.state, self.discovery_seed(&session.driver_id));
         }
         self.run_flow(session, input, false)
     }
@@ -1467,12 +1492,37 @@ fn parse(body: &str) -> Value {
 // — see [`drive_shared`] — so pairing a device no longer stops every room while somebody walks
 // over to press a button.
 
+/// Fold a fresh scan's candidates into a flow that is mid-conversation.
+///
+/// All three protocols, not just mDNS. This carried only `mdns_candidates` for as long as mDNS
+/// was the only thing scanned here, which quietly meant a Roku's SSDP answer and a Tapo's
+/// broadcast reply were found by the rescan and then dropped on the floor — so a driver whose
+/// hardware answers either one got the empty seed it already had, which is the exact failure
+/// the rescan exists to prevent.
+///
+/// Absent keys are left alone rather than overwritten with nothing: a scan that found nothing
+/// this time is not evidence that what the last one found has gone away, and the flow may be
+/// sitting on a screen precisely because the device is mid-reboot.
+fn refresh_candidates(state: &mut Value, found: Value) {
+    let Some(found) = found.as_object() else {
+        return;
+    };
+    let mut object = state.as_object().cloned().unwrap_or_default();
+    for key in ["mdns_candidates", "ssdp_candidates", "udp_candidates"] {
+        if let Some(value) = found.get(key).filter(|v| !matches!(v, Value::Array(a) if a.is_empty()))
+        {
+            object.insert(key.into(), value.clone());
+        }
+    }
+    *state = Value::Object(object);
+}
+
 /// What a fresh flow starts from: whatever mDNS is announcing for this driver right now.
 ///
 /// Split out so the scan happens before the job does, with the answer carried in rather than
 /// fetched under a lock.
 pub fn start_seed(rt: &Runtime, driver_id: &str) -> Value {
-    rt.mdns_seed(driver_id)
+    rt.discovery_seed(driver_id)
 }
 
 /// What browsing an existing bridge starts from: the bridge's own settings, so the driver can
@@ -1542,12 +1592,8 @@ pub fn resume(
         session.step,
         SetupStep::Instruct { .. } | SetupStep::Form { .. } | SetupStep::Wait { .. }
     ) {
-        let found = { rt.lock().mdns_seed(&session.driver_id) };
-        if let Some(found) = found.get("mdns_candidates") {
-            let mut state = session.state.as_object().cloned().unwrap_or_default();
-            state.insert("mdns_candidates".into(), found.clone());
-            session.state = Value::Object(state);
-        }
+        let found = { rt.lock().discovery_seed(&session.driver_id) };
+        refresh_candidates(&mut session.state, found);
     }
     drive_shared(rt, session, input, false, say, stop)
 }
