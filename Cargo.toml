@@ -13,6 +13,9 @@
 opt-level = 2
 codegen-units = 16
 
+[profile.dev]
+incremental = false
+
 [package]
 name = "junod"
 version = "0.1.0"
