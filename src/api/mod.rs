@@ -590,6 +590,7 @@ async fn serve_async(
         .with_state(app);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let stopping = Arc::clone(&rt);
     // Stops on Ctrl-C or `docker stop` rather than being killed where it stands.
     //
     // What that buys is not a tidier log line: `main` holds a guard whose `Drop` kills the
@@ -598,7 +599,7 @@ async fn serve_async(
     // something that is gone — so the *next* controller starts beside a listener that answers
     // every request with a 502. Returning from here is what lets the guard run.
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let interrupt = tokio::signal::ctrl_c();
             #[cfg(unix)]
             {
@@ -625,10 +626,36 @@ async fn serve_async(
             // ignoring the signal.
             //
             // A short grace, then go. Anything still connected after this is a stream, not
-            // work worth waiting on. The children clean themselves up either way: both the
-            // configurator and every adapter stop when their parent goes.
-            tokio::spawn(async {
+            // work worth waiting on.
+            //
+            // Stopping the adapters on the way out, explicitly. `std::process::exit` runs no
+            // destructors, so the guard that would have done it — `Adapter::drop` — never
+            // fires on this path, and a Node process holding a Zigbee radio was left behind on
+            // every signalled shutdown. Three of them were found at 100% of a CPU each,
+            // running out of plugin directories that had since been deleted.
+            // A backstop under the backstop. Stopping the adapters takes the runtime lock and
+            // then each adapter's, and a shutdown that can hang is not a shutdown — which is
+            // the exact bug this whole path exists to fix, one process further down. Whatever
+            // happens above, this ends it.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                std::process::exit(0);
+            });
+
+            let leaving = Arc::clone(&stopping);
+            tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                // `try_lock` rather than `lock`: this is the path taken when something is
+                // already wedged, and blocking here would trade an orphaned adapter for a
+                // controller that never exits at all. A few attempts, then go regardless —
+                // adapters that survive stop themselves when they notice they are orphans.
+                for _ in 0..10 {
+                    if let Some(mut rt) = leaving.try_lock_for(std::time::Duration::from_millis(50))
+                    {
+                        rt.adapters.stop_all();
+                        break;
+                    }
+                }
                 std::process::exit(0);
             });
         })
@@ -4983,7 +5010,15 @@ fn route(
                     }))
                 })
                 .collect();
-            json!({ "room": id, "images": images })
+            // Whether this is a choice or a dump. `room_apps` already returns the shelf when
+            // there is one, so the list is right either way — but a screen drawing eight of
+            // thirty-three should know it is showing an arbitrary eight of what a television
+            // happens to report, not the eight somebody picked. See `Room::shelf`.
+            json!({
+                "room": id,
+                "curated": rt.shelved_apps(id).is_some(),
+                "images": images,
+            })
         }
 
         ("POST", "/room/endpoints") => {
