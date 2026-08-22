@@ -11,8 +11,14 @@ import type { Device, Project, Room } from "../../api";
 // resolves paths itself and does not guess at one. Type-only imports are erased and need none.
 import { isBridge, roomOf } from "../../lib/project.ts";
 
-/** Infrastructure, drawn above the rooms rather than filed in one of them. */
-export const bridgesOf = (project: Project) => project.devices.filter(isBridge);
+/** Infrastructure, drawn above the rooms rather than filed in one of them.
+ *
+ *  Only the ones at the top. A bridge can sit under another — an adapter is a device now and its
+ *  radios hang beneath it — and those are drawn by the row that owns them, from `children`.
+ *  Listing every bridge here as well put the adapter and its own access point side by side under
+ *  `Bridges`, as though they were two unrelated systems. */
+export const bridgesOf = (project: Project) =>
+  project.devices.filter((d) => isBridge(d) && !d.parent);
 
 /** A grouped light is drawn under its group, not beside it — the group is where somebody
  *  reaches for it now. It keeps its room, so this hides it from the room's top level only. */

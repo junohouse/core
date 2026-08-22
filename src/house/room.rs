@@ -128,6 +128,17 @@ pub struct RoomApp {
     pub name: String,
     /// The catalog's stable id, when it is a service the catalog knows.
     pub slug: Option<String>,
+    /// Where to get this service's picture, as a path on this controller.
+    ///
+    /// Core's own `/artwork`, not the brand's URL: a screen is not necessarily on a network that
+    /// can reach the internet, and core can already fetch it. Empty for a service the catalog has
+    /// no artwork for — which a screen draws as its own placeholder rather than a broken image.
+    ///
+    /// Carried here because a room's apps are drawn as pictures. The list said `{name, slug}` and
+    /// nothing else, so every screen showing a room's shelf had a name and no way to find the
+    /// artwork for it, and drew rows of empty tiles.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
     /// One device's spelling of it, kept so another device's different spelling can be matched
     /// against this entry. Not for showing to anybody — that is `name`.
     #[serde(skip)]
@@ -1756,6 +1767,20 @@ impl Runtime {
                     None => out.push(RoomApp {
                         name: catalog.canonical(spelling),
                         slug: catalog.find(spelling).map(|a| a.slug.clone()),
+                        // Asked for by name, which is what `/artwork` matches on, and escaped
+                        // because plenty of them have a `+` in the name and one is literally
+                        // "Paramount+".
+                        icon: if catalog.icon(spelling).is_some() {
+                            format!(
+                                "/artwork?app={}",
+                                form_urlencoded::byte_serialize(
+                                    catalog.canonical(spelling).as_bytes()
+                                )
+                                .collect::<String>()
+                            )
+                        } else {
+                            String::new()
+                        },
                         // Kept so a second box's different spelling can be matched against this
                         // entry — `same` compares what devices said, and the canonical name is
                         // not always one of those spellings.
