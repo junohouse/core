@@ -5,7 +5,7 @@ import { dragPayload, draggedDevices } from "../../lib/dragsel";
 import { activate, cx } from "../../lib/ui";
 import { classIcon, RoomIcon, Twisty } from "../../components/icons";
 import { Tip } from "../../components/Dialogs";
-import { bridgesOf, devicesIn, unplacedOf } from "./tree";
+import { bridgesOf, devicesIn, summaryOf, unplacedOf } from "./tree";
 import type { MenuTarget, Sel } from "./SystemDesign";
 
 /** Dragging several rows should look like several rows, or the drag says "one" while the
@@ -194,7 +194,7 @@ export function SystemTree({
   );
 }
 
-export function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, onPick,
+function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, onPick,
                       onMenu, showRoom }: {
   device: Device; project: Project; depth: number;
   sel: Sel; marked: Set<number>;
@@ -278,7 +278,7 @@ export function DeviceNode({ device, project, depth, sel, marked, expanded, onEx
         <span className="tw-meta">
           {showRoom
             ? device.bindings.map((b) => b.room).find(Boolean) ?? "no room"
-            : device.bindings.map((b) => b.state).filter((s) => s !== "—")[0] ?? ""}
+            : summaryOf(device)}
         </span>
       </div>
 

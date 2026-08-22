@@ -7,7 +7,9 @@
  */
 
 import type { Device, Project, Room } from "../../api";
-import { isBridge, roomOf } from "../../lib/project";
+// Explicit extension so the `.check.ts` harness can load this: `node --experimental-strip-types`
+// resolves paths itself and does not guess at one. Type-only imports are erased and need none.
+import { isBridge, roomOf } from "../../lib/project.ts";
 
 /** Infrastructure, drawn above the rooms rather than filed in one of them. */
 export const bridgesOf = (project: Project) => project.devices.filter(isBridge);
@@ -43,4 +45,21 @@ export function visibleDevices(project: Project, expansion: {
   }
   unplacedOf(project).forEach(walk);
   return out;
+}
+
+/** The one line about a device, chosen from whichever of its bindings is actually answering the
+ *  question somebody asked by looking at it.
+ *
+ *  This took the first binding with anything to say, which is the first one its manifest happens
+ *  to declare. A VIZIO declares the player first and the television second, so a set that was on
+ *  and showing HDMI 2 was summarised as "stopped" — true of SmartCast, which was not playing
+ *  anything, and the opposite of true about the television in the room.
+ *
+ *  Power comes first because "is it on" is the first thing anybody wants to know, and the
+ *  binding that reports `on` is the one that can answer it.
+ */
+export function summaryOf(device: Device): string {
+  const said = device.bindings.filter((b) => b.state && b.state !== "—");
+  const powered = said.find((b) => b.values.on !== undefined);
+  return (powered ?? said[0])?.state ?? "";
 }
