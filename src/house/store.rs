@@ -2208,6 +2208,19 @@ impl Runtime {
                 if moved == 1 { "" } else { "s" }
             ));
         }
+        // A screen adopted while CEC was two buttons on the navigator has no link device. Grown
+        // here rather than left to the installer, who has no way of knowing it is missing: the
+        // controls simply are not there and nothing says why. Done after the project is in place
+        // so `has_cec` can be read off the resolved contract.
+        //
+        // Collected first, because creating one borrows the runtime.
+        let screens: Vec<crate::driver::DeviceId> = project
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == crate::builtin_drivers::navigator::DRIVER_ID)
+            .map(|d| d.id)
+            .collect();
+
         // The same, for screens adopted while a navigator was named after its hostname.
         let renamed = project.rename_machine_named_navigators();
         if renamed > 0 {
@@ -2283,6 +2296,19 @@ impl Runtime {
             let id = a.id;
             self.put_automation(a);
             self.bump_automation_counter(id);
+        }
+
+        // Last, because it reads resolved contracts and creates devices: both need the project to
+        // be fully in place. A screen that already has its link gets nothing.
+        let grown = screens
+            .into_iter()
+            .filter(|screen| self.ensure_cec_link(*screen).is_some())
+            .count();
+        if grown > 0 {
+            problems.push(format!(
+                "gave {grown} screen{} the CEC link that drives its television",
+                if grown == 1 { "" } else { "s" }
+            ));
         }
         problems
     }

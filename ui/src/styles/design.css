@@ -353,11 +353,8 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 /* --------------------------------------------------------------- driving a room by hand */
 /* Rows of room commands. `act` is the ordinary button; `on` is the one the room is currently
    doing, which is the only thing on this pane that is state rather than a control. */
-/* `.section` is only a flex row inside `.ctl-block`, and this pane has none — so a heading that
-   wanted something on its right got it run onto the end of the word instead. */
-.room-section { display:flex; align-items:baseline; gap:6px; }
-.room-section > span { margin-left:auto; text-transform:none; letter-spacing:0; color:var(--dim); }
 
-.room-keys { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 4px; }
-.room-keys .act.on { border-color:var(--accent); color:var(--text); }
-.room-keys .act:disabled { opacity:.45; cursor:not-allowed; }
+/* A device that is there and is not the control path. Struck out rather than hidden: the wire
+   has not gone anywhere, and a row that vanished would leave somebody hunting for a device they
+   remember adopting. The tooltip carries the reason. */
+.tw-label.struck { text-decoration:line-through; text-decoration-thickness:1px; opacity:.6; }

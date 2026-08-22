@@ -791,6 +791,7 @@ primary = true
 
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
     junod::builtin_drivers::navigator::load(&mut rt).unwrap();
+    junod::builtin_drivers::cec::load(&mut rt).unwrap();
     for manifest in [OVER_IP, OVER_IR] {
         rt.load_driver(
             Manifest::parse(manifest).unwrap(),
@@ -807,10 +808,17 @@ primary = true
     let screen_binding = rt.project.binding_of(screen, 1).unwrap();
     rt.project.assign(den, screen_binding);
 
-    // Alone in the room, the screen's CEC link is the only thing that can reach the set.
-    let status = rt.cec_status(screen_binding).expect("a screen with a CEC link");
+    // The link is made for the screen rather than added by hand — there is nothing to discover,
+    // because a screen plugged into a television has one by construction.
+    let link_device = rt.ensure_cec_link(screen).expect("a screen with a CEC line gets a link");
+    let link = rt.cec_link_of(screen).expect("and it hangs under that screen");
+    assert_eq!(rt.project.device(link_device).and_then(|d| d.parent), Some(screen));
+    assert!(rt.ensure_cec_link(screen).is_none(), "and only once");
+
+    // Alone in the room, that link is the only thing that can reach the set.
+    let status = rt.cec_status(link).expect("a CEC link");
     assert!(status.in_use, "nothing else can reach the television");
-    assert_eq!(rt.cec_controller(den), Some(screen_binding));
+    assert_eq!(rt.cec_controller(den), Some(link));
 
     // A television reached by an emitter changes nothing: it can be told and not asked, which is
     // the same thing CEC can do and no reason to prefer it.
@@ -818,7 +826,7 @@ primary = true
     let blaster_binding = rt.project.binding_of(blaster, 1).unwrap();
     rt.project.assign(den, blaster_binding);
     assert!(
-        rt.cec_status(screen_binding).unwrap().in_use,
+        rt.cec_status(link).unwrap().in_use,
         "an IR-only set is not a control path CEC should defer to"
     );
 
@@ -826,7 +834,7 @@ primary = true
     let smart = rt.add_device("test.tv.ip", "Networked TV").unwrap();
     let smart_binding = rt.project.binding_of(smart, 1).unwrap();
     rt.project.assign(den, smart_binding);
-    let status = rt.cec_status(screen_binding).expect("a screen with a CEC link");
+    let status = rt.cec_status(link).expect("a CEC link");
     assert!(!status.in_use);
     assert!(
         status.why.contains("Networked TV"),

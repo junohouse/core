@@ -328,29 +328,9 @@ impl DriverModule for Navigator {
                     payload: serde_json::json!({ "key": key }),
                 }]
             }
-            // The television on the other end of the HDMI lead, and a different process on the
-            // Pi entirely: `juno-cec` owns the CEC adapter and speaks HTTP. So these do not go
-            // near the page's control channel — the browser could not act on a CEC message, and
-            // the agent that can is not a browser. Two directions on one wire, two listeners,
-            // two transports.
-            "tv_power" => match cec(inst, "/power", serde_json::json!({
-                "on": args.get("on").and_then(Value::as_bool).unwrap_or(true),
-            })) {
-                Some(call) => vec![call],
-                None => vec![HostCall::Log {
-                    level: "warn".into(),
-                    msg: "this screen has no address, so its CEC agent cannot be reached".into(),
-                }],
-            },
-            // "Make this Pi the thing on screen" — which is how a set is switched to the input a
-            // device is plugged into without anybody knowing which input that is.
-            "tv_select" => match cec(inst, "/source", serde_json::json!({})) {
-                Some(call) => vec![call],
-                None => vec![HostCall::Log {
-                    level: "warn".into(),
-                    msg: "this screen has no address, so its CEC agent cannot be reached".into(),
-                }],
-            },
+            // The television on the other end of the HDMI lead is not this device. It has one of
+            // its own — see `super::cec` — because it is neither the screen nor the set, and on
+            // this contract `tv_power` read as a way to turn the screen off.
             // Still worth saying out loud rather than swallowing: the contract gates commands by
             // capability, so anything arriving here that is not above is a real mismatch.
             other => vec![HostCall::Log {
@@ -360,29 +340,6 @@ impl DriverModule for Navigator {
         }
     }
 }
-
-/// A request to this screen's CEC agent.
-///
-/// Same box as the screen, its own port: `juno-cec` announces itself separately and holds
-/// `/dev/cec0`, because the browser showing the OSD has no business owning a hardware bus. The
-/// address is the screen's own, which is the only thing this driver knows about where it lives.
-fn cec(inst: &Instance, path: &str, body: Value) -> Option<HostCall> {
-    let address = inst.property("Address").as_str()?.to_string();
-    if address.is_empty() {
-        return None;
-    }
-    // Port-less: the property is a host, and the agent's port is its own business, not something
-    // an installer should have to type.
-    let host = address.split(':').next().unwrap_or(&address);
-    let mut request = driver_sdk::HttpRequest::new("POST", format!("http://{host}:{CEC_PORT}{path}"));
-    request.headers.push(("content-type".into(), "application/json".into()));
-    request.body = Some(body.to_string());
-    Some(HostCall::Http(request))
-}
-
-/// Where `juno-cec` listens. Fixed rather than discovered: it ships in the same image as the
-/// screen, so a screen at a known address has its agent at a known port.
-const CEC_PORT: u16 = 7460;
 
 /// Whatever announced itself, with an address as the fallback.
 ///
@@ -609,7 +566,7 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
             .to_string()
     };
     let mac = txt("mac");
-    let model = txt("model");
+    let _model = txt("model");
     let name = txt("name");
 
     let mut properties: BTreeMap<String, Value> = BTreeMap::new();

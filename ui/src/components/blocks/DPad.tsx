@@ -22,18 +22,21 @@ const ARROW: Record<string, string> = { up: "▲", down: "▼", left: "◀", rig
  * `keys` is what the thing being driven actually declares, so a player without `info` gets no
  * `info` button rather than a dead one. Pass the contract's own list and nothing else.
  */
-export function DPad({ keys, send, busy = false, title = "Navigation" }: {
+export function DPad({ keys, send, busy = false, title = "Navigation", className = "" }: {
   keys: readonly string[];
   send: (key: string) => void;
   busy?: boolean;
   /** Empty draws no heading, for a pane that has already said what this is. */
   title?: string;
+  /** Extra classes on the block itself. `wide` makes it span a `.ctl` grid rather than
+   *  sitting in one 320px track — for the blocks that need the room. */
+  className?: string;
 }) {
   if (keys.length === 0) return null;
   const extra = keys.filter((k) => !CROSS.includes(k));
 
   return (
-    <div className="ctl-cmd">
+    <div className={`ctl-cmd ${className}`.trim()}>
       {title && <label>{title}</label>}
       <div className="dpad">
         {CROSS.map((k, i) =>

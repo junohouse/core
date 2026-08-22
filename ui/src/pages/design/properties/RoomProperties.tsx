@@ -482,40 +482,47 @@ function RoomControls({ room }: { room: Room }) {
   const on = players.find((p) => p.feeding);
 
   return (
-    <>
-      <div className="section room-section" style={{ marginTop: 0 }}>
-        Source
-        <span>{on ? `${on.name}${on.app ? ` · ${on.app}` : ""}` : "nothing playing"}</span>
+    // The same wall of cards a device's Controls pane is. `.ctl` tiles its direct children and
+    // gives each one a frame, so every block here is a card for free and the two panes read as
+    // one product rather than as a room screen somebody laid out by hand.
+    <div className="ctl">
+      {/* Wide, because it is what somebody came here to press — and because a row of source
+          names wraps badly inside one 320px track. */}
+      <div className="ctl-cmd wide">
+        <label>
+          Source
+          <span className="tag">
+            {on ? `${on.name}${on.app ? ` · ${on.app}` : ""}` : "nothing playing"}
+          </span>
+        </label>
+        {players.length === 0
+          ? <p className="empty">Nothing in this room can play anything yet.</p>
+          : (
+            <div className="ctl-row wrap">
+              {players.map((p) => (
+                <button key={p.binding}
+                        className={`act${p.feeding ? " primary" : ""}`}
+                        // A player another room is watching is still offered — it is the owner's
+                        // house — but it says so, because taking it is visible from that room.
+                        title={p.busy ? "another room is watching through this" : undefined}
+                        onClick={() => void send(p.signal === "audio" ? "listen" : "watch",
+                                                 { source: p.binding })}>
+                  {p.name}{p.busy ? " ·" : ""}
+                </button>
+              ))}
+              <button className="act" onClick={() => void send("off")}>Everything off</button>
+            </div>
+          )}
       </div>
-      {players.length === 0
-        ? <p className="empty">Nothing in this room can play anything yet.</p>
-        : (
-          <div className="room-keys">
-            {players.map((p) => (
-              <button key={p.binding}
-                      className={`act${p.feeding ? " on" : ""}`}
-                      // A player another room is watching is still offered — it is the owner's
-                      // house — but it says so, because taking it is visible from the other room.
-                      title={p.busy ? "another room is watching through this" : undefined}
-                      onClick={() => void send(p.signal === "audio" ? "listen" : "watch",
-                                               { source: p.binding })}>
-                {p.name}{p.busy ? " ·" : ""}
-              </button>
-            ))}
-            <button className="act" onClick={() => void send("off")}>Everything off</button>
-          </div>
-        )}
 
       {/* The room's rail, as the same artwork tiles a box's own channels are drawn with. Asked
-          for by the catalog's slug rather than by position in some box's list — this is one tile
-          per service, however many players have it. */}
+          for by the path core hands over, which already carries both the catalog's picture and a
+          box's own — see `RoomApp.icon`. */}
       <Channels
+        className="wide"
         apps={apps.map((a) => a.name)}
         playing={on?.app ?? null}
-        artwork={(name) => {
-          const slug = apps.find((a) => a.name === name)?.slug;
-          return slug ? `/artwork?app=${encodeURIComponent(slug)}` : null;
-        }}
+        artwork={(name) => apps.find((a) => a.name === name)?.icon || null}
         send={(app) => void send("launch_app", { app })}
       />
 
@@ -523,18 +530,20 @@ function RoomControls({ room }: { room: Room }) {
           `components/blocks`. A room forwards them to whichever box it is watching, so drawing
           them differently here would make the same nine keys look like three different things.
           The lists are what core says a room takes, so a command added there appears here. */}
-      <DPad keys={KEYS} send={(key) => void send("dpad", { key })} title="" />
-      <Transport commands={TRANSPORT} send={(c) => void send(c)} title="" />
+      <DPad keys={KEYS} send={(key) => void send("dpad", { key })} />
+      <Transport commands={TRANSPORT} send={(c) => void send(c)} />
 
-      <div className="section">Volume</div>
-      <div className="room-keys">
-        <button className="act" onClick={() => void send("volume_down")}>Volume −</button>
-        <button className="act" onClick={() => void send("volume_up")}>Volume +</button>
-        <button className="act" onClick={() => void send("set_mute", { mute: true })}>Mute</button>
-        <button className="act" onClick={() => void send("set_mute", { mute: false })}>Unmute</button>
+      <div className="ctl-cmd">
+        <label>Volume</label>
+        <div className="ctl-row wrap">
+          <button className="act" onClick={() => void send("volume_down")}>Volume −</button>
+          <button className="act" onClick={() => void send("volume_up")}>Volume +</button>
+          <button className="act" onClick={() => void send("set_mute", { mute: true })}>Mute</button>
+          <button className="act" onClick={() => void send("set_mute", { mute: false })}>Unmute</button>
+        </div>
       </div>
 
-      {said && <p className="hint">Sent {said.replace(/_/g, " ")}.</p>}
-    </>
+      {said && <p className="hint wide">Sent {said.replace(/_/g, " ")}.</p>}
+    </div>
   );
 }

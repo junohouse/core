@@ -437,7 +437,15 @@ export type HouseSnapshot = {
     aliases: string[];
     devices: HouseSnapshotDevice[];
     /** What the room is offering to watch — its shelf, or everything its players can reach. */
-    apps?: { name: string; slug: string | null; available: boolean }[];
+    apps?: {
+      name: string;
+      slug: string | null;
+      /** Where to get its picture, as a path on the controller — resolve it against the API
+       *  base. Both sources already decided by core: the catalog's artwork for the service, and
+       *  a box's own where the catalog has none. Empty where there is no picture to be had. */
+      icon?: string;
+      available: boolean;
+    }[];
     players?: HouseSnapshotPlayer[];
   }[];
   testing_mode: boolean;
