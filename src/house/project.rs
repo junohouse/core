@@ -422,8 +422,9 @@ pub struct Project {
 }
 
 /// What a screen's CEC link is called. Not the screen's name again: it is drawn under that
-/// screen, which is the one place repeating it cannot help.
-pub const CEC_LINK_NAME: &str = "Television";
+/// screen, which is the one place repeating it cannot help — and not "Television" either, which
+/// is the thing at the far end rather than this.
+pub const CEC_LINK_NAME: &str = "CEC Controller";
 
 /// A point on the connections canvas, in its own coordinates. Not meters, not pixels: the
 /// canvas is zoomable and the numbers only ever mean something relative to each other.
@@ -757,7 +758,10 @@ impl Project {
     /// the one being fixed.
     ///
     /// Returns how many were renamed, so a restore can say so out loud.
-    pub(crate) fn rename_machine_named_navigators(&mut self) -> usize {
+    pub(crate) fn rename_machine_named_navigators(
+        &mut self,
+        manifests: &BTreeMap<String, Vec<Option<String>>>,
+    ) -> usize {
         let mut renamed = 0;
         // Devices and bindings are edited together, so the device list is walked by value and the
         // bindings reached through `self` — which the borrow checker will not allow with both
@@ -799,16 +803,31 @@ impl Project {
             //
             // Only the prefix, and only where it matches exactly: a binding somebody renamed by
             // hand does not start with the old device name and is left alone.
-            let now = device.name.clone();
-            for binding in &mut self.bindings {
-                if binding.device != device.id {
+            // Whatever the old device name was doing on them, it comes off. A binding whose
+            // name was built from it — `{device} {proxy}` at adoption — becomes the proxy's own
+            // name, which is what a driver that bothered to name its proxies meant. One somebody
+            // typed by hand does not start with the old name and is left alone.
+            let proxies: Vec<Option<String>> = manifests
+                .get(&device.driver_id)
+                .map(|m: &Vec<Option<String>>| m.clone())
+                .unwrap_or_default();
+            let mine: Vec<BindingId> = self
+                .bindings
+                .iter()
+                .filter(|b| b.device == device.id)
+                .map(|b| b.id)
+                .collect();
+            for (i, id) in mine.iter().enumerate() {
+                let Some(binding) = self.bindings.iter_mut().find(|b| b.id == *id) else {
+                    continue;
+                };
+                if binding.name != was && !binding.name.starts_with(&was) {
                     continue;
                 }
-                if binding.name == was {
-                    binding.name = now.clone();
-                } else if let Some(rest) = binding.name.strip_prefix(&was) {
-                    binding.name = format!("{now}{rest}");
-                }
+                binding.name = match proxies.get(i).cloned().flatten() {
+                    Some(proxy) => proxy,
+                    None => device.name.clone(),
+                };
             }
         }
         self.devices = devices;
@@ -823,6 +842,57 @@ impl Project {
     /// that screen, where saying its name again is the one place it cannot help.
     ///
     /// Returns how many were changed.
+    /// Take a device's name back off the bindings that were built from it.
+    ///
+    /// A device with several proxies had them named `{device} {proxy}` at adoption, which was for
+    /// a flat list. They are drawn under that device now, where its name said twice is the one
+    /// place it cannot help — so a binding that starts with it goes back to what its manifest
+    /// called the proxy.
+    ///
+    /// Scoped to the drivers named here rather than run over the house. Every multi-proxy device
+    /// in a project has names of this shape, and rewriting all of them because the tree changed
+    /// is a bigger edit than anybody asked for; new adoptions get the shorter name on their own
+    /// — see `Runtime::adopt_under`.
+    ///
+    /// Nothing references a binding by name, so this is display only. One somebody typed by hand
+    /// does not start with the device's name and is left alone.
+    pub(crate) fn tidy_binding_names(
+        &mut self,
+        manifests: &BTreeMap<String, Vec<Option<String>>>,
+        drivers: &[&str],
+    ) -> usize {
+        let mut tidied = 0;
+        let devices: Vec<(DeviceId, String, String)> = self
+            .devices
+            .iter()
+            .filter(|d| drivers.contains(&d.driver_id.as_str()))
+            .map(|d| (d.id, d.name.clone(), d.driver_id.clone()))
+            .collect();
+        for (device, name, driver) in devices {
+            let proxies = manifests.get(&driver).cloned().unwrap_or_default();
+            let mine: Vec<BindingId> = self
+                .bindings
+                .iter()
+                .filter(|b| b.device == device)
+                .map(|b| b.id)
+                .collect();
+            for (i, id) in mine.iter().enumerate() {
+                let Some(proxy) = proxies.get(i).cloned().flatten() else {
+                    continue;
+                };
+                let Some(binding) = self.bindings.iter_mut().find(|b| b.id == *id) else {
+                    continue;
+                };
+                if binding.name == proxy || !binding.name.starts_with(&name) {
+                    continue;
+                }
+                binding.name = proxy;
+                tidied += 1;
+            }
+        }
+        tidied
+    }
+
     pub(crate) fn tidy_cec_links(&mut self) -> usize {
         let links: Vec<DeviceId> = self
             .devices
@@ -1092,18 +1162,25 @@ mod tests {
         }"#;
 
         let mut project: Project = serde_json::from_str(saved).expect("an old project parses");
-        assert_eq!(project.rename_machine_named_navigators(), 1);
+        let proxies = BTreeMap::from([(
+            "juno.ui.navigator".to_string(),
+            vec![Some("Navigator".to_string()), Some("Media Output".to_string())],
+        )]);
+        assert_eq!(project.rename_machine_named_navigators(&proxies), 1);
 
         assert_eq!(project.device(4).map(|d| d.name.as_str()), Some("Navigator 45AA"));
         let named = |id: BindingId| project.binding(id).map(|b| b.name.clone());
-        assert_eq!(named(40).as_deref(), Some("Navigator 45AA Screen"));
-        assert_eq!(named(41).as_deref(), Some("Navigator 45AA Audio"));
+        assert_eq!(
+            named(40).as_deref(), Some("Navigator"),
+            "a binding built from the old device name goes back to what its manifest called it"
+        );
+        assert_eq!(named(41).as_deref(), Some("Media Output"));
         assert_eq!(
             named(42).as_deref(),
             Some("The one by the window"),
             "a binding somebody named by hand does not start with the old device name"
         );
 
-        assert_eq!(project.rename_machine_named_navigators(), 0, "and only once");
+        assert_eq!(project.rename_machine_named_navigators(&proxies), 0, "and only once");
     }
 }

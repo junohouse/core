@@ -3,6 +3,7 @@ import { House, Plus, Router, TriangleAlert, Wand2 } from "lucide-react";
 import type { Device, Project, Room } from "../../api";
 import { dragPayload, draggedDevices } from "../../lib/dragsel";
 import { activate, cx } from "../../lib/ui";
+import { ownedByItsParent } from "../../lib/project";
 import { classIcon, RoomIcon, Twisty } from "../../components/icons";
 import { Tip } from "../../components/Dialogs";
 import { bridgesOf, devicesIn, summaryOf, unplacedOf } from "./tree";
@@ -289,7 +290,10 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
           </Tip>
         )}
         <span className="tw-meta">
-          {showRoom
+          {/* A device its parent owns has no room of its own and is not looking for one — a
+              screen's CEC line is wherever that screen is. "no room" beside it reads as
+              something left unfiled, which is the one thing it is not. */}
+          {showRoom && !ownedByItsParent(project, device)
             ? device.bindings.map((b) => b.room).find(Boolean) ?? "no room"
             : summaryOf(device)}
         </span>

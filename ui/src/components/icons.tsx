@@ -1,6 +1,6 @@
 import {
   Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, ChevronDown, ChevronRight, CircleDot,
-  Cpu, Dumbbell, Gamepad, Gamepad2,
+  Cpu, Dumbbell, Gamepad, Gamepad2, Monitor,
   Gauge, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, RadioTower, Router, Sofa,
   ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine,
   Warehouse,
@@ -22,7 +22,15 @@ export function classIcon(kind: string, size = 14) {
     case "security_partition": return <ShieldCheck {...p} />;
     case "media_player": return <MonitorSpeaker {...p} />;
     case "tv": return <Tv {...p} />;
-    case "remote": return <Gamepad {...p} />;
+    // A screen somebody navigates, which is not a speaker — it fell to the default and looked
+    // like one, beside the audio half of the same device, which also looked like one.
+    case "navigator": return <Monitor {...p} />;
+    // The audio half. Explicit rather than left to the default, so it stops being right by
+    // accident on the day the default changes.
+    case "media_output": return <Speaker {...p} />;
+    // A CEC line is a way of pressing buttons at a television, which is what a remote is. The
+    // same mark, because it is the same job down a different wire.
+    case "cec_link": case "remote": return <Gamepad {...p} />;
     case "receiver": return <Volume2 {...p} />;
     case "relay": case "contact": return <Link2 {...p} />;
     case "ir_out": return <RadioTower {...p} />;

@@ -976,18 +976,24 @@ impl Runtime {
             placed = self.project.room(room).map(|r| r.title.clone());
         }
 
-        // A device with several proxies needs distinguishable controls: "Bedroom Sensor
-        // Occupancy", not two things both called "Bedroom Sensor".
+        // A device with several proxies needs distinguishable controls: two things both called
+        // "Bedroom Sensor" is a list nobody can act on.
+        //
+        // A name the *manifest* gave is used as it stands. A driver author who called a proxy
+        // "Media Output" meant that, and prefixing the device onto it gave "Navigator 45AA Media
+        // Output" — the device's name said twice in a row that is drawn underneath that device,
+        // which is the one place it cannot help. An unnamed proxy still takes the device's name,
+        // because then there is nothing else to call it.
         if bindings.len() > 1 {
-            let suffixes: Vec<Option<String>> = self
+            let names: Vec<Option<String>> = self
                 .manifest_of(device)
                 .map(|m| m.proxy.iter().map(|p| p.name.clone()).collect())
                 .unwrap_or_default();
             for (i, id) in bindings.iter().enumerate() {
-                if let Some(Some(suffix)) = suffixes.get(i)
+                if let Some(Some(proxy)) = names.get(i)
                     && let Some(b) = self.project.bindings.iter_mut().find(|b| b.id == *id)
                 {
-                    b.name = format!("{name} {suffix}");
+                    b.name = proxy.clone();
                 }
             }
         }

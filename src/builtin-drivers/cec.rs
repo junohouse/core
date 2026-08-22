@@ -50,7 +50,7 @@ parent = "juno.ui.navigator"
 id = 1
 type = "cec_link"
 primary = true
-name = "CEC"
+name = "CEC Controller"
 
 # No properties of its own. A child's are resolved from its parent first — see
 # `Project::resolved_properties` — so this reads the screen's `Address` and the screen's

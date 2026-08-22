@@ -2231,7 +2231,28 @@ impl Runtime {
         }
 
         // The same, for screens adopted while a navigator was named after its hostname.
-        let renamed = project.rename_machine_named_navigators();
+        // The proxy names each driver declared, so a binding built from the old device name goes
+        // back to the name its manifest gave rather than to another composed one.
+        let proxy_names: BTreeMap<String, Vec<Option<String>>> = self
+            .drivers
+            .iter()
+            .map(|(id, d)| {
+                (
+                    id.clone(),
+                    d.manifest.proxy.iter().map(|p| p.name.clone()).collect(),
+                )
+            })
+            .collect();
+        let renamed = project.rename_machine_named_navigators(&proxy_names);
+        // And the bindings of the screens themselves, which carried the device's name whether or
+        // not that name needed changing.
+        project.tidy_binding_names(
+            &proxy_names,
+            &[
+                crate::builtin_drivers::navigator::DRIVER_ID,
+                crate::builtin_drivers::cec::DRIVER_ID,
+            ],
+        );
         if renamed > 0 {
             problems.push(format!(
                 "renamed {renamed} navigator{} after the last four of its MAC",

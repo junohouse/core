@@ -53,7 +53,10 @@ runtime = "builtin"
 id = 1
 type = "navigator"
 primary = true
-name = "Screen"
+# Named for what it is rather than for the box it is part of. A binding drawn under its device
+# does not need to say that device's name again — see `Runtime::adopt_under`, which used to
+# prefix it and gave `Navigator 45AA Screen`.
+name = "Navigator"
 capabilities = { has_cec = true, has_control = true }
 
 # The Pi's HDMI audio, which is a different thing from the screen it draws on and belongs to a
@@ -72,7 +75,7 @@ capabilities = { has_cec = true, has_control = true }
 [[proxy]]
 id = 2
 type = "media_output"
-name = "Audio"
+name = "Media Output"
 # `has_mute` because it does: `set_mute` is handled below and every report carries a mute
 # flag. Without it declared, core rejected the `mute_changed` in that report as a notification
 # the device had not said it could make — correctly, and several times a second, forever.
