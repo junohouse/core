@@ -7170,6 +7170,9 @@ fn snapshot(rt: &Runtime) -> Value {
                 "apps": rt.room_apps(r.id),
                 // And which players those entries refer to, so a screen can say what is free.
                 "players": rt.room_players(r.id),
+                // What the room can be switched to, which is not the same list: the house's own
+                // screen is one of the two things somebody chooses between and is not a player.
+                "inputs": rt.room_inputs(r.id),
             })
         })
         .collect();

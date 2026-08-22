@@ -477,40 +477,41 @@ function RoomControls({ room }: { room: Room }) {
     void read();
   };
 
-  const players = snap?.players ?? [];
+  const inputs = snap?.inputs ?? [];
   const apps = snap?.apps ?? [];
-  const on = players.find((p) => p.feeding);
+  const on = inputs.find((i) => i.current);
 
   return (
     // The same wall of cards a device's Controls pane is. `.ctl` tiles its direct children and
     // gives each one a frame, so every block here is a card for free and the two panes read as
     // one product rather than as a room screen somebody laid out by hand.
     <div className="ctl">
-      {/* Wide, because it is what somebody came here to press — and because a row of source
-          names wraps badly inside one 320px track. */}
+      {/* What is plugged in, which is what somebody in the room chooses between: the boxes and
+          the house's own screen. Wide, because it is what they came here to press and a row of
+          names wraps badly inside one 320px track.
+          Core's list, not a filter over the players — a navigator plays nothing and launches
+          nothing, so a list built from players offered a television and no way back to Juno. */}
       <div className="ctl-cmd wide">
         <label>
-          Source
+          Inputs
           <span className="tag">
-            {on ? `${on.name}${on.app ? ` · ${on.app}` : ""}` : "nothing playing"}
+            {on ? `on ${on.name}${on.app ? ` · ${on.app}` : ""}` : "nothing showing"}
           </span>
         </label>
-        {players.length === 0
-          ? <p className="empty">Nothing in this room can play anything yet.</p>
+        {inputs.length === 0
+          ? <p className="empty">Nothing in this room can show anything yet.</p>
           : (
             <div className="ctl-row wrap">
-              {players.map((p) => (
-                <button key={p.binding}
-                        className={`act${p.feeding ? " primary" : ""}`}
-                        // A player another room is watching is still offered — it is the owner's
+              {inputs.map((i) => (
+                <button key={i.binding}
+                        className={`act${i.current ? " primary" : ""}`}
+                        // A box another room is watching is still offered — it is the owner's
                         // house — but it says so, because taking it is visible from that room.
-                        title={p.busy ? "another room is watching through this" : undefined}
-                        onClick={() => void send(p.signal === "audio" ? "listen" : "watch",
-                                                 { source: p.binding })}>
-                  {p.name}{p.busy ? " ·" : ""}
+                        title={i.busy ? "another room is watching through this" : undefined}
+                        onClick={() => void send("watch", { source: i.binding })}>
+                  {i.name}{i.busy ? " ·" : ""}
                 </button>
               ))}
-              <button className="act" onClick={() => void send("off")}>Everything off</button>
             </div>
           )}
       </div>
@@ -532,6 +533,15 @@ function RoomControls({ room }: { room: Room }) {
           The lists are what core says a room takes, so a command added there appears here. */}
       <DPad keys={KEYS} send={(key) => void send("dpad", { key })} />
       <Transport commands={TRANSPORT} send={(c) => void send(c)} />
+
+      {/* Not an input, which is why it is not in that card: it is the end of watching rather
+          than another thing to watch. */}
+      <div className="ctl-cmd">
+        <label>Room</label>
+        <div className="ctl-row wrap">
+          <button className="act" onClick={() => void send("off")}>Everything off</button>
+        </div>
+      </div>
 
       <div className="ctl-cmd">
         <label>Volume</label>

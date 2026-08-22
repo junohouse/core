@@ -121,6 +121,29 @@ pub struct CecStatus {
     pub why: String,
 }
 
+/// One thing a room can be switched to: a box, or the house's own screen.
+///
+/// Not the same list as its players. A navigator is not a `media_player` — it plays nothing and
+/// launches nothing — and it is still one of the two things somebody in the room chooses between,
+/// so a list built from players alone offered a television and no way to get back to Juno.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomInput {
+    pub binding: BindingId,
+    pub device: DeviceId,
+    pub name: String,
+    /// `media_player` or `navigator`, so a screen can tell the house's own from a box.
+    pub kind: String,
+    /// In this room, rather than reached through the wiring from a rack.
+    pub here: bool,
+    /// Another room is watching through it. Switching to it would take it from them.
+    pub busy: bool,
+    /// What the room is on now — the same answer a d-pad press follows, so what is lit is what
+    /// the keys are driving.
+    pub current: bool,
+    /// What it has in the foreground, if it says.
+    pub app: Option<String>,
+}
+
 /// One app a room can play, however many boxes in the pool happen to have it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomApp {
@@ -1843,6 +1866,62 @@ impl Runtime {
                     .cloned()
             })
             .collect()
+    }
+
+    /// Everything this room can be switched to, in the order somebody would be offered them.
+    ///
+    /// The screen in the room first, because the house's own is what a Juno remote is for, then
+    /// the boxes — free ones before busy, in the room before down the hall. Which is the same
+    /// order [`Self::room_players`] already sorts by, with the navigators put in front.
+    pub fn room_inputs(&self, room: RoomId) -> Vec<RoomInput> {
+        let current = self.source_binding(room);
+        let mut out: Vec<RoomInput> = Vec::new();
+
+        let here = self
+            .project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default();
+        for b in &here {
+            let Some(binding) = self.project.binding(*b) else {
+                continue;
+            };
+            if binding.proxy_type != "navigator" {
+                continue;
+            }
+            // A placed panel with no channel back to it cannot be switched to and driven; it is
+            // a thing on a wall that says where it is. Offering it would be offering a dead end.
+            if !self
+                .contract_of(*b)
+                .is_some_and(|c| c.supports("dpad"))
+            {
+                continue;
+            }
+            out.push(RoomInput {
+                binding: *b,
+                device: binding.device,
+                name: binding.name.clone(),
+                kind: binding.proxy_type.clone(),
+                here: true,
+                busy: false,
+                current: current == Some(*b),
+                app: None,
+            });
+        }
+
+        for player in self.room_players(room) {
+            out.push(RoomInput {
+                binding: player.binding,
+                device: player.device,
+                name: player.name,
+                kind: "media_player".to_string(),
+                here: player.here,
+                busy: player.busy,
+                current: current == Some(player.binding),
+                app: player.app,
+            });
+        }
+        out
     }
 
     /// Everything this room could play, shelf or no shelf.

@@ -447,6 +447,19 @@ export type HouseSnapshot = {
       available: boolean;
     }[];
     players?: HouseSnapshotPlayer[];
+    /** What the room can be switched to — its boxes *and* the house's own screen, which is not
+     *  a player and would otherwise be missing from the only list somebody chooses from. */
+    inputs?: {
+      binding: number;
+      device: number;
+      name: string;
+      kind: string;
+      here: boolean;
+      busy: boolean;
+      /** What the room is on now, and where a d-pad press is going. */
+      current: boolean;
+      app: string | null;
+    }[];
   }[];
   testing_mode: boolean;
 };
