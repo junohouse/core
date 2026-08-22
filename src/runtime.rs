@@ -3043,7 +3043,6 @@ impl Runtime {
     /// `has_cec = false` and gets nothing, rather than a device that can only ever fail.
     pub fn ensure_cec_link(&mut self, screen: DeviceId) -> Option<DeviceId> {
         if self.cec_link_of(screen).is_some() {
-            self.file_cec_link_with_screen(screen);
             return None;
         }
         let is_screen = self
@@ -3067,52 +3066,18 @@ impl Runtime {
             return None;
         }
 
-        let name = self
-            .project
-            .device(screen)
-            .map(|d| format!("{} · Television", d.name))
-            .unwrap_or_else(|| "Television (CEC)".to_string());
         let link = self
-            .add_device(crate::builtin_drivers::cec::DRIVER_ID, &name)
+            .add_device(
+                crate::builtin_drivers::cec::DRIVER_ID,
+                crate::house::project::CEC_LINK_NAME,
+            )
             .ok()?;
         if self.set_parent(link, screen).is_err() {
             self.project.devices.retain(|d| d.id != link);
             self.project.bindings.retain(|b| b.device != link);
             return None;
         }
-        self.file_cec_link_with_screen(screen);
         Some(link)
-    }
-
-    /// Keep a CEC link in the room its screen is in.
-    ///
-    /// Not because anything reads it there — [`Self::cec_controller`] finds the link through the
-    /// screen, so a misfiled one would still work — but because a device in no room sits under
-    /// "Not in a room" in the tree, away from the screen it belongs to, and a wire filed apart
-    /// from the machine at its end is a thing somebody has to work out twice.
-    ///
-    /// Followed rather than set once: a screen carried to another room takes its HDMI lead with
-    /// it, and there is no sense in which the link stayed behind.
-    fn file_cec_link_with_screen(&mut self, screen: DeviceId) {
-        let Some(link) = self.cec_link_of(screen) else {
-            return;
-        };
-        let screen_bindings: Vec<BindingId> = self.project.bindings_of(screen).map(|b| b.id).collect();
-        let home = self
-            .project
-            .rooms
-            .iter()
-            .find(|r| r.bindings.iter().any(|b| screen_bindings.contains(b)))
-            .map(|r| r.id);
-        for room in &mut self.project.rooms {
-            let wanted = Some(room.id) == home;
-            let has = room.bindings.contains(&link);
-            if wanted && !has {
-                room.bindings.push(link);
-            } else if !wanted && has {
-                room.bindings.retain(|b| *b != link);
-            }
-        }
     }
 
     /// Attach a device to a bridge. Its properties are inherited from that point on.

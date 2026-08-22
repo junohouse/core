@@ -746,6 +746,16 @@ impl Runtime {
         {
             return Some(b as BindingId);
         }
+        // Nobody has pressed `watch` in this room, which is most rooms most of the time — a
+        // television gets turned on with its own remote and Juno is asked to drive whatever is
+        // already up. So ask the screen what it is showing, the same question a person answers by
+        // looking at it.
+        if let Some(b) = self.showing_on_sink(room) {
+            return Some(b);
+        }
+        // Nothing said and nothing to read. With exactly one navigable thing in the room there is
+        // still no choice to make; with two there is, and guessing is how a d-pad press lands on
+        // the box nobody is watching.
         let here = self.project.room(room)?;
         let mut navigable = here.bindings.iter().copied().filter(|b| {
             self.contract_of(*b)
@@ -754,6 +764,51 @@ impl Runtime {
         });
         let only = navigable.next()?;
         navigable.next().is_none().then_some(only)
+    }
+
+    /// What the room's screen is currently showing, read off the screen itself.
+    ///
+    /// A television reports which of its inputs it is on. Follow the wiring back from that input
+    /// and you have the box somebody is looking at — which is the thing a d-pad press is for, and
+    /// it is knowable without anybody having told Juno anything.
+    ///
+    /// The set's own apps are the case that has no wire: a VIZIO on SmartCast is on none of its
+    /// HDMI inputs, and the thing being driven is the same device's own player. So an input
+    /// nothing is wired to falls back to the screen's own player rather than to nothing, which is
+    /// the difference between a working Down key and "nothing this room is showing takes `down`".
+    fn showing_on_sink(&self, room: RoomId) -> Option<BindingId> {
+        let sink = self.project.room(room)?.video_sink?;
+        let screen = self.project.binding(sink)?.device;
+        // Off is not showing anything, and a key sent at a dark television is a key nobody meant.
+        if self.state_of(sink)?.get("on").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+
+        let navigable = |device: DeviceId| -> Option<BindingId> {
+            self.project
+                .bindings_of(device)
+                .map(|b| b.id)
+                .find(|b| self.contract_of(*b).is_some_and(|c| c.supports("dpad")))
+        };
+
+        // Which input it is on, and what is plugged into it.
+        if let Some(on) = self
+            .state_of(sink)
+            .and_then(|s| s.get("connection"))
+            .and_then(Value::as_u64)
+        {
+            let wired = self.project.signal_links.iter().find(|link| {
+                link.to_device == screen && u64::from(link.to_connection) == on
+            });
+            if let Some(link) = wired
+                && let Some(b) = navigable(link.from_device)
+            {
+                return Some(b);
+            }
+        }
+
+        // On itself: a smart set showing its own apps, which is where a d-pad press goes.
+        navigable(screen)
     }
 
     /// Run a room command. The single entry point for keypads, the UI, automations, and the

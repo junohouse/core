@@ -9,7 +9,7 @@
 import type { Device, Project, Room } from "../../api";
 // Explicit extension so the `.check.ts` harness can load this: `node --experimental-strip-types`
 // resolves paths itself and does not guess at one. Type-only imports are erased and need none.
-import { isBridge, roomOf } from "../../lib/project.ts";
+import { isBridge, ownedByItsParent, roomOf } from "../../lib/project.ts";
 
 /** Infrastructure, drawn above the rooms rather than filed in one of them.
  *
@@ -22,13 +22,14 @@ export const bridgesOf = (project: Project) =>
 
 /** A grouped light is drawn under its group, not beside it — the group is where somebody
  *  reaches for it now. It keeps its room, so this hides it from the room's top level only. */
-const loose = (d: Device) => !isBridge(d) && d.group === null;
+const loose = (d: Device, project: Project) =>
+  !isBridge(d) && d.group === null && !ownedByItsParent(project, d);
 
 export const devicesIn = (project: Project, room: Room) =>
-  project.devices.filter((d) => loose(d) && roomOf(project, d)?.id === room.id);
+  project.devices.filter((d) => loose(d, project) && roomOf(project, d)?.id === room.id);
 
 export const unplacedOf = (project: Project) =>
-  project.devices.filter((d) => loose(d) && !roomOf(project, d));
+  project.devices.filter((d) => loose(d, project) && !roomOf(project, d));
 
 /** Device rows in the order they appear, which is what a shift-range has to run over. */
 export function visibleDevices(project: Project, expansion: {

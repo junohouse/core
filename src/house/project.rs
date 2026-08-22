@@ -421,6 +421,10 @@ pub struct Project {
     next_id: u32,
 }
 
+/// What a screen's CEC link is called. Not the screen's name again: it is drawn under that
+/// screen, which is the one place repeating it cannot help.
+pub const CEC_LINK_NAME: &str = "Television";
+
 /// A point on the connections canvas, in its own coordinates. Not meters, not pixels: the
 /// canvas is zoomable and the numbers only ever mean something relative to each other.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -755,7 +759,11 @@ impl Project {
     /// Returns how many were renamed, so a restore can say so out loud.
     pub(crate) fn rename_machine_named_navigators(&mut self) -> usize {
         let mut renamed = 0;
-        for device in &mut self.devices {
+        // Devices and bindings are edited together, so the device list is walked by value and the
+        // bindings reached through `self` — which the borrow checker will not allow with both
+        // borrowed at once.
+        let mut devices = std::mem::take(&mut self.devices);
+        for device in &mut devices {
             if device.driver_id != crate::builtin_drivers::navigator::DRIVER_ID {
                 continue;
             }
@@ -780,10 +788,69 @@ impl Project {
             else {
                 continue;
             };
-            device.name = format!("Navigator {id}");
+            let was = std::mem::replace(&mut device.name, format!("Navigator {id}"));
             renamed += 1;
+
+            // The bindings carry it too. A device with several proxies is named
+            // `{device} {proxy}` at adoption — see `Runtime::adopt_under` — so a screen adopted
+            // as `Navigator (junoui-b827ebd945aa)` has a *Screen* and an *Audio* binding both
+            // repeating the hostname, and renaming only the device leaves it on every control,
+            // every rule that names one, and every room card.
+            //
+            // Only the prefix, and only where it matches exactly: a binding somebody renamed by
+            // hand does not start with the old device name and is left alone.
+            let now = device.name.clone();
+            for binding in &mut self.bindings {
+                if binding.device != device.id {
+                    continue;
+                }
+                if binding.name == was {
+                    binding.name = now.clone();
+                } else if let Some(rest) = binding.name.strip_prefix(&was) {
+                    binding.name = format!("{now}{rest}");
+                }
+            }
         }
+        self.devices = devices;
         renamed
+    }
+
+    /// Take CEC links out of the rooms they were filed in, and off their screen's name.
+    ///
+    /// A wire is not in a room. It belongs to the machine at its end, and the screen is what a
+    /// room holds — so a link listed beside the television it drives read as a second device
+    /// somebody had added, and its name repeated the screen's for no reason: it is drawn under
+    /// that screen, where saying its name again is the one place it cannot help.
+    ///
+    /// Returns how many were changed.
+    pub(crate) fn tidy_cec_links(&mut self) -> usize {
+        let links: Vec<DeviceId> = self
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == crate::builtin_drivers::cec::DRIVER_ID)
+            .map(|d| d.id)
+            .collect();
+        let mut changed = 0;
+        for link in links {
+            let bindings: Vec<BindingId> = self.bindings_of(link).map(|b| b.id).collect();
+            let was_filed = self
+                .rooms
+                .iter()
+                .any(|r| r.bindings.iter().any(|b| bindings.contains(b)));
+            for room in &mut self.rooms {
+                room.bindings.retain(|b| !bindings.contains(b));
+            }
+            let named_after_its_screen = self
+                .device(link)
+                .is_some_and(|d| d.name != CEC_LINK_NAME);
+            if let Some(d) = self.devices.iter_mut().find(|d| d.id == link) {
+                d.name = CEC_LINK_NAME.to_string();
+            }
+            if was_filed || named_after_its_screen {
+                changed += 1;
+            }
+        }
+        changed
     }
 
     pub fn add_room(&mut self, key: &str, title: &str) -> RoomId {
@@ -998,5 +1065,45 @@ mod tests {
 
         // And a second pass finds nothing, which is what makes this safe to run on every restore.
         assert_eq!(project.absorb_shelf_devices(), 0);
+    }
+
+    /// A screen named after its hostname takes that name off its bindings too.
+    ///
+    /// Renaming only the device left `Navigator (junoui-b827ebd945aa) Screen` on every control,
+    /// every rule that names one, and every room card — which is most of the places anybody
+    /// actually reads a name.
+    #[test]
+    fn renaming_a_screen_renames_what_it_named() {
+        let saved = r#"{
+            "devices": [
+                { "id": 4, "driver_id": "juno.ui.navigator",
+                  "name": "Navigator (junoui-b827ebd945aa)",
+                  "properties": { "MAC": "b8:27:eb:d9:45:aa" } }
+            ],
+            "bindings": [
+                { "id": 40, "device": 4, "local": 1, "proxy_type": "navigator",
+                  "name": "Navigator (junoui-b827ebd945aa) Screen" },
+                { "id": 41, "device": 4, "local": 2, "proxy_type": "media_output",
+                  "name": "Navigator (junoui-b827ebd945aa) Audio" },
+                { "id": 42, "device": 4, "local": 3, "proxy_type": "navigator",
+                  "name": "The one by the window" }
+            ],
+            "rooms": []
+        }"#;
+
+        let mut project: Project = serde_json::from_str(saved).expect("an old project parses");
+        assert_eq!(project.rename_machine_named_navigators(), 1);
+
+        assert_eq!(project.device(4).map(|d| d.name.as_str()), Some("Navigator 45AA"));
+        let named = |id: BindingId| project.binding(id).map(|b| b.name.clone());
+        assert_eq!(named(40).as_deref(), Some("Navigator 45AA Screen"));
+        assert_eq!(named(41).as_deref(), Some("Navigator 45AA Audio"));
+        assert_eq!(
+            named(42).as_deref(),
+            Some("The one by the window"),
+            "a binding somebody named by hand does not start with the old device name"
+        );
+
+        assert_eq!(project.rename_machine_named_navigators(), 0, "and only once");
     }
 }

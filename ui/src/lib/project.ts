@@ -32,6 +32,19 @@ export const bindingOf = (project: Project, id: number): Binding | undefined =>
  *  house, so filing it under one room says something untrue about where its lights are. */
 export const isBridge = (d: Device) => d.bindings.some((b) => b.kind === "bridge");
 
+/** Drawn only under the device that owns it, never at a room's top level or in "Not in a room".
+ *
+ *  A screen's CEC link is the case: a wire is not in a room, it belongs to the machine at its
+ *  end, and the row for it belongs under that machine. Without this it was stranded under "Not in
+ *  a room" — filed away from the only thing that explains what it is.
+ *
+ *  Not every child. A bridge's children are things in their own right — a Hue bulb is in the
+ *  kitchen, and somebody filing one looks for it in the room or in the unplaced list — so this is
+ *  narrowed to a parent that is *not* a bridge, which is a device that owns its child outright. */
+export const ownedByItsParent = (project: Project, d: Device) =>
+  d.parent !== null
+  && !!project.devices.find((p) => p.id === d.parent && !isBridge(p));
+
 /** A load's name, qualified by its device when the device has more than one. */
 export function loadName(project: Project, binding: number): string {
   for (const d of project.devices) {

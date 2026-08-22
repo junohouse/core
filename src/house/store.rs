@@ -2221,6 +2221,15 @@ impl Runtime {
             .map(|d| d.id)
             .collect();
 
+        // A wire is not in a room, and does not need its screen's name repeated on it.
+        let tidied = project.tidy_cec_links();
+        if tidied > 0 {
+            problems.push(format!(
+                "took {tidied} CEC link{} out of the room and off its screen's name",
+                if tidied == 1 { "" } else { "s" }
+            ));
+        }
+
         // The same, for screens adopted while a navigator was named after its hostname.
         let renamed = project.rename_machine_named_navigators();
         if renamed > 0 {
