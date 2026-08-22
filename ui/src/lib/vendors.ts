@@ -15,7 +15,16 @@
  *  drivers called `Screen` and `Screenshot` would agree on a group called `Scr`.
  */
 export function sharedName(names: string[]): string {
-  if (names.length === 0) return "";
+  const shared = agreedWords(names);
+  // No agreement at all: the vendor segment is a worse label than one of the real names, but a
+  // group of two unrelated names has to be called something, and the first is at least true of
+  // one of them.
+  return shared.length ? shared.join(" ") : (names[0] ?? "");
+}
+
+/** The leading words every name begins with. Empty when they agree on nothing. */
+function agreedWords(names: string[]): string[] {
+  if (names.length === 0) return [];
   let shared = names[0].split(/\s+/);
   for (const name of names.slice(1)) {
     const words = name.split(/\s+/);
@@ -23,10 +32,7 @@ export function sharedName(names: string[]): string {
     while (i < shared.length && i < words.length && shared[i] === words[i]) i++;
     shared = shared.slice(0, i);
   }
-  // No agreement at all: the vendor segment is a worse label than one of the real names, but a
-  // group of two unrelated names has to be called something, and the first is at least true of
-  // one of them.
-  return shared.length ? shared.join(" ") : names[0];
+  return shared;
 }
 
 export type Grouped<T> = { vendor: string; label: string; entries: T[] };
@@ -50,6 +56,18 @@ export function byVendor<T>(
     const vendor = idOf(entry).split(".")[0] ?? "";
     const list = groups.get(vendor);
     if (list) list.push(entry); else groups.set(vendor, [entry]);
+  }
+  // A vendor whose products share no name is not a family, and grouping one is worse than not:
+  // the heading has to be called something, so it borrows one product's name and files the rest
+  // underneath it. `juno` is the case that made this obvious — a light group, a screen, a
+  // microphone and a list of streaming apps, collapsed under whichever happened to sort first.
+  // Philips Hue is a family and still groups, because eleven drivers really do all begin
+  // "Philips Hue".
+  for (const [vendor, list] of [...groups.entries()]) {
+    if (list.length > 1 && agreedWords(list.flatMap(namesOf)).length === 0) {
+      groups.delete(vendor);
+      list.forEach((entry, i) => groups.set(`${vendor}\u0000${i}`, [entry]));
+    }
   }
   return [...groups.entries()]
     .map(([vendor, list]) => ({

@@ -263,6 +263,25 @@ pub struct Room {
     pub icon: String,
     #[serde(default)]
     pub floor: String,
+    /// What this room offers to watch, in the order a screen should draw it.
+    ///
+    /// `None` is a room nobody has curated: it offers everything its players can reach, which is
+    /// a Roku's fifty channels and a SmartCast set's whole platform column, and is the right
+    /// answer until somebody says otherwise. `Some` is a decision, and an empty one is still a
+    /// decision — a room whose shelf was emptied offers nothing, and putting it back on automatic
+    /// is clearing the field rather than emptying it.
+    ///
+    /// On the room rather than in a device of its own, which is what this was first built as. A
+    /// list of services is not a thing with a driver behind it: it has no protocol, nothing to
+    /// discover, no state to read back, and being a device meant a row in the item tree that
+    /// could be dragged into the wrong room. It is a property of the room, like which television
+    /// the picture ends at — and it is heading for the same place those live, the room screen's
+    /// own configuration.
+    ///
+    /// Names, not slugs, matched through [`crate::house::apps`] — so a service the catalog has
+    /// never heard of can still be shelved under whatever a box calls it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf: Option<Vec<String>>,
     /// What people actually call this room out loud.
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -663,6 +682,64 @@ impl Project {
         }
     }
 
+    /// Move any app-shelf *device* onto the room it was in, and delete it.
+    ///
+    /// A one-way migration, run on every restore, and cheap on the houses that never had one:
+    /// the driver id it looks for is not installed any more, so this is a scan of the device list
+    /// that finds nothing. Kept rather than dropped because the alternative is a house that lost
+    /// what it was set up to watch and gained a device it cannot open — the driver behind it is
+    /// gone, so nothing would explain what the row is or how to be rid of it.
+    ///
+    /// Returns how many were moved, so a restore can say so out loud.
+    pub(crate) fn absorb_shelf_devices(&mut self) -> usize {
+        const WAS: &str = "juno.apps.shelf";
+        let shelves: Vec<DeviceId> = self
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == WAS)
+            .map(|d| d.id)
+            .collect();
+        if shelves.is_empty() {
+            return 0;
+        }
+
+        for device in &shelves {
+            let listed: Vec<String> = self
+                .device(*device)
+                .and_then(|d| d.properties.get("Apps"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let bindings: Vec<BindingId> =
+                self.bindings_of(*device).map(|b| b.id).collect();
+            // A shelf in no room had nothing to say about any room, and its list goes with it.
+            for room in &mut self.rooms {
+                if !room.bindings.iter().any(|b| bindings.contains(b)) {
+                    continue;
+                }
+                // Extended rather than replaced: two shelves in one room were legal, and losing
+                // half of somebody's list to a rule they never knew about would be worse than a
+                // room with a few more tiles on it than it had yesterday.
+                let shelf = room.shelf.get_or_insert_with(Vec::new);
+                for want in &listed {
+                    if !shelf.contains(want) {
+                        shelf.push(want.clone());
+                    }
+                }
+            }
+            self.rooms
+                .iter_mut()
+                .for_each(|r| r.bindings.retain(|b| !bindings.contains(b)));
+            self.bindings.retain(|b| b.device != *device);
+        }
+        self.devices.retain(|d| d.driver_id != WAS);
+        shelves.len()
+    }
+
     pub fn add_room(&mut self, key: &str, title: &str) -> RoomId {
         let id = self.next();
         self.rooms.push(Room {
@@ -671,6 +748,7 @@ impl Project {
             title: title.to_string(),
             icon: String::new(),
             floor: String::new(),
+            shelf: None,
             aliases: Vec::new(),
             labels: Vec::new(),
             context: RoomContext::default(),
@@ -819,4 +897,60 @@ impl Project {
             .unwrap_or(&manifest.connection)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A house saved while a shelf was a device still loads, and keeps what it was set up to
+    /// watch.
+    ///
+    /// Written as saved JSON rather than built with the constructors, because that is the thing
+    /// under test: an old file, read by today's code. Building a `Device` by hand here would
+    /// prove the migration works on a shape nothing ever wrote.
+    #[test]
+    fn an_old_shelf_device_becomes_the_rooms_shelf() {
+        let saved = r#"{
+            "devices": [
+                { "id": 7, "driver_id": "juno.apps.shelf", "name": "Den Apps",
+                  "properties": { "Apps": "Netflix, Max" } },
+                { "id": 8, "driver_id": "test.tv", "name": "Television" }
+            ],
+            "bindings": [
+                { "id": 70, "device": 7, "local": 1, "proxy_type": "app_shelf", "name": "Shelf" },
+                { "id": 80, "device": 8, "local": 1, "proxy_type": "tv", "name": "Screen" }
+            ],
+            "rooms": [
+                { "id": 1, "key": "den", "title": "Den", "bindings": [70, 80] },
+                { "id": 2, "key": "hall", "title": "Hall", "bindings": [] }
+            ]
+        }"#;
+
+        let mut project: Project = serde_json::from_str(saved).expect("an old project still parses");
+        assert_eq!(project.absorb_shelf_devices(), 1);
+
+        assert_eq!(
+            project.room(1).and_then(|r| r.shelf.clone()),
+            Some(vec!["Netflix".to_string(), "Max".to_string()]),
+            "the list moved onto the room the device was in"
+        );
+        assert_eq!(
+            project.room(2).and_then(|r| r.shelf.clone()),
+            None,
+            "and nowhere else — a room with no shelf device is still on automatic"
+        );
+
+        // The device is gone, with its binding, and the room does not still point at it. A
+        // leftover would be a row nothing can open: the driver behind it no longer exists.
+        assert!(project.devices.iter().all(|d| d.id != 7));
+        assert!(project.bindings.iter().all(|b| b.id != 70));
+        assert_eq!(project.room(1).map(|r| r.bindings.clone()), Some(vec![80]));
+
+        // Everything else is left exactly as it was.
+        assert!(project.devices.iter().any(|d| d.id == 8));
+
+        // And a second pass finds nothing, which is what makes this safe to run on every restore.
+        assert_eq!(project.absorb_shelf_devices(), 0);
+    }
 }

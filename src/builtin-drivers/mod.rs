@@ -14,9 +14,6 @@
 //!   one: a service is the name of a protocol an output has to speak, and the daemon that speaks
 //!   it runs on the box the speakers are wired to. Built in for the same reason a shelf is —
 //!   configuration wearing a device's clothes, with nothing of anybody else's to certify.
-//! - [`shelf`] — a list of streaming apps somebody wants offered, with nothing behind it. Built
-//!   in because it is a list rather than a device: there is no protocol to speak and nothing to
-//!   certify, and a house should not download a driver to type in the word Netflix.
 //! - [`voice`] — the voice path is core's own: core is what tells a speaker where to send its
 //!   audio. A house cannot be set up by talking to it if the driver that adopts the microphone has
 //!   to be downloaded first, and certifying a driver against a protocol core itself defines is a
@@ -34,7 +31,6 @@
 pub mod group;
 pub mod navigator;
 pub mod service;
-pub mod shelf;
 pub mod voice;
 
 /// Load every built-in, before the house is read back.
@@ -45,7 +41,6 @@ pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
     group::load(rt)?;
     navigator::load(rt)?;
     service::load(rt)?;
-    shelf::load(rt)?;
     voice::load(rt)?;
     Ok(())
 }

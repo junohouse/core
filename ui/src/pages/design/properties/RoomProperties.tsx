@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, type Project, type Room } from "../../../api";
 import { useDialog } from "../../../components/Dialogs";
@@ -13,7 +13,7 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
   onAddDriver: (driverId: string, room: Room | null) => void;
 }) {
   const dialog = useDialog();
-  const [tab, setTab] = useState<"properties" | "connections">("properties");
+  const [tab, setTab] = useState<"properties" | "apps" | "connections">("properties");
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -26,8 +26,16 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
     <>
       <div className="crumbs">Project <span>›</span> <b>{room.title}</b></div>
       <Tabs value={tab} onChange={setTab}
-            tabs={(["properties", "connections"] as const)
+            tabs={(["properties", "apps", "connections"] as const)
               .map((t) => ({ id: t, label: titled(t) }))} />
+      {/* What this room offers to watch. Its own tab rather than a row in the table: it is a
+          grid of eighty-seven logos with a search box, and a properties table can hold the
+          answer but was never going to be a way to give one. */}
+      {tab === "apps" && (
+        <div className="panel-body">
+          <AppShelf room={room} />
+        </div>
+      )}
       {/* A room is the other question the wiring answers: not "what can this reach" but
           "what is in here, and how is it joined up". */}
       {tab === "connections" && (
@@ -54,6 +62,7 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
                 the answer changes with whether anybody is in the room and whether anything is
                 already on. */}
             <VoiceRows room={room} project={project} refresh={refresh} />
+            <BackgroundRow room={room} />
             <tr>
               <td className="k">Icon</td>
               <td className="v">
@@ -197,5 +206,212 @@ function VoiceRows({ room, project, refresh }: {
         </tr>
       )}
     </>
+  );
+}
+
+/* ------------------------------------------------------------------------------ the shelf */
+
+/**
+ * What this room offers to watch.
+ *
+ * A room with no shelf offers everything its players can reach — a Roku's fifty channels, a
+ * SmartCast set's whole platform column — which is honest and is a bad menu. Choosing here is
+ * what turns that into the six services the household actually has.
+ *
+ * The whole catalog is shown rather than only what this room can play. A house adds a streamer
+ * next month and the shelf should already be right; what it *cannot* open today is dimmed, so
+ * nobody picks one and wonders why no tile appeared on the television.
+ */
+function AppShelf({ room }: { room: Room }) {
+  const [apps, setApps] = useState<CatalogApp[] | null>(null);
+  const [chosen, setChosen] = useState<string[] | null>(null);
+  const [playable, setPlayable] = useState<string[]>([]);
+  const [q, setQ] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    api.appCatalog(room.id)
+      .then((r) => {
+        if (!live) return;
+        setApps(r.apps ?? []);
+        setChosen(r.selected ?? null);
+        setPlayable(r.playable ?? []);
+      })
+      .catch((e) => { if (live) setErr(String(e)); });
+    return () => { live = false; };
+  }, [room.id]);
+
+  /** The same reduction core matches on: case and punctuation are not part of a name. */
+  const key = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const on = (name: string) => (chosen ?? []).some((c) => key(c) === key(name));
+
+  // Every write sends the whole list, because that is what a shelf is — an order, not a set. A
+  // per-app endpoint could not express moving one earlier or emptying it.
+  const write = async (next: string[] | null) => {
+    setChosen(next);
+    const r = await api.updateRoom(room.id, { shelf: next });
+    if (r.error) toast.error(r.error);
+  };
+
+  const toggle = (name: string) => {
+    const list = chosen ?? [];
+    // Appended rather than inserted: a shelf is in the order somebody built it, and the newest
+    // subscription is not automatically the one they reach for first.
+    void write(on(name) ? list.filter((c) => key(c) !== key(name)) : [...list, name]);
+  };
+
+  const move = (at: number, by: number) => {
+    const list = [...(chosen ?? [])];
+    const to = at + by;
+    if (to < 0 || to >= list.length) return;
+    [list[at], list[to]] = [list[to], list[at]];
+    void write(list);
+  };
+
+  if (err) return <p className="err">{err}</p>;
+  if (apps === null) return <p className="empty">Reading the app catalog…</p>;
+
+  const needle = key(q);
+  const shown = needle
+    ? apps.filter((a) => key(a.name + (a.aliases ?? []).join("")).includes(needle))
+    : apps;
+
+  return (
+    <>
+      <p className="hint">
+        {chosen === null
+          ? "This room is on automatic: it offers everything its boxes can play. Choose anything "
+            + "below and it starts offering only what is chosen."
+          : `${chosen.length} chosen. This is the whole of what the room offers, in this order — `
+            + "clear it to put the room back on automatic."}
+      </p>
+
+      <div className="shelf-bar">
+        <input type="search" value={q} placeholder="Search services…" spellCheck={false}
+               onChange={(e) => setQ(e.target.value)} />
+        {chosen !== null && (
+          <button className="act" onClick={() => void write(null)}>Back to automatic</button>
+        )}
+      </div>
+
+      {/* In the order a screen will draw it, which is the part a grid cannot show. Reordering is
+          two buttons rather than a drag: a drag inside a properties pane that scrolls is a fight
+          somebody has with the mouse rather than with the list. */}
+      {!!chosen?.length && (
+        <div className="shelf-chosen">
+          {chosen.map((name, i) => {
+            const app = apps.find((a) => key(a.name) === key(name));
+            return (
+              <span className="shelf-chip" key={`${name}-${i}`}>
+                {app?.icon && <img src={`/artwork?app=${encodeURIComponent(app.slug)}`} alt="" />}
+                <b>{name}</b>
+                <button title="Move earlier" onClick={() => move(i, -1)}>‹</button>
+                <button title="Move later" onClick={() => move(i, 1)}>›</button>
+                <button title="Take off the shelf" className="drop"
+                        onClick={() => toggle(name)}>✕</button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="shelf-grid">
+        {shown.map((app) => (
+          <button key={app.slug} title={playable.includes(app.slug) ? app.name
+                    : `${app.name} — nothing in this room can open it yet`}
+                  className={`shelf-app${on(app.name) ? " on" : ""}`
+                    + (playable.includes(app.slug) ? "" : " cannot")}
+                  onClick={() => toggle(app.name)}>
+            {/* Initials underneath and the picture over them, so a service the catalog has no
+                artwork link for leaves something legible rather than an empty rectangle. */}
+            <span className="art">
+              {app.name.split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase()}
+              {app.icon && <img src={`/artwork?app=${encodeURIComponent(app.slug)}`} alt=""
+                                loading="lazy" />}
+            </span>
+            <span className="tick">✓</span>
+            <span className="nm">{app.name}</span>
+          </button>
+        ))}
+        {shown.length === 0 && (
+          <p className="empty">
+            Nothing matching “{q}”. Spellings live in junohouse/apps — a service missing from this
+            list is a one-line pull request.
+          </p>
+        )}
+      </div>
+    </>
+  );
+}
+
+interface CatalogApp {
+  slug: string;
+  name: string;
+  aliases?: string[];
+  icon: boolean;
+}
+
+/* ------------------------------------------------------------------------- the background */
+
+/**
+ * A photograph of the room, drawn behind it on the screens people live with.
+ *
+ * Not on the plan and not an icon: this is what makes the bedroom's screen feel like the
+ * bedroom's rather than a dark rectangle with the word Bedroom on it.
+ *
+ * Whether one exists is never stored on the room — see the `room_background` table. This asks
+ * for the picture and shows what came back, so there is no flag that can be right about a house
+ * whose config was restored without its images.
+ */
+function BackgroundRow({ room }: { room: Room }) {
+  const file = useRef<HTMLInputElement>(null);
+  // Bumped after every write, to get past the browser's cache — the URL does not change when
+  // the picture behind it does.
+  const [version, setVersion] = useState(0);
+  const [has, setHas] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const src = `/room/background?room=${room.id}&v=${version}`;
+
+  const pick = async (chosen: File | undefined) => {
+    if (!chosen) return;
+    setBusy(true);
+    const r = await api.setRoomBackground(room.id, chosen).catch((e) => ({ error: String(e) }));
+    setBusy(false);
+    if ("error" in r && r.error) { toast.error(r.error); return; }
+    setVersion((v) => v + 1);
+    setHas(true);
+  };
+
+  return (
+    <tr>
+      <td className="k">Background</td>
+      <td className="v">
+        <div className="room-bg">
+          <img src={src} alt="" className={has === false ? "gone" : ""}
+               onLoad={() => setHas(true)} onError={() => setHas(false)} />
+          <div>
+            <input ref={file} type="file" accept="image/png,image/jpeg" hidden
+                   onChange={(e) => void pick(e.target.files?.[0])} />
+            <button className="act" disabled={busy} onClick={() => file.current?.click()}>
+              {busy ? "Sending…" : has ? "Replace" : "Choose a picture"}
+            </button>
+            {has && (
+              <button className="act" onClick={async () => {
+                const r = await api.clearRoomBackground(room.id);
+                if (r.error) { toast.error(r.error); return; }
+                setHas(false);
+                setVersion((v) => v + 1);
+              }}>Remove</button>
+            )}
+            <p className="hint">
+              PNG or JPEG, up to 4 MB. Shown behind this room on the wall panels and the
+              on-screen display.
+            </p>
+          </div>
+        </div>
+      </td>
+    </tr>
   );
 }

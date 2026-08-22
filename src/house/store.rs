@@ -330,6 +330,22 @@ impl Store {
                                                   mime  TEXT NOT NULL,
                                                   bytes BLOB NOT NULL);
 
+             -- A photograph of a room, drawn behind it on the screens people live with.
+             --
+             -- Beside the underlay and for the same reasons: bytes do not belong in the project
+             -- document, which is polled whole by every screen in the house and re-serialised on
+             -- every save. Keyed by room, because unlike the underlay there is one per room and a
+             -- house may have twelve.
+             --
+             -- Deliberately *not* mirrored by a flag on the room. A field claiming this room has
+             -- a picture is a second copy of a fact, and the two drift the first time a restore
+             -- brings back a project without the config it was saved beside. A screen asks for
+             -- the picture and hides the element if it does not come, which is what an <img> does
+             -- by itself.
+             CREATE TABLE IF NOT EXISTS room_background (room  INTEGER PRIMARY KEY,
+                                                         mime  TEXT NOT NULL,
+                                                         bytes BLOB NOT NULL);
+
              -- Who lives here. In `config.db` because a restore that brings back the house
              -- without the people brings back a house that cannot tell who is asking, and
              -- every habit the history has learned is suddenly nobody's.
@@ -732,6 +748,48 @@ impl Store {
     pub fn clear_underlay(&self) -> Result<()> {
         self.config
             .execute("DELETE FROM underlay WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    /// The most one room's photograph may be.
+    ///
+    /// Smaller than an underlay, and for the opposite reason: a plan is traced from its lines and
+    /// wants detail, a background is drawn behind text at a couple of metres and wants none. Four
+    /// megabytes is a phone photograph straight off the camera roll, which is what somebody will
+    /// actually pick — and twelve rooms of them is a config file still small enough to export.
+    pub const MAX_BACKGROUND: usize = 4 * 1024 * 1024;
+
+    /// Keep the picture drawn behind one room, and say what it turned out to be.
+    ///
+    /// Refuses anything it cannot name, exactly like [`Self::save_underlay`]: these bytes are
+    /// served back from core's own origin, so the stored type has to be sniffed rather than
+    /// believed.
+    pub fn save_room_background(&self, room: u32, bytes: &[u8]) -> Result<&'static str> {
+        let Some(mime) = Self::sniff_image(bytes) else {
+            anyhow::bail!("that is not a PNG or a JPEG");
+        };
+        self.config.execute(
+            "INSERT INTO room_background (room, mime, bytes) VALUES (?1, ?2, ?3)
+             ON CONFLICT(room) DO UPDATE SET mime = excluded.mime, bytes = excluded.bytes",
+            params![room, mime, bytes],
+        )?;
+        Ok(mime)
+    }
+
+    pub fn load_room_background(&self, room: u32) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT mime, bytes FROM room_background WHERE room = ?1",
+                params![room],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn clear_room_background(&self, room: u32) -> Result<()> {
+        self.config
+            .execute("DELETE FROM room_background WHERE room = ?1", params![room])?;
         Ok(())
     }
 
@@ -2136,6 +2194,18 @@ impl Runtime {
             problems.push(format!(
                 "discarded {discarded_memories} legacy executable memor{}",
                 if discarded_memories == 1 { "y" } else { "ies" }
+            ));
+        }
+        // A shelf used to be a device with an `Apps` property, adopted into a room. It is a field
+        // on the room now — see `project::Room::shelf` — so a house set up in the day that shape
+        // existed is moved across here rather than losing its list and keeping a device whose
+        // driver is no longer installed.
+        let moved = project.absorb_shelf_devices();
+        if moved > 0 {
+            problems.push(format!(
+                "moved {moved} app shelf{} onto the room{}",
+                if moved == 1 { "" } else { "s" },
+                if moved == 1 { "" } else { "s" }
             ));
         }
         if project.settings.timezone.trim().is_empty() {

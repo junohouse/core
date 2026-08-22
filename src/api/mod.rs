@@ -68,6 +68,8 @@
 //!   POST /media/transport       pause, resume or stop a whole session
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   GET  /artwork?app=Netflix       the same service's own artwork, whichever box is playing it
+//!   GET  /room/background?room= the picture drawn behind one room; POST sets it, DELETE clears
+//!   GET  /apps/catalog          every service the catalog knows, for a shelf picker
 //!   GET  /apps/shelf            every room's shelf; POST adds or removes one app across rooms
 //!   GET  /player/apps?binding=  one box's own installed apps, for the per-box browser
 //!   POST /simulate              make a sensor report, for demonstrating a rule
@@ -565,6 +567,10 @@ async fn serve_async(
         // axum before `route` is ever asked. The one path in the app whose verbs are split across
         // both halves, and the failure is a method-not-allowed with no line of ours in it.
         .route(
+            "/room/background",
+            axum::routing::get(room_background_route).fallback(json_route),
+        )
+        .route(
             "/floorplan/underlay",
             axum::routing::get(underlay_route).fallback(json_route),
         )
@@ -842,6 +848,54 @@ async fn export_route(
 /// no auth and `Access-Control-Allow-Origin: *`. `Store::save_underlay` is what makes the stored
 /// type honest; this stops a browser from disagreeing with it and content-sniffing its way to
 /// treating the same bytes as HTML. Both halves, because either alone is a bypass.
+/// The photograph drawn behind one room, on the screens people live with.
+///
+/// Same shape as [`underlay_route`] and same reasoning about `nosniff`: these are bytes somebody
+/// uploaded, served from the origin that holds every pairing key in the house.
+///
+/// 404 is an ordinary answer here rather than an error — most rooms have no picture — and it is
+/// what the screens read: they ask for one unconditionally and hide the element if none comes,
+/// so nothing has to keep a flag in step with the bytes.
+async fn room_background_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(room) = q.get("room").and_then(|r| r.parse::<u32>().ok()) else {
+        return json_body(400, json!({ "error": "room is required" }).to_string());
+    };
+    let found = in_the_house(move || {
+        app.store
+            .as_ref()
+            .and_then(|s| s.lock().load_room_background(room).ok())
+            .flatten()
+    })
+    .await;
+    match found {
+        Some((mime, bytes)) => cors(
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    (
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        "nosniff".to_string(),
+                    ),
+                    // Replaced in place by the next upload, with nothing in the URL to say which
+                    // version this is — so a cached copy is last week's picture behind this
+                    // week's room and no way to tell from the screen.
+                    (axum::http::header::CACHE_CONTROL, "no-cache".to_string()),
+                ],
+                bytes,
+            )
+                .into_response(),
+        ),
+        None => json_body(
+            404,
+            json!({ "error": "this room has no picture" }).to_string(),
+        ),
+    }
+}
+
 async fn underlay_route(
     axum::extract::State(app): axum::extract::State<App>,
 ) -> axum::response::Response {
@@ -4110,6 +4164,55 @@ fn route(
             }
         }
 
+        // The picture drawn behind a room. Raw bytes, sniffed rather than believed — see
+        // `Store::save_room_background`, which is also where the size cap is explained.
+        //
+        // A room's own photograph rather than one picture for the house: what makes a room screen
+        // feel like that room is the room, and a house that had one image would have somebody
+        // else's kitchen behind the bedroom.
+        ("POST", "/room/background") => {
+            let Some(store) = store else {
+                return json!({
+                    "error": "this controller is running without a store, so there is nowhere to \
+                              keep a picture"
+                });
+            };
+            let Some(room) = param("room").and_then(|r| r.parse::<u32>().ok()) else {
+                return json!({ "error": "room is required" });
+            };
+            if rt.lock().project.room(room).is_none() {
+                return json!({ "error": format!("no room {room}") });
+            }
+            use crate::house::store::Store;
+            if body.len() > Store::MAX_BACKGROUND {
+                return json!({
+                    "error": format!(
+                        "that picture is {:.1} MB and the limit is 4 MB. It is drawn behind text \
+                         at a couple of metres, so a photograph off a phone at its normal size is \
+                         already more detail than the screen can show.",
+                        body.len() as f64 / (1024.0 * 1024.0),
+                    )
+                });
+            }
+            match store.lock().save_room_background(room, body) {
+                Ok(mime) => json!({ "ok": true, "bytes": body.len(), "mime": mime }),
+                Err(e) => json!({ "error": format!("{e:#}") }),
+            }
+        }
+
+        ("DELETE", "/room/background") => {
+            let Some(room) = param("room").and_then(|r| r.parse::<u32>().ok()) else {
+                return json!({ "error": "room is required" });
+            };
+            match store {
+                None => json!({ "ok": true }),
+                Some(store) => match store.lock().clear_room_background(room) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "error": format!("{e:#}") }),
+                },
+            }
+        }
+
         // Throw the scan away once the walls are traced. The plan's own `underlay` goes with the
         // next `PUT`, from whatever is drawing; this is the half that stops an eight-megabyte
         // drafting aid riding in every export from here to the end of the house.
@@ -4499,6 +4602,49 @@ fn route(
             })
         }
 
+        // Every service the catalog knows, for the screens somebody builds a shelf on.
+        //
+        // The catalog is compiled in and fetched daily, so nothing else has it: a picker that had
+        // to discover the world's streaming services would either ship its own copy of this list
+        // or offer a text box. `icon` says whether `/artwork?app=<slug>` will answer, so a grid
+        // can lay out its fallbacks without thirty requests that 404.
+        //
+        // `room` says which shelf is being edited, and comes back as `selected` — one round trip
+        // rather than two, because a picker that draws before it knows what is already chosen
+        // shows every tile unselected and then flickers.
+        //
+        // `room` also answers `playable`: what that room's boxes could actually open. A picker
+        // that offers what the room would silently drop is a picker that teaches people the
+        // feature is broken.
+        ("GET", "/apps/catalog") => {
+            let rt = rt.lock();
+            let catalog = rt.app_catalog();
+            let apps: Vec<Value> = catalog
+                .iter()
+                .map(|app| {
+                    json!({
+                        "slug": app.slug,
+                        "name": app.name,
+                        // What a search box has to match on. "prime" finding Prime Video is the
+                        // difference between a picker somebody uses and one they scroll.
+                        "aliases": app.aliases,
+                        "icon": catalog.icon(&app.slug).is_some(),
+                    })
+                })
+                .collect();
+
+            let room = param("room").and_then(|r| r.parse::<u32>().ok());
+            let selected: Option<Vec<String>> = room.and_then(|room| rt.shelved_apps(room));
+            let playable: Option<Vec<String>> = room.map(|room| {
+                rt.room_playable(room)
+                    .into_iter()
+                    .filter_map(|app| app.slug)
+                    .collect()
+            });
+
+            json!({ "apps": apps, "selected": selected, "playable": playable })
+        }
+
         // Every room's shelf, including the empty ones and the rooms that have none — which
         // `/snapshot`'s `apps` cannot say, because that is what a room can *play* and drops a
         // shelved app no box in the room can reach. An editor has to be able to show the thing
@@ -4681,6 +4827,27 @@ fn route(
             }
             if let Some(v) = req.get("description").and_then(Value::as_str) {
                 room.context.description = v.to_string();
+            }
+            // What this room offers to watch, in the order a screen draws it. An array sets the
+            // whole list, because the editor for one *is* a list — reordering and clearing are
+            // not expressible one app at a time, which is what `/apps/shelf` is for.
+            //
+            // An explicit `null` puts the room back on automatic, and is a different thing from
+            // `[]`: no shelf offers everything its players can reach, an empty shelf offers
+            // nothing. Leaving the key out changes neither.
+            match req.get("shelf") {
+                Some(Value::Null) => room.shelf = None,
+                Some(Value::Array(v)) => {
+                    room.shelf = Some(
+                        v.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    );
+                }
+                _ => {}
             }
             if let Some(v) = req.get("aliases").and_then(Value::as_array) {
                 room.aliases = v
@@ -5155,6 +5322,12 @@ fn route(
             // to being an unlinked one — deleting walls because a room record was deleted would
             // be a strange thing for a floorplan to do.
             rt.project.floorplan.forget_room(id);
+            // The picture does not, because nothing else refers to it: a blob keyed on a room id
+            // that no longer exists is four megabytes in every export from here on, and the next
+            // room to be given that id would inherit somebody else's kitchen.
+            if let Some(store) = store {
+                let _ = store.lock().clear_room_background(id);
+            }
             json!({ "ok": true })
         }
 

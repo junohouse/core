@@ -645,11 +645,9 @@ fn a_room_with_a_shelf_shows_its_shelf() {
         "an uncurated room offers the whole platform column"
     );
 
-    let shelf = h.rt.add_device("juno.apps.shelf", "Den Apps").unwrap();
-    let b = h.rt.project.binding_of(shelf, 1).unwrap();
-    h.rt.project.assign(h.den, b);
-    h.rt.set_property(shelf, "Apps", json!("Max, netflix, BBC iPlayer"));
-    h.rt.bind_device(shelf).unwrap();
+    h.rt.shelve("Max", &[h.den], true);
+    h.rt.shelve("netflix", &[h.den], true);
+    h.rt.shelve("BBC iPlayer", &[h.den], true);
 
     let names: Vec<String> = h.rt.room_apps(h.den).into_iter().map(|a| a.name).collect();
     assert_eq!(
@@ -737,7 +735,6 @@ primary = true
 capabilities = { has_apps = true }
 "#;
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
-    junod::builtin_drivers::shelf::load(&mut rt).unwrap();
     rt.load_driver(
         Manifest::parse(CANNOT_LIST).unwrap(),
         Arc::new(Spy {

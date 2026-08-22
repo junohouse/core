@@ -18,7 +18,7 @@ export default defineConfig({
       ["/project", "/snapshot", "/call", "/drivers", "/rooms", "/room", "/automation",
        "/automations", "/simulate", "/dev", "/health", "/discover", "/catalog", "/setup",
        "/adapter", "/adapters", "/device", "/group", "/scene", "/position", "/suggestions",
-       "/export", "/import", "/job", "/artwork", "/connections", "/floorplan",
+       "/export", "/import", "/job", "/artwork", "/apps", "/connections", "/floorplan",
        "/world-model", "/house-settings", "/testing-mode", "/geocode", "/events", "/logs",
        "/memory", "/memories", "/people", "/notifications",
        // The Network panel. `netmon` and `sysmon` answer through core, so these are ordinary

@@ -1110,12 +1110,6 @@ fn room_digest_from(
         let Some(binding) = rt.project.binding(b) else {
             continue;
         };
-        // A shelf is not a device to a model — there is nothing to command and nothing to read.
-        // What it holds is written out below as "Apps here", which is the useful half; listing it
-        // here as well costs a line to say a list is read-only.
-        if binding.proxy_type == "app_shelf" {
-            continue;
-        }
         let device = rt.project.device(binding.device);
         let aliases = device
             .filter(|device| !device.context.aliases.is_empty())

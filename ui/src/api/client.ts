@@ -657,6 +657,28 @@ export const api = {
   updateRoom: (room: number, patch: Record<string, unknown>) =>
     post<{ ok?: boolean; error?: string }>("/room/update", { room, ...patch }),
 
+  /** Every service the catalog knows, plus what this room already offers and what its boxes
+   *  could actually open. One request, because a picker that draws before it knows what is
+   *  chosen shows every tile unselected and then flickers. */
+  appCatalog: (room: number) =>
+    json<{
+      apps?: { slug: string; name: string; aliases?: string[]; icon: boolean }[];
+      selected?: string[] | null;
+      playable?: string[] | null;
+      error?: string;
+    }>(`/apps/catalog?room=${room}`),
+
+  /** The picture drawn behind a room on the screens people live with. Raw bytes, sniffed by
+   *  core rather than believed — so the `content-type` here is a courtesy, not the answer. */
+  setRoomBackground: (room: number, file: Blob) =>
+    json<{ ok?: boolean; mime?: string; error?: string }>(
+      `/room/background?room=${room}`,
+      { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file },
+    ),
+
+  clearRoomBackground: (room: number) =>
+    json<{ ok?: boolean; error?: string }>(`/room/background?room=${room}`, { method: "DELETE" }),
+
   removeRoom: (room: number) =>
     post<{ ok?: boolean; error?: string }>("/room/remove", { room }),
 
