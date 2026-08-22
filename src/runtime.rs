@@ -1463,6 +1463,16 @@ impl Runtime {
         // replaces the destination, so doing it per driver would delete the previous one's
         // files out from under it.
         if all.iter().any(|m| m.driver.runtime == Runtime::Adapter) {
+            // Stop what is running out of this tree before replacing it.
+            //
+            // Unpacking moves the old directory aside and deletes it, and a child process does
+            // not notice its own working directory going: it carries on holding the radio,
+            // out of a tree that no longer exists, answering to nobody. Updating a driver
+            // therefore left one behind every time, and they were found afterwards at 100% of
+            // a CPU each. `stop` is a no-op for an adapter that is not running.
+            for manifest in &all {
+                self.adapters.stop(&manifest.driver.id);
+            }
             crate::driver::Package::unpack(path, &dir)?;
         }
 
