@@ -612,6 +612,85 @@ fn power_on_picks_a_source_when_the_room_has_never_watched_anything() {
     );
 }
 
+const NAVIGATOR: &str = r#"
+[driver]
+id = "test.navigator"
+name = "Navigator"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "navigator"
+capabilities = { has_control = true }
+
+# A navigator is a box on the end of a cable like any other source. Without the port the
+# pathfinder cannot route to it, and nothing that checks reachability will ever select it.
+[[connection]]
+id = 1
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+"#;
+
+/// A navigator that is actually plugged in, unlike [`with_screen`], which is deliberately bare
+/// because the CEC tests care about the proxy and not the wiring.
+fn with_wired_navigator(r: &mut Rack) -> u32 {
+    r.rt.load_driver(Manifest::parse(NAVIGATOR).unwrap(), Arc::new(Obedient))
+        .unwrap();
+    let nav = r.rt.add_device("test.navigator", "Navigator").unwrap();
+    r.rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: nav,
+        from_connection: 1,
+        to_device: r.tv,
+        to_connection: 2,
+    });
+    let binding = r.rt.project.binding_of(nav, 1).unwrap();
+    r.rt.project.assign(r.room, binding);
+    binding
+}
+
+/// Blocked on the `navigator` contract, which has no `is_audio_source`.
+///
+/// The choice this pins is already correct — the press plans a route to the navigator and sets
+/// the set's input — but the plan cannot finish: the pathfinder carries the picture and then
+/// finds nothing to carry the sound, because a navigator has no way to say it is where sound
+/// comes from. An *unwired* navigator watches fine, so the failure arrives the moment somebody
+/// plugs the cable in and says so in the connections tab. The fix is two capabilities in
+/// `driver-sdk/proxies/navigator.toml`, which is a different repository and a push.
+#[test]
+#[ignore = "needs is_audio_source on the navigator contract; see driver-sdk"]
+fn power_on_goes_back_to_the_navigator_even_with_the_set_already_awake() {
+    let mut r = rack();
+    let remote = with_remote(&mut r);
+    let navigator = with_wired_navigator(&mut r);
+
+    // Somebody is already watching something else, on a television that is already on. This is
+    // the ordinary case rather than an edge one: a room gets left on the cable box.
+    let other = r.rt.project.binding_of(r.roku, 1).unwrap();
+    let mut a = Args::new();
+    a.insert("source".into(), json!(other));
+    r.rt.room_command(r.room, "watch", &a).unwrap();
+    assert_eq!(
+        r.rt.room_state(r.room).get("video_source").and_then(|v| v.as_u64()),
+        Some(other as u64),
+        "the other box is what is on before the press"
+    );
+
+    let out = press(&mut r.rt, remote, "power_on");
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+
+    // Power on a Juno remote is the way home. Deferring to what the room was last left on makes
+    // the button look broken on an already-lit set: the one thing it could visibly have done is
+    // change the input, and that is exactly what it declined to do.
+    assert_eq!(
+        r.rt.room_state(r.room).get("video_source").and_then(|v| v.as_u64()),
+        Some(navigator as u64),
+        "power on goes back to the navigator, awake set or not"
+    );
+}
+
 #[test]
 fn the_transport_keys_go_to_the_screen_that_is_playing() {
     let mut r = rack();

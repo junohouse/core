@@ -259,11 +259,23 @@ impl Runtime {
             // The chain, in one command each. `watch` re-runs the route, which powers on every
             // hop and sets every input along the way.
             "power_on" => {
+                // The navigator wins over whatever the room was last left on, and that holds
+                // whether or not the television is already awake. Power on a Juno remote is the
+                // way home: on a set that somebody left on the cable box, deferring to the
+                // remembered source means the button appears to do nothing at all, since the
+                // one thing it visibly could have done -- change the input -- is the thing it
+                // declined to do. Only a room without a reachable navigator falls back to what
+                // it was watching.
                 let state = self.room_state(room);
-                let source = state
-                    .get("video_source")
-                    .or_else(|| state.get("last_video_source"))
-                    .cloned()
+                let source = self
+                    .room_navigator(room)
+                    .map(|b| json!(b))
+                    .or_else(|| {
+                        state
+                            .get("video_source")
+                            .or_else(|| state.get("last_video_source"))
+                            .cloned()
+                    })
                     // Nothing remembered, which is every room until somebody has watched
                     // something once. Power is the first button anybody presses on a new
                     // install, and "watch/listen needs a source" is not an answer to it.
@@ -301,20 +313,13 @@ impl Runtime {
         }
     }
 
-    /// What this room shows when nobody has said yet.
+    /// The room's own screen, if it has one the video can actually reach.
     ///
-    /// A navigator first, and that ordering is the point: the house's own screen is what a Juno
-    /// remote is for, and on a set whose apps are also a `media_player` the two are otherwise
-    /// indistinguishable to a first press. Whatever is chosen has to actually be reachable —
-    /// asked of the pathfinder rather than assumed — so a box nobody has wired up is skipped
-    /// instead of becoming a source that fails every time it is selected.
-    fn default_source(&self, room: RoomId) -> Option<BindingId> {
-        // A navigator in the room first. The house's own screen is what a Juno remote is for, and
-        // on a set whose apps are also a `media_player` the two are otherwise indistinguishable
-        // to a first press. Checked against the pathfinder rather than assumed, so a screen
-        // nobody has wired up is skipped instead of becoming a source that fails every time.
+    /// Checked against the pathfinder rather than assumed, so a navigator nobody has wired up is
+    /// skipped instead of becoming a source that fails every time it is selected.
+    fn room_navigator(&self, room: RoomId) -> Option<BindingId> {
         let here = self.project.room(room).map(|r| r.bindings.clone()).unwrap_or_default();
-        let navigator = here.iter().copied().find(|b| {
+        here.iter().copied().find(|b| {
             let Some(binding) = self.project.binding(*b) else {
                 return false;
             };
@@ -326,9 +331,19 @@ impl Runtime {
                     crate::house::path::Signal::Video,
                 )
                 .is_ok()
-        });
-        if navigator.is_some() {
-            return navigator;
+        })
+    }
+
+    /// What this room shows when nobody has said yet.
+    ///
+    /// A navigator first, and that ordering is the point: the house's own screen is what a Juno
+    /// remote is for, and on a set whose apps are also a `media_player` the two are otherwise
+    /// indistinguishable to a first press. Whatever is chosen has to actually be reachable —
+    /// asked of the pathfinder rather than assumed — so a box nobody has wired up is skipped
+    /// instead of becoming a source that fails every time it is selected.
+    fn default_source(&self, room: RoomId) -> Option<BindingId> {
+        if let Some(navigator) = self.room_navigator(room) {
+            return Some(navigator);
         }
 
         // Otherwise whatever the room can actually play, which is not the same question as what
