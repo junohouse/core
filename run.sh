@@ -48,18 +48,23 @@ for port in "$(port_of "$(printf %s "${args[*]}" | sed -n 's/.*--addr \([^ ]*\).
             "$(port_of "${JUNO_LISTEN:-127.0.0.1:7421}")"; do
     [ -n "$port" ] || continue
     for pid in $(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null); do
-        what=$(ps -o comm= -p "$pid" 2>/dev/null)
+        what=$(ps -o comm= -p "$pid" 2>/dev/null || true)
         case "$what" in
             *junod|*juno-ui)
                 echo "stopping the $(basename "$what") already on port $port (pid $pid)"
-                kill -TERM "$pid" 2>/dev/null
+                kill -TERM "$pid" 2>/dev/null || true
                 # It has a graceful shutdown to run — which is what takes its configurator
                 # with it — so give it a moment before insisting.
                 for _ in 1 2 3 4 5 6 7 8 9 10; do
                     kill -0 "$pid" 2>/dev/null || break
                     sleep 0.3
                 done
-                kill -KILL "$pid" 2>/dev/null
+                # `|| true` because it has almost certainly stopped by now, and killing
+                # something that is already gone returns non-zero — which under `set -e` ended
+                # this script one line before the `exec` that starts the controller. The
+                # symptom was a prompt: it announced what it had stopped, started nothing, and
+                # said nothing about why.
+                kill -KILL "$pid" 2>/dev/null || true
                 ;;
             "") ;;
             *) echo "⚠ port $port is held by $what (pid $pid), which is not ours — leaving it" ;;

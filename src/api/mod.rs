@@ -611,6 +611,20 @@ async fn serve_async(
             }
             #[cfg(not(unix))]
             let _ = interrupt.await;
+
+            // Graceful means "let requests in flight finish", and one of them never will: the
+            // configurator holds an event stream open for as long as a browser tab is looking
+            // at the house. So a signalled controller waited politely and forever — Ctrl-C did
+            // nothing at all until the last tab was closed, which is indistinguishable from
+            // ignoring the signal.
+            //
+            // A short grace, then go. Anything still connected after this is a stream, not
+            // work worth waiting on. The children clean themselves up either way: both the
+            // configurator and every adapter stop when their parent goes.
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                std::process::exit(0);
+            });
         })
         .await
 }
