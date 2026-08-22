@@ -3523,6 +3523,46 @@ fn route(
             json!({ "actions": rt.actions_for(device) })
         }
 
+        // Does this house hold the device with this hardware address?
+        //
+        // Asked by devices about themselves, not by the configurator about them. A screen or a
+        // voice speaker that finds several controllers — normal while developing, and normal in a
+        // block of flats — has to attach to the one whose project contains it rather than to
+        // whichever answered mDNS first. The MAC is the key because it is the one identifier that
+        // survives a reflash and travels with the hardware rather than with the card.
+        //
+        // The binding lives here, in the project, and deliberately not on the device. Move this
+        // database to a different controller and its devices follow it, with nothing on them to go
+        // stale and nothing to re-pair. That is the whole reason this is a question asked of core
+        // rather than an answer remembered on a Pi.
+        //
+        // Narrow on purpose. A screen used to answer this by fetching `/project` — every room,
+        // device and property in the house — and grepping it for its own address. This returns
+        // what the asker already knew, plus whether it is here. That is a smaller answer to give
+        // an unauthenticated caller, which today is every caller: nothing on this API is
+        // authenticated, so `/project` is already readable by anything on the network. Narrowing
+        // what a device needs does not fix that, and is not meant to.
+        ("GET", "/device") => {
+            let Some(mac) = param("mac") else {
+                return json!({ "error": "mac is required" });
+            };
+            let mac = mac.trim();
+            let rt = rt.lock();
+            // `resolved_properties`, not `properties`: a device behind a bridge inherits the
+            // bridge's, and the MAC can legitimately arrive that way.
+            let found = rt.project.devices.iter().find(|d| {
+                rt.project
+                    .resolved_properties(d.id)
+                    .get("MAC")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case(mac))
+            });
+            match found {
+                Some(d) => json!({ "found": true, "device": d.id, "name": d.name }),
+                None => json!({ "found": false }),
+            }
+        }
+
         // The wiring of one device: the control connections its driver needs, the signal
         // endpoints it has, what each is joined to, and what else it *could* be joined to.
         //
