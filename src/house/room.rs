@@ -635,29 +635,55 @@ impl Runtime {
         }
     }
 
-    /// The CEC link in this room that should drive its television, if there is one.
+    /// The CEC link that should drive this room's television, if one should.
     ///
-    /// The link hangs under the screen rather than sitting in the room itself — a wire belongs to
-    /// the machine at its end, and a screen that moves room takes its HDMI lead with it. So this
-    /// finds the screen and then the link, instead of asking the room for something it does not
-    /// directly hold.
+    /// Found through the wiring rather than by looking around the room. A CEC line reaches the
+    /// set at the far end of the lead it is plugged into and no other — a screen in the den
+    /// cannot put the kitchen's television into standby, and a room with two sets has two answers
+    /// rather than one. So: which television is this room's, and is there a link wired to it that
+    /// should be the control path.
     pub fn cec_controller(&self, room: RoomId) -> Option<BindingId> {
+        let television = self.room_television(room)?;
+        let link = self.cec_link_into(television)?;
+        self.cec_status(link)
+            .is_some_and(|status| status.in_use)
+            .then_some(link)
+    }
+
+    /// The television this room's picture ends at.
+    ///
+    /// The stated sink first, because a room with two sets is a choice somebody made rather than
+    /// one to re-derive. Otherwise the one `tv` in the room — and with several, none, because
+    /// guessing which television a command was meant for is how it lands on the wrong one.
+    pub fn room_television(&self, room: RoomId) -> Option<DeviceId> {
         let here = self.project.room(room)?;
-        for b in &here.bindings {
-            let Some(binding) = self.project.binding(*b) else {
-                continue;
-            };
-            if binding.proxy_type != "navigator" {
-                continue;
-            }
-            let Some(link) = self.cec_link_of(binding.device) else {
-                continue;
-            };
-            if self.cec_status(link).is_some_and(|status| status.in_use) {
-                return Some(link);
-            }
+        if let Some(sink) = here.video_sink
+            && let Some(binding) = self.project.binding(sink)
+            && binding.proxy_type == "tv"
+        {
+            return Some(binding.device);
         }
-        None
+        let mut sets = here
+            .bindings
+            .iter()
+            .filter_map(|b| self.project.binding(*b))
+            .filter(|b| b.proxy_type == "tv")
+            .map(|b| b.device);
+        let only = sets.next()?;
+        sets.all(|other| other == only).then_some(only)
+    }
+
+    /// A CEC link plugged into this television.
+    ///
+    /// Walked from the set backwards: every lead into it, the device at the other end, and the
+    /// link hanging under that device. Which is what makes this true rather than nearly true —
+    /// the screen that can drive a television is the one whose cable reaches it.
+    pub fn cec_link_into(&self, television: DeviceId) -> Option<BindingId> {
+        self.project
+            .signal_links
+            .iter()
+            .filter(|link| link.to_device == television)
+            .find_map(|link| self.cec_link_of(link.from_device))
     }
 
     /// The CEC link hanging under a screen, if it has one.
@@ -712,14 +738,25 @@ impl Runtime {
             });
         }
 
-        // The room is the screen's, not the link's: a wire is in no room of its own.
+        // Which set this link can actually reach: the one at the far end of its screen's lead.
+        // A link plugged into nothing drives nothing, and saying so is more use than leaving it
+        // looking ready — the fix is a cable on the connections canvas, and nothing else says so.
         let screen = self.project.device(device).and_then(|d| d.parent)?;
-        match self.two_way_television(screen) {
+        let Some(television) = self.television_at_the_end_of(screen) else {
+            return Some(CecStatus {
+                in_use: false,
+                why: "This screen is not wired to a television, so its CEC line reaches nothing. \
+                      Draw the lead on the connections canvas."
+                    .to_string(),
+            });
+        };
+
+        match self.answers_for_itself(television) {
             Some(name) => Some(CecStatus {
                 in_use: false,
                 why: format!(
-                    "{name} has its own two-way control, which knows whether the set is really \
-                     on. CEC can only be shouted down, so it is used where nothing else reaches \
+                    "{name} answers for itself — it can be asked whether it is really on. CEC can \
+                     only be shouted down, so it is the control path where nothing else reaches \
                      the television."
                 ),
             }),
@@ -730,45 +767,48 @@ impl Runtime {
         }
     }
 
-    /// A television in the same room as this screen that can be asked as well as told.
+    /// The television at the far end of this screen's lead.
     ///
-    /// Not the screen itself, and not an emitter: a driver with a network transport has a
-    /// conversation with the set, and one with only IR is shouting at it from across the room and
-    /// cannot tell whether anything happened. Only the first is a reason to stand CEC down.
-    fn two_way_television(&self, screen: DeviceId) -> Option<String> {
-        let mine = Some(screen);
-        let screen_bindings: Vec<BindingId> =
-            self.project.bindings_of(screen).map(|b| b.id).collect();
-        let room = self
-            .project
-            .rooms
+    /// Followed through the wiring, because that is the only set this screen's CEC line can
+    /// reach. Asking the room instead was nearly right, and wrong in the two houses that matter:
+    /// one with two televisions, where it took whichever was listed first, and a screen wired to
+    /// a matrix rather than straight to a set, where it named a television the cable never
+    /// touches.
+    fn television_at_the_end_of(&self, screen: DeviceId) -> Option<DeviceId> {
+        self.project
+            .signal_links
             .iter()
-            .find(|r| r.bindings.iter().any(|b| screen_bindings.contains(b)))?;
-        for b in &room.bindings {
-            let Some(other) = self.project.binding(*b) else {
-                continue;
-            };
-            if other.proxy_type != "tv" || Some(other.device) == mine {
-                continue;
-            }
-            if !self
-                .contract_of(*b)
-                .is_some_and(|c| c.supports("on") || c.supports("power_toggle"))
-            {
-                continue;
-            }
-            let two_way = self
-                .manifest_of(other.device)
-                .is_some_and(|m| m.transport.iter().any(|t| t.kind == "network"));
-            if two_way {
-                return self
-                    .project
-                    .device(other.device)
-                    .map(|d| d.name.clone())
-                    .or_else(|| Some(other.name.clone()));
-            }
+            .filter(|link| link.from_device == screen)
+            .map(|link| link.to_device)
+            .find(|to| self.project.bindings_of(*to).any(|b| b.proxy_type == "tv"))
+    }
+
+    /// Whether a television answers for itself: it can be asked, not only told.
+    ///
+    /// Read off the manifest rather than off what the set has happened to say. One that has not
+    /// reported yet still has two-way control — it may have been unplugged since breakfast — and
+    /// deciding this on the last thing heard would flip the control path back and forth as a
+    /// television goes on and off.
+    ///
+    /// A network transport is the line. A driver with one holds a conversation with the set; one
+    /// with only an emitter is shouting at it from across the room and cannot tell whether
+    /// anything happened — which is the same thing CEC does, and so no reason to prefer it.
+    fn answers_for_itself(&self, television: DeviceId) -> Option<String> {
+        let powered = self
+            .project
+            .bindings_of(television)
+            .filter(|b| b.proxy_type == "tv")
+            .any(|b| {
+                self.contract_of(b.id)
+                    .is_some_and(|c| c.supports("on") || c.supports("power_toggle"))
+            });
+        if !powered {
+            return None;
         }
-        None
+        self.manifest_of(television)
+            .is_some_and(|m| m.transport.iter().any(|t| t.kind == "network"))
+            .then(|| self.project.device(television).map(|d| d.name.clone()))
+            .flatten()
     }
 
     /// What the room is watching: the source it was last put on, or the one thing it could be.

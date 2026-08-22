@@ -815,25 +815,54 @@ primary = true
     assert_eq!(rt.project.device(link_device).and_then(|d| d.parent), Some(screen));
     assert!(rt.ensure_cec_link(screen).is_none(), "and only once");
 
-    // Alone in the room, that link is the only thing that can reach the set.
+    // A screen nobody has wired reaches nothing, whatever is in the room with it. Said out loud
+    // rather than left looking ready, because the fix is a cable on the connections canvas and
+    // nothing else would say so.
     let status = rt.cec_status(link).expect("a CEC link");
-    assert!(status.in_use, "nothing else can reach the television");
-    assert_eq!(rt.cec_controller(den), Some(link));
+    assert!(!status.in_use);
+    assert!(
+        status.why.contains("not wired"),
+        "an unwired link says why it cannot do anything: {}",
+        status.why
+    );
+    assert_eq!(rt.cec_controller(den), None);
 
-    // A television reached by an emitter changes nothing: it can be told and not asked, which is
-    // the same thing CEC can do and no reason to prefer it.
+    // Plugged into a television reached only by an emitter. That set can be told and not asked,
+    // which is the same thing CEC can do and no reason to prefer it — so the wire is the control
+    // path.
     let blaster = rt.add_device("test.tv.ir", "Blasted TV").unwrap();
     let blaster_binding = rt.project.binding_of(blaster, 1).unwrap();
     rt.project.assign(den, blaster_binding);
+    rt.project.link_signal(SignalLink {
+        from_device: screen,
+        from_connection: 1,
+        to_device: blaster,
+        to_connection: 1,
+    });
     assert!(
         rt.cec_status(link).unwrap().in_use,
         "an IR-only set is not a control path CEC should defer to"
     );
+    assert_eq!(rt.cec_controller(den), Some(link));
 
-    // One that answers back is.
+    // A second television in the room that answers for itself, and *not* on the end of this
+    // screen's lead. It changes nothing: this link still drives the set it is plugged into.
     let smart = rt.add_device("test.tv.ip", "Networked TV").unwrap();
     let smart_binding = rt.project.binding_of(smart, 1).unwrap();
     rt.project.assign(den, smart_binding);
+    assert!(
+        rt.cec_status(link).unwrap().in_use,
+        "a television somewhere else in the room is not the one this cable reaches"
+    );
+
+    // Move the lead onto the set that answers back, and the link stands down.
+    rt.project.signal_links.retain(|l| l.from_device != screen);
+    rt.project.link_signal(SignalLink {
+        from_device: screen,
+        from_connection: 1,
+        to_device: smart,
+        to_connection: 1,
+    });
     let status = rt.cec_status(link).expect("a CEC link");
     assert!(!status.in_use);
     assert!(
