@@ -1484,6 +1484,12 @@ impl Runtime {
         // for everything that does not need one, and failing the whole install over a data file
         // would be the wrong trade.
         let brought_decoders = self.collect_decoders(path).unwrap_or(false);
+        // Noted before the manifests are consumed below.
+        let adapters: Vec<String> = all
+            .iter()
+            .filter(|m| m.driver.runtime == Runtime::Adapter)
+            .map(|m| m.driver.id.clone())
+            .collect();
 
         // Each driver is built from the runtime *its own* manifest declares, against the
         // payload `Package::read` resolved for it.
@@ -1552,6 +1558,11 @@ impl Runtime {
         // ask whoever holds it to look again.
         if brought_decoders {
             self.refresh_adapter_decoders();
+        }
+        // An adapter is a system, and a system is a device — see `adapter_device`. Made here so
+        // it is there to be configured before anybody has a radio to adopt under it.
+        for driver_id in adapters {
+            let _ = self.ensure_adapter_device(&driver_id);
         }
         Ok(id)
     }
@@ -4170,12 +4181,13 @@ impl Runtime {
         self.project
             .devices
             .iter()
-            .filter(|d| d.parent.is_none())
             .filter(|d| d.simulation.is_none())
+            // A coordinator is a radio *under* its adapter, not the adapter itself. Both are the
+            // same driver, so the parent is what separates them — and it separates a coordinator
+            // from a mesh node too, whose parent is the coordinator rather than the adapter.
             .filter(|d| {
-                self.drivers.get(&d.driver_id).is_some_and(|l| {
-                    l.manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter
-                })
+                d.parent
+                    .is_some_and(|p| self.adapter_device(&d.driver_id) == Some(p))
             })
             .map(|d| (d.driver_id.clone(), d.id))
             .collect()
@@ -4215,6 +4227,41 @@ impl Runtime {
         room: crate::house::project::RoomId,
     ) -> Result<DeviceId, String> {
         self.adopt_presented_node(driver_id, coord, node, Some(room), true)
+    }
+
+    /// The device that *is* an adapter — the process, not a radio it talks to.
+    ///
+    /// An adapter is a whole foreign system behind a child process, and until now it had no
+    /// device at all: the first radio adopted for it stood in as the top of the tree. That left
+    /// nowhere to put anything true of the adapter rather than of one radio — how it is
+    /// configured, whether the process is up, what it has dropped — and it made a house with two
+    /// access points look like two unrelated systems.
+    ///
+    /// It is the one device of this driver with no parent. Its radios hang under it and their
+    /// nodes under those, so the tree says what the system actually is.
+    pub fn adapter_device(&self, driver_id: &str) -> Option<DeviceId> {
+        self.project
+            .devices
+            .iter()
+            .find(|d| d.driver_id == driver_id && d.parent.is_none() && d.simulation.is_none())
+            .map(|d| d.id)
+    }
+
+    /// Make sure an installed adapter has its device, and answer with it.
+    ///
+    /// On install rather than on first adopt: the reason this device exists is to be the place an
+    /// adapter is configured, and configuring it is something somebody does *before* there is a
+    /// radio to adopt — a coordinator address has to be typed in somewhere.
+    pub fn ensure_adapter_device(&mut self, driver_id: &str) -> Result<DeviceId, String> {
+        if let Some(existing) = self.adapter_device(driver_id) {
+            return Ok(existing);
+        }
+        let name = self
+            .drivers
+            .get(driver_id)
+            .map(|l| l.manifest.driver.name.clone())
+            .unwrap_or_else(|| driver_id.to_string());
+        self.add_device(driver_id, &name)
     }
 
     /// Adopt an offered node, with control over whether its suggested room may create one.

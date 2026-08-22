@@ -43,7 +43,12 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   const bridges = project.devices.filter((d) => d.driver_id === driver?.parent);
   // The near side of a foreign system: an adapter's own top-level device, not one of the
   // nodes behind it. Only this one has a process and a list of offers to show.
-  const isCoordinator = driver?.runtime === "adapter" && device.parent === null;
+  // A radio under its adapter. The adapter itself is the parentless one and gets the pane
+  // below instead — process health and the driver's own configuration, which are facts about
+  // the system rather than about any one radio. See `Runtime::adapter_device`.
+  const isCoordinator = driver?.runtime === "adapter" && device.parent !== null
+    && project.devices.some((d) => d.id === device.parent && d.driver_id === device.driver_id);
+  const isAdapter = driver?.runtime === "adapter" && device.parent === null;
   const saveContext = async (patch: Record<string, unknown>) => {
     const result = await api.updateDeviceContext(device.id, patch);
     if (result.error) toast.error(result.error); else refresh();
@@ -108,7 +113,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   // events and nothing else, so with those gone it would open onto an empty pane, which reads
   // as a device that failed to load rather than one with nothing to drive.
   const hasControls = sensorBindings.length > 0 || commandBindings.length > 0
-    || isCoordinator || hasRegularActions || hasMeshRemoval;
+    || isCoordinator || isAdapter || hasRegularActions || hasMeshRemoval;
 
   const tabs = [
     "properties",
@@ -344,7 +349,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 {device.driver_id === "juno.zigbee" && <ZigbeeSensorStats values={b.values} />}
               </div>
             ))}
-            {isCoordinator && (
+            {(isCoordinator || isAdapter) && (
               <div className="ctl-block">
                 <AdapterTab device={device} project={project} refresh={refresh} />
               </div>

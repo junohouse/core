@@ -5895,7 +5895,13 @@ fn route(
                         .project
                         .devices
                         .iter()
-                        .filter(|x| x.driver_id == d.driver_id && x.parent.is_none())
+                        // Under the adapter, not at the top of the tree — the adapter itself is
+                        // the parentless one now. See `Runtime::adapter_device`.
+                        .filter(|x| {
+                            x.driver_id == d.driver_id
+                                && x.parent.is_some()
+                                && x.parent == rt.adapter_device(&d.driver_id)
+                        })
                         .map(|x| {
                             let status = rt.adapters.coordinator_status(&d.driver_id, x.id);
                             json!({

@@ -877,6 +877,21 @@ impl Runtime {
         let name = call_it.unwrap_or(&candidate.label).to_string();
         let device = self.add_device(driver_id, &name)?;
 
+        // A radio adopted for an adapter hangs under the adapter's own device rather than
+        // standing at the top of the tree. Two access points are then visibly two radios of one
+        // system, which is what they are — and the adapter keeps the one place its configuration
+        // and its process health belong. See `Runtime::adapter_device`.
+        if self
+            .drivers
+            .get(driver_id)
+            .is_some_and(|l| l.manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter)
+            && let Ok(under) = self.ensure_adapter_device(driver_id)
+            && under != device
+            && let Some(record) = self.project.device_mut(device)
+        {
+            record.parent = Some(under);
+        }
+
         // A device that lives behind a bridge is attached before its properties are set, so
         // the inherited ones are in place by the time its driver is asked anything.
         if let Some(parent_driver) = self
