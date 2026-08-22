@@ -928,6 +928,32 @@ impl Runtime {
                 .find(|id| self.driver_loaded(id))
         });
 
+        // A bridge whose *children* are what answer — see `Discovery::adopt_as`.
+        //
+        // The same sighting means two different things depending on whether that bridge exists
+        // yet. Nothing can be added behind an account nobody has signed into, so until one is
+        // in the project this stays an offer to install and set up the bridge. Once one is,
+        // the thing that actually answered is a child, and that is what pressing Add should
+        // add — parented automatically, because `adopt_under` resolves a single candidate
+        // parent on its own.
+        //
+        // Read off whichever manifest matched, installed or published, so this works for a
+        // sighting the catalog claimed and one only a sideloaded driver did.
+        let adopt_as = installed_match
+            .and_then(|m| m.discovery.adopt_as.clone())
+            .or_else(|| {
+                matches
+                    .iter()
+                    .find_map(|entry| entry.discovery.adopt_as.clone())
+            });
+        if let Some(child) = adopt_as
+            && let Some(bridge) = sighting.installed.clone()
+            && self.driver_loaded(&child)
+            && self.project.devices.iter().any(|d| d.driver_id == bridge)
+        {
+            sighting.installed = Some(child);
+        }
+
         if sighting.installed.is_none() {
             // One offer per package, not per driver in it. A Roku answers `roku:ecp` and both
             // `roku.tv` and `roku.player` claim it, which put two Install buttons on one

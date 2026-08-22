@@ -178,7 +178,17 @@ impl Runtime {
         // The broadcast, for hardware that answers nothing else — see `discovery::udp`. Only
         // this driver's own queries: the survey sweeps the whole catalog because it is drawing
         // a list of everything, and a wizard already knows which driver it is opening for.
-        let udp_rules = manifest.map(|m| m.discovery.udp.clone()).unwrap_or_default();
+        //
+        // And not at all when those rules find this driver's *children* rather than this driver
+        // — see `Discovery::adopt_as`. Scanning would be three seconds of waiting to learn
+        // something about devices this screen is not setting up, in front of somebody who
+        // opened it to type two credentials. The survey finds those children on its own, and
+        // browsing the bridge afterwards is what goes looking for them on purpose.
+        let finds_children = manifest.is_some_and(|m| m.discovery.adopt_as.is_some());
+        let udp_rules = manifest
+            .filter(|_| !finds_children)
+            .map(|m| m.discovery.udp.clone())
+            .unwrap_or_default();
         let udp_wants: Vec<crate::discovery::udp::Want> = udp_rules
             .iter()
             .filter_map(|rule| {

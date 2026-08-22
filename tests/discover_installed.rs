@@ -137,6 +137,104 @@ fn a_broadcast_is_asked_for_by_a_manifest_and_its_answer_claimed_by_one() {
     );
 }
 
+/// A bridge whose children are what answer the network — `[discovery] adopt_as`.
+const INVISIBLE_BRIDGE: &str = r#"
+[driver]
+id = "test.account"
+name = "Account (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+capabilities = { child_driver = "test.child" }
+
+[discovery]
+adopt_as = "test.child"
+
+[[discovery.udp]]
+port = 20002
+send_hex = "02 00 00 01"
+expect = "mine"
+"#;
+
+const CHILD: &str = r#"
+[driver]
+id = "test.child"
+name = "Child (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+parent = "test.account"
+
+[[proxy]]
+id = 1
+type = "light"
+primary = true
+capabilities = { dimmer = true }
+"#;
+
+/// One sighting, two answers, depending on whether the bridge exists yet.
+///
+/// This is the whole point of `adopt_as`: what answers the broadcast is a child, but nothing
+/// can be added behind a bridge nobody has set up — so the first answer is "install and sign
+/// in to the bridge", and only afterwards does the same find become "add this light".
+#[test]
+fn what_answers_for_an_invisible_bridge_is_offered_as_the_bridge_until_one_exists() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    for src in [INVISIBLE_BRIDGE, CHILD] {
+        let m = junod::driver::manifest::Manifest::parse(src).expect("parses");
+        rt.load_driver(m, std::sync::Arc::new(Nothing)).expect("loads");
+    }
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("the offline case");
+
+    let found = || junod::discovery::survey::RawScan {
+        udp: vec![driver_sdk::udp::Found {
+            address: "192.168.1.70".into(),
+            port: 20002,
+            reply: b"{\"result\":{\"mine\":true}}".to_vec(),
+        }],
+        ..Default::default()
+    };
+
+    // No account yet. The find is the bridge's, because that is the only thing that can be
+    // done with it.
+    let seen = rt.describe_scan(&empty, found());
+    assert_eq!(seen[0].installed.as_deref(), Some("test.account"));
+
+    // Sign in. The same reply now means "there is a light here".
+    rt.add_device("test.account", "TP-Link Account").expect("adds");
+    let seen = rt.describe_scan(&empty, found());
+    assert_eq!(
+        seen[0].installed.as_deref(),
+        Some("test.child"),
+        "once the bridge exists, discovery finds the things behind it"
+    );
+}
+
+/// A bridge that answers *as itself* keeps its own find, so adopting one does not turn every
+/// later sighting of it into an offer to add a bulb at the bridge's own address.
+#[test]
+fn a_bridge_that_answers_for_itself_is_unaffected() {
+    let rt = rt();
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("the offline case");
+    let raw = junod::discovery::survey::RawScan {
+        mdns: vec![junod::discovery::mdns::Found {
+            name: "thing._test-finder._tcp.local.".into(),
+            service: "_test-finder._tcp".into(),
+            address: "192.168.1.50".into(),
+            port: 1234,
+            txt: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let seen = rt.describe_scan(&empty, raw);
+    assert_eq!(seen[0].installed.as_deref(), Some("test.finder"));
+}
+
 /// A reply on the right port that is somebody else's is not this driver's find.
 #[test]
 fn a_broadcast_answered_by_the_wrong_vendor_is_not_claimed() {

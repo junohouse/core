@@ -109,9 +109,20 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   // Deliberately narrow. Several devices is a real choice; an unsettled room is a real
   // question; rules and scenes brought over from a hub are somebody else's automations and
   // must be seen. Any of those and the screens stay.
+  // Everything being added is a hub, so there is no room to ask about.
+  //
+  // Core already ignores the answer — a bridge lives in a cupboard and serves the whole house,
+  // so filing it under whichever room happened to be selected says something untrue, and
+  // `adopt_under` drops it. That made this a question with no consequence, put in front of
+  // somebody with no way to know that. `kind` is the candidate's proxy contract, which core
+  // fills in from the manifest where the driver did not say.
+  const infrastructure = session?.step.step === "done"
+    && session.step.devices.length > 0
+    && session.step.devices.every((d) => d.kind === "bridge");
+
   const settled = session?.step.step === "done"
     && session.step.devices.length === 1
-    && (roomFixed || !!session.step.devices[0].room)
+    && (roomFixed || infrastructure || !!session.step.devices[0].room)
     && !session.step.rules?.length
     && !session.step.scenes?.length
     && applyTo === undefined;
@@ -392,7 +403,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 </div>
               ))}
             </div>
-            {!roomFixed && (
+            {!roomFixed && !infrastructure && (
               <div className="field" style={{ marginTop: 14 }}>
                 <label>{step.devices.some((d) => d.room) ? "Room for the rest" : "Room"}</label>
                 {/* "Assign later" is the honest default for a bridge full of devices: the
@@ -414,7 +425,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                       onClick={() => void adopt()}>
                 {busy
                   ? <><i className="spin" />Adding…</>
-                  : (room ? `Add to ${room}` : "Add unplaced")}
+                  : infrastructure ? "Add" : (room ? `Add to ${room}` : "Add unplaced")}
               </button>
             </div>
           </>

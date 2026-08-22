@@ -2454,10 +2454,37 @@ impl Runtime {
             .drivers
             .get(driver_id)
             .ok_or_else(|| format!("no driver `{driver_id}` is installed"))?;
-        Ok(crate::driver::host::dispatch(
-            loaded.module.as_ref(),
-            request,
-        ))
+        let mut response = crate::driver::host::dispatch(loaded.module.as_ref(), request);
+        self.name_candidate_kinds(&mut response);
+        Ok(response)
+    }
+
+    /// Say what each finished candidate *is*, where its driver did not.
+    ///
+    /// `Candidate::kind` is the driver's to set and almost none of them do, because a driver
+    /// writing its own manifest knows what it built and has no reason to repeat it. What reads
+    /// this is the screen, and the screen has no manifest — so a setup ending in a bridge was
+    /// indistinguishable from one ending in a light, and the wizard asked which room to put a
+    /// TP-Link account in. Core already throws that answer away (see `adopt_under`: a bridge is
+    /// infrastructure and filing it under a room says something untrue), which made it a
+    /// question with no consequence, asked of somebody who had no way to know that.
+    ///
+    /// Filled from the manifest rather than guessed, and only where the driver said nothing.
+    fn name_candidate_kinds(&self, response: &mut crate::driver::host::Response) {
+        let Some(crate::driver::host::SetupStep::Done { devices, .. }) = response.step.as_mut()
+        else {
+            return;
+        };
+        for candidate in devices.iter_mut().filter(|c| c.kind.is_empty()) {
+            let Some(manifest) = self.manifest_of_driver(&candidate.driver_id) else {
+                continue;
+            };
+            if let Some(primary) = manifest.primary_proxy()
+                && let Some(proxy) = manifest.proxy.iter().find(|p| p.id == primary)
+            {
+                candidate.kind = proxy.ty.clone();
+            }
+        }
     }
 
     /// Remove a device because its hardware is gone, and say so afterwards.
