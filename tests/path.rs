@@ -377,7 +377,7 @@ fn a_reported_input_list_replaces_the_manifests_guess_and_reroutes() {
 
     let only_hdmi_1 = vec![junod::driver::manifest::ConnectionDecl {
         id: 1,
-        proxy: 1,
+        proxy: Some(1),
         dir: junod::driver::manifest::Direction::Consumer,
         class: "HDMI".into(),
         name: "HDMI 1".into(),
