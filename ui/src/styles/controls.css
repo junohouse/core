@@ -211,3 +211,12 @@
 .picker-tick { width:13px; flex:none; display:grid; place-items:center; }
 .picker-label { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .picker-hint { color:var(--dim); font-size:11px; flex:none; }
+
+/* A control that is still there and is not what drives the thing any more — a screen's CEC link
+   in a room whose television has its own two-way driver. Struck out rather than hidden, because
+   the wire has not gone anywhere and somebody testing it needs to find it; and still pressable,
+   because sending one press is how you test it. The tooltip carries the reason. */
+.ctl-cmd.struck > label { text-decoration:line-through; text-decoration-thickness:1px; }
+.ctl-cmd.struck .act { opacity:.55; }
+.ctl-cmd.struck .act:hover:not(:disabled) { opacity:1; }
+.ctl-cmd.struck > label .tag { text-decoration:none; }

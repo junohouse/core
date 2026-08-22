@@ -112,6 +112,15 @@ pub struct On {
     pub index: usize,
 }
 
+/// Whether a screen's CEC link is the control path for its television, and why not when it is not.
+#[derive(Debug, Clone, Serialize)]
+pub struct CecStatus {
+    pub in_use: bool,
+    /// Empty while it is in use. A sentence, not a code: it is read by somebody looking at a
+    /// control that has been stood down and wondering whether that is a fault.
+    pub why: String,
+}
+
 /// One app a room can play, however many boxes in the pool happen to have it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomApp {
@@ -513,34 +522,116 @@ impl Runtime {
         }
     }
 
-    /// A screen in this room that can drive the television over CEC, if one is switched on for it.
-    ///
-    /// Two conditions, and they are different questions: `has_cec` is whether the hardware can
-    /// speak CEC at all, and the property is whether this installation wants it to be the control
-    /// path. A set with its own working driver should be driven by that driver, so the switch
-    /// defaults on but is the first thing to turn off when a television answers twice.
+    /// A screen in this room that can drive the television over CEC, if one should.
     pub fn cec_controller(&self, room: RoomId) -> Option<BindingId> {
         let here = self.project.room(room)?;
-        here.bindings.iter().copied().find(|b| {
-            let Some(contract) = self.contract_of(*b) else {
-                return false;
+        here.bindings
+            .iter()
+            .copied()
+            .find(|b| self.cec_status(*b).is_none_or(|status| status.in_use))
+            .filter(|b| {
+                self.contract_of(*b)
+                    .is_some_and(|c| c.proxy_type == "navigator" && c.supports("tv_power"))
+            })
+    }
+
+    /// Whether this screen's CEC link is what drives its television, and if not, why not.
+    ///
+    /// `None` for anything that is not a screen with a CEC link — there is no question to answer
+    /// about a light.
+    ///
+    /// Three conditions, and they are three different questions. `has_cec` is whether the
+    /// hardware can speak CEC at all. The property is whether this installation wants it to. And
+    /// the third is the one nobody should have to answer by hand: a television with a driver that
+    /// can be *asked* is a better control path than a wire that can only be shouted down, so a
+    /// room that has one takes CEC out of the way by itself.
+    ///
+    /// "Can be asked" is read off the television's manifest rather than off what it has happened
+    /// to say. A set that has not reported yet is still a set with two-way control — it may have
+    /// been unplugged since breakfast — and deciding this on the last thing heard would flip the
+    /// control path back and forth as a television goes on and off.
+    ///
+    /// The reason travels with the answer because it is the whole of what somebody standing in
+    /// front of a struck-out control needs: "off" is a state, "the VIZIO drives this set" is an
+    /// explanation, and only one of them stops them turning it back on and breaking it again.
+    pub fn cec_status(&self, binding: BindingId) -> Option<CecStatus> {
+        let contract = self.contract_of(binding)?;
+        if contract.proxy_type != "navigator" || !contract.supports("tv_power") {
+            return None;
+        }
+
+        // Absent means on: a screen wired into a set is the common case, and a property nobody
+        // has touched should behave the way its tooltip says.
+        let wanted = self
+            .project
+            .binding(binding)
+            .map(|b| b.device)
+            .and_then(|device| self.instance(device))
+            .is_none_or(|inst| {
+                inst.property("Control the television over CEC")
+                    .as_bool()
+                    .unwrap_or(true)
+            });
+        if !wanted {
+            return Some(CecStatus {
+                in_use: false,
+                why: "Switched off for this screen — the television is driven some other way."
+                    .to_string(),
+            });
+        }
+
+        match self.two_way_television(binding) {
+            Some(name) => Some(CecStatus {
+                in_use: false,
+                why: format!(
+                    "{name} has its own two-way control, which knows whether the set is really \
+                     on. CEC is only used where nothing else can reach the television."
+                ),
+            }),
+            None => Some(CecStatus {
+                in_use: true,
+                why: String::new(),
+            }),
+        }
+    }
+
+    /// A television in the same room as this screen that can be asked as well as told.
+    ///
+    /// Not the screen itself, and not an emitter: a driver with a network transport has a
+    /// conversation with the set, and one with only IR is shouting at it from across the room and
+    /// cannot tell whether anything happened. Only the first is a reason to stand CEC down.
+    fn two_way_television(&self, screen: BindingId) -> Option<String> {
+        let room = self
+            .project
+            .rooms
+            .iter()
+            .find(|r| r.bindings.contains(&screen))?;
+        let mine = self.project.binding(screen).map(|b| b.device);
+        for b in &room.bindings {
+            let Some(other) = self.project.binding(*b) else {
+                continue;
             };
-            if contract.proxy_type != "navigator" || !contract.supports("tv_power") {
-                return false;
+            if other.proxy_type != "tv" || Some(other.device) == mine {
+                continue;
             }
-            self.project
-                .binding(*b)
-                .map(|binding| binding.device)
-                .and_then(|device| self.instance(device))
-                .map(|inst| {
-                    // Absent means on: a screen wired into a set is the common case, and a
-                    // property nobody has touched should behave the way the tooltip says.
-                    inst.property("Control the television over CEC")
-                        .as_bool()
-                        .unwrap_or(true)
-                })
-                .unwrap_or(false)
-        })
+            if !self
+                .contract_of(*b)
+                .is_some_and(|c| c.supports("on") || c.supports("power_toggle"))
+            {
+                continue;
+            }
+            let two_way = self
+                .manifest_of(other.device)
+                .is_some_and(|m| m.transport.iter().any(|t| t.kind == "network"));
+            if two_way {
+                return self
+                    .project
+                    .device(other.device)
+                    .map(|d| d.name.clone())
+                    .or_else(|| Some(other.name.clone()));
+            }
+        }
+        None
     }
 
     /// What the room is watching: the source it was last put on, or the one thing it could be.

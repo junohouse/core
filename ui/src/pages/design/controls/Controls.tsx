@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
+import { Navigator } from "./Navigator";
 import { CommandControl, label, primary } from "../../../components/widgets";
 import { ColorField, kelvinRange, type Color } from "../../../components/fields";
 import { deviceCommandArguments } from "../../../lib/commands";
@@ -68,7 +69,9 @@ export function Controls({
     ? <MediaPlayer binding={binding} busy={busy} send={send} />
     : binding.kind === "thermostat"
       ? <Thermostat binding={binding} busy={busy} send={send} />
-      : null;
+      : binding.kind === "navigator"
+        ? <Navigator binding={binding} busy={busy} send={send} />
+        : null;
   const claimed = special ? CLAIMED[binding.kind] ?? [] : [];
 
   const rest = commands.filter((c) => !claimed.includes(c.name));
@@ -360,9 +363,21 @@ function Results({ binding, busy, onPlay }: {
 }
 
 /** Commands a bespoke surface draws itself, so the generic renderer leaves them alone. */
+/** Commands a purpose-built panel has already drawn, so the generic path does not draw them
+ *  again. A name missing from here is a control shown twice; a name here with nothing drawing
+ *  it is a control shown nowhere, which is the worse of the two and is why the transport row
+ *  is listed for both classes that have one. */
 const CLAIMED: Record<string, string[]> = {
-  media_player: ["dpad", "launch_app"],
+  media_player: [
+    "dpad", "launch_app",
+    "play", "play_pause", "pause", "stop", "skip_forward", "skip_back",
+    "scan_forward", "scan_reverse",
+  ],
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],
+  navigator: [
+    "dpad", "tv_power", "tv_select",
+    "play", "play_pause", "pause", "stop", "skip_forward", "skip_back",
+  ],
 };
 
 /** Start dimming, and stop dimming, in one card.

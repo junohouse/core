@@ -361,14 +361,3 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 .room-keys { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 4px; }
 .room-keys .act.on { border-color:var(--accent); color:var(--text); }
 .room-keys .act:disabled { opacity:.45; cursor:not-allowed; }
-
-/* The cross, laid out as one. A row of four buttons called Up Down Left Right is a list of
-   words; this is the shape a thumb already knows, so it is drawn as the shape. */
-.dpad { display:grid; grid-template-columns:repeat(3, 44px); grid-template-rows:repeat(3, 34px);
-  gap:4px; margin:0 0 10px; }
-.dpad .act { padding:0; display:grid; place-items:center; }
-.dpad .up { grid-area:1/2; }
-.dpad .left { grid-area:2/1; }
-.dpad .ok { grid-area:2/2; font-weight:600; }
-.dpad .right { grid-area:2/3; }
-.dpad .down { grid-area:3/2; }

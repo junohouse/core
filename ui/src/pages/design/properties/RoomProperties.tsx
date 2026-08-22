@@ -4,6 +4,7 @@ import { api, type HouseSnapshot, type Project, type Room } from "../../../api";
 import { useDialog } from "../../../components/Dialogs";
 import { Tabs, titled } from "../../../components/Tabs";
 import { useHouseEvents } from "../../../lib/ui";
+import { Channels, DPad, Transport } from "../../../components/blocks";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
 import { IconPicker } from "./NewRoom";
@@ -354,6 +355,14 @@ function AppShelf({ room }: { room: Room }) {
   );
 }
 
+/** What `Runtime::room_command` forwards. The room takes every key a media player does, because
+ *  it hands them to whichever box it is showing — see `route_to_source`. */
+const KEYS = ["up", "down", "left", "right", "select", "back", "home", "menu", "info"];
+const TRANSPORT = [
+  "play", "pause", "play_pause", "stop", "skip_forward", "skip_back",
+  "scan_forward", "scan_reverse",
+];
+
 interface CatalogApp {
   slug: string;
   name: string;
@@ -497,48 +506,25 @@ function RoomControls({ room }: { room: Room }) {
           </div>
         )}
 
-      {apps.length > 0 && (
-        <>
-          <div className="section">Channels</div>
-          <div className="room-keys">
-            {apps.map((a) => (
-              <button key={a.name} className={`act${a.name === on?.app ? " on" : ""}`}
-                      disabled={!a.available}
-                      title={a.available ? undefined : "every player that has it is in use"}
-                      onClick={() => void send("launch_app", { app: a.name })}>
-                {a.name}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
+      {/* The room's rail, as the same artwork tiles a box's own channels are drawn with. Asked
+          for by the catalog's slug rather than by position in some box's list — this is one tile
+          per service, however many players have it. */}
+      <Channels
+        apps={apps.map((a) => a.name)}
+        playing={on?.app ?? null}
+        artwork={(name) => {
+          const slug = apps.find((a) => a.name === name)?.slug;
+          return slug ? `/artwork?app=${encodeURIComponent(slug)}` : null;
+        }}
+        send={(app) => void send("launch_app", { app })}
+      />
 
-      {/* The cross, laid out as one. A row of eight buttons called Up Down Left Right is a list
-          of words; this is the shape somebody's thumb already knows. */}
-      <div className="section">Navigate</div>
-      <div className="dpad">
-        <button className="act up" onClick={() => void send("dpad", { key: "up" })}>▲</button>
-        <button className="act left" onClick={() => void send("dpad", { key: "left" })}>◀</button>
-        <button className="act ok" onClick={() => void send("dpad", { key: "select" })}>OK</button>
-        <button className="act right" onClick={() => void send("dpad", { key: "right" })}>▶</button>
-        <button className="act down" onClick={() => void send("dpad", { key: "down" })}>▼</button>
-      </div>
-      <div className="room-keys">
-        {(["back", "home", "menu", "info"] as const).map((key) => (
-          <button key={key} className="act" onClick={() => void send("dpad", { key })}>
-            {key[0].toUpperCase() + key.slice(1)}
-          </button>
-        ))}
-      </div>
-
-      <div className="section">Transport</div>
-      <div className="room-keys">
-        {([["scan_reverse", "◀◀"], ["skip_back", "|◀"], ["play", "Play"], ["pause", "Pause"],
-           ["play_pause", "Play/Pause"], ["stop", "Stop"], ["skip_forward", "▶|"],
-           ["scan_forward", "▶▶"]] as const).map(([command, label]) => (
-          <button key={command} className="act" onClick={() => void send(command)}>{label}</button>
-        ))}
-      </div>
+      {/* The same cross and the same row a media player and a navigator get — see
+          `components/blocks`. A room forwards them to whichever box it is watching, so drawing
+          them differently here would make the same nine keys look like three different things.
+          The lists are what core says a room takes, so a command added there appears here. */}
+      <DPad keys={KEYS} send={(key) => void send("dpad", { key })} title="" />
+      <Transport commands={TRANSPORT} send={(c) => void send(c)} title="" />
 
       <div className="section">Volume</div>
       <div className="room-keys">

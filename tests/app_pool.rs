@@ -750,3 +750,92 @@ capabilities = { has_apps = true }
     rt.project.assign(den, b);
     ShelfHouse { rt, den, tv }
 }
+
+/// A screen's CEC link stands down when the room's television can be asked as well as told.
+///
+/// CEC is a wire you shout down: it can put a set into standby and it cannot tell you whether
+/// anything happened. A television with a driver that holds a conversation with it knows, so it
+/// is the better control path — and nobody should have to work that out and turn a switch off.
+#[test]
+fn cec_stands_down_for_a_television_that_answers_back() {
+    // Two televisions, identical contracts, differing only in how they are reached. That is the
+    // whole of the rule: an emitter is one-way, a network link is not.
+    const OVER_IP: &str = r#"
+[driver]
+id = "test.tv.ip"
+name = "Networked TV"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "tv"
+primary = true
+
+[[transport]]
+kind = "network"
+port = 80
+"#;
+    const OVER_IR: &str = r#"
+[driver]
+id = "test.tv.ir"
+name = "Blasted TV"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "tv"
+primary = true
+"#;
+
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    junod::builtin_drivers::navigator::load(&mut rt).unwrap();
+    for manifest in [OVER_IP, OVER_IR] {
+        rt.load_driver(
+            Manifest::parse(manifest).unwrap(),
+            Arc::new(Spy {
+                who: "tv".into(),
+                seen: Arc::default(),
+            }),
+        )
+        .unwrap();
+    }
+
+    let den = rt.project.add_room("den", "Den");
+    let screen = rt.add_device("juno.ui.navigator", "Navigator 45AA").unwrap();
+    let screen_binding = rt.project.binding_of(screen, 1).unwrap();
+    rt.project.assign(den, screen_binding);
+
+    // Alone in the room, the screen's CEC link is the only thing that can reach the set.
+    let status = rt.cec_status(screen_binding).expect("a screen with a CEC link");
+    assert!(status.in_use, "nothing else can reach the television");
+    assert_eq!(rt.cec_controller(den), Some(screen_binding));
+
+    // A television reached by an emitter changes nothing: it can be told and not asked, which is
+    // the same thing CEC can do and no reason to prefer it.
+    let blaster = rt.add_device("test.tv.ir", "Blasted TV").unwrap();
+    let blaster_binding = rt.project.binding_of(blaster, 1).unwrap();
+    rt.project.assign(den, blaster_binding);
+    assert!(
+        rt.cec_status(screen_binding).unwrap().in_use,
+        "an IR-only set is not a control path CEC should defer to"
+    );
+
+    // One that answers back is.
+    let smart = rt.add_device("test.tv.ip", "Networked TV").unwrap();
+    let smart_binding = rt.project.binding_of(smart, 1).unwrap();
+    rt.project.assign(den, smart_binding);
+    let status = rt.cec_status(screen_binding).expect("a screen with a CEC link");
+    assert!(!status.in_use);
+    assert!(
+        status.why.contains("Networked TV"),
+        "the reason names the thing that took over, or it explains nothing: {}",
+        status.why
+    );
+    assert_eq!(
+        rt.cec_controller(den),
+        None,
+        "and nothing routes power through the wire any more"
+    );
+}

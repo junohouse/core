@@ -7144,6 +7144,14 @@ fn project_json(rt: &Runtime) -> Value {
                         // Ticked as somewhere voice may come out, and what it does to the music
                         // when it does. Absent means not ticked, which is most bindings.
                         "voice_out": b.voice_out,
+                        // Whether this screen's CEC link is what drives its television, and the
+                        // sentence to show when it is not. Absent on everything that is not a
+                        // screen with a CEC link, which is every other binding in the house.
+                        //
+                        // Computed rather than stored: it depends on what else is in the room,
+                        // so a television adopted this afternoon has to change the answer without
+                        // anything having been written to the screen.
+                        "cec": rt.cec_status(b.id),
                     })
                 })
                 .collect();

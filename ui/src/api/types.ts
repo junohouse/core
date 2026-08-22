@@ -101,6 +101,12 @@ export type Binding = {
   /** Ticked as somewhere voice and announcements may come out, and what happens to the media
    *  already playing there. Absent means not ticked — see `POST /binding/voice`. */
   voice_out?: "duck" | "pause" | null;
+  /** Whether this screen's HDMI-CEC link is what drives its television, and the sentence to show
+   *  when it is not. Only a `navigator` with a CEC link has one; absent on everything else.
+   *
+   *  Computed by core from what else is in the room, so a television adopted this afternoon
+   *  changes the answer without anything having been written to the screen. */
+  cec?: { in_use: boolean; why: string } | null;
   /** The last page this binding was asked to list.
    *
    *  Results come back as a notification rather than as an answer to the `browse` that asked
