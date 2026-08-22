@@ -594,6 +594,28 @@ impl Runtime {
             "off" => Ok(self.shut_down(room)),
             "all_lights_off" => Ok(self.lights_off(room)),
             "launch_app" => self.launch_app(room, args),
+
+            // Navigation and transport, at the room. The same keys a media player takes, asked of
+            // the room instead of the box — which is the only way to press Down without first
+            // knowing which of four Apple TVs the room is currently on.
+            //
+            // Routed by `route_to_source`, which is the same path a Juno remote's keys already
+            // take. One route, so a key that works on the remote works from a phone, a rule and
+            // the assistant, and a source that never declared the command is left alone rather
+            // than sent something it would refuse.
+            "dpad" => {
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("dpad needs a key")?;
+                self.route_to_source(room, key).ok_or_else(|| {
+                    format!("nothing this room is showing takes `{key}`")
+                })
+            }
+            "play" | "pause" | "play_pause" | "stop" | "skip_forward" | "skip_back"
+            | "scan_forward" | "scan_reverse" => self
+                .route_to_source(room, command)
+                .ok_or_else(|| format!("nothing this room is showing takes `{command}`")),
             "all_lights_on" => {
                 // No level means the ordinary `on` signal. A dimmer owns the level it comes
                 // back at; substituting 100% here destroys that remembered setting. An explicit
@@ -995,6 +1017,18 @@ impl Runtime {
         ("volume_up", "Volume up", &[]),
         ("volume_down", "Volume down", &[]),
         ("set_mute", "Mute", &["mute"]),
+        // The keys somebody holds a remote to press. At the room because that is the level a
+        // person thinks at — "down", not "down on the Apple TV in the rack" — and core already
+        // knows which box the room is watching. See the `dpad` arm in `room_command`.
+        ("dpad", "Navigate", &["key"]),
+        ("play", "Play", &[]),
+        ("pause", "Pause", &[]),
+        ("play_pause", "Play or pause", &[]),
+        ("stop", "Stop", &[]),
+        ("skip_forward", "Next", &[]),
+        ("skip_back", "Previous", &[]),
+        ("scan_forward", "Fast forward", &[]),
+        ("scan_reverse", "Rewind", &[]),
     ];
 
     pub fn activate_scene(&mut self, scene: crate::house::scene::SceneId) -> Outcome {

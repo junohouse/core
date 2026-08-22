@@ -2208,6 +2208,14 @@ impl Runtime {
                 if moved == 1 { "" } else { "s" }
             ));
         }
+        // The same, for screens adopted while a navigator was named after its hostname.
+        let renamed = project.rename_machine_named_navigators();
+        if renamed > 0 {
+            problems.push(format!(
+                "renamed {renamed} navigator{} after the last four of its MAC",
+                if renamed == 1 { "" } else { "s" }
+            ));
+        }
         if project.settings.timezone.trim().is_empty() {
             crate::house::clock::reset();
         } else if let Err(error) = crate::house::clock::configure(&project.settings.timezone) {

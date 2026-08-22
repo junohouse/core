@@ -551,6 +551,16 @@ fn audio_command(inst: &mut Instance, cmd: &str, args: &Args) -> Vec<HostCall> {
 }
 
 /// Adopt the chosen screen, keeping the MAC the advert carried.
+/// The last four hex digits of a MAC, however it was punctuated. `None` for anything that is not
+/// a MAC — an address somebody typed by hand has no advert behind it and no id to take.
+///
+/// Public because [`crate::house::project::Project`] renames the screens adopted before this
+/// existed, and doing that from the same function is what stops the two spellings drifting.
+pub fn short_id(mac: &str) -> Option<String> {
+    let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    (hex.len() >= 4).then(|| hex[hex.len() - 4..].to_uppercase())
+}
+
 fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     let address = input
         .get("address")
@@ -616,13 +626,23 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
         }
     }
 
-    // The mDNS instance address (junoui-…) is a machine id, not a name anyone wants on a device
-    // card — it stays a property. A friendly TXT name is worth showing; the address is not.
-    let label = match (name.as_str(), model.as_str()) {
-        ("", "") => "Navigator".to_string(),
-        ("", m) => m.to_string(),
-        (n, _) => format!("Navigator ({n})"),
+    // What this screen is called on a device card.
+    //
+    // Not the mDNS instance name and not the model. The advert's `name` is `junoui-<mac>` — the
+    // hostname, which is a machine id — and putting it on the card gave every screen in the house
+    // a thirteen-character hex string for a name, truncated in every list it appeared in. The
+    // model is no better: two Pis flashed from one card image are the same model, so a house with
+    // three of them had three devices called `Raspberry Pi 3 Model B`.
+    //
+    // The last four of the MAC is short, it is unique among the screens a house actually has, and
+    // it is printed on the thing — so somebody standing in front of two of them can tell which is
+    // which. The whole address stays in the `MAC` property, which is where the room assignment is
+    // keyed anyway.
+    let label = match short_id(&mac) {
+        Some(id) => format!("Navigator {id}"),
+        None => "Navigator".to_string(),
     };
+    let _ = name;
 
     (
         SetupStep::Done {
@@ -678,7 +698,10 @@ mod tests {
             devices[0].properties["Address"],
             json!("junoui-b827eba77295.local")
         );
-        assert_eq!(devices[0].label, "Navigator (junoui-b827eba77295)");
+        assert_eq!(
+            devices[0].label, "Navigator 7295",
+            "the last four of the MAC, not the hostname and not the model"
+        );
     }
 
     #[test]

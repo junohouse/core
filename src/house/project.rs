@@ -740,6 +740,52 @@ impl Project {
         shelves.len()
     }
 
+    /// Rename the screens adopted while a navigator was named after its hostname.
+    ///
+    /// They came out as `Navigator (junoui-b827eba77295)` or, on an advert with no name at all,
+    /// as the model — so a house with three identical Pis had three devices called `Raspberry Pi
+    /// 3 Model B`. Both are machine ids rather than names, and neither survives being truncated
+    /// in a list.
+    ///
+    /// Only the two shapes this code generated are touched, and only where the MAC is still on
+    /// the device to rebuild from. Anything somebody typed is left exactly as it is: a screen
+    /// called `Kitchen Screen` was named by a person, and renaming that would be a worse bug than
+    /// the one being fixed.
+    ///
+    /// Returns how many were renamed, so a restore can say so out loud.
+    pub(crate) fn rename_machine_named_navigators(&mut self) -> usize {
+        let mut renamed = 0;
+        for device in &mut self.devices {
+            if device.driver_id != crate::builtin_drivers::navigator::DRIVER_ID {
+                continue;
+            }
+            let generated = device.name.starts_with("Navigator (") && device.name.ends_with(')');
+            // The other shape: no TXT name, so the label became the model. Matched against the
+            // device's own `Model` rather than by pattern, so a screen a person happened to name
+            // after its model keeps that name only if it does not match — which is the same
+            // string, and renaming it is then the right answer anyway.
+            let was_model = device
+                .properties
+                .get("Model")
+                .and_then(Value::as_str)
+                .is_some_and(|model| !model.is_empty() && model == device.name);
+            if !generated && !was_model {
+                continue;
+            }
+            let Some(id) = device
+                .properties
+                .get("MAC")
+                .and_then(Value::as_str)
+                .and_then(crate::builtin_drivers::navigator::short_id)
+            else {
+                continue;
+            };
+            device.name = format!("Navigator {id}");
+            renamed += 1;
+        }
+        renamed
+    }
+
     pub fn add_room(&mut self, key: &str, title: &str) -> RoomId {
         let id = self.next();
         self.rooms.push(Room {

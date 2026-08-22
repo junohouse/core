@@ -408,6 +408,21 @@ export type HouseSnapshotDevice = {
   members?: number[];
 };
 
+/** One media player a room could use. Not the same list as the devices *in* the room: on a
+ *  distributed-video house the players live in a rack and reach the room through the wiring. */
+export type HouseSnapshotPlayer = {
+  binding: number;
+  name: string;
+  device: number;
+  here: boolean;
+  signal: "video" | "audio" | null;
+  busy: boolean;
+  /** The one the room is currently on. At most one is, and none is until somebody asks. */
+  feeding: boolean;
+  app: string | null;
+  app_count?: number;
+};
+
 export type HouseSnapshot = {
   rooms: {
     id: number;
@@ -415,6 +430,9 @@ export type HouseSnapshot = {
     title: string;
     aliases: string[];
     devices: HouseSnapshotDevice[];
+    /** What the room is offering to watch — its shelf, or everything its players can reach. */
+    apps?: { name: string; slug: string | null; available: boolean }[];
+    players?: HouseSnapshotPlayer[];
   }[];
   testing_mode: boolean;
 };

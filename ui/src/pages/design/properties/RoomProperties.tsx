@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, type Project, type Room } from "../../../api";
+import { api, type HouseSnapshot, type Project, type Room } from "../../../api";
 import { useDialog } from "../../../components/Dialogs";
 import { Tabs, titled } from "../../../components/Tabs";
+import { useHouseEvents } from "../../../lib/ui";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
 import { IconPicker } from "./NewRoom";
@@ -13,7 +14,7 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
   onAddDriver: (driverId: string, room: Room | null) => void;
 }) {
   const dialog = useDialog();
-  const [tab, setTab] = useState<"properties" | "apps" | "connections">("properties");
+  const [tab, setTab] = useState<"properties" | "controls" | "apps" | "connections">("properties");
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -26,8 +27,16 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
     <>
       <div className="crumbs">Project <span>›</span> <b>{room.title}</b></div>
       <Tabs value={tab} onChange={setTab}
-            tabs={(["properties", "apps", "connections"] as const)
+            tabs={(["properties", "controls", "apps", "connections"] as const)
               .map((t) => ({ id: t, label: titled(t) }))} />
+      {/* Driving the room, rather than describing it. A room has had a command surface for as
+          long as keypads have — `Runtime::COMMANDS` — and the only ways to reach it were a rule,
+          a voice turn, or a button somebody had already wired on the connections canvas. */}
+      {tab === "controls" && (
+        <div className="panel-body">
+          <RoomControls room={room} />
+        </div>
+      )}
       {/* What this room offers to watch. Its own tab rather than a row in the table: it is a
           grid of eighty-seven logos with a search box, and a properties table can hold the
           answer but was never going to be a way to give one. */}
@@ -413,5 +422,133 @@ function BackgroundRow({ room }: { room: Room }) {
         </div>
       </td>
     </tr>
+  );
+}
+
+/* --------------------------------------------------------------------------- the controls */
+
+/**
+ * Driving a room from the configurator.
+ *
+ * Everything here is one `room_command`, which is the same door a keypad, a rule, a voice turn
+ * and the assistant go through — so what works here works there, and a key that does nothing
+ * here is a key that would do nothing on the wall.
+ *
+ * Room-level on purpose, and that is the whole point of the pane. Pressing Down is a thought
+ * about the room, not about the third Apple TV in a rack: core knows which box the room is
+ * watching and sends the key there. Nothing on this screen names a device.
+ */
+function RoomControls({ room }: { room: Room }) {
+  const [snap, setSnap] = useState<HouseSnapshot["rooms"][number] | null>(null);
+  const [said, setSaid] = useState<string | null>(null);
+
+  const read = useCallback(async () => {
+    try {
+      const s = await api.snapshot();
+      setSnap(s.rooms.find((r) => r.id === room.id) ?? null);
+    } catch {
+      // A missed poll is not worth a red box; the footer already says "reconnecting".
+    }
+  }, [room.id]);
+
+  useEffect(() => { void read(); }, [read]);
+  // What the room is on changes when somebody presses something here and when somebody presses
+  // something on the wall, and core bumps its revision either way — so this redraws on the
+  // controller saying so rather than on a timer that is always either late or wasteful.
+  useHouseEvents(read);
+
+  const send = async (command: string, args: Record<string, unknown> = {}) => {
+    const r = await api.call("room_command", { room: room.title, command, args }, room.title);
+    // Core answers with what it did and what it could not — "nothing this room is showing takes
+    // `info`" is the useful half, and swallowing it leaves a button that looks broken.
+    const problems = (r.problems as string[] | undefined) ?? [];
+    if (r.error) toast.error(String(r.error));
+    else if (problems.length) toast.warning(problems.join("; "));
+    else setSaid(command);
+    void read();
+  };
+
+  const players = snap?.players ?? [];
+  const apps = snap?.apps ?? [];
+  const on = players.find((p) => p.feeding);
+
+  return (
+    <>
+      <div className="section room-section" style={{ marginTop: 0 }}>
+        Source
+        <span>{on ? `${on.name}${on.app ? ` · ${on.app}` : ""}` : "nothing playing"}</span>
+      </div>
+      {players.length === 0
+        ? <p className="empty">Nothing in this room can play anything yet.</p>
+        : (
+          <div className="room-keys">
+            {players.map((p) => (
+              <button key={p.binding}
+                      className={`act${p.feeding ? " on" : ""}`}
+                      // A player another room is watching is still offered — it is the owner's
+                      // house — but it says so, because taking it is visible from the other room.
+                      title={p.busy ? "another room is watching through this" : undefined}
+                      onClick={() => void send(p.signal === "audio" ? "listen" : "watch",
+                                               { source: p.binding })}>
+                {p.name}{p.busy ? " ·" : ""}
+              </button>
+            ))}
+            <button className="act" onClick={() => void send("off")}>Everything off</button>
+          </div>
+        )}
+
+      {apps.length > 0 && (
+        <>
+          <div className="section">Channels</div>
+          <div className="room-keys">
+            {apps.map((a) => (
+              <button key={a.name} className={`act${a.name === on?.app ? " on" : ""}`}
+                      disabled={!a.available}
+                      title={a.available ? undefined : "every player that has it is in use"}
+                      onClick={() => void send("launch_app", { app: a.name })}>
+                {a.name}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* The cross, laid out as one. A row of eight buttons called Up Down Left Right is a list
+          of words; this is the shape somebody's thumb already knows. */}
+      <div className="section">Navigate</div>
+      <div className="dpad">
+        <button className="act up" onClick={() => void send("dpad", { key: "up" })}>▲</button>
+        <button className="act left" onClick={() => void send("dpad", { key: "left" })}>◀</button>
+        <button className="act ok" onClick={() => void send("dpad", { key: "select" })}>OK</button>
+        <button className="act right" onClick={() => void send("dpad", { key: "right" })}>▶</button>
+        <button className="act down" onClick={() => void send("dpad", { key: "down" })}>▼</button>
+      </div>
+      <div className="room-keys">
+        {(["back", "home", "menu", "info"] as const).map((key) => (
+          <button key={key} className="act" onClick={() => void send("dpad", { key })}>
+            {key[0].toUpperCase() + key.slice(1)}
+          </button>
+        ))}
+      </div>
+
+      <div className="section">Transport</div>
+      <div className="room-keys">
+        {([["scan_reverse", "◀◀"], ["skip_back", "|◀"], ["play", "Play"], ["pause", "Pause"],
+           ["play_pause", "Play/Pause"], ["stop", "Stop"], ["skip_forward", "▶|"],
+           ["scan_forward", "▶▶"]] as const).map(([command, label]) => (
+          <button key={command} className="act" onClick={() => void send(command)}>{label}</button>
+        ))}
+      </div>
+
+      <div className="section">Volume</div>
+      <div className="room-keys">
+        <button className="act" onClick={() => void send("volume_down")}>Volume −</button>
+        <button className="act" onClick={() => void send("volume_up")}>Volume +</button>
+        <button className="act" onClick={() => void send("set_mute", { mute: true })}>Mute</button>
+        <button className="act" onClick={() => void send("set_mute", { mute: false })}>Unmute</button>
+      </div>
+
+      {said && <p className="hint">Sent {said.replace(/_/g, " ")}.</p>}
+    </>
   );
 }
