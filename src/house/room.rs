@@ -188,6 +188,30 @@ impl Runtime {
         let room = self.project.room_of(binding)?;
         // Digits and the keys with no home on an AV contract stay rule-only rather than being
         // mapped to something approximate. A wrong target is worse than an unhandled key.
+        // A press that names a service rather than an action. The keys a universal remote has
+        // spare — the numbers and the coloured row — are the ones people expect to put a channel
+        // on, and what they should put on is what this room actually offers.
+        //
+        // Bound to the shelf by position rather than to a name typed into a setting, so it is
+        // dynamic in the way that matters: shelve Hulu first and `1` is Hulu, in every room, with
+        // nothing to configure per handset. Launching it is the target driver's own `launch_app`
+        // — core says which service, the driver knows how to open it.
+        if let Some(app) = self.button_service(room, name, args) {
+            let mut launch = Args::new();
+            launch.insert("app".into(), json!(app));
+            // Said, not swallowed. `.ok()` here made "this room has nothing that can launch it"
+            // identical to "that key means nothing" — and the second is silence by design, so the
+            // first would have been silence by accident.
+            return Some(match self.room_command(room, "launch_app", &launch) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let mut outcome = Outcome::default();
+                    outcome.problems.push(format!("{app}: {e}"));
+                    outcome
+                }
+            });
+        }
+
         let key = match name {
             "command" => args.get("command").and_then(Value::as_str)?,
             _ => return None,
@@ -282,6 +306,37 @@ impl Runtime {
         let mut pool = self.room_players(room);
         pool.sort_by_key(|p| (p.busy, !p.here));
         pool.into_iter().find(|p| !p.busy).map(|p| p.binding)
+    }
+
+    /// The service a spare key stands for in this room, if any.
+    ///
+    /// Position on the shelf, not a name in a setting. A remote is shared by everyone in the
+    /// house and outlives any one room's tastes; binding `1` to "Hulu" on the handset would be
+    /// wrong the moment it is carried next door, and wrong again when somebody reorders the
+    /// shelf. Position follows both for free.
+    ///
+    /// Only where the room has actually been curated. On an uncurated room the list is whatever
+    /// the television reports in whatever order it reports it, and putting the fourth of those on
+    /// because somebody pressed `4` is a slot machine.
+    fn button_service(&self, room: RoomId, name: &str, args: &Args) -> Option<String> {
+        let shelf = self.shelved_apps(room)?;
+        let at = match name {
+            // `0` is the tenth, the way a channel row is numbered.
+            "digit" => match args.get("value").and_then(Value::as_u64)? {
+                0 => 9,
+                n => (n as usize).checked_sub(1)?,
+            },
+            // The coloured row, in the order it is printed on every remote ever made.
+            "custom" => match args.get("label").and_then(Value::as_str)? {
+                "red" => 0,
+                "green" => 1,
+                "yellow" => 2,
+                "blue" => 3,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        shelf.get(at).cloned()
     }
 
     /// Send a navigation or transport key to the room's current source.

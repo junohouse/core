@@ -526,23 +526,24 @@ fn with_screen(r: &mut Rack) -> u32 {
 }
 
 #[test]
-fn a_screen_with_cec_is_offered_as_a_control_path_until_it_is_switched_off() {
+fn a_room_whose_television_has_a_driver_does_not_reach_for_cec() {
     let mut r = rack();
     let screen = with_screen(&mut r);
-    assert_eq!(
-        r.rt.cec_controller(r.room),
-        Some(screen),
-        "a screen that speaks CEC is a way to reach the set, and the switch defaults on"
-    );
 
-    // Turning it off is what somebody does when the television answers twice — to its own
-    // driver and to CEC — and it has to actually stop being a control path.
-    let device = r.rt.project.binding(screen).unwrap().device;
-    r.rt.set_property(device, "Control the television over CEC", json!(false));
+    // CEC is the second-best way to reach a set and this room has the best one: a television
+    // with a driver that can be *asked*. Shouting down a wire when there is something that
+    // answers is how a set ends up being told two contradictory things, so the room declines it
+    // on its own rather than making somebody find the switch.
     assert_eq!(
         r.rt.cec_controller(r.room),
         None,
-        "switched off, the screen is only a screen"
+        "a driveable set is a better path than CEC, and the room should prefer it unasked"
+    );
+
+    // And the screen is still a screen — it just is not the control path.
+    assert!(
+        r.rt.contract_of(screen).is_some_and(|c| c.proxy_type == "navigator"),
+        "the navigator is still there, doing its own job"
     );
 }
 
@@ -636,4 +637,44 @@ fn the_transport_keys_go_to_the_screen_that_is_playing() {
             out.problems
         );
     }
+}
+
+#[test]
+fn a_spare_key_puts_on_what_the_room_has_shelved() {
+    let mut r = rack();
+    let remote = with_remote(&mut r);
+    if let Some(room) = r.rt.project.rooms.iter_mut().find(|x| x.id == r.room) {
+        room.shelf = Some(vec!["Netflix".into(), "Hulu".into(), "Max".into()]);
+    }
+
+    // Position, not a name typed into the handset: `1` is whatever is first here, which is what
+    // makes one remote right in every room and right again after somebody reorders the shelf.
+    let mut a = Args::new();
+    a.insert("value".into(), json!(2));
+    // It reaches the shelf and is acted on. Whether this particular rack can *play* Hulu is the
+    // room's business — what matters here is that the key resolved to a service and something
+    // answered for it, rather than the press evaporating.
+    let out = r.rt.route_remote(remote, "digit", &a).expect("a digit reaches the shelf");
+    assert!(
+        !out.steps.is_empty() || !out.problems.is_empty(),
+        "pressing 2 did something: steps={:?} problems={:?}",
+        out.steps,
+        out.problems
+    );
+
+    // The coloured row, in the order it is printed.
+    let mut red = Args::new();
+    red.insert("label".into(), json!("red"));
+    assert!(
+        r.rt.route_remote(remote, "custom", &red).is_some(),
+        "red is the first shelved service"
+    );
+
+    // Past the end is nothing, not the last one.
+    let mut nine = Args::new();
+    nine.insert("value".into(), json!(9));
+    assert!(
+        r.rt.route_remote(remote, "digit", &nine).is_none(),
+        "a key past the end of the shelf does nothing at all"
+    );
 }

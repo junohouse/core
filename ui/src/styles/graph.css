@@ -29,6 +29,8 @@
 .gnode-body { display:flex; gap:14px; padding:6px 0 8px; }
 .gnode-col { display:flex; flex-direction:column; gap:3px; flex:1; }
 .gnode-col.right { align-items:flex-end; }
+/* Connections above, events below — a keypad button is wired, "power on" is a state changing. */
+.gnode-sep { align-self:stretch; border-top:1px solid var(--line); margin:3px 0; }
 .gport { position:relative; display:flex; align-items:center; padding:0; white-space:nowrap; }
 /* The label is the button: click a socket to pick the other end from a list, which is also
    the only way to draw a line without a pointer. */

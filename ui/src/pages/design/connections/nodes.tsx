@@ -169,7 +169,25 @@ export function DeviceNode({ id, data }: NodeProps) {
               {grip("source", `port-${p.id}`)}
             </div>
           ))}
-          {/* A key is an output: the press leaves the keypad and arrives at the load. */}
+          {/* A key is an output: the press leaves the keypad and arrives at the load. It's a
+              connection — a keypad button is wired, not triggered — so it groups with the
+              ports above rather than with the events below. */}
+          {d.keys.map((k) => (
+            <div className={"gport out btn"
+                           + mark({ device, kind: "btn", id: k.key, name: k.label,
+                                    cls: String(k.binding) })}
+                 key={`k${k.binding}-${k.key}`}>
+              {port({ device, kind: "btn", id: k.key, name: k.label, cls: String(k.binding) },
+                    "", <><i className="gclass">key</i><span>{k.label}</span>
+                          <CircleDot size={11} strokeWidth={1.9} className="gicon" /></>)}
+              {grip("source", `btn-${k.binding}-${k.key}`)}
+            </div>
+          ))}
+          {/* Below the line: events, not connections — a state changing, not a signal wired.
+              Power, mute, a light going on or off. */}
+          {(d.edges.filter(shown).length > 0 || hidden.length > 0) && (
+            <div className="gnode-sep" />
+          )}
           {/* A sensor's edges: two sockets a state, because "motion" and "clear" are two
               lines an installer draws, not one line with a setting. */}
           {d.edges.filter(shown).map((e) => (
@@ -210,17 +228,6 @@ export function DeviceNode({ id, data }: NodeProps) {
               )}
             </div>
           )}
-          {d.keys.map((k) => (
-            <div className={"gport out btn"
-                           + mark({ device, kind: "btn", id: k.key, name: k.label,
-                                    cls: String(k.binding) })}
-                 key={`k${k.binding}-${k.key}`}>
-              {port({ device, kind: "btn", id: k.key, name: k.label, cls: String(k.binding) },
-                    "", <><i className="gclass">key</i><span>{k.label}</span>
-                          <CircleDot size={11} strokeWidth={1.9} className="gicon" /></>)}
-              {grip("source", `btn-${k.binding}-${k.key}`)}
-            </div>
-          ))}
         </div>
       </div>
     </div>
