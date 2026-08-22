@@ -18,18 +18,21 @@ const GLYPH: Record<string, string> = {
  * `commands` is what the thing being driven declares — a set-top box with no scan keys gets no
  * scan buttons, rather than two that do nothing.
  */
-export function Transport({ commands, send, busy = null, title = "Transport" }: {
+export function Transport({ commands, send, busy = null, title = "Transport", className = "" }: {
   commands: readonly string[];
   send: (command: string) => void;
   /** The command currently in flight, so only its own button greys out. */
   busy?: string | null;
   title?: string;
+  /** Extra classes on the block itself. `wide` makes it span a `.ctl` grid rather than
+   *  sitting in one 320px track — for the blocks that need the room. */
+  className?: string;
 }) {
   const shown = ORDER.filter((c) => commands.includes(c));
   if (shown.length === 0) return null;
 
   return (
-    <div className="ctl-cmd">
+    <div className={`ctl-cmd ${className}`.trim()}>
       {title && <label>{title}</label>}
       <div className="ctl-row wrap">
         {shown.map((c) => (

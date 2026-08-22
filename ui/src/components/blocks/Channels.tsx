@@ -12,7 +12,7 @@ import { Tip } from "../Dialogs";
  * a box's own channels are asked for by position in that box's list, and a room's are asked for
  * by the catalog's slug. Neither belongs in here.
  */
-export function Channels({ apps, send, artwork, playing, busy = false, title = "Channels" }: {
+export function Channels({ apps, send, artwork, playing, busy = false, title = "Channels", className = "" }: {
   apps: readonly string[];
   send: (app: string) => void;
   artwork?: (app: string, index: number) => string | null;
@@ -20,11 +20,14 @@ export function Channels({ apps, send, artwork, playing, busy = false, title = "
   playing?: string | null;
   busy?: boolean;
   title?: string;
+  /** Extra classes on the block itself. `wide` makes it span a `.ctl` grid rather than
+   *  sitting in one 320px track — for the blocks that need the room. */
+  className?: string;
 }) {
   if (apps.length === 0) return null;
 
   return (
-    <div className="ctl-cmd">
+    <div className={`ctl-cmd ${className}`.trim()}>
       {title && <label>{title}</label>}
       <div className="tiles">
         {apps.map((app, i) => {
