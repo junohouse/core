@@ -795,6 +795,14 @@ export const api = {
   rescan: (channel?: "stable" | "beta") =>
     post<{ ok: boolean; scanning: boolean; started: boolean }>("/discover/scan", { channel }),
 
+  /** Adopt something a driver reported it can see — the Add button on a `via: "bridge"` row.
+   *
+   *  Its own call rather than the setup wizard, because there is no flow to run: the driver
+   *  already knows what it found and said so. `id` is the row's `address`, which for these is
+   *  a synthetic key rather than anything on a network. */
+  adoptFound: (id: string, room?: string) =>
+    post<{ device?: number; error?: string }>("/discover/adopt", { id, room }),
+
   /** Fetch and load one driver the survey offered. Separate from looking, deliberately.
    *  Distinct from `installDriver`, which sideloads a file already on the controller. */
   /** Fetch a driver from the catalog and wait until the controller is actually holding it.

@@ -780,7 +780,11 @@ export type DriverCandidate = {
 export type Sighting = {
   name: string;
   address: string;
-  via: "mdns" | "ssdp" | "sddp" | "probe";
+  /** How it was found. `bridge` is the second stage — not heard on the network at all, but
+   *  reported by a driver that can see behind its own hub. A bulb paired in the Hue app has no
+   *  network of its own and will never announce itself; its bridge is the only thing that
+   *  knows. Same list, because "a new light appeared" is one thought either way. */
+  via: "mdns" | "ssdp" | "sddp" | "probe" | "udp" | "bridge";
   service: string;
   /** The advertised port, where the announcement carried one. */
   port?: number;
@@ -791,6 +795,12 @@ export type Sighting = {
    *  Here so an unclaimed row is still useful, because these are the fields a match rule is
    *  written against — including a `{ service, txt = { … } }` mDNS rule. */
   announced?: Record<string, string>;
+  /** The device that reported this, when a driver did rather than the network. Its presence is
+   *  what says this row is adopted directly instead of by opening a setup flow — the driver
+   *  already found it, so there is nothing left to ask. */
+  reported_by?: number;
+  /** The mesh node this row is, when it is one. */
+  node?: string;
 };
 
 /** A driver in the search list — one this controller has, or one it could fetch. */

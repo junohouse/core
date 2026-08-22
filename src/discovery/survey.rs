@@ -53,6 +53,21 @@ pub struct Sighting {
     /// read off what to write. Without it, authoring a rule means running a packet capture.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub announced: BTreeMap<String, String>,
+    /// The device that reported this, for a find a driver made rather than one heard on the
+    /// network — see [`driver_sdk::HostCall::Offers`]. Absent for everything on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_by: Option<driver_sdk::DeviceId>,
+    /// What to adopt, for one of those.
+    ///
+    /// Carried whole because there is nothing to go back and ask: a network sighting can be
+    /// re-found by scanning again, and a bulb behind a bridge exists only in what that bridge
+    /// last said about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<driver_sdk::Candidate>,
+    /// The mesh node this row is, when it is one. Adopted down a different path — a node has
+    /// no driver of its own and is driven through its coordinator.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node: String,
     /// What a `udp` responder actually sent, undecoded.
     ///
     /// Kept so that pressing Add on the row hands the driver's own flow what this window
@@ -645,6 +660,7 @@ impl Runtime {
                     // left every mDNS row with nothing to show.
                     announced: f.txt,
                     reply: Vec::new(),
+                    ..Default::default()
                 },
             ));
         }
@@ -695,6 +711,7 @@ impl Runtime {
                     candidates: Vec::new(),
                     announced,
                     reply: Vec::new(),
+                    ..Default::default()
                 },
             ));
         }
@@ -730,6 +747,7 @@ impl Runtime {
                     candidates: Vec::new(),
                     announced,
                     reply: Vec::new(),
+                    ..Default::default()
                 },
             ));
         }
@@ -771,6 +789,7 @@ impl Runtime {
                     candidates: Vec::new(),
                     announced,
                     reply,
+                    ..Default::default()
                 },
             ));
         }
@@ -795,6 +814,7 @@ impl Runtime {
                 // the thing" are different claims and must not be offered as one.
                 announced: BTreeMap::from([("confirmed".to_string(), f.confirmed.to_string())]),
                 reply: Vec::new(),
+                ..Default::default()
             });
         }
 

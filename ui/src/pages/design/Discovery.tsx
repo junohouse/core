@@ -35,6 +35,7 @@ function cleanName(name: string): string {
 export function DiscoveryPanel({
   refresh,
   onAdd,
+  onAdoptFound,
   addresses,
 }: {
   refresh: () => void;
@@ -44,6 +45,9 @@ export function DiscoveryPanel({
    *  at — the controller seeds the flow with it rather than searching again. Absent means the
    *  panel is being shown somewhere that cannot open a wizard. */
   onAdd?: (driverId: string, address: string) => void;
+  /** Adopt a find a driver reported — see `Sighting.reported_by`. There is no setup flow for
+   *  one of these: the driver already found it, so this adds it directly. */
+  onAdoptFound?: (s: Sighting) => void;
 }) {
   const [found, setFound] = useState<Sighting[] | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -311,15 +315,21 @@ export function DiscoveryPanel({
               two happens is core's business, not something to make somebody read a label to
               find out. */}
           {(s.installed || candidate) && (
-            <Tip text={s.installed
-              ? `Add this — ${s.installed} is installed`
-              : `Install ${candidate!.name} and add this`}>
+            <Tip text={s.reported_by != null
+              ? `Add this — ${s.service} found it`
+              : s.installed
+                ? `Add this — ${s.installed} is installed`
+                : `Install ${candidate!.name} and add this`}>
               <button className="icon-btn"
                       aria-label={s.installed ? `Add ${s.name}` : `Install ${candidate!.name}`}
                       disabled={installing !== null}
-                      onClick={() => (s.installed && onAdd
-                        ? onAdd(s.installed, s.address)
-                        : install(candidate!, s.address))}>
+                      // A find a driver reported is added directly. Opening a setup flow for it
+                      // would be asking the driver to go and find something it is holding.
+                      onClick={() => (s.reported_by != null && onAdoptFound
+                        ? onAdoptFound(s)
+                        : s.installed && onAdd
+                          ? onAdd(s.installed, s.address)
+                          : install(candidate!, s.address))}>
                 <Plus size={14} strokeWidth={2} />
               </button>
             </Tip>

@@ -604,6 +604,19 @@ pub struct Runtime {
     /// put it in somebody's house. Cleared and rewritten on every `Present`, so a node that
     /// goes away stops being offered.
     pending: BTreeMap<String, Vec<(u32, crate::driver::Node)>>,
+    /// What each device has reported it can see and the house does not have — see
+    /// [`crate::driver::HostCall::Offers`].
+    ///
+    /// Beside `pending` because the two are the same idea for the two kinds of child a bridge
+    /// can have. A mesh node is driven *through* its coordinator and has no driver of its own,
+    /// so it is a `Node`; a Hue bulb is its own device with its own driver, inheriting the
+    /// bridge's address and key, so it is a `Candidate` — the same thing a setup flow returns,
+    /// adopted down the same path. Both end up as rows in one discovery list.
+    ///
+    /// Not persisted. It is what a driver can see *now*, and the driver says so again on its
+    /// next bind — keeping it across a restart would mean offering hardware that may have been
+    /// unpaired while the controller was down.
+    offers: BTreeMap<DeviceId, Vec<driver_sdk::Candidate>>,
     /// The resolved contract for a binding an adapter node owns.
     ///
     /// Every other binding takes its contract from the driver's manifest, keyed by the
@@ -747,6 +760,7 @@ impl Runtime {
             inbox: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             adapter_wake: Arc::new((Mutex::new(false), parking_lot::Condvar::new())),
             pending: BTreeMap::new(),
+            offers: BTreeMap::new(),
             node_contracts: BTreeMap::new(),
             group_contracts: BTreeMap::new(),
             testing: None,
@@ -2545,6 +2559,11 @@ impl Runtime {
     pub fn forget_device(&mut self, device: DeviceId) {
         let bindings: Vec<BindingId> = self.project.bindings_of(device).map(|b| b.id).collect();
 
+        // A bridge that is gone is not still offering the things it could see. Left behind,
+        // those rows would sit in the discovery list with an Add button that adopts a child
+        // under a parent that no longer exists.
+        self.forget_offers(device);
+
         for room in self.project.rooms.iter_mut() {
             room.bindings.retain(|b| !bindings.contains(b));
         }
@@ -4225,6 +4244,58 @@ impl Runtime {
         &self.pending
     }
 
+    /// What drivers have reported they can see, minus whatever has since been adopted.
+    ///
+    /// Filtered on the way out rather than on the way in, so adopting one takes it off the
+    /// list immediately instead of at whatever point its bridge next reports. A driver is
+    /// therefore free to keep reporting everything it can see and never track what was taken —
+    /// which it has no way to know anyway, since the project is not something a driver sees.
+    pub fn offered_devices(&self) -> Vec<(DeviceId, &driver_sdk::Candidate)> {
+        self.offers
+            .iter()
+            .flat_map(|(reporter, devices)| devices.iter().map(move |c| (*reporter, c)))
+            .filter(|(reporter, candidate)| !self.already_adopted(*reporter, candidate))
+            .collect()
+    }
+
+    /// Whether this offer is a device the project already has behind that bridge.
+    ///
+    /// Matched on the identifying properties the *child's own manifest* declares, which is the
+    /// same evidence `reconcile_child_candidate` uses when adopting one. A bridge's address and
+    /// key travel alongside a child candidate and appear in no child manifest, so they cannot
+    /// make every bulb look like the same bulb; `Light id` can and does.
+    fn already_adopted(&self, reporter: DeviceId, candidate: &driver_sdk::Candidate) -> bool {
+        let Some(manifest) = self.manifest_of_driver(&candidate.driver_id) else {
+            return false;
+        };
+        let identity: Vec<(&str, &Value)> = manifest
+            .property
+            .iter()
+            .filter_map(|property| {
+                candidate
+                    .properties
+                    .get(&property.name)
+                    .filter(|value| !value.is_null())
+                    .map(|value| (property.name.as_str(), value))
+            })
+            .collect();
+        // Nothing that identifies it means nothing that could match it. Saying "already there"
+        // on no evidence would silently hide a device somebody is waiting for.
+        if identity.is_empty() {
+            return false;
+        }
+        self.project.children_of(reporter).any(|device| {
+            identity
+                .iter()
+                .all(|(key, value)| device.properties.get(*key) == Some(*value))
+        })
+    }
+
+    /// Forget what a device was offering — it has gone, or been removed.
+    fn forget_offers(&mut self, device: DeviceId) {
+        self.offers.remove(&device);
+    }
+
     /// Which device, if any, is the adapter node `node` behind coordinator `coord`.
     fn device_of_node(&self, coord: u32, node: &str) -> Option<DeviceId> {
         self.project
@@ -5231,6 +5302,24 @@ impl Runtime {
                 // What this device has behind it, from a driver running in this process. The
                 // adapter path arrives at the same function — see `present_nodes`.
                 HostCall::Present { nodes } => self.present_nodes(device, nodes, events),
+                // What this device can *see* and the house does not have. A snapshot, so it
+                // replaces rather than merges — a bulb unpaired at the hub stops being offered
+                // by simply not appearing in the next one, which a merge would never notice.
+                //
+                // Only when it differs. This arrives on every bind and every poll, and bumping
+                // the revision for an answer identical to the one already held would redraw
+                // every open discovery pane in the house on a timer.
+                HostCall::Offers { devices } => {
+                    let changed = self.offers.get(&device) != Some(&devices);
+                    if devices.is_empty() {
+                        self.offers.remove(&device);
+                    } else {
+                        self.offers.insert(device, devices);
+                    }
+                    if changed {
+                        self.touched();
+                    }
+                }
                 // Provider-owned scenes found by an already-adopted controller. Resolving stable
                 // child properties here keeps Core ids out of the driver ABI and, critically,
                 // only creates read-only borrowed handles: this path has no provider write.

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Info, Plus } from "lucide-react";
-import { api, type CatalogDriver, type Driver, type Project } from "../../api";
+import { api, type CatalogDriver, type Driver, type Project, type Sighting } from "../../api";
 import { activate, toggleIn } from "../../lib/ui";
 import { Tip, useDialog } from "../../components/Dialogs";
 import { Tabs } from "../../components/Tabs";
@@ -126,7 +126,7 @@ function matches(d: CatalogDriver, on: Set<Filter>): boolean {
     || (on.has("registry") && d.where === "remote");
 }
 
-export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd,
+export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd, onAdoptFound,
                                onPlus, showDiscovery }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
@@ -134,6 +134,9 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   /** Start a driver's setup flow for something Discovery found. Owned by `SystemDesign`,
    *  which is where the wizard lives. */
   onAdd: (driverId: string, address?: string) => void;
+  /** Adopt a find a driver reported rather than one heard on the network — passed straight
+   *  through to the discovery list, which is where such a row appears. */
+  onAdoptFound?: (s: Sighting) => void;
   /** Add a driver straight from its row — the same thing the panel's Add button does. */
   onPlus: (driverId: string) => void;
   /** Bumped when somebody pressed Show on a notification about something on the network. */
@@ -245,6 +248,7 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
         <DiscoveryPanel
           refresh={() => { refresh(); load(); }}
           onAdd={onAdd}
+          onAdoptFound={onAdoptFound}
           addresses={known}
         />
       ) : (

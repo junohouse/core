@@ -515,6 +515,16 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                           setErr(`${driverId} is not installed on this controller.`);
                           toast.error(`${driverId} did not load — its setup cannot open.`);
                         }
+                      }}
+                      onAdoptFound={async (s) => {
+                        // No wizard: the driver that reported it already knows what it is, and
+                        // core adopts it behind that same driver's device. No room either —
+                        // whoever is holding the phone knows a bulb turned up on the hub, not
+                        // which of the nine is the landing one. It waits in the tree unplaced.
+                        const t = toast.loading("Adding…");
+                        const r = await api.adoptFound(s.address);
+                        if (r.error) toast.error(r.error, { id: t });
+                        else { toast.success(`Added ${s.name}`, { id: t }); refresh(); }
                       }} />
         <div className="toolbar">
           <Tip text={selectedRoom ? "Add to the selected room"

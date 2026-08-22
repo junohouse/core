@@ -175,6 +175,15 @@ id = 1
 type = "light"
 primary = true
 capabilities = { dimmer = true }
+
+# What tells one of these apart from another. Core matches an offer against the project on the
+# properties the *child's* manifest declares — see `Runtime::already_adopted` — so a child with
+# none can never be recognised as already adopted, deliberately: claiming it had been, on no
+# evidence, would silently hide a device somebody is waiting for.
+[[property]]
+name = "Address"
+type = "string"
+required = true
 "#;
 
 /// One sighting, two answers, depending on whether the bridge exists yet.
@@ -233,6 +242,95 @@ fn a_bridge_that_answers_for_itself_is_unaffected() {
     };
     let seen = rt.describe_scan(&empty, raw);
     assert_eq!(seen[0].installed.as_deref(), Some("test.finder"));
+}
+
+/// A bridge that reports what it can see, on every bind — the real shape of the second stage.
+struct Offering(std::sync::Mutex<Vec<driver_sdk::Candidate>>);
+
+impl driver_sdk::host::DriverModule for Offering {
+    fn on_command(
+        &self,
+        _i: &mut driver_sdk::host::Instance,
+        _p: driver_sdk::LocalId,
+        _c: &str,
+        _a: &driver_sdk::host::Args,
+    ) -> Vec<driver_sdk::host::HostCall> {
+        Vec::new()
+    }
+
+    fn on_bind(
+        &self,
+        _i: &mut driver_sdk::host::Instance,
+    ) -> Vec<driver_sdk::host::HostCall> {
+        vec![driver_sdk::host::HostCall::Offers {
+            devices: self.0.lock().unwrap().clone(),
+        }]
+    }
+}
+
+fn offered(address: &str, label: &str) -> driver_sdk::Candidate {
+    driver_sdk::Candidate {
+        label: label.into(),
+        driver_id: "test.child".into(),
+        properties: [("Address".to_string(), serde_json::json!(address))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The second stage of discovery: what a driver can see once its bridge is set up.
+///
+/// Nothing on a network will ever announce a bulb that was paired in the Hue app — the bulb has
+/// no network. The bridge's driver is the only thing that knows, so it says so, and what it
+/// reports has to reach the same list as everything heard on the wire.
+#[test]
+fn what_a_driver_reports_it_can_see_becomes_a_find_and_stops_being_one_when_taken() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    let seeing = std::sync::Arc::new(Offering(std::sync::Mutex::new(vec![
+        offered("10.0.0.4", "Hall"),
+        offered("10.0.0.5", "Landing"),
+    ])));
+    rt.load_driver(
+        junod::driver::manifest::Manifest::parse(INVISIBLE_BRIDGE).expect("parses"),
+        seeing.clone(),
+    )
+    .expect("loads");
+    rt.load_driver(
+        junod::driver::manifest::Manifest::parse(CHILD).expect("parses"),
+        std::sync::Arc::new(Nothing),
+    )
+    .expect("loads");
+
+    // Adopting the bridge binds it, and binding is when it says what it can see.
+    let bridge = rt.add_device("test.account", "Account").expect("adds");
+    rt.bind_device(bridge).expect("binds");
+
+    let names = |rt: &Runtime| {
+        rt.offered_devices()
+            .into_iter()
+            .map(|(_, c)| c.label.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&rt), vec!["Hall", "Landing"]);
+
+    // Adopt one. It stops being offered immediately — filtered on the way out, so it does not
+    // wait for the bridge to notice and report again.
+    let adopted = rt
+        .adopt_under(&offered("10.0.0.4", "Hall"), "test.child", None, None, Some(bridge))
+        .expect("adopts under the bridge");
+    assert_eq!(
+        rt.project.device(adopted.device).and_then(|d| d.parent),
+        Some(bridge),
+        "a reported child belongs behind the bridge that reported it"
+    );
+    assert_eq!(names(&rt), vec!["Landing"], "what was taken is no longer on offer");
+
+    // A snapshot replaces. A bulb unpaired at the hub stops appearing, which a merge of deltas
+    // would never have noticed.
+    seeing.0.lock().unwrap().clear();
+    rt.bind_device(bridge).expect("binds again");
+    assert!(rt.offered_devices().is_empty(), "an empty snapshot means nothing is left");
 }
 
 /// A reply on the right port that is somebody else's is not this driver's find.
@@ -303,6 +401,7 @@ fn only_new_and_actionable_sightings_are_announced() {
         candidates: Vec::new(),
         announced: Default::default(),
         reply: Vec::new(),
+        ..Default::default()
     };
 
     let found = vec![
@@ -379,6 +478,7 @@ fn a_device_that_misses_one_window_stays_listed() {
         candidates: Vec::new(),
         announced: Default::default(),
         reply: Vec::new(),
+        ..Default::default()
     };
 
     let mut cache = SurveyCache::default();
@@ -740,6 +840,7 @@ fn nothing_is_announced_about_a_device_already_in_the_project() {
         candidates: Vec::new(),
         announced: Default::default(),
         reply: Vec::new(),
+        ..Default::default()
     };
 
     let mut cache = SurveyCache::default();
@@ -771,6 +872,7 @@ fn a_seed_lands_under_the_protocol_that_found_it() {
         candidates: Vec::new(),
         announced: Default::default(),
         reply: Vec::new(),
+        ..Default::default()
     };
 
     let mut cache = SurveyCache::default();
@@ -801,6 +903,7 @@ fn removing_a_device_makes_it_offerable_again() {
         candidates: Vec::new(),
         announced: Default::default(),
         reply: Vec::new(),
+        ..Default::default()
     };
     let here: std::collections::BTreeSet<String> =
         ["192.168.1.174".to_string()].into_iter().collect();

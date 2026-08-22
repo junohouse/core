@@ -959,6 +959,70 @@ async fn underlay_route(
     }
 }
 
+/// Discovery rows for everything a driver has said it can see.
+///
+/// The second stage of discovery — see [`driver_sdk::HostCall::Offers`]. The first is
+/// declarative and built into core, matching what the registry says every driver answers to,
+/// and it can only find hardware that speaks on a network. This is what a driver knows once it
+/// is set up and talking to its own bridge, which for a bulb paired in the Hue app is the only
+/// thing that will ever know.
+///
+/// Shaped as ordinary sightings because that is what they are, and because the pane already
+/// knows how to draw one. `address` is the row's identity and has to be stable and unique
+/// across both stages: a mesh node has no address at all, and a bulb behind a bridge has none
+/// either, so it is the reporting device and the thing's own id — which is exactly what makes
+/// a row addressable by the Add button afterwards.
+fn reported_finds(rt: &Runtime) -> Vec<Value> {
+    let name_of = |device: u32| {
+        rt.project
+            .device(device)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| format!("device {device}"))
+    };
+
+    let mut out: Vec<Value> = Vec::new();
+
+    // Devices with drivers of their own, behind the bridge that reported them.
+    for (reporter, candidate) in rt.offered_devices() {
+        out.push(json!({
+            "name": candidate.label,
+            "address": format!("offer:{reporter}:{}", candidate.label),
+            "via": "bridge",
+            "service": name_of(reporter),
+            "installed": candidate.driver_id,
+            "reported_by": reporter,
+            "offer": candidate,
+            "announced": candidate.properties.iter()
+                .filter(|(_, v)| v.is_string() || v.is_number() || v.is_boolean())
+                .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        }));
+    }
+
+    // Mesh nodes, which have no driver of their own and are driven through their coordinator.
+    for (driver, nodes) in rt.pending_nodes() {
+        for (coord, node) in nodes {
+            out.push(json!({
+                "name": node.name,
+                "address": format!("node:{coord}:{}", node.node),
+                "via": "bridge",
+                "service": name_of(*coord),
+                "installed": driver,
+                "reported_by": coord,
+                "node": node.node,
+                "announced": {
+                    "model": node.model,
+                    "manufacturer": node.manufacturer,
+                    "kind": node.kind,
+                },
+                "room": node.room,
+            }));
+        }
+    }
+    out
+}
+
 /// The 50 ms tick: decide, then act with nothing held.
 ///
 /// Synchronous on purpose and not a tokio task — see [`in_the_house`].
@@ -3383,6 +3447,17 @@ fn route(
         ("GET", "/discover") => {
             let cache = survey.lock();
             let mut out = cache.snapshot();
+            // One list. What a driver can see behind a bridge it has been set up on is the
+            // same news as what a broadcast heard on the wire — "a new light appeared" is one
+            // thought, and splitting it across two panes made the second one somewhere nobody
+            // looked. See `HostCall::Offers`, and `pending_nodes` for the mesh half.
+            //
+            // Merged at read time rather than folded into the survey cache: these are live
+            // state a driver restates on every bind, with none of the ageing a network sighting
+            // needs, so a bulb paired at the hub shows up now rather than at the next scan.
+            if let Some(found) = out.get_mut("found").and_then(|f| f.as_array_mut()) {
+                found.extend(reported_finds(&rt.lock()));
+            }
             // A controller that has never scanned should start one by being asked, so the
             // configurator loading is enough to fill the pane.
             if cache.finished_at.is_none() && !cache.scanning {
@@ -3448,6 +3523,83 @@ fn route(
             }
             out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             json!({ "drivers": out })
+        }
+
+        // Adopt something a driver reported — the Add button on one of those rows.
+        //
+        // Its own door rather than the setup wizard, because there is no flow to run: the
+        // driver already knows what it found and said so. The two kinds of child differ only in
+        // where they end up — a `Candidate` is its own device with its own driver, adopted
+        // under the bridge that reported it; a `Node` has no driver of its own and is installed
+        // against its coordinator.
+        ("POST", "/discover/adopt") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(key) = req.get("id").and_then(Value::as_str) else {
+                return json!({ "error": "id is required" });
+            };
+            let room = req.get("room").and_then(Value::as_str).unwrap_or_default();
+            let mut rt = rt.lock();
+
+            let found = reported_finds(&rt)
+                .into_iter()
+                .find(|row| row.get("address").and_then(Value::as_str) == Some(key));
+            let Some(found) = found else {
+                // Adopted a moment ago by somebody else, or the bridge stopped offering it.
+                return json!({ "error": format!("nothing is offering `{key}` any more") });
+            };
+            let Some(reporter) = found.get("reported_by").and_then(Value::as_u64) else {
+                return json!({ "error": "that find has no device behind it" });
+            };
+            let reporter = reporter as u32;
+
+            let room_id = rt
+                .project
+                .rooms
+                .iter()
+                .find(|r| r.title.eq_ignore_ascii_case(room))
+                .map(|r| r.id);
+
+            // A mesh node.
+            if let Some(node) = found.get("node").and_then(Value::as_str).filter(|n| !n.is_empty())
+            {
+                let driver = found
+                    .get("installed")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let offered = rt
+                    .pending_nodes()
+                    .get(&driver)
+                    .and_then(|list| {
+                        list.iter().find(|(c, n)| *c == reporter && n.node == node).cloned()
+                    });
+                let Some((coord, node)) = offered else {
+                    return json!({ "error": format!("`{key}` is no longer offered") });
+                };
+                let Some(room_id) = room_id.or_else(|| rt.project.rooms.first().map(|r| r.id))
+                else {
+                    return json!({ "error": "there are no rooms to put it in yet" });
+                };
+                return match rt.adopt_node(&driver, coord, &node, room_id) {
+                    Ok(device) => json!({ "device": device }),
+                    Err(e) => json!({ "error": e }),
+                };
+            }
+
+            // A device of its own, behind the bridge that reported it.
+            let Some(candidate) = found.get("offer").cloned() else {
+                return json!({ "error": "that find carries nothing to adopt" });
+            };
+            let Ok(candidate) = serde_json::from_value::<driver_sdk::Candidate>(candidate) else {
+                return json!({ "error": "that find is not a device this controller can read" });
+            };
+            let driver_id = candidate.driver_id.clone();
+            match rt.adopt_under(&candidate, &driver_id, room_id, None, Some(reporter)) {
+                Ok(adopted) => json!({ "device": adopted.device }),
+                Err(e) => json!({ "error": e }),
+            }
         }
 
         // Ask again now.
