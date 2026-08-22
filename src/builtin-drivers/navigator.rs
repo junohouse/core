@@ -57,7 +57,7 @@ primary = true
 # does not need to say that device's name again — see `Runtime::adopt_under`, which used to
 # prefix it and gave `Navigator 45AA Screen`.
 name = "Navigator"
-capabilities = { has_cec = true, has_control = true }
+capabilities = { has_cec = true, has_control = true, is_video_source = true, is_audio_source = true }
 
 # The Pi's HDMI audio, which is a different thing from the screen it draws on and belongs to a
 # different contract: what a room wants to know about a navigator is where it is, and what it
@@ -81,11 +81,15 @@ name = "Media Output"
 # the device had not said it could make — correctly, and several times a second, forever.
 capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = true, has_volume = true, has_mute = true, services = "url,spotify,airplay" }
 
-# The screen's video output. Wired in the connections graph to a TV's HDMI input; the pathfinder
-# then knows which input to switch the set to when this screen is the room's active source.
+# The screen's HDMI lead. Wired in the connections graph to a TV's input; the pathfinder then
+# knows which input to switch the set to when this screen is the room's active source.
+#
+# The device's, not one proxy's, and that is the point of leaving `proxy` off: one cable carries
+# three things at once. The navigator draws the picture on it, the media output plays sound down
+# it, and the CEC link hanging under this device sends control back up it. Naming any one of them
+# as the owner said the other two were somewhere else.
 [[connection]]
 id = 1
-proxy = 1
 dir = "provider"
 class = "HDMI"
 name = "HDMI Out"
