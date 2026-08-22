@@ -3,6 +3,11 @@
 
 # Build
 /target
+# A second one, for whoever is not the person at the keyboard. Two cargo builds in one target
+# directory do not merely queue — a profile change or a clean on one side pulls artifacts out
+# from under the other, and it surfaces as `extern location for <crate> does not exist`, which
+# reads like a broken toolchain rather than a collision. An agent building here uses this.
+/target-agent
 
 # Node
 node_modules/
