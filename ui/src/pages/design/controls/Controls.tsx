@@ -3,6 +3,7 @@ import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
 import { Navigator } from "./Navigator";
+import { CecLink } from "./CecLink";
 import { CommandControl, label, primary } from "../../../components/widgets";
 import { ColorField, kelvinRange, type Color } from "../../../components/fields";
 import { deviceCommandArguments } from "../../../lib/commands";
@@ -71,7 +72,9 @@ export function Controls({
       ? <Thermostat binding={binding} busy={busy} send={send} />
       : binding.kind === "navigator"
         ? <Navigator binding={binding} busy={busy} send={send} />
-        : null;
+        : binding.kind === "cec_link"
+          ? <CecLink binding={binding} busy={busy} send={send} />
+          : null;
   const claimed = special ? CLAIMED[binding.kind] ?? [] : [];
 
   const rest = commands.filter((c) => !claimed.includes(c.name));
@@ -375,9 +378,10 @@ const CLAIMED: Record<string, string[]> = {
   ],
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],
   navigator: [
-    "dpad", "tv_power", "tv_select",
+    "dpad",
     "play", "play_pause", "pause", "stop", "skip_forward", "skip_back",
   ],
+  cec_link: ["tv_power", "tv_select"],
 };
 
 /** Start dimming, and stop dimming, in one card.

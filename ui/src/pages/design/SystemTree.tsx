@@ -207,6 +207,11 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   // Reachability is not state. A television unplugged at the wall reports nothing at all,
   // which reads identically to one that is simply switched off — so it is drawn differently
   // rather than left to look like an ordinary quiet device.
+  // Why this device is not the control path, when core says it is not. Only a CEC link ever
+  // has one — see `Runtime::cec_status`.
+  const stoodDown = device.bindings.map((b) => b.cec).find(Boolean)?.in_use === false
+    ? device.bindings.map((b) => b.cec).find(Boolean)?.why ?? ""
+    : null;
   const offline = device.reachable === false;
   // What it is *doing*, read off the values rather than the prose. This tested the summary
   // for the words "off" and "—", so a television whose `tv` binding said off and whose
@@ -254,7 +259,15 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
         <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
           {classIcon(device.bindings[0]?.kind ?? "")}
         </span>
-        <span className={cx("tw-label", offline && "dim")}>{device.name}</span>
+        {/* A device that is there and is not the control path — a screen's CEC link in a room
+            whose television has its own two-way driver. Struck out rather than hidden or removed:
+            the wire has not gone anywhere, and a row that vanished would leave somebody looking
+            for a device they remember adopting. The tooltip is the whole point of it. */}
+        <Tip text={stoodDown ?? ""}>
+          <span className={cx("tw-label", offline && "dim", stoodDown && "struck")}>
+            {device.name}
+          </span>
+        </Tip>
         {offline && (
           <Tip text="The controller cannot reach this — it did not answer.">
             <span className="tw-off" aria-label="offline">
