@@ -76,6 +76,90 @@ fn an_installed_driver_claims_what_it_declared_with_no_catalog() {
     );
 }
 
+/// A driver found by a broadcast rather than by an announcement.
+const BROADCASTS: &str = r#"
+[driver]
+id = "test.broadcast"
+name = "Broadcast (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+
+[[discovery.udp]]
+port = 20002
+send_hex = "02 00 00 01"
+expect = "mgt_encrypt_schm"
+"#;
+
+/// The whole declarative path for hardware that announces nothing: what core broadcasts comes
+/// off a manifest, and what claims the answer is that manifest's own rule.
+///
+/// Both halves in one test, because either alone passes while the feature does not work — a
+/// query that goes out and matches nothing finds no more than a query that never goes out.
+#[test]
+fn a_broadcast_is_asked_for_by_a_manifest_and_its_answer_claimed_by_one() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    let m = junod::driver::manifest::Manifest::parse(BROADCASTS).expect("parses");
+    rt.load_driver(m, std::sync::Arc::new(Nothing)).expect("loads");
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("the offline case");
+
+    // What core will put on the wire, decoded from the manifest's hex.
+    let (_, _, _, udp) = rt.survey_targets(&empty);
+    assert_eq!(udp.len(), 1, "the manifest's query has to be asked");
+    assert_eq!(udp[0].port, 20002);
+    assert_eq!(udp[0].payload, vec![0x02, 0x00, 0x00, 0x01]);
+
+    // And what comes back is claimed by the driver whose rule it satisfies.
+    let raw = junod::discovery::survey::RawScan {
+        udp: vec![driver_sdk::udp::Found {
+            address: "192.168.1.60".into(),
+            port: 20002,
+            reply: br#"{"result":{"device_model":"S500D","mgt_encrypt_schm":{"encrypt_type":"KLAP"}}}"#
+                .to_vec(),
+        }],
+        ..Default::default()
+    };
+    let seen = rt.describe_scan(&empty, raw);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].installed.as_deref(), Some("test.broadcast"));
+    assert_eq!(seen[0].via, "udp");
+    // The reply reaches the row, so somebody looking at an unclaimed one can read what the
+    // device said about itself rather than running a packet capture.
+    assert!(
+        seen[0].announced.get("reply").is_some_and(|r| r.contains("S500D")),
+        "what the device said has to be shown: {:?}",
+        seen[0].announced
+    );
+}
+
+/// A reply on the right port that is somebody else's is not this driver's find.
+#[test]
+fn a_broadcast_answered_by_the_wrong_vendor_is_not_claimed() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    let m = junod::driver::manifest::Manifest::parse(BROADCASTS).expect("parses");
+    rt.load_driver(m, std::sync::Arc::new(Nothing)).expect("loads");
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("the offline case");
+
+    let raw = junod::discovery::survey::RawScan {
+        udp: vec![driver_sdk::udp::Found {
+            address: "192.168.1.61".into(),
+            port: 20002,
+            // One broadcast on a vendor's discovery port is answered by every device that
+            // vendor ever sold, and they do not take the same driver.
+            reply: br#"{"system":{"get_sysinfo":{"model":"HS100"}}}"#.to_vec(),
+        }],
+        ..Default::default()
+    };
+    let seen = rt.describe_scan(&empty, raw);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].installed, None, "the port is not the claim; the reply is");
+}
+
 /// And something nobody declared is still unclaimed — the fix must not claim everything.
 #[test]
 fn a_service_no_installed_driver_declared_is_not_claimed() {
@@ -120,6 +204,7 @@ fn only_new_and_actionable_sightings_are_announced() {
         installed: installed.map(str::to_string),
         candidates: Vec::new(),
         announced: Default::default(),
+        reply: Vec::new(),
     };
 
     let found = vec![
@@ -195,6 +280,7 @@ fn a_device_that_misses_one_window_stays_listed() {
         installed: Some("signify.hue.bridge".into()),
         candidates: Vec::new(),
         announced: Default::default(),
+        reply: Vec::new(),
     };
 
     let mut cache = SurveyCache::default();
@@ -555,6 +641,7 @@ fn nothing_is_announced_about_a_device_already_in_the_project() {
         installed: Some("signify.hue.bridge".into()),
         candidates: Vec::new(),
         announced: Default::default(),
+        reply: Vec::new(),
     };
 
     let mut cache = SurveyCache::default();
@@ -585,6 +672,7 @@ fn a_seed_lands_under_the_protocol_that_found_it() {
         installed: Some("roku.player".into()),
         candidates: Vec::new(),
         announced: Default::default(),
+        reply: Vec::new(),
     };
 
     let mut cache = SurveyCache::default();
@@ -614,6 +702,7 @@ fn removing_a_device_makes_it_offerable_again() {
         installed: Some("signify.hue.bridge".into()),
         candidates: Vec::new(),
         announced: Default::default(),
+        reply: Vec::new(),
     };
     let here: std::collections::BTreeSet<String> =
         ["192.168.1.174".to_string()].into_iter().collect();

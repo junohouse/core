@@ -2043,18 +2043,61 @@ mod audit_tests {
 
 use crate::house::automation::unix_now;
 
+/// A cheap stand-in for "is this the same scratch we last wrote".
+///
+/// Serialized first because `serde_json::Value` is not `Hash` — and because the serialization
+/// is what would be written anyway, so nothing is computed here that a write would not.
+fn scratch_fingerprint(scratch: &BTreeMap<String, Value>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match serde_json::to_string(scratch) {
+        Ok(text) => text.hash(&mut hasher),
+        // Unserializable scratch cannot be written either, so this only has to be a value that
+        // does not accidentally equal a real one.
+        Err(_) => u64::MAX.hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
 impl Runtime {
     /// Write everything worth keeping.
-    pub fn save(&self, store: &Store) -> Result<()> {
+    pub fn save(&mut self, store: &Store) -> Result<()> {
         store.save_project(&self.project)?;
         store.save_automations(&self.durable_automations())?;
         store.save_scheduled_actions(self.durable_scheduled_actions())?;
         store.save_state(self.durable_state())?;
-        for device in self.project.devices.iter().map(|d| d.id) {
-            if let Some(inst) = self.instance(device) {
-                store.save_scratch(device, &inst.scratch)?;
+        self.save_scratch(store)?;
+        Ok(())
+    }
+
+    /// Write the scratch of every device whose scratch has changed since it was last written.
+    ///
+    /// Split out from [`Self::save`] because the two are needed at different moments. `save`
+    /// runs when a request changed the house; scratch changes when a *device answers*, which
+    /// happens on the transport pump with no request in sight — a session key derived at
+    /// start-up would sit in memory until somebody happened to press something, and be lost
+    /// with the process if they did not. So the housekeeping loop calls this on its own.
+    ///
+    /// Only what changed. This used to write every device on every mutating request, which is
+    /// a row per device per button press for values that had not moved — see
+    /// [`Runtime::scratch_saved`] for why the comparison is a hash rather than a dirty flag.
+    pub fn save_scratch(&mut self, store: &Store) -> Result<()> {
+        let devices: Vec<DeviceId> = self.project.devices.iter().map(|d| d.id).collect();
+        for device in &devices {
+            let Some(inst) = self.instance(*device) else {
+                continue;
+            };
+            let fingerprint = scratch_fingerprint(&inst.scratch);
+            if self.scratch_saved.get(device) == Some(&fingerprint) {
+                continue;
             }
+            let scratch = inst.scratch.clone();
+            store.save_scratch(*device, &scratch)?;
+            self.scratch_saved.insert(*device, fingerprint);
         }
+        // A device removed from the project stops being compared against, so a later device
+        // that reuses its id is written rather than mistaken for it.
+        self.scratch_saved.retain(|device, _| devices.contains(device));
         Ok(())
     }
 
@@ -2138,6 +2181,10 @@ impl Runtime {
             let mut inst = crate::driver::Instance::new(device);
             if let Some(s) = scratch.get(&device) {
                 inst.scratch = s.clone();
+                // What is on disk *is* what was just read, so record it as written. Without
+                // this the first pass after every restart rewrites every device's scratch to
+                // the value it already held.
+                self.scratch_saved.insert(device, scratch_fingerprint(s));
             }
             self.put_instance(device, inst);
             // *Resolved* properties, not the device's own. A Hue bulb keeps only its light id;

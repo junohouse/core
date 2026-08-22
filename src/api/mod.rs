@@ -975,6 +975,7 @@ struct Housekeeping {
     last_prune: Option<std::time::Instant>,
     last_mine: Option<std::time::Instant>,
     last_apps: Option<std::time::Instant>,
+    last_scratch: Option<std::time::Instant>,
 }
 
 impl Housekeeping {
@@ -1078,6 +1079,25 @@ impl Housekeeping {
                     "history: pruned {n} automation audit record(s) past the retention window"
                 ),
                 Err(e) => eprintln!("history: could not prune automation audit: {e:#}"),
+            }
+        }
+
+        // What the devices themselves said, rather than what a person asked for.
+        //
+        // Everything else written here comes from a request, and a request saves before it
+        // answers. A driver's scratch does not: a session key, a pairing token and a sequence
+        // number are set when a *reply* arrives, on the pump above, with nothing to answer and
+        // nobody to save. So a controller that handshook at start-up and was restarted before
+        // anybody pressed anything came back having forgotten it.
+        //
+        // Five seconds because that is the window of work at risk if the power goes, and
+        // because only what changed is written — see `Runtime::save_scratch`. On a quiet house
+        // this is a hash per device and no disk at all.
+        if elapsed(self.last_scratch) > std::time::Duration::from_secs(5) {
+            self.last_scratch = Some(now);
+            let (mut rt, store) = (rt.lock(), store.lock());
+            if let Err(e) = rt.save_scratch(&store) {
+                eprintln!("could not save what a device answered: {e:#}");
             }
         }
 

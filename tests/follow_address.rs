@@ -16,6 +16,7 @@ fn seen(address: &str, bridgeid: &str) -> Sighting {
         installed: Some("signify.hue.bridge".into()),
         candidates: Vec::new(),
         announced: [("bridgeid".to_string(), bridgeid.to_string())].into_iter().collect(),
+        ..Default::default()
     }
 }
 

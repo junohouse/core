@@ -766,10 +766,21 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     if response.status >= 400 {
                         problems.push(format!("{url} answered {} to {method}", response.status));
                     }
-                    // A driver parses either JSON or XML; hand it whichever it got.
                     let mut args = Args::new();
-                    args.insert("body".into(), parse_body(&response.body));
+                    // Asked for bytes, answered in bytes — and never both, because a driver
+                    // that wanted one has no use for the other and a ciphertext put through
+                    // the parse below comes back as rubble. See `HttpRequest::binary`.
+                    if response.bytes.is_empty() {
+                        // A driver parses either JSON or XML; hand it whichever it got.
+                        args.insert("body".into(), parse_body(&response.body));
+                    } else {
+                        args.insert("bytes".into(), json!(response.bytes));
+                    }
                     args.insert("status".into(), json!(response.status));
+                    // What the device sent back, always — a driver could not see these at all
+                    // before, which made a session cookie something no driver could hold and a
+                    // protocol built on one something no driver could speak.
+                    args.insert("headers".into(), json!(response.headers));
                     // A bridge can have several requests in flight and response bodies are not
                     // always self-identifying (a Hue create returns only a resource id). Echo the
                     // request metadata so its driver can safely correlate asynchronous writes.

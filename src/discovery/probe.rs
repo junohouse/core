@@ -62,7 +62,7 @@ pub struct Found {
 /// Connecting a UDP socket sends no packets — it only fixes the route, which is how you ask
 /// the kernel "which of my addresses would you leave by". The address it is pointed at is
 /// never contacted and does not need to exist.
-fn local_v4() -> Option<Ipv4Addr> {
+pub(super) fn local_v4() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((Ipv4Addr::new(203, 0, 113, 1), 9)).ok()?;
     match socket.local_addr().ok()?.ip() {

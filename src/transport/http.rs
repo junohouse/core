@@ -26,9 +26,22 @@ use crate::driver::host::HttpRequest;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+#[derive(Default)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    /// The same answer undecoded, for a request that asked for bytes. Empty otherwise —
+    /// keeping both would double every artwork-sized body in memory for nobody.
+    pub bytes: Vec<u8>,
+    /// What the device sent back, in the order it sent them and with the names lowercased.
+    ///
+    /// A list rather than a map because `Set-Cookie` is legitimately repeated, and a map would
+    /// silently keep one of them — which is the header a driver is most likely to be here for.
+    ///
+    /// Empty from the pseudo-URL transports (`hap://`, and anything else that is not HTTP on
+    /// the wire): there is no header section to report, and inventing one would be a lie a
+    /// driver could not tell apart from a device that sent none.
+    pub headers: Vec<(String, String)>,
 }
 
 pub struct Http;
@@ -121,14 +134,43 @@ impl Http {
         for (k, v) in &req.headers {
             build = build.header(k, v);
         }
+        // `body_bytes` wins where it is set — see `HttpRequest::body_bytes` for why the two are
+        // separate fields rather than one field and a flag.
+        let outgoing: Vec<u8> = if req.body_bytes.is_empty() {
+            req.body.clone().unwrap_or_default().into_bytes()
+        } else {
+            req.body_bytes.clone()
+        };
         let request = build
-            .body(req.body.clone().unwrap_or_default())
+            .body(outgoing)
             .map_err(|e| format!("`{url}` is not a usable request: {e}"))?;
 
         let mut response = device(&host)
             .run(request)
             .map_err(|e| format!("{url}: {e}"))?;
         let status = response.status().as_u16();
+        // Read before the body: `body_mut()` borrows the response, and the headers are half of
+        // what a binary caller came for.
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_ascii_lowercase(), value.to_str().ok()?.to_string()))
+            })
+            .collect();
+
+        // Bytes or text, never both. A driver that asked for one has no use for the other, and
+        // a ciphertext run through the lossy decode below comes back as rubble.
+        if req.binary {
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_vec()
+                .map_err(|e| format!("reading from {url}: {e}"))?;
+            return Ok(HttpResponse { status, body: String::new(), bytes, headers });
+        }
+
         // Lossy because a driver's contract is a `String` and half a body is more use to it
         // than an error — the same thing `from_utf8_lossy` did here before.
         let body = response
@@ -139,7 +181,7 @@ impl Http {
             .read_to_string()
             .map_err(|e| format!("reading from {url}: {e}"))?;
 
-        Ok(HttpResponse { status, body })
+        Ok(HttpResponse { status, body, bytes: Vec::new(), headers })
     }
 
     /// Fetch a URL over TLS, following redirects, and return the body.
@@ -473,6 +515,7 @@ mod tests {
             method: "put".into(),
             headers: vec![("x-juno-test".into(), "kitchen".into())],
             body: Some("{\"on\":true}".into()),
+            ..Default::default()
         })
         .expect("the device answers");
 
@@ -494,6 +537,88 @@ mod tests {
             response.body.ends_with("{\"on\":true}"),
             "the body must reach the device: {:?}",
             response.body
+        );
+        // Headers reach a driver now, and they always did reach *us* — this is the half that
+        // used to be thrown away here.
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(k, v)| k == "content-length" && !v.is_empty()),
+            "the device's headers must come back: {:?}",
+            response.headers
+        );
+        assert!(response.bytes.is_empty(), "a text request answers as text");
+    }
+
+    /// The binary path: a body that is not text, and the header that carries a session.
+    ///
+    /// Both halves in one test because a protocol that needs one needs the other — KLAP, which
+    /// is what forced this, sends raw seeds and is handed its session id in `Set-Cookie`. Sent
+    /// down the text path the body arrives with every byte above 0x7F replaced and the cookie
+    /// never arrives at all, and neither is detectable by the driver afterwards.
+    #[test]
+    fn a_binary_request_keeps_its_bytes_and_brings_the_headers_back() {
+        use std::io::{Read, Write};
+
+        // Deliberately not valid UTF-8: this is what a seed or a ciphertext looks like, and it
+        // is exactly what a lossy decode destroys.
+        let seed: Vec<u8> = vec![0x00, 0xFF, 0x80, 0x01, 0xFE, 0x7F];
+        let sent = seed.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let end = seen
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4);
+                if end.is_some_and(|e| seen.len() >= e + sent.len()) {
+                    break;
+                }
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            let body_at = seen.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            // Echo the body back, so what the device received is what the assertions read.
+            let body = &seen[body_at..];
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: TP_SESSIONID=ABC123;TIMEOUT=1440\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(body);
+            let _ = sock.write_all(&out);
+        });
+
+        let response = Http::request(
+            &HttpRequest::new("POST", format!("http://127.0.0.1:{port}/app/handshake1"))
+                .bytes(seed.clone()),
+        )
+        .expect("the device answers");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.bytes, seed, "the bytes must survive both directions");
+        assert!(
+            response.body.is_empty(),
+            "a binary request answers in bytes and not both ways"
+        );
+        assert_eq!(
+            response
+                .headers
+                .iter()
+                .find(|(k, _)| k == "set-cookie")
+                .map(|(_, v)| v.as_str()),
+            Some("TP_SESSIONID=ABC123;TIMEOUT=1440"),
+            "the session id lives in a header, so a driver has to be able to see it"
         );
     }
 }

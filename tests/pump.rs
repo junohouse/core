@@ -50,6 +50,7 @@ impl DriverModule for Chainer {
             url: format!("http://127.0.0.1:{}/first", self.port),
             headers: Vec::new(),
             body: None,
+            ..Default::default()
         })]
     }
 
@@ -71,6 +72,7 @@ impl DriverModule for Chainer {
             url: format!("http://127.0.0.1:{}/second", self.port),
             headers: Vec::new(),
             body: None,
+            ..Default::default()
         })]
     }
 }

@@ -80,6 +80,7 @@ pub fn pair(host_port: &str, req: &HttpRequest) -> Result<HttpResponse, String> 
     Ok(HttpResponse {
         status: 200,
         body: serde_json::to_string(&pairing).map_err(|e| e.to_string())?,
+        ..Default::default()
     })
 }
 
@@ -603,7 +604,7 @@ impl Session {
         } else {
             body
         };
-        Ok(HttpResponse { status, body })
+        Ok(HttpResponse { status, body, ..Default::default() })
     }
 
     /// Frame and encrypt. Each frame is a 2-byte little-endian length, which doubles as the

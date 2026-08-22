@@ -11,7 +11,7 @@
 //! Nothing is installed as a side effect of looking. A broadcast on a network is not consent
 //! to fetch and load code, so a [`Candidate`] says what *would* be installed and stops there.
 
-use crate::driver::catalog::{self, Discovered, Index};
+use crate::driver::catalog::{self, Discovered, Index, norm_mac};
 use crate::runtime::Runtime;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -23,7 +23,11 @@ use std::time::Duration;
 const WINDOW: Duration = Duration::from_secs(4);
 
 /// Something that answered, and what could drive it.
-#[derive(Debug, Clone, Serialize)]
+///
+/// `Default` is derived so that adding a field here does not break every literal at once —
+/// which `reply` did, and which is the same reason [`driver_sdk::HttpRequest`] and
+/// [`driver_sdk::Candidate`] derive it. Nothing constructs a blank one deliberately.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Sighting {
     /// What to call it on screen. The device's own name where it gave one.
     pub name: String,
@@ -49,6 +53,15 @@ pub struct Sighting {
     /// read off what to write. Without it, authoring a rule means running a packet capture.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub announced: BTreeMap<String, String>,
+    /// What a `udp` responder actually sent, undecoded.
+    ///
+    /// Kept so that pressing Add on the row hands the driver's own flow what this window
+    /// already heard, rather than making it broadcast again — the same bargain `port` makes
+    /// above. Skipped in the survey's own JSON: it is a vendor's bytes, `announced` already
+    /// carries whatever of it was printable, and a screenful of numbers per row is not what
+    /// somebody scanning the list needs.
+    #[serde(skip)]
+    pub reply: Vec<u8>,
 }
 
 /// Fold what the network just said into what is already known about the same address.
@@ -72,6 +85,12 @@ fn absorb(previous: &mut Sighting, incoming: Sighting) {
     // A driver being installed is not something a silent window disproves.
     if previous.installed.is_none() {
         previous.installed = was.installed;
+    }
+    // Nor is a device that answered a broadcast last window and only mDNS this one. The reply
+    // is the only place a model number lives for those vendors, and losing it means the flow
+    // has to go and ask again.
+    if previous.reply.is_empty() {
+        previous.reply = was.reply;
     }
     for candidate in was.candidates {
         if !previous.candidates.contains(&candidate) {
@@ -223,6 +242,7 @@ pub struct RawScan {
     pub sddp: Vec<super::sddp::Found>,
     pub ssdp: Vec<super::ssdp::Found>,
     pub probed: Vec<super::probe::Found>,
+    pub udp: Vec<driver_sdk::udp::Found>,
 }
 
 /// Every address this machine holds.
@@ -252,14 +272,15 @@ fn own_addresses() -> std::collections::BTreeSet<String> {
 
 /// Listen, and knock. Holds no lock and touches no shared state, which is the point.
 ///
-/// The three listens run at once, which is what makes [`WINDOW`] the wait rather than three
-/// times it. They were struct fields for a while, which reads as parallel and is not: each
-/// one sat out its own full window in turn, so the comment on `WINDOW` promising otherwise
-/// was describing something nothing did.
+/// The listens run at once, which is what makes [`WINDOW`] the wait rather than a multiple of
+/// it. They were struct fields for a while, which reads as parallel and is not: each one sat
+/// out its own full window in turn, so the comment on `WINDOW` promising otherwise was
+/// describing something nothing did.
 pub fn scan(
     mdns_types: &[String],
     ssdp_targets: &[String],
     probes: &[super::probe::Want],
+    udp_wants: &[super::udp::Want],
 ) -> RawScan {
     std::thread::scope(|s| {
         // The only caller that wants the whole network. Ask what is being advertised, then
@@ -280,11 +301,16 @@ pub fn scan(
         // Only for drivers that are installed — see `probe`. The others are listening to what
         // was already being said; this one talks, so it is the one with a consent rule.
         let probed = s.spawn(|| super::probe::scan(probes));
+        // This one talks too, but says one thing to the broadcast address rather than knocking
+        // on every door — the same shape as the `M-SEARCH` above it, so it runs for the whole
+        // catalog rather than only what is installed. See `udp`.
+        let udp = s.spawn(|| super::udp::scan(udp_wants, WINDOW));
         RawScan {
             mdns: mdns.join().unwrap_or_default(),
             sddp: sddp.join().unwrap_or_default(),
             ssdp: ssdp.join().unwrap_or_default(),
             probed: probed.join().unwrap_or_default(),
+            udp: udp.join().unwrap_or_default(),
         }
     })
 }
@@ -459,12 +485,25 @@ impl SurveyCache {
             "txt": sighting.announced,
         });
         let empty = serde_json::json!([]);
-        let (mdns, ssdp) = match sighting.via.as_str() {
-            "mdns" => (serde_json::json!([candidate]), empty),
+        let (mdns, ssdp, udp) = match sighting.via.as_str() {
+            "mdns" => (serde_json::json!([candidate]), empty.clone(), empty),
             // `probe` answered a TCP knock the driver's own manifest described, which is the
             // same thing it would have found by searching — so it goes in beside SSDP rather
             // than nowhere.
-            "ssdp" | "sddp" | "probe" => (empty, serde_json::json!([candidate])),
+            "ssdp" | "sddp" | "probe" => (empty.clone(), serde_json::json!([candidate]), empty),
+            // Its own key, because unlike the others this one carries an *answer* and not just
+            // the fact of one. A driver reads the model, the MAC and — for TP-Link — which
+            // encryption scheme the device wants out of it, which is the whole reason the reply
+            // is kept whole rather than reduced to an address.
+            "udp" => (
+                empty.clone(),
+                empty,
+                serde_json::json!([{
+                    "address": sighting.address,
+                    "port": sighting.port,
+                    "reply": sighting.reply,
+                }]),
+            ),
             _ => return None,
         };
         Some(serde_json::json!({
@@ -473,6 +512,7 @@ impl SurveyCache {
             "chosen_address": sighting.address,
             "mdns_candidates": mdns,
             "ssdp_candidates": ssdp,
+            "udp_candidates": udp,
         }))
     }
 
@@ -503,11 +543,36 @@ impl Runtime {
     pub fn survey_targets(
         &self,
         index: &Index,
-    ) -> (Vec<String>, Vec<String>, Vec<super::probe::Want>) {
+    ) -> (
+        Vec<String>,
+        Vec<String>,
+        Vec<super::probe::Want>,
+        Vec<super::udp::Want>,
+    ) {
         let (mut mdns_types, mut ssdp_targets) = (Vec::new(), Vec::new());
+        let mut udp_wants: Vec<super::udp::Want> = Vec::new();
+        // One datagram to the broadcast address, so it goes with the listens rather than with
+        // the sweep — see `super::udp`. A payload that will not decode was refused when the
+        // manifest was validated; a row published from an older tool that carries one anyway is
+        // skipped here rather than broadcast short.
+        let mut want_udp = |rules: &[driver_sdk::udp::UdpMatch]| {
+            for rule in rules {
+                let Some(payload) = rule.payload().filter(|_| rule.port != 0) else {
+                    continue;
+                };
+                let want = super::udp::Want { port: rule.port, payload };
+                // Two drivers declaring the same query is one broadcast, not two: the reply
+                // comes back to both of them either way, and it is each driver's own rule that
+                // decides which of them claims it.
+                if !udp_wants.contains(&want) {
+                    udp_wants.push(want);
+                }
+            }
+        };
         for entry in &index.drivers {
             mdns_types.extend(entry.discovery.mdns.iter().map(|m| m.service.clone()));
             ssdp_targets.extend(entry.discovery.ssdp.iter().cloned());
+            want_udp(&entry.discovery.udp);
         }
         // Probes are the exception to the rule above: the index is not consulted, only what is
         // installed. Listening on behalf of a driver nobody has is free and helpful; knocking
@@ -516,6 +581,9 @@ impl Runtime {
         for m in self.manifests() {
             mdns_types.extend(m.discovery.mdns.iter().map(|m| m.service.clone()));
             ssdp_targets.extend(m.discovery.ssdp.iter().cloned());
+            // An installed driver that is not in the index — a sideload, or a build newer than
+            // the catalog — still gets its query sent.
+            want_udp(&m.discovery.udp);
             for t in &m.transport {
                 let (Some(port), Some(probe)) = (t.port, t.probe.as_ref()) else {
                     continue;
@@ -532,7 +600,7 @@ impl Runtime {
         mdns_types.dedup();
         ssdp_targets.sort();
         ssdp_targets.dedup();
-        (mdns_types, ssdp_targets, probes)
+        (mdns_types, ssdp_targets, probes, udp_wants)
     }
 
     /// Work out who could drive what, given a scan somebody else performed.
@@ -545,6 +613,7 @@ impl Runtime {
             sddp,
             ssdp,
             probed,
+            udp,
         } = raw;
         let mut out = Vec::new();
         let mine = own_addresses();
@@ -575,6 +644,7 @@ impl Runtime {
                     // the row instead of running a packet capture. It was dropped here, which
                     // left every mDNS row with nothing to show.
                     announced: f.txt,
+                    reply: Vec::new(),
                 },
             ));
         }
@@ -624,6 +694,7 @@ impl Runtime {
                     installed: None,
                     candidates: Vec::new(),
                     announced,
+                    reply: Vec::new(),
                 },
             ));
         }
@@ -658,6 +729,48 @@ impl Runtime {
                     installed: None,
                     candidates: Vec::new(),
                     announced,
+                    reply: Vec::new(),
+                },
+            ));
+        }
+
+        // Something answered a broadcast. Matched against the whole index, like the other
+        // listens and unlike a probe — see `super::udp`.
+        for f in udp {
+            // The reply is a vendor's own format, so nothing here parses it. What is shown is
+            // what identifies it to a person: where it answered from, and — where the reply
+            // happens to be text — the text, so somebody looking at the row can see the model
+            // their device is reporting rather than a row that says only "10.0.0.4".
+            let text = String::from_utf8_lossy(&f.reply);
+            let printable: String = text
+                .chars()
+                .filter(|c| !c.is_control() && *c != '\u{FFFD}')
+                .take(200)
+                .collect();
+            let announced = (!printable.trim().is_empty())
+                .then(|| [("reply".to_string(), printable)].into_iter().collect())
+                .unwrap_or_default();
+            let address = f.address.clone();
+            let port = f.port;
+            let reply = f.reply.clone();
+            let seen = Discovered {
+                udp: vec![f],
+                ..Default::default()
+            };
+            out.push(self.describe(
+                index,
+                core_version.as_ref(),
+                &seen,
+                Sighting {
+                    name: address.clone(),
+                    address,
+                    via: "udp".into(),
+                    service: format!("udp/{port}"),
+                    port,
+                    installed: None,
+                    candidates: Vec::new(),
+                    announced,
+                    reply,
                 },
             ));
         }
@@ -681,6 +794,7 @@ impl Runtime {
                 // hidden: "something is listening on the right port" and "this is definitely
                 // the thing" are different claims and must not be offered as one.
                 announced: BTreeMap::from([("confirmed".to_string(), f.confirmed.to_string())]),
+                reply: Vec::new(),
             });
         }
 
@@ -782,10 +896,29 @@ impl Runtime {
             // one claim exactly the same hardware — including the TXT constraint, or an Apple
             // TV driver sitting right here would claim the television the catalog just declined
             // to claim.
+            //
+            // *All* of them, which this used to say and only half do: `sddp` and `mac_oui` were
+            // matched against the catalog and not against what is installed, so a sideloaded
+            // Control4 driver could never claim the announcement it was written for. `udp` would
+            // have arrived with the same hole. Kept beside `Index::match_discovery` — the two
+            // are one rule set read from two places, and they diverge silently when they drift.
             h.mdns
                 .iter()
                 .any(|rule| seen.mdns.iter().any(|s| rule.matches(s, &seen.mdns_txt)))
                 || hit(&h.ssdp, &seen.ssdp)
+                || h.sddp
+                    .iter()
+                    .any(|rule| seen.sddp.iter().any(|a| rule.matches(a)))
+                || h.udp
+                    .iter()
+                    .any(|rule| seen.udp.iter().any(|reply| rule.matches(reply)))
+                || seen.mac.as_deref().is_some_and(|mac| {
+                    let mac = norm_mac(mac);
+                    h.mac_oui
+                        .iter()
+                        .map(|o| norm_mac(o))
+                        .any(|o| !o.is_empty() && mac.starts_with(&o))
+                })
         });
 
         sighting.installed = installed_match.map(|m| m.driver.id.clone()).or_else(|| {

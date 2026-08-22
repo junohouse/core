@@ -306,6 +306,72 @@ fn what_a_driver_was_issued_at_pairing_survives_a_restart() {
     );
 }
 
+/// The half of scratch that no request ever writes.
+///
+/// `save` runs when somebody asked for something. A session key is not asked for: a reply
+/// lands on the transport pump, the driver derives a key from it, and there is no request to
+/// answer and nothing to save. Before `save_scratch` the value sat in memory until somebody
+/// happened to press a button, and went with the process if they did not — so a controller
+/// that handshook at start-up and was restarted an hour later came back having forgotten it.
+#[test]
+fn a_key_a_device_handed_back_is_written_without_anybody_pressing_anything() {
+    struct Handshakes;
+    impl DriverModule for Handshakes {
+        fn on_command(&self, _: &mut Instance, _: u32, _: &str, _: &Args) -> Vec<HostCall> {
+            Vec::new()
+        }
+
+        fn on_event(&self, inst: &mut Instance, _: u32, note: &str, args: &Args) -> Vec<HostCall> {
+            if note == "rx"
+                && let Some(seed) = args.get("data")
+            {
+                inst.scratch.insert("session".into(), seed.clone());
+            }
+            Vec::new()
+        }
+    }
+
+    let store = Store::memory().unwrap();
+    let mut before = Runtime::new(ProxyRegistry::bundled().unwrap());
+    before
+        .load_driver(Manifest::parse(BULB).unwrap(), Arc::new(Handshakes))
+        .unwrap();
+    let dev = before.add_device("test.bulb", "Tapo Dimmer").unwrap();
+    // The project itself has to be on disk for a restore to find the device at all; that half
+    // is a request's job and has already happened by the time a device answers.
+    before.save(&store).unwrap();
+
+    // A reply arrives. Nobody asked for anything.
+    let mut heard = Args::new();
+    heard.insert("data".into(), json!("derived-key"));
+    before.deliver(dev, "rx", &heard).expect("the driver ran");
+    before.save_scratch(&store).unwrap();
+
+    let mut after = Runtime::new(ProxyRegistry::bundled().unwrap());
+    after
+        .load_driver(Manifest::parse(BULB).unwrap(), Arc::new(Handshakes))
+        .unwrap();
+    after.restore(&store).unwrap();
+    assert_eq!(
+        after.instance(dev).unwrap().scratch.get("session"),
+        Some(&json!("derived-key")),
+        "a key derived on the pump has to survive the restart that follows it"
+    );
+
+    // And only what changed is written. This runs every five seconds forever, so a device
+    // whose scratch has not moved must not be a row per pass — which is what it was when
+    // `save` wrote every instance on every mutating request.
+    let mut planted = std::collections::BTreeMap::new();
+    planted.insert("session".to_string(), json!("not written by the runtime"));
+    store.save_scratch(dev, &planted).unwrap();
+    before.save_scratch(&store).unwrap();
+    assert_eq!(
+        store.load_scratch().unwrap().get(&dev).unwrap().get("session"),
+        Some(&json!("not written by the runtime")),
+        "a scratch that has not changed since it was written must not be written again"
+    );
+}
+
 #[test]
 fn restoring_reports_a_driver_that_is_no_longer_installed() {
     // The devices stay — their credentials are the expensive part — but somebody has to be

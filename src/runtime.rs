@@ -380,6 +380,26 @@ pub struct Runtime {
     /// a loop with no request to answer and no save of its own — so without this the inputs a
     /// television reported are correct until the controller restarts and then silently are not.
     pub project_dirty: bool,
+    /// A fingerprint of each device's scratch as it was last written to the store.
+    ///
+    /// The same problem `project_dirty` solves, in the place it bites hardest. A driver's
+    /// scratch is where a session key, a pairing token and a sequence number live, and almost
+    /// none of it is written by an API handler: it is set when a *reply* arrives, on the
+    /// transport pump, in a loop with no request to answer. Nothing there saved, so a
+    /// controller that established a session at start-up and was restarted an hour later came
+    /// back having forgotten it — while every ordinary button press rewrote the scratch of
+    /// every device in the house, because `save` had no way to tell which had changed.
+    ///
+    /// A hash rather than a flag because a flag has to be *set*, and it would have to be set
+    /// at each of the eight places a driver is handed an instance — seven of which somebody
+    /// would remember. Comparing what is there against what was written cannot be forgotten by
+    /// a call site that does not exist yet.
+    ///
+    /// ponytail: hashes the serialized scratch, which means serializing it to decide whether to
+    /// write it. Measured in microseconds for the maps drivers actually keep, and it runs on a
+    /// five-second cadence rather than the 50 ms tick. If a driver ever keeps something large
+    /// in scratch, this wants a cheaper digest rather than a longer interval.
+    pub(crate) scratch_saved: BTreeMap<DeviceId, u64>,
     /// State keys a driver has reported itself, per binding — see [`Runtime::derive_state`].
     ///
     /// Core infers some state from other state: a light is on when its level is above zero.
@@ -665,6 +685,7 @@ impl Runtime {
             stated: BTreeMap::new(),
             project: Project::default(),
             project_dirty: false,
+            scratch_saved: BTreeMap::new(),
             drivers: BTreeMap::new(),
             instances: BTreeMap::new(),
             state: BTreeMap::new(),

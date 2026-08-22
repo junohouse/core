@@ -90,6 +90,7 @@ impl DriverModule for SlowBridge {
                         url: format!("http://127.0.0.1:{}/link", self.port),
                         headers: Vec::new(),
                         body: None,
+                        ..Default::default()
                     },
                     note: "waiting for the link button".into(),
                 },

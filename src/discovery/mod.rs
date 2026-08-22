@@ -19,6 +19,7 @@
 
 pub mod mdns;
 pub mod probe;
+pub mod udp;
 pub mod sddp;
 pub mod ssdp;
 pub mod survey;
@@ -376,6 +377,15 @@ fn drive(
                     Ok(r) => {
                         next.insert("status".into(), json!(r.status));
                         next.insert("response".into(), parse(&r.body));
+                        // The same two a running driver gets from `http_response`, so a setup
+                        // flow and the driver it sets up can speak the same protocol — see
+                        // `HttpRequest::binary`. Bytes only when there are some: a flow that
+                        // asked for text should not have to tell an empty array from an absent
+                        // one.
+                        if !r.bytes.is_empty() {
+                            next.insert("response_bytes".into(), json!(r.bytes));
+                        }
+                        next.insert("response_headers".into(), json!(r.headers));
                     }
                     Err(e) => {
                         // A failed request is data, not a crash: a driver waiting for a
