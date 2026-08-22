@@ -25,6 +25,12 @@ impl DriverModule for Waking {
         Vec::new()
     }
 
+    /// Passes a report through as the proxy notification of the same name — how a driver turns
+    /// what it heard from a device into something the house records.
+    fn on_event(&self, _: &mut Instance, _: u32, note: &str, args: &Args) -> Vec<HostCall> {
+        vec![HostCall::notify(1, note, args.clone())]
+    }
+
     fn on_bind(&self, _: &mut Instance) -> Vec<HostCall> {
         if self.binds.fetch_add(1, Ordering::SeqCst) < self.fails {
             // A command aimed at a control connection nothing is wired to: the shape of a
@@ -120,4 +126,49 @@ fn something_genuinely_gone_is_not_asked_all_afternoon() {
     // Each failure waits longer than the last, so by here the next attempt is minutes away
     // rather than seconds — nothing is due without winding the clock forward again.
     assert!(rt.poll_due().is_empty(), "retried without waiting");
+}
+
+/// Reachability is a different question from state, and most drivers cannot answer it.
+///
+/// A `light` contract has no `online` key, so before this the only devices that could ever be
+/// shown as absent were the ones whose driver happened to declare one. A television unplugged
+/// at the wall reported "off" — the same word as one somebody switched off with the remote.
+#[test]
+fn a_device_that_does_not_answer_is_shown_as_unreachable() {
+    let mut rt = runtime(Arc::new(Waking { binds: AtomicUsize::new(0), fails: 0 }));
+    let device = rt.add_device("test.lamp", "Shed").unwrap();
+    assert!(rt.reachable(device), "absent before anything had failed");
+
+    rt.note_unreachable(device, "no answer");
+    assert!(!rt.reachable(device));
+
+    // Anything arriving from it is proof enough — including an error, since a device replying
+    // 403 is a device that is plugged in.
+    rt.note_reachable(device);
+    assert!(rt.reachable(device));
+}
+
+/// A driver that *does* know — an adapter reporting each Zigbee node — stays the authority.
+#[test]
+fn a_driver_that_knows_is_believed() {
+    let mut rt = runtime(Arc::new(Waking { binds: AtomicUsize::new(0), fails: 0 }));
+    let device = rt.add_device("test.lamp", "Landing").unwrap();
+    let binding = rt.project.binding_of(device, 1).unwrap();
+
+    // The route a driver's own word takes: a notification, the way an adapter reports a node.
+    rt.deliver(device, "online_changed", &[("online".to_string(), json!(false))]
+        .into_iter()
+        .collect())
+        .expect("the report lands");
+    assert!(!rt.reachable(device), "the driver said it is not there and was not believed");
+    assert_eq!(
+        rt.state_of(binding).and_then(|s| s.get("online").cloned()),
+        Some(json!(false)),
+    );
+
+    rt.deliver(device, "online_changed", &[("online".to_string(), json!(true))]
+        .into_iter()
+        .collect())
+        .expect("the report lands");
+    assert!(rt.reachable(device));
 }

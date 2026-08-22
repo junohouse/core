@@ -200,3 +200,9 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .downed-spin { color:var(--dim); font-size:12px; display:inline-flex; align-items:center; }
 .downed-spin .spin { flex:none; }
 .downed-tries { color:var(--dim); font-size:11px; margin:12px 0 0; opacity:.7; }
+
+/* Cannot be reached. Amber and beside the name rather than in place of the state, because
+   "unreachable" and "off" are different facts and a device can be both. */
+.tw-off { display:inline-flex; align-items:center; color:var(--warn); margin-left:5px;
+          flex:none; }
+.tw-label.dim { color:var(--dim); }

@@ -760,6 +760,9 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // -- perform ----------------------------------------------------------------------
         // No runtime lock is held from here until delivery.
         let mut replies: Vec<(DeviceId, &'static str, Args)> = Vec::new();
+        // Whether each device answered at all, which is a different question from what it
+        // said. An HTTP error counts as reached: a television replying 403 is plugged in.
+        let mut reached: Vec<(DeviceId, bool)> = Vec::new();
         for (device, result, url, method) in fetch_all(&requests) {
             match result {
                 Ok(response) => {
@@ -787,8 +790,15 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     args.insert("url".into(), json!(url));
                     args.insert("method".into(), json!(method));
                     replies.push((device, "http_response", args));
+                    reached.push((device, true));
                 }
-                Err(e) => problems.push(format!("{url}: {e}")),
+                Err(e) => {
+                    problems.push(format!("{url}: {e}"));
+                    // Refused, timed out, no route: the device is not there. Most drivers have
+                    // no `online` key of their own, so without this a television unplugged at
+                    // the wall goes on reading exactly like one that is switched off.
+                    reached.push((device, false));
+                }
             }
         }
 
@@ -821,6 +831,20 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         }
 
         // -- deliver ----------------------------------------------------------------------
+        // Reachability first, and under its own lock, because it has to be recorded even when
+        // nothing came back — a round where every request failed has no replies at all, and
+        // that is precisely the round that means a device has gone.
+        if !reached.is_empty() {
+            let mut rt = rt.lock();
+            for (device, answered) in reached {
+                if answered {
+                    rt.note_reachable(device);
+                } else {
+                    rt.note_unreachable(device, "no answer");
+                }
+            }
+        }
+
         if !replies.is_empty() {
             let mut rt = rt.lock();
             let at = rt.now();

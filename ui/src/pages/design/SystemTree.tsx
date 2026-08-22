@@ -204,7 +204,19 @@ export function DeviceNode({ device, project, depth, sel, marked, expanded, onEx
   showRoom?: boolean;
 }) {
   const open = expanded.has(device.id);
-  const live = device.bindings.some((b) => b.state !== "off" && b.state !== "—");
+  // Reachability is not state. A television unplugged at the wall reports nothing at all,
+  // which reads identically to one that is simply switched off — so it is drawn differently
+  // rather than left to look like an ordinary quiet device.
+  const offline = device.reachable === false;
+  // What it is *doing*, read off the values rather than the prose. This tested the summary
+  // for the words "off" and "—", so a television whose `tv` binding said off and whose
+  // `media_player` binding said "stopped" came out green: "stopped" is neither of those
+  // strings, and `some` only needs one. Stopped is the opposite of live.
+  const live = !offline && device.bindings.some((b) => {
+    if (b.values.on === true) return true;
+    if (typeof b.values.level === "number" && b.values.level > 0) return true;
+    return b.values.transport === "playing";
+  });
   const isBridge = device.children.length > 0;
   // A group's members hang off it exactly the way a bridge's children do. Same twisty, same
   // nesting — the tree already knew how to draw "these belong to that", and a group is that.
@@ -242,7 +254,14 @@ export function DeviceNode({ device, project, depth, sel, marked, expanded, onEx
         <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
           {classIcon(device.bindings[0]?.kind ?? "")}
         </span>
-        <span className="tw-label">{device.name}</span>
+        <span className={cx("tw-label", offline && "dim")}>{device.name}</span>
+        {offline && (
+          <Tip text="The controller cannot reach this — it did not answer.">
+            <span className="tw-off" aria-label="offline">
+              <TriangleAlert size={12} strokeWidth={2.2} />
+            </span>
+          </Tip>
+        )}
         {device.dummy
           ? <span className="tag">simulated</span>
           : project.testing_mode && <span className="tag warn">test</span>}

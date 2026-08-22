@@ -4726,6 +4726,45 @@ fn route(
         // Which device in a room the picture and the sound end at. Inferred when a device is
         // added — see `Runtime::infer_room_endpoints` — and settable here, because a room with two
         // televisions is a choice no rule can make. Explicit null hands it back to inference.
+        /// The pictures a room wants shown, and where to get each one.
+        ///
+        /// Deliberately thin, and deliberately not a delivery mechanism. Core knows two things
+        /// nobody else does — which apps a room can actually play, and the catalog's artwork for
+        /// each — so it answers exactly that and stops. How big the image should be, what pixel
+        /// format the device wants, which of them it already holds, and how bytes get to it are
+        /// all facts about one device, and they belong to that device's driver.
+        ///
+        /// A T2i remote wants 48px RGB565 over a USB frame protocol; a wall panel would want a
+        /// PNG over HTTP. Neither belongs here, and a core that tried to serve both would be
+        /// carrying a picture pipeline for every device anybody ever writes.
+        ("GET", "/room/images") => {
+            let Some(id) = param("room").and_then(|r| r.parse::<u32>().ok()) else {
+                return json!({ "error": "room is required" });
+            };
+            let rt = rt.lock();
+            if rt.project.room(id).is_none() {
+                return json!({ "error": format!("no room {id}") });
+            }
+            let catalog = rt.app_catalog();
+            let images: Vec<Value> = rt
+                .room_apps(id)
+                .into_iter()
+                .filter_map(|app| {
+                    // The slug is the point: it is the same word the device answers with when it
+                    // says what it already has, so a driver diffs two lists of the same thing.
+                    let slug = app.slug.clone()?;
+                    let url = catalog.icon(&app.name)?;
+                    Some(json!({
+                        "slug": slug,
+                        "name": app.name,
+                        "url": url,
+                        "available": app.available,
+                    }))
+                })
+                .collect();
+            json!({ "room": id, "images": images })
+        }
+
         ("POST", "/room/endpoints") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -6875,6 +6914,11 @@ fn project_json(rt: &Runtime) -> Value {
                 // property marked `required` also counts when its value is blank. Resolved, so
                 // a bulb counts its bridge's address as answered rather than asking twice.
                 "missing": missing_setup(rt, d),
+                // Whether the controller can reach it at all, which is a different question
+                // from what it is doing — see `Runtime::reachable`. A television that has been
+                // unplugged at the wall reported "off" for the same reason one that is simply
+                // switched off does, and nothing anywhere said which.
+                "reachable": rt.reachable(d.id),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),
                 // Group membership is a second, independent tree: `parent` is how a device is

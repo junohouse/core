@@ -472,6 +472,13 @@ pub struct Runtime {
     outbox: Vec<Event>,
     /// When each polled device is next due. See [`Runtime::poll_due`].
     next_poll: BTreeMap<DeviceId, std::time::Instant>,
+    /// Devices the controller could not reach, and when it noticed.
+    ///
+    /// Separate from the retry schedule because they answer different questions: `rebind_at`
+    /// is when to try again, this is what to tell somebody looking at the tree. A device drops
+    /// in here when a request to it fails at the transport — refused, timed out, no route —
+    /// and leaves the moment anything from it arrives.
+    unreachable_since: BTreeMap<DeviceId, std::time::Instant>,
     /// Devices whose last `on_bind` failed, and when to ask them again.
     ///
     /// Startup asks every device where it stands rather than trusting saved state, because the
@@ -707,6 +714,7 @@ impl Runtime {
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
             rebind_at: BTreeMap::new(),
+            unreachable_since: BTreeMap::new(),
             last_schedule_minute: None,
             journal: VecDeque::new(),
             logs: VecDeque::new(),
@@ -2616,6 +2624,63 @@ impl Runtime {
             Some(error) => Err(error),
             None => Ok(events),
         }
+    }
+
+    /// Whether the controller can currently reach this device, and what it knows about why.
+    ///
+    /// Two sources, and both are needed. A driver that has an `online` state key is the
+    /// authority on its own device — an adapter reports each Zigbee node's reachability, and
+    /// a bridge knows which of its bulbs answered. Most drivers have no such key at all, and
+    /// for those the only evidence is whether the controller's own last attempt to talk to
+    /// them worked: `on_bind` is the question "where do you stand", and a device that cannot
+    /// answer it is not there.
+    ///
+    /// Without the second source, everything without an `online` key was drawn as present
+    /// forever, whatever had happened to it — a television unplugged at the wall looked exactly
+    /// like one that was on, which is worse than saying nothing.
+    /// Something from this device arrived. Whatever it was, it is there.
+    ///
+    /// Every answer counts, including an HTTP error: a television replying 403 is a television
+    /// that is plugged in and on the network, which is the only thing being asked here.
+    pub fn note_reachable(&mut self, device: DeviceId) {
+        if self.unreachable_since.remove(&device).is_some() {
+            self.record_log(Some(device), "info", "reachable again".to_string());
+        }
+    }
+
+    /// A request to this device failed at the transport — refused, timed out, no route.
+    ///
+    /// Recorded once. A bridge that has been off for a week must not write a line a second
+    /// into the log, and "since when" is the useful half of this anyway.
+    pub fn note_unreachable(&mut self, device: DeviceId, why: &str) {
+        if !self.unreachable_since.contains_key(&device) {
+            self.unreachable_since
+                .insert(device, std::time::Instant::now());
+            self.record_log(Some(device), "warn", format!("cannot be reached: {why}"));
+            self.touched();
+        }
+    }
+
+    pub fn reachable(&self, device: DeviceId) -> bool {
+        // A simulation is as reachable as the thing it stands in for. Nothing is being
+        // contacted, so "cannot reach it" would be a fact about hardware that does not exist.
+        if self
+            .project
+            .device(device)
+            .is_some_and(|record| record.simulation.is_some())
+        {
+            return true;
+        }
+        if self.rebind_at.contains_key(&device) || self.unreachable_since.contains_key(&device) {
+            return false;
+        }
+        // A driver's own word, where it has one. Silence is not a claim: a binding with no
+        // `online` key says nothing either way, and only an explicit `false` is a denial.
+        !self
+            .project
+            .bindings_of(device)
+            .filter_map(|binding| self.state_of(binding.id))
+            .any(|state| state.get("online").and_then(Value::as_bool) == Some(false))
     }
 
     /// Make every pending re-bind due now. For tests, which cannot wait five seconds, and for

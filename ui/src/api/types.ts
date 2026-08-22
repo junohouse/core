@@ -132,6 +132,10 @@ export type Device = {
   properties: Record<string, unknown>;
   /** Own properties plus anything inherited from a bridge. */
   inherited: Record<string, unknown>;
+  /** Whether the controller can reach it — a different question from what it is doing. False
+   *  when a request to it failed at the transport, or when its driver says so itself (an
+   *  adapter reports each Zigbee node's reachability). Absent from an older controller. */
+  reachable?: boolean;
   /** Values reported by Hue `effects_v2.status.effect_values` during the bridge startup scan. */
   hue_effects_v2?: string[];
   /** What this device still needs before it can work — the driver's own names for the
