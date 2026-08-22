@@ -622,7 +622,7 @@ runtime = "wasm"
 [[proxy]]
 id = 1
 type = "navigator"
-capabilities = { has_control = true }
+capabilities = { has_control = true, is_video_source = true, is_audio_source = true }
 
 # A navigator is a box on the end of a cable like any other source. Without the port the
 # pathfinder cannot route to it, and nothing that checks reachability will ever select it.
@@ -640,10 +640,14 @@ fn with_wired_navigator(r: &mut Rack) -> u32 {
     r.rt.load_driver(Manifest::parse(NAVIGATOR).unwrap(), Arc::new(Obedient))
         .unwrap();
     let nav = r.rt.add_device("test.navigator", "Navigator").unwrap();
+    // Onto the receiver, on the input the Apple TV had -- this test does not use it, and one
+    // input takes one cable. A navigator hung straight off the set has no way back to the
+    // amplifier in this rack, and `watch` wants a path for the sound as well as the picture.
+    r.rt.project.signal_links.retain(|l| l.to_device != r.receiver || l.to_connection != 2);
     r.rt.project.link_signal(junod::house::project::SignalLink {
         from_device: nav,
         from_connection: 1,
-        to_device: r.tv,
+        to_device: r.receiver,
         to_connection: 2,
     });
     let binding = r.rt.project.binding_of(nav, 1).unwrap();
@@ -651,16 +655,7 @@ fn with_wired_navigator(r: &mut Rack) -> u32 {
     binding
 }
 
-/// Blocked on the `navigator` contract, which has no `is_audio_source`.
-///
-/// The choice this pins is already correct — the press plans a route to the navigator and sets
-/// the set's input — but the plan cannot finish: the pathfinder carries the picture and then
-/// finds nothing to carry the sound, because a navigator has no way to say it is where sound
-/// comes from. An *unwired* navigator watches fine, so the failure arrives the moment somebody
-/// plugs the cable in and says so in the connections tab. The fix is two capabilities in
-/// `driver-sdk/proxies/navigator.toml`, which is a different repository and a push.
 #[test]
-#[ignore = "needs is_audio_source on the navigator contract; see driver-sdk"]
 fn power_on_goes_back_to_the_navigator_even_with_the_set_already_awake() {
     let mut r = rack();
     let remote = with_remote(&mut r);

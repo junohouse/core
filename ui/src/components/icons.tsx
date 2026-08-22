@@ -1,6 +1,6 @@
 import {
   Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, ChevronDown, ChevronRight, CircleDot,
-  Cpu, Dumbbell, Gamepad, Gamepad2, Monitor,
+  Compass, Cpu, Dumbbell, Gamepad, Gamepad2,
   Gauge, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, RadioTower, Router, Sofa,
   ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine,
   Warehouse,
@@ -23,8 +23,11 @@ export function classIcon(kind: string, size = 14) {
     case "media_player": return <MonitorSpeaker {...p} />;
     case "tv": return <Tv {...p} />;
     // A screen somebody navigates, which is not a speaker — it fell to the default and looked
-    // like one, beside the audio half of the same device, which also looked like one.
-    case "navigator": return <Monitor {...p} />;
+    // like one, beside the audio half of the same device, which also looked like one. A compass
+    // rather than a monitor, because the panel is not the point: half the navigators in a house
+    // are a set-top box with no screen of their own, and every other device in this list is
+    // drawn as what it does rather than what it is made of.
+    case "navigator": return <Compass {...p} />;
     // The audio half. Explicit rather than left to the default, so it stops being right by
     // accident on the day the default changes.
     case "media_output": return <Speaker {...p} />;
