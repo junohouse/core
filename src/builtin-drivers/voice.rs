@@ -58,7 +58,6 @@ capabilities = { has_adjustable_wake_word = true, wake_word_needs_restart = true
 [[transport]]
 kind = "network"
 port = 80
-discovery = "mdns"
 keepalive = false
 tls = false
 

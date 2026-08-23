@@ -853,9 +853,16 @@ impl Runtime {
     /// deciding this on the last thing heard would flip the control path back and forth as a
     /// television goes on and off.
     ///
-    /// A network transport is the line. A driver with one holds a conversation with the set; one
-    /// with only an emitter is shouting at it from across the room and cannot tell whether
-    /// anything happened — which is the same thing CEC does, and so no reason to prefer it.
+    /// A declared transport is the line. A driver with one holds a conversation with the set —
+    /// core opens the socket and the driver can ask as well as tell; one with only an emitter is
+    /// shouting at it from across the room and cannot tell whether anything happened, which is
+    /// the same thing CEC does and so no reason to prefer it.
+    ///
+    /// Presence, not `kind`. This read `kind == "network"` and so answered "no" for a Hisense,
+    /// whose transport says `mqtt`, and for a Qolsys panel, whose says `tcp` — both two-way
+    /// drivers that were being offered CEC as though they were IR. Nothing in core dispatches on
+    /// that word (the socket comes from `port`/`tls`, and MQTT is chosen by the driver's own
+    /// `HostCall::Publish`), so matching on it was matching on a comment.
     fn answers_for_itself(&self, television: DeviceId) -> Option<String> {
         let powered = self
             .project
@@ -869,7 +876,7 @@ impl Runtime {
             return None;
         }
         self.manifest_of(television)
-            .is_some_and(|m| m.transport.iter().any(|t| t.kind == "network"))
+            .is_some_and(|m| !m.transport.is_empty())
             .then(|| self.project.device(television).map(|d| d.name.clone()))
             .flatten()
     }

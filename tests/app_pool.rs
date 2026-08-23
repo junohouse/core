@@ -652,6 +652,28 @@ name = "Screen"
         Some(&json!(r#"{"NAME_SPACE":3,"APP_ID":"1","MESSAGE":null}"#)),
         "the payload is opaque and goes through whole — MESSAGE is load-bearing on some apps"
     );
+
+    // The same answer wherever a channel is offered, not only in the room's rail. This is what
+    // the assistant is told it may ask for and what the configurator's Channels block draws, and
+    // reading the raw `apps` state key gave both of them an empty list for this set.
+    let values: Vec<String> = junod::api::ai::params(&rt, b, "launch_app")
+        .into_iter()
+        .find(|p| p.name == "app")
+        .expect("launch_app takes an app")
+        .values;
+    assert!(
+        values.contains(&"Netflix".to_string()),
+        "the catalog's column is what can be asked for here too: {values:?}"
+    );
+
+    // And still nothing it *said*. The distinction is what keeps a set with no artwork and no
+    // list of its own out of the per-box browser — see `Runtime::playable_apps`.
+    assert!(rt.reported_apps(b).is_empty());
+    assert_eq!(
+        rt.room_players(room).iter().find(|p| p.binding == b).map(|p| p.app_count),
+        Some(0),
+        "a box that will not say what it has is not offered an `All apps` screen",
+    );
 }
 
 /// A smart television's own launcher is a source without a cable. The driver opts into that
@@ -1068,11 +1090,31 @@ id = 1
 type = "tv"
 primary = true
 "#;
+    // A third, reached over the set's own MQTT broker — a Hisense. Two-way in every sense that
+    // matters and for a while it was offered CEC anyway, because the rule matched on
+    // `kind == "network"` and this word is not that word. Nothing in core dispatches on `kind`,
+    // so what counts is that a transport was declared at all.
+    const OVER_MQTT: &str = r#"
+[driver]
+id = "test.tv.mqtt"
+name = "Broker TV"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "tv"
+primary = true
+
+[[transport]]
+kind = "mqtt"
+port = 36669
+"#;
 
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
     junod::builtin_drivers::navigator::load(&mut rt).unwrap();
     junod::builtin_drivers::cec::load(&mut rt).unwrap();
-    for manifest in [OVER_IP, OVER_IR] {
+    for manifest in [OVER_IP, OVER_IR, OVER_MQTT] {
         rt.load_driver(
             Manifest::parse(manifest).unwrap(),
             Arc::new(Spy {
@@ -1155,4 +1197,26 @@ primary = true
         None,
         "and nothing routes power through the wire any more"
     );
+
+    // And the same for a set reached over MQTT rather than a line. This is the case the rule
+    // used to get wrong: a Hisense holds a full conversation with the controller and was being
+    // told to defer to a wire that cannot report anything back.
+    let broker = rt.add_device("test.tv.mqtt", "Broker TV").unwrap();
+    let broker_binding = rt.project.binding_of(broker, 1).unwrap();
+    rt.project.assign(den, broker_binding);
+    rt.project.signal_links.retain(|l| l.from_device != screen);
+    rt.project.link_signal(SignalLink {
+        from_device: screen,
+        from_connection: 1,
+        to_device: broker,
+        to_connection: 1,
+    });
+    let status = rt.cec_status(link).expect("a CEC link");
+    assert!(
+        !status.in_use,
+        "an MQTT television answers for itself as surely as one on a socket: {}",
+        status.why
+    );
+    assert!(status.why.contains("Broker TV"), "{}", status.why);
+    assert_eq!(rt.cec_controller(den), None);
 }

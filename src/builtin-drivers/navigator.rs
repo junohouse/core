@@ -97,7 +97,6 @@ name = "HDMI Out"
 [[transport]]
 kind = "network"
 port = 8080
-discovery = "mdns"
 keepalive = false
 tls = false
 
