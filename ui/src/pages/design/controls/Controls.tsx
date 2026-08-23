@@ -3,6 +3,7 @@ import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
 import { Navigator } from "./Navigator";
+import { Tv } from "./Tv";
 import { CecLink } from "./CecLink";
 import { CommandControl, label, primary } from "../../../components/widgets";
 import { ColorField, kelvinRange, type Color } from "../../../components/fields";
@@ -68,6 +69,8 @@ export function Controls({
   // newly written proxy controllable without anyone touching this file.
   const special = binding.kind === "media_player"
     ? <MediaPlayer binding={binding} busy={busy} send={send} />
+    : binding.kind === "tv"
+    ? <Tv binding={binding} busy={busy} send={send} />
     : binding.kind === "thermostat"
       ? <Thermostat binding={binding} busy={busy} send={send} />
       : binding.kind === "navigator"
@@ -375,6 +378,15 @@ const CLAIMED: Record<string, string[]> = {
     "dpad", "launch_app",
     "play", "play_pause", "pause", "stop", "skip_forward", "skip_back",
     "scan_forward", "scan_reverse",
+  ],
+  // `set_volume` and `set_channel` are not here: a level is a slider and a channel number is a
+  // box to type in, and the generic path already draws both. What `Tv` claims is what has a
+  // better shape than the generic one — a wall of inputs rather than a dropdown, two words
+  // rather than a checkbox.
+  tv: [
+    "on", "off", "power_toggle",
+    "volume_up", "volume_down", "mute_toggle", "set_mute",
+    "set_input", "pulse_input",
   ],
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],
   navigator: [

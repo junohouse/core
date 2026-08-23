@@ -2119,43 +2119,13 @@ impl Runtime {
             {
                 continue;
             }
-            let reported = self
-                .state_of(player.binding)
-                .and_then(|s| s.get("apps"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-
-            // Nothing reported, and this box named a platform: a set that *can* launch an app and
-            // has no local way to say which it has. A VIZIO is the case — SmartCast takes
-            // `/app/launch` all day and its app list lives in VIZIO's cloud, so left to the
-            // device this room would offer an empty rail beside a television full of apps.
-            //
-            // Weaker than a reported list and deliberately second to it: this says "a set like
-            // this can run these", not "this box has these". An app it does not have will fail at
-            // the television rather than here, which is the honest place for it to fail — and any
-            // box that answers for itself is believed instead, every time.
-            let reported = if reported.is_empty() {
-                let device = self.project.binding(player.binding).map(|b| b.device);
-                match device
-                    .and_then(|d| self.manifest_of(d))
-                    .and_then(|m| m.driver.app_platform.clone())
-                {
-                    Some(platform) => self
-                        .app_catalog()
-                        .on_platform(&platform)
-                        .map(|a| Value::from(a.name.clone()))
-                        .collect(),
-                    None => reported,
-                }
-            } else {
-                reported
-            };
+            let reported = self.playable_apps(player.binding);
 
             for (index, entry) in reported.iter().enumerate() {
-                let Some(spelling) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                let spelling = entry.trim();
+                if spelling.is_empty() {
                     continue;
-                };
+                }
                 match out.iter_mut().find(|a| catalog.same(&a.reported, spelling)) {
                     Some(app) => {
                         app.on.push(On {
@@ -2263,6 +2233,47 @@ impl Runtime {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// What one box can be asked to open — reported if it will say, its platform's otherwise.
+    ///
+    /// The answer to "which channels can I offer here", and the one everything that offers a
+    /// channel should be asking: [`Self::room_playable`], the `launch_app` parameter the
+    /// assistant and the configurator are handed, and any screen drawing a rail for one box.
+    ///
+    /// A set that *can* launch an app and has no local way to say which it has is the whole
+    /// reason for the second half. A VIZIO is the case — SmartCast takes `/app/launch` all day
+    /// and its app list lives in VIZIO's cloud — so left to the device, every surface in Juno
+    /// drew an empty channel list beside a television full of apps.
+    ///
+    /// Deliberately weaker than a reported list and deliberately second to it. This says "a set
+    /// like this can run these", not "this box has these": an app it does not have will fail at
+    /// the television, which is the honest place for it to fail, and any box that answers for
+    /// itself is believed instead, every time.
+    ///
+    /// Not the same question as [`Self::reported_apps`], and the difference is load-bearing. That
+    /// one is what this box *said*, and it is what indexes `app_icons` — so it is what a per-box
+    /// browser lists, and what `app_count` counts. A VIZIO reports nothing, has no artwork of its
+    /// own, and is rightly not offered a "everything on this box" screen; this must not be what
+    /// decides that.
+    pub fn playable_apps(&self, player: BindingId) -> Vec<String> {
+        let reported = self.reported_apps(player);
+        if !reported.is_empty() {
+            return reported;
+        }
+        let Some(platform) = self
+            .project
+            .binding(player)
+            .map(|b| b.device)
+            .and_then(|d| self.manifest_of(d))
+            .and_then(|m| m.driver.app_platform.clone())
+        else {
+            return reported;
+        };
+        self.app_catalog()
+            .on_platform(&platform)
+            .map(|a| a.name.clone())
+            .collect()
     }
 
     /// What this room's shelf says it offers, in shelf order, each service once.
