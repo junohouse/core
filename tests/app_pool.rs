@@ -496,7 +496,12 @@ app_platform = "roku"
 id = 1
 type = "media_player"
 primary = true
-capabilities = { has_apps = true }
+capabilities = { has_apps = true, has_app_launcher = true, is_video_source = true }
+
+[[proxy]]
+id = 2
+type = "tv"
+name = "Screen"
 "#;
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
     let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
@@ -512,7 +517,10 @@ capabilities = { has_apps = true }
     let room = rt.project.add_room("den", "Den");
     let d = rt.add_device("test.rokuish", "Boxish").unwrap();
     let b = rt.project.binding_of(d, 1).unwrap();
+    let screen = rt.project.binding_of(d, 2).unwrap();
     rt.project.assign(room, b);
+    rt.project.assign(room, screen);
+    rt.infer_room_endpoints(room);
 
     // Asked for under a spelling that is not the catalog's own name, and not this platform's.
     rt.room_command(
@@ -522,7 +530,12 @@ capabilities = { has_apps = true }
     )
     .unwrap();
 
-    let call = seen.lock().first().cloned().expect("something was launched");
+    let call = seen
+        .lock()
+        .iter()
+        .find(|(_, command, _)| command == "launch_app")
+        .cloned()
+        .expect("something was launched");
     assert_eq!(call.1, "launch_app");
     assert_eq!(
         call.2.get("launch_id"),
@@ -584,7 +597,12 @@ app_platform = "vizio"
 id = 1
 type = "media_player"
 primary = true
-capabilities = { has_apps = true }
+capabilities = { has_apps = true, has_app_launcher = true, is_video_source = true }
+
+[[proxy]]
+id = 2
+type = "tv"
+name = "Screen"
 "#;
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
     let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
@@ -600,7 +618,10 @@ capabilities = { has_apps = true }
     let room = rt.project.add_room("den", "Den");
     let d = rt.add_device("test.mute", "Silent Set").unwrap();
     let b = rt.project.binding_of(d, 1).unwrap();
+    let screen = rt.project.binding_of(d, 2).unwrap();
     rt.project.assign(room, b);
+    rt.project.assign(room, screen);
+    rt.infer_room_endpoints(room);
 
     let apps = rt.room_apps(room);
     let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
@@ -620,7 +641,12 @@ capabilities = { has_apps = true }
         &Args::from([("app".to_string(), json!("Netflix"))]),
     )
     .unwrap();
-    let call = seen.lock().first().cloned().expect("something was launched");
+    let call = seen
+        .lock()
+        .iter()
+        .find(|(_, command, _)| command == "launch_app")
+        .cloned()
+        .expect("something was launched");
     assert_eq!(
         call.2.get("launch_id"),
         Some(&json!(r#"{"NAME_SPACE":3,"APP_ID":"1","MESSAGE":null}"#)),
@@ -652,6 +678,12 @@ type = "tv"
 name = "Screen"
 capabilities = { has_discrete_power = true }
 
+[[proxy]]
+id = 3
+type = "navigator"
+name = "Unconnected Navigator"
+capabilities = { has_control = true, is_video_source = true }
+
 [[connection]]
 id = 1001
 proxy = 2
@@ -675,8 +707,10 @@ name = "HDMI 1"
     let device = rt.add_device("test.smart_tv", "Living Room TV").unwrap();
     let launcher = rt.project.binding_of(device, 1).unwrap();
     let screen = rt.project.binding_of(device, 2).unwrap();
+    let navigator = rt.project.binding_of(device, 3).unwrap();
     rt.project.assign(room, launcher);
     rt.project.assign(room, screen);
+    rt.project.assign(room, navigator);
     rt.infer_room_endpoints(room);
 
     let inputs = rt.room_inputs(room);
@@ -685,6 +719,7 @@ name = "HDMI 1"
     assert_eq!(inputs[0].name, "Smart Apps Home");
     assert_eq!(inputs[0].kind, "media_player");
     assert!(!inputs[0].current);
+    assert!(!rt.video_source_connected(room, navigator));
 
     let outcome = rt
         .room_command(
@@ -704,6 +739,90 @@ name = "HDMI 1"
         Some(&json!(launcher))
     );
     assert!(rt.room_inputs(room)[0].current);
+
+    // With nowhere for a picture to end, none of the video surface is honest — not sources,
+    // channels, navigation or transport. The audio player pool remains a separate concern.
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|candidate| candidate.id == room)
+        .unwrap()
+        .video_sink = None;
+    assert!(rt.room_inputs(room).is_empty());
+    assert!(rt.room_apps(room).is_empty());
+}
+
+/// Roku discovers its TV binding as a child after setup, rather than declaring player and screen
+/// as two bindings on one device. Parent and child are still one physical product, so its Home
+/// launcher gets the same internal-source exception as VIZIO's two bindings.
+#[test]
+fn a_presented_child_screen_and_its_parent_player_are_one_integrated_source() {
+    const PLAYER: &str = r#"
+[driver]
+id = "test.roku_shape"
+name = "Roku Shape"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_player"
+capabilities = { has_apps = true, has_app_launcher = true, is_video_source = true }
+"#;
+    const SCREEN: &str = r#"
+[driver]
+id = "test.roku_screen"
+name = "Roku Screen"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "tv"
+"#;
+
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
+    for (manifest, who) in [(PLAYER, "player"), (SCREEN, "screen")] {
+        rt.load_driver(
+            Manifest::parse(manifest).unwrap(),
+            Arc::new(Spy {
+                who: who.into(),
+                seen: Arc::clone(&seen),
+            }),
+        )
+        .unwrap();
+    }
+    let player = rt.add_device("test.roku_shape", "Roku TV").unwrap();
+    let screen = rt.add_device("test.roku_screen", "Roku TV Screen").unwrap();
+    rt.project
+        .devices
+        .iter_mut()
+        .find(|device| device.id == screen)
+        .unwrap()
+        .parent = Some(player);
+    let launcher = rt.project.binding_of(player, 1).unwrap();
+    let display = rt.project.binding_of(screen, 1).unwrap();
+    let room = rt.project.add_room("den", "Den");
+    rt.project.assign(room, launcher);
+    rt.project.assign(room, display);
+    rt.infer_room_endpoints(room);
+
+    assert!(rt.video_source_connected(room, launcher));
+    assert_eq!(rt.room_inputs(room)[0].binding, launcher);
+    let out = rt
+        .room_command(
+            room,
+            "watch",
+            &Args::from([("source".to_string(), json!(launcher))]),
+        )
+        .unwrap();
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+    assert!(
+        seen.lock()
+            .iter()
+            .any(|(_, command, _)| command == "open_app_launcher")
+    );
 }
 
 /// The same contract also covers a box in a rack: unlike an integrated set it must first prove
@@ -885,7 +1004,12 @@ app_platform = "vizio"
 id = 1
 type = "media_player"
 primary = true
-capabilities = { has_apps = true }
+capabilities = { has_apps = true, has_app_launcher = true, is_video_source = true }
+
+[[proxy]]
+id = 2
+type = "tv"
+name = "Screen"
 "#;
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
     rt.load_driver(
@@ -900,7 +1024,10 @@ capabilities = { has_apps = true }
     let den = rt.project.add_room("den", "Den");
     let tv = rt.add_device("test.mute2", "Silent Set").unwrap();
     let b = rt.project.binding_of(tv, 1).unwrap();
+    let screen = rt.project.binding_of(tv, 2).unwrap();
     rt.project.assign(den, b);
+    rt.project.assign(den, screen);
+    rt.infer_room_endpoints(den);
     ShelfHouse { rt, den, tv }
 }
 

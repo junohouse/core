@@ -5209,6 +5209,13 @@ fn route(
                     None => return json!({ "error": format!("no room {id}") }),
                 }
             }
+            if let Some(Some(candidate)) = video
+                && !rt.is_video_sink(candidate)
+            {
+                return json!({
+                    "error": format!("binding {candidate} is not a video sink"),
+                });
+            }
             let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id) else {
                 return json!({ "error": format!("no room {id}") });
             };
@@ -7160,6 +7167,11 @@ fn snapshot(rt: &Runtime) -> Value {
                 "key": r.key,
                 "title": r.title,
                 "aliases": r.aliases,
+                // Controls are a property of a resolved path, not merely of a television-shaped
+                // device being present. Clients use this to hide the entire video surface when
+                // there is nowhere a picture can end.
+                "video_sink": rt.room_video_sink(r.id),
+                "state": rt.room_state(r.id),
                 "devices": devices,
                 // What this room can play, merged across every player that can reach it —
                 // including the ones in a rack that are in no room at all. `devices` above is
@@ -7234,6 +7246,25 @@ fn project_json(rt: &Runtime) -> Value {
                 .bindings_of(d.id)
                 .map(|b| {
                     let contract = rt.contract_of(b.id);
+                    let assigned_room = rt
+                        .project
+                        .rooms
+                        .iter()
+                        .find(|room| room.bindings.contains(&b.id));
+                    let connected = contract
+                        .is_some_and(|resolved| {
+                            resolved.cap("is_video_source").as_bool() == Some(true)
+                        })
+                        .then(|| {
+                            assigned_room.map_or_else(
+                                || {
+                                    rt.project.rooms.iter().any(|room| {
+                                        rt.video_source_connected(room.id, b.id)
+                                    })
+                                },
+                                |room| rt.video_source_connected(room.id, b.id),
+                            )
+                        });
                     // The binding's declared proxy type owns its state vocabulary. An adapter
                     // node may be briefly awaiting its refreshed resolved contract after core
                     // starts; falling back to its coordinator contract in that interval made a
@@ -7293,9 +7324,11 @@ fn project_json(rt: &Runtime) -> Value {
                                 .map(|sig| sig.label(cmd))
                                 .unwrap_or_else(|| driver_sdk::proxy::schema::humanize(cmd)),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
-                        "room": rt.project.rooms.iter()
-                            .find(|r| r.bindings.contains(&b.id))
-                            .map(|r| r.title.clone()),
+                        "room": assigned_room.map(|room| room.title.clone()),
+                        // Only meaningful for a declared video source. False is not an outage:
+                        // the device may answer perfectly and still have no signal path to the
+                        // display in the room where it was placed.
+                        "connected": connected,
                         // Ticked as somewhere voice may come out, and what it does to the music
                         // when it does. Absent means not ticked, which is most bindings.
                         "voice_out": b.voice_out,

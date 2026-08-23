@@ -634,6 +634,27 @@ class = "HDMI"
 name = "HDMI Out"
 "#;
 
+#[test]
+fn a_video_source_cannot_become_the_rooms_video_sink() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(Manifest::parse(NAVIGATOR).unwrap(), Arc::new(Obedient))
+        .unwrap();
+    let device = rt.add_device("test.navigator", "Loose Navigator").unwrap();
+    let binding = rt.project.binding_of(device, 1).unwrap();
+    let room = rt.project.add_room("den", "Den");
+    rt.project.assign(room, binding);
+    rt.project
+        .rooms
+        .iter_mut()
+        .find(|candidate| candidate.id == room)
+        .unwrap()
+        .video_sink = Some(binding);
+
+    rt.infer_room_endpoints(room);
+    assert_eq!(rt.project.room(room).unwrap().video_sink, None);
+    assert!(rt.room_inputs(room).is_empty());
+}
+
 /// A navigator that is actually plugged in, unlike [`with_screen`], which is deliberately bare
 /// because the CEC tests care about the proxy and not the wiring.
 fn with_wired_navigator(r: &mut Rack) -> u32 {
@@ -690,7 +711,7 @@ fn power_on_goes_back_to_the_navigator_even_with_the_set_already_awake() {
 fn the_transport_keys_go_to_the_screen_that_is_playing() {
     let mut r = rack();
     let remote = with_remote(&mut r);
-    let screen = with_screen(&mut r);
+    let screen = with_wired_navigator(&mut r);
 
     // A navigator is a set-top box running Juno's own UI — it *is* the source, not a menu over
     // somebody else's picture. So the whole handset drives it: the d-pad steers it and the

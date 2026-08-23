@@ -123,7 +123,7 @@ function SinkRow({ label, room, project, field, refresh }: {
 }) {
   // A sink is a thing a signal can end at: a screen, or a box that can still set a volume.
   const kinds = field === "video_sink"
-    ? ["tv", "navigator", "media_player"]
+    ? []
     : ["receiver", "tv", "media_player"];
 
   return (
@@ -137,7 +137,8 @@ function SinkRow({ label, room, project, field, refresh }: {
           // Only bindings in this room. A sink outside it is a route the signal has no way of
           // completing — core refuses it, and an option that cannot be chosen should not be in
           // the list.
-          only={(binding) => room.bindings.includes(binding.id)}
+          only={(binding) => room.bindings.includes(binding.id)
+            && (field !== "video_sink" || binding.capabilities?.is_video_sink === true)}
           value={room[field] ?? null}
           clearable
           onPick={async (binding) => {
@@ -474,6 +475,7 @@ function RoomControls({ room }: { room: Room }) {
   const inputs = snap?.inputs ?? [];
   const apps = snap?.apps ?? [];
   const on = inputs.find((i) => i.current);
+  const hasVideo = typeof snap?.video_sink === "number";
 
   return (
     // The same wall of cards a device's Controls pane is. `.ctl` tiles its direct children and
@@ -485,7 +487,7 @@ function RoomControls({ room }: { room: Room }) {
           names wraps badly inside one 320px track.
           Core's list, not a filter over the players — a navigator plays nothing and launches
           nothing, so a list built from players offered a television and no way back to Juno. */}
-      <div className="ctl-cmd wide">
+      {hasVideo && <div className="ctl-cmd wide">
         <label>
           Inputs
           <span className="tag">
@@ -508,25 +510,25 @@ function RoomControls({ room }: { room: Room }) {
               ))}
             </div>
           )}
-      </div>
+      </div>}
 
       {/* The room's rail, as the same artwork tiles a box's own channels are drawn with. Asked
           for by the path core hands over, which already carries both the catalog's picture and a
           box's own — see `RoomApp.icon`. */}
-      <Channels
+      {hasVideo && <Channels
         className="wide"
         apps={apps.map((a) => a.name)}
         playing={on?.app ?? null}
         artwork={(name) => apps.find((a) => a.name === name)?.icon || null}
         send={(app) => void send("launch_app", { app })}
-      />
+      />}
 
       {/* The same cross and the same row a media player and a navigator get — see
           `components/blocks`. A room forwards them to whichever box it is watching, so drawing
           them differently here would make the same nine keys look like three different things.
           The lists are what core says a room takes, so a command added there appears here. */}
-      <DPad keys={KEYS} send={(key) => void send("dpad", { key })} />
-      <Transport commands={TRANSPORT} send={(c) => void send(c)} />
+      {hasVideo && <DPad keys={KEYS} send={(key) => void send("dpad", { key })} />}
+      {hasVideo && <Transport commands={TRANSPORT} send={(c) => void send(c)} />}
 
       {/* Not an input, which is why it is not in that card: it is the end of watching rather
           than another thing to watch. */}

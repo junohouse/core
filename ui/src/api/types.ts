@@ -98,6 +98,9 @@ export type Binding = {
   /** The contract as resolved for this device: how many keys a keypad has, what is printed
    *  on them, whether a bulb does color. What button links and controls are built from. */
   capabilities?: Record<string, unknown>;
+  /** Whether a declared video source reaches a room display. Null/absent on bindings that are
+   *  not video sources; false is a wiring problem, not an unreachable device. */
+  connected?: boolean | null;
   /** Ticked as somewhere voice and announcements may come out, and what happens to the media
    *  already playing there. Absent means not ticked — see `POST /binding/voice`. */
   voice_out?: "duck" | "pause" | null;
@@ -435,6 +438,8 @@ export type HouseSnapshot = {
     key: string;
     title: string;
     aliases: string[];
+    video_sink?: number | null;
+    state?: Record<string, unknown>;
     devices: HouseSnapshotDevice[];
     /** What the room is offering to watch — its shelf, or everything its players can reach. */
     apps?: {

@@ -323,14 +323,7 @@ impl Runtime {
             let Some(binding) = self.project.binding(*b) else {
                 return false;
             };
-            binding.proxy_type == "navigator"
-                && crate::house::path::route(
-                    self,
-                    binding.device,
-                    room,
-                    crate::house::path::Signal::Video,
-                )
-                .is_ok()
+            binding.proxy_type == "navigator" && self.video_source_connected(room, *b)
         })
     }
 
@@ -350,7 +343,11 @@ impl Runtime {
         // is *in* the room: on a distributed-video house the players live in a rack and reach the
         // room through the wiring. `room_players` already answers exactly that, including which
         // of them somebody else is currently watching through.
-        let mut pool = self.room_players(room);
+        let mut pool: Vec<PoolPlayer> = self
+            .room_players(room)
+            .into_iter()
+            .filter(|player| self.video_source_connected(room, player.binding))
+            .collect();
         pool.sort_by_key(|p| (p.busy, !p.here));
         pool.into_iter().find(|p| !p.busy).map(|p| p.binding)
     }
@@ -568,11 +565,14 @@ impl Runtime {
         let Some(here) = self.project.room(room) else {
             return;
         };
-        let (mut video, mut audio) = (here.video_sink, here.audio_sink);
-        if video.is_some() && audio.is_some() {
-            return;
-        }
         let bindings = here.bindings.clone();
+        // Old projects could name a navigator or a media player here because the picker offered
+        // them. Keeping that value would leave the room looking configured while every route
+        // ended at a source, so invalid legacy choices are handed back to inference.
+        let mut video = here
+            .video_sink
+            .filter(|binding| bindings.contains(binding) && self.is_video_sink(*binding));
+        let mut audio = here.audio_sink;
         let kind = |b: &BindingId| {
             self.project
                 .binding(*b)
@@ -580,13 +580,12 @@ impl Runtime {
                 .unwrap_or_default()
         };
 
-        // The picture ends at a screen. `tv` before `navigator`: a navigator is usually plugged
-        // *into* the television rather than being the thing somebody looks at.
+        // The picture ends only at something whose contract says it is a display. Sources do not
+        // become sinks because they happen to be the only video-shaped binding in the room.
         if video.is_none() {
             video = bindings
                 .iter()
-                .find(|b| kind(b) == "tv")
-                .or_else(|| bindings.iter().find(|b| kind(b) == "navigator"))
+                .find(|binding| self.is_video_sink(**binding))
                 .copied();
         }
 
@@ -604,6 +603,70 @@ impl Runtime {
             r.video_sink = video;
             r.audio_sink = audio;
         }
+    }
+
+    /// Whether this binding may be the final destination of a room's picture.
+    ///
+    /// A capability rather than a proxy-name list: a projector or a future display driver opts
+    /// in from its own contract, while navigators and media players remain sources no matter what
+    /// a configurator happens to offer.
+    pub fn is_video_sink(&self, binding: BindingId) -> bool {
+        self.contract_of(binding)
+            .is_some_and(|contract| contract.cap("is_video_sink").as_bool() == Some(true))
+    }
+
+    /// The room's usable video sink. Invalid persisted choices do not make controls appear.
+    pub fn room_video_sink(&self, room: RoomId) -> Option<BindingId> {
+        let here = self.project.room(room)?;
+        let sink = here.video_sink?;
+        (here.bindings.contains(&sink) && self.is_video_sink(sink)).then_some(sink)
+    }
+
+    /// The coordinator and any node it presents are one physical product for internal AV.
+    /// Roku is the important shape: the player is the coordinator and its TV screen is a child
+    /// discovered after `/query/device-info`; VIZIO declares both bindings on the coordinator.
+    fn same_device_family(&self, left: DeviceId, right: DeviceId) -> bool {
+        let root = |mut device: DeviceId| {
+            // A malformed parent loop must not hang a controls poll. Projects are tiny, and after
+            // one pass over every device there cannot be another legitimate ancestor.
+            for _ in 0..=self.project.devices.len() {
+                let Some(parent) = self.project.device(device).and_then(|item| item.parent) else {
+                    break;
+                };
+                device = parent;
+            }
+            device
+        };
+        root(left) == root(right)
+    }
+
+    /// Whether one declared video source has a real path to this room's display.
+    ///
+    /// Integrated smart-TV launchers are the one no-cable case: their player and display are two
+    /// bindings on the same physical device, and `open_app_launcher` is the driver's declaration
+    /// that it knows how to switch to that internal source. Every separate box must solve through
+    /// the signal graph.
+    pub fn video_source_connected(&self, room: RoomId, source: BindingId) -> bool {
+        let Some(sink) = self.room_video_sink(room) else {
+            return false;
+        };
+        let Some(binding) = self.project.binding(source) else {
+            return false;
+        };
+        if !self
+            .contract_of(source)
+            .is_some_and(|contract| contract.cap("is_video_source").as_bool() == Some(true))
+        {
+            return false;
+        }
+        let integrated = self
+            .project
+            .binding(sink)
+            .is_some_and(|display| self.same_device_family(display.device, binding.device))
+            && self
+                .contract_of(source)
+                .is_some_and(|contract| contract.supports("open_app_launcher"));
+        integrated || path::route(self, binding.device, room, Signal::Video).is_ok()
     }
 
     /// Reach the television over CEC when the room's own route could not do it.
@@ -817,12 +880,15 @@ impl Runtime {
     /// would otherwise do nothing at all, which reads as a broken remote rather than as an
     /// unmade choice. With exactly one navigable source in the room there is no choice to make.
     fn source_binding(&self, room: RoomId) -> Option<BindingId> {
+        self.room_video_sink(room)?;
         if let Some(b) = self
             .room_state(room)
             .get("video_source")
             .and_then(Value::as_u64)
+            .map(|binding| binding as BindingId)
+            .filter(|binding| self.video_source_connected(room, *binding))
         {
-            return Some(b as BindingId);
+            return Some(b);
         }
         // Nobody has pressed `watch` in this room, which is most rooms most of the time — a
         // television gets turned on with its own remote and Juno is asked to drive whatever is
@@ -839,6 +905,7 @@ impl Runtime {
             self.contract_of(*b)
                 .map(|c| c.supports("dpad"))
                 .unwrap_or(false)
+                && self.video_source_connected(room, *b)
         });
         let only = navigable.next()?;
         navigable.next().is_none().then_some(only)
@@ -855,7 +922,7 @@ impl Runtime {
     /// nothing is wired to falls back to the screen's own player rather than to nothing, which is
     /// the difference between a working Down key and "nothing this room is showing takes `down`".
     fn showing_on_sink(&self, room: RoomId) -> Option<BindingId> {
-        let sink = self.project.room(room)?.video_sink?;
+        let sink = self.room_video_sink(room)?;
         let screen = self.project.binding(sink)?.device;
         // Off is not showing anything, and a key sent at a dark television is a key nobody meant.
         if self.state_of(sink)?.get("on").and_then(Value::as_bool) != Some(true) {
@@ -1144,10 +1211,11 @@ impl Runtime {
             .contract_of(source)
             .is_some_and(|c| c.supports("open_app_launcher"));
         let local_launcher = app_launcher
-            && self
-                .project
-                .room(room)
-                .is_some_and(|r| r.bindings.contains(&source));
+            && self.room_video_sink(room).and_then(|sink| {
+                self.project
+                    .binding(sink)
+                    .map(|display| self.same_device_family(display.device, device))
+            }) == Some(true);
 
         let mut outcome = Outcome::default();
         let mut plans: Vec<Plan> = Vec::new();
@@ -1966,6 +2034,9 @@ impl Runtime {
     /// the boxes — free ones before busy, in the room before down the hall. Which is the same
     /// order [`Self::room_players`] already sorts by, with the navigators put in front.
     pub fn room_inputs(&self, room: RoomId) -> Vec<RoomInput> {
+        if self.room_video_sink(room).is_none() {
+            return Vec::new();
+        }
         let current = self.source_binding(room);
         let mut out: Vec<RoomInput> = Vec::new();
 
@@ -1983,10 +2054,10 @@ impl Runtime {
             }
             // A placed panel with no channel back to it cannot be switched to and driven; it is
             // a thing on a wall that says where it is. Offering it would be offering a dead end.
-            if !self
-                .contract_of(*b)
-                .is_some_and(|c| c.supports("dpad"))
-            {
+            if !self.contract_of(*b).is_some_and(|c| c.supports("dpad")) {
+                continue;
+            }
+            if !self.video_source_connected(room, *b) {
                 continue;
             }
             out.push(RoomInput {
@@ -2001,7 +2072,11 @@ impl Runtime {
             });
         }
 
-        for player in self.room_players(room) {
+        for player in self
+            .room_players(room)
+            .into_iter()
+            .filter(|player| self.video_source_connected(room, player.binding))
+        {
             out.push(RoomInput {
                 binding: player.binding,
                 device: player.device,
@@ -2026,7 +2101,11 @@ impl Runtime {
         let catalog = self.app_catalog();
         let mut out: Vec<RoomApp> = Vec::new();
 
-        for player in self.room_players(room) {
+        for player in self
+            .room_players(room)
+            .into_iter()
+            .filter(|player| self.video_source_connected(room, player.binding))
+        {
             if !self
                 .contract_of(player.binding)
                 .is_some_and(|c| c.supports("launch_app"))

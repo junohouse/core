@@ -214,6 +214,7 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
     ? device.bindings.map((b) => b.cec).find(Boolean)?.why ?? ""
     : null;
   const offline = device.reachable === false;
+  const disconnected = device.bindings.some((binding) => binding.connected === false);
   // What it is *doing*, read off the values rather than the prose. This tested the summary
   // for the words "off" and "—", so a television whose `tv` binding said off and whose
   // `media_player` binding said "stopped" came out green: "stopped" is neither of those
@@ -272,6 +273,13 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
         {offline && (
           <Tip text="The controller cannot reach this — it did not answer.">
             <span className="tw-off" aria-label="offline">
+              <TriangleAlert size={12} strokeWidth={2.2} />
+            </span>
+          </Tip>
+        )}
+        {!offline && disconnected && (
+          <Tip text="Not connected — this video source has no path to a room display.">
+            <span className="tw-off" aria-label="not connected">
               <TriangleAlert size={12} strokeWidth={2.2} />
             </span>
           </Tip>
