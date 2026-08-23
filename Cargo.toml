@@ -67,6 +67,11 @@ hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 form_urlencoded = "1"
 ureq = "3"
+# ureq 3 serializes HTTP/1 header names in lowercase. That is standards-compliant, but some
+# embedded devices (including Tapo S500D dimmers) reject a lowercase `content-length`. Keep the
+# old serializer only for plain-HTTP binary device protocols, where its original header spelling
+# is part of interoperability rather than TLS or registry traffic.
+ureq_legacy = { package = "ureq", version = "2.12.1", default-features = false }
 sunrise = "3"
 chrono = { version = "0.4.45", default-features = false }
 strsim = "0.11"

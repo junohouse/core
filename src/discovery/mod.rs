@@ -165,6 +165,11 @@ impl Runtime {
     /// Named for mDNS because that was once all it did. It is the wizard's opening scan, and
     /// what it scans is whatever the driver's manifest declares.
     fn discovery_seed(&self, driver_id: &str) -> Value {
+        self.discovery_seed_for(driver_id, false)
+    }
+
+    /// The opening scan, with child-finding rules enabled when an existing bridge is browsed.
+    fn discovery_seed_for(&self, driver_id: &str, browsing: bool) -> Value {
         let manifest = self.manifest_of_driver(driver_id);
         let ssdp_targets = manifest
             .map(|m| m.discovery.ssdp.clone())
@@ -184,7 +189,7 @@ impl Runtime {
         // something about devices this screen is not setting up, in front of somebody who
         // opened it to type two credentials. The survey finds those children on its own, and
         // browsing the bridge afterwards is what goes looking for them on purpose.
-        let finds_children = manifest.is_some_and(|m| m.discovery.adopt_as.is_some());
+        let finds_children = manifest.is_some_and(|m| m.discovery.adopt_as.is_some()) && !browsing;
         let udp_rules = manifest
             .filter(|_| !finds_children)
             .map(|m| m.discovery.udp.clone())
@@ -1558,7 +1563,41 @@ fn refresh_candidates(state: &mut Value, found: Value) {
 /// Split out so the scan happens before the job does, with the answer carried in rather than
 /// fetched under a lock.
 pub fn start_seed(rt: &Runtime, driver_id: &str) -> Value {
-    rt.discovery_seed(driver_id)
+    start_seed_with(rt, driver_id, Value::Null)
+}
+
+/// Complete a survey-provided child seed with its sole parent's configured properties.
+pub fn start_seed_with(rt: &Runtime, driver_id: &str, seed: Value) -> Value {
+    let mut seed = if seed.is_null() {
+        rt.discovery_seed(driver_id)
+    } else {
+        seed
+    };
+    if seed.get("browse").and_then(Value::as_bool) == Some(true) {
+        refresh_candidates(&mut seed, rt.discovery_seed_for(driver_id, true));
+    }
+    let Some(parent_driver) = rt
+        .manifest_of_driver(driver_id)
+        .and_then(|manifest| manifest.needs_parent())
+    else {
+        return seed;
+    };
+    let parents: Vec<DeviceId> = rt
+        .project
+        .devices
+        .iter()
+        .filter(|device| device.driver_id == parent_driver)
+        .map(|device| device.id)
+        .collect();
+    let [parent] = parents.as_slice() else {
+        return seed;
+    };
+    let mut state = seed.as_object().cloned().unwrap_or_default();
+    state.entry("parent").or_insert_with(|| json!(parent));
+    for (key, value) in rt.project.resolved_properties(*parent) {
+        state.entry(key).or_insert(value);
+    }
+    Value::Object(state)
 }
 
 /// What browsing an existing bridge starts from: the bridge's own settings, so the driver can

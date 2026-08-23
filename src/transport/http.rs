@@ -23,6 +23,7 @@
 
 use super::{CONNECT_TIMEOUT, READ_TIMEOUT};
 use crate::driver::host::HttpRequest;
+use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -94,6 +95,23 @@ fn device(host: &str) -> &'static ureq::Agent {
     }
 }
 
+/// Plain-HTTP binary protocols have one extra compatibility constraint: a few embedded HTTP
+/// parsers treat `Content-Length` as case-sensitive. HTTP says header names are not, and ureq 3
+/// therefore writes them in lowercase; ureq 2 retained the conventional spelling those devices
+/// require. Keep this agent deliberately HTTP-only and narrowly behind `HttpRequest::binary`.
+fn binary_device() -> &'static ureq_legacy::Agent {
+    static AGENT: OnceLock<ureq_legacy::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq_legacy::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout_read(READ_TIMEOUT)
+            .timeout_write(READ_TIMEOUT)
+            .redirects(0)
+            .user_agent("juno-controller")
+            .build()
+    })
+}
+
 /// The agent for reaching the registry. Always verified — the registry is on the internet —
 /// and it follows redirects, because a release asset URL always lands on a CDN and a fetcher
 /// that stopped at the redirect would hand the installer the redirect page as if it were a
@@ -141,6 +159,50 @@ impl Http {
         } else {
             req.body_bytes.clone()
         };
+
+        // KLAP and similar device protocols are binary over ordinary HTTP. Some firmware rejects
+        // ureq 3's valid lowercase `content-length` before it even reaches authentication, so use
+        // the serializer that emits conventional HTTP/1 spelling for this one transport shape.
+        if req.binary && url.starts_with("http://") {
+            let method = req.method.to_uppercase();
+            let mut request = binary_device().request(&method, url);
+            for (name, value) in &req.headers {
+                request = request.set(name, value);
+            }
+            let result = if outgoing.is_empty() {
+                request.call()
+            } else {
+                request.send_bytes(&outgoing)
+            };
+            let response = match result {
+                Ok(response) | Err(ureq_legacy::Error::Status(_, response)) => response,
+                Err(error) => return Err(format!("{url}: {error}")),
+            };
+            let status = response.status();
+            let mut headers = Vec::new();
+            for name in response.headers_names() {
+                for value in response.all(&name) {
+                    headers.push((name.to_ascii_lowercase(), value.to_string()));
+                }
+            }
+            let mut bytes = Vec::new();
+            response
+                .into_reader()
+                .take(MAX_BODY + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("reading from {url}: {error}"))?;
+            if bytes.len() as u64 > MAX_BODY {
+                return Err(format!(
+                    "reading from {url}: response exceeded {MAX_BODY} bytes"
+                ));
+            }
+            return Ok(HttpResponse {
+                status,
+                body: String::new(),
+                bytes,
+                headers,
+            });
+        }
         let request = build
             .body(outgoing)
             .map_err(|e| format!("`{url}` is not a usable request: {e}"))?;
@@ -587,6 +649,12 @@ mod tests {
                 }
             }
             let body_at = seen.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let prelude = std::str::from_utf8(&seen[..body_at]).unwrap();
+            assert!(
+                prelude.contains("\r\nContent-Length: 6\r\n"),
+                "binary device firmware can require conventional HTTP/1 header spelling: {prelude:?}"
+            );
+            assert!(!prelude.contains("\r\ncontent-length:"));
             // Echo the body back, so what the device received is what the assertions read.
             let body = &seen[body_at..];
             let mut out = format!(

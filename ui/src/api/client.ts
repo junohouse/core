@@ -584,7 +584,8 @@ export const api = {
   ) =>
     post<{
       ok?: boolean;
-      added?: { name: string; verified: string; room?: string }[];
+      added?: { device: number; name: string; verified: string; room?: string }[];
+      browse?: number;
       imported?: string[];
       scenes?: string[];
       problems?: string[];

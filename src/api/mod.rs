@@ -1508,6 +1508,7 @@ async fn control_route(
 /// running instead of starting a rival conversation with the same bridge.
 fn setup_job(
     rt: &Arc<Mutex<Runtime>>,
+    survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     jobs: &Arc<job::Jobs>,
     driver_id: &str,
     session: Option<u32>,
@@ -1524,11 +1525,15 @@ fn setup_job(
         None => driver_id.to_string(),
     };
     let house = Arc::clone(rt);
+    let survey = Arc::clone(survey);
     let started = jobs.start(rt, "setup", &about, move |progress| {
         progress.note("talking to the device");
         let session = turn(&house, &|note| progress.note(note), &|| {
             progress.cancelled()
         })?;
+        if let crate::driver::host::SetupStep::Done { devices, .. } = &session.step {
+            survey.lock().learn_names(devices);
+        }
         serde_json::to_value(session).map_err(|e| e.to_string())
     });
     json!({ "ok": true, "job": started })
@@ -5877,12 +5882,8 @@ fn route(
             // until it has been. Answering when it is *ready for a person* rather than when
             // it is finished is the whole design; see `api::job`.
             let wanted = driver_id.clone();
-            setup_job(rt, jobs, &driver_id, None, move |rt, say, stop| {
-                let seeded = if seed.is_null() {
-                    crate::discovery::start_seed(&rt.lock(), &wanted)
-                } else {
-                    seed
-                };
+            setup_job(rt, survey, jobs, &driver_id, None, move |rt, say, stop| {
+                let seeded = crate::discovery::start_seed_with(&rt.lock(), &wanted, seed);
                 crate::discovery::begin(rt, &wanted, seeded, say, stop)
             })
         }
@@ -5906,7 +5907,7 @@ fn route(
             // got to, so this is the next turn of it, run the same way.
             let session: crate::discovery::Session = session;
             let about = session.driver_id.clone();
-            setup_job(rt, jobs, &about, Some(session.id), move |rt, say, stop| {
+            setup_job(rt, survey, jobs, &about, Some(session.id), move |rt, say, stop| {
                 crate::discovery::resume(rt, session, &input, say, stop)
             })
         }
@@ -6002,9 +6003,15 @@ fn route(
             let (kept, unkept) = rt.import_scenes(&scenes, &became);
             problems.extend(unkept);
 
+            let browse = fresh_bridge.filter(|device| {
+                rt.manifest_of(*device)
+                    .is_some_and(|manifest| manifest.discovery.adopt_as.is_some())
+            });
+
             json!({
                 "ok": problems.is_empty(),
                 "added": added,
+                "browse": browse,
                 // Rules brought over from the far side, all of them switched off. Named back so
                 // the wizard can say how many are waiting rather than leaving somebody to find
                 // them on the automations page by accident.

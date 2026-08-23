@@ -137,6 +137,73 @@ fn a_broadcast_is_asked_for_by_a_manifest_and_its_answer_claimed_by_one() {
     );
 }
 
+#[test]
+fn a_registry_claimed_broadcast_uses_the_manufacturer_and_mac_before_install() {
+    let rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"tapo.account","name":"TP-Link Account","manufacturer":"TP-Link",
+             "repo":"junohouse/tapo","discovery":{"udp":[
+               {"port":20002,"send_hex":"02000001","expect":"mgt_encrypt_schm"}
+             ]},"versions":[
+               {"version":"1.0.0","core":"","url":"https://x/tapo.junodrv","sha256":"a","size":1}
+             ]}
+        ]}"#,
+    )
+    .expect("catalog parses");
+    let found = rt.describe_scan(
+        &index,
+        junod::discovery::survey::RawScan {
+            udp: vec![driver_sdk::udp::Found {
+                address: "192.168.1.158".into(),
+                port: 20002,
+                reply: br#"{"result":{"mac":"58-D8-12-2E-3F-40","mgt_encrypt_schm":{}}}"#.to_vec(),
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(found[0].name, "TP-Link 2E:3F:40");
+    assert_eq!(found[0].candidates[0].driver_id, "tapo.account");
+}
+
+#[test]
+fn a_local_manifest_replaces_the_public_discovery_for_the_same_driver() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    rt.load_driver(
+        junod::driver::manifest::Manifest::parse(BROADCASTS).expect("parses"),
+        std::sync::Arc::new(Nothing),
+    )
+    .expect("loads");
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"test.broadcast","name":"Published Broadcast","manufacturer":"Old Vendor",
+             "repo":"junohouse/test","discovery":{"udp":[
+               {"port":20002,"send_hex":"ffffffff","expect":"public_rule"}
+             ]},"versions":[
+               {"version":"1.0.0","core":"","url":"https://x/test.junodrv","sha256":"a","size":1}
+             ]}
+        ]}"#,
+    )
+    .expect("catalog parses");
+    let (_, _, _, wants) = rt.survey_targets(&index);
+    assert_eq!(wants.len(), 1);
+    assert_eq!(wants[0].payload, vec![0x02, 0x00, 0x00, 0x01]);
+
+    let seen = rt.describe_scan(
+        &index,
+        junod::discovery::survey::RawScan {
+            udp: vec![driver_sdk::udp::Found {
+                address: "192.168.1.62".into(),
+                port: 20002,
+                reply: br#"{"result":{"public_rule":true}}"#.to_vec(),
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(seen[0].installed, None);
+    assert!(seen[0].candidates.is_empty());
+}
+
 /// A bridge whose children are what answer the network — `[discovery] adopt_as`.
 const INVISIBLE_BRIDGE: &str = r#"
 [driver]
@@ -222,6 +289,30 @@ fn what_answers_for_an_invisible_bridge_is_offered_as_the_bridge_until_one_exist
         Some("test.child"),
         "once the bridge exists, discovery finds the things behind it"
     );
+}
+
+#[test]
+fn a_discovered_child_inherits_its_single_parents_setup_seed() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    for src in [INVISIBLE_BRIDGE, CHILD] {
+        rt.load_driver(
+            junod::driver::manifest::Manifest::parse(src).expect("parses"),
+            std::sync::Arc::new(Nothing),
+        )
+        .expect("loads");
+    }
+    let account = rt.add_device("test.account", "Account").expect("adds");
+    rt.set_property(account, "Email", serde_json::json!("person@example.com"));
+    rt.set_property(account, "Password", serde_json::json!("secret"));
+    let seed = junod::discovery::start_seed_with(
+        &rt,
+        "test.child",
+        serde_json::json!({ "chosen_address": "192.168.1.70" }),
+    );
+    assert_eq!(seed["chosen_address"], "192.168.1.70");
+    assert_eq!(seed["parent"], account);
+    assert_eq!(seed["Email"], "person@example.com");
+    assert_eq!(seed["Password"], "secret");
 }
 
 /// A bridge that answers *as itself* keeps its own find, so adopting one does not turn every
@@ -495,6 +586,40 @@ fn a_device_that_misses_one_window_stays_listed() {
         ["192.168.1.174"],
         "still listed, so Install is still there to press",
     );
+}
+
+#[test]
+fn authenticated_setup_replaces_a_weak_discovery_name() {
+    use driver_sdk::host::Candidate;
+    use junod::discovery::survey::{Sighting, SurveyCache};
+
+    let mut cache = SurveyCache::default();
+    cache.merge(vec![Sighting {
+        name: "TP-Link 41:5B:CC".into(),
+        address: "192.168.1.158".into(),
+        via: "udp".into(),
+        service: "udp/20002".into(),
+        port: 20002,
+        installed: Some("tapo.dimmer".into()),
+        ..Default::default()
+    }]);
+    assert!(cache.learn_names(&[Candidate {
+        label: "Entry Lights".into(),
+        driver_id: "tapo.dimmer".into(),
+        properties: [("Address".into(), serde_json::json!("192.168.1.158"))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }]));
+    assert_eq!(cache.found[0].name, "Entry Lights");
+    assert!(!cache.learn_names(&[Candidate {
+        label: "Wrong child".into(),
+        driver_id: "some.other.driver".into(),
+        properties: [("Address".into(), serde_json::json!("192.168.1.158:20002"))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }]));
 }
 
 /// The machine the controller runs on is not a device to add to the house.
