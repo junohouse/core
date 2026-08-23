@@ -101,7 +101,24 @@ fn setup(dir: &std::path::Path) -> (Runtime, u32) {
     rt.install_package(&built, "test").expect("installs");
 
     let room = rt.project.add_room("hall", "Hall");
+
+    // A radio hangs under the adapter's own device rather than standing at the top of the tree,
+    // and that is what makes it a coordinator: `Runtime::coordinators` finds one by its parent
+    // being the driver's parentless device, because an adapter and its radios are all the same
+    // driver id and nothing else separates them. Installing the package already made that
+    // device — see `ensure_adapter_device` — so a second parentless one is not a second radio,
+    // it is a device the supervisor will never start. This test stood one up that way and every
+    // assertion below it failed on an adapter that had never been spawned.
+    let adapter = rt
+        .adapter_device("test.fixture")
+        .expect("installing an adapter makes its own device");
     let coord = rt.add_device("test.fixture", "Coordinator").expect("adds");
+    rt.project
+        .devices
+        .iter_mut()
+        .find(|d| d.id == coord)
+        .expect("just added")
+        .parent = Some(adapter);
     rt.set_property(coord, "Coordinator address", Value::from("127.0.0.1:1"));
     for b in rt
         .project
@@ -153,8 +170,10 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
     );
 
     // Offered, not adopted. A coordinator listing a device is not consent to add it.
+    //
+    // Two devices, not one: the adapter and the radio under it. Neither came from an offer.
     assert!(
-        rt.project.devices.len() == 1,
+        rt.project.devices.len() == 2,
         "offers must not become devices on their own"
     );
 
@@ -259,4 +278,45 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Updating a driver takes its process down and brings it back.
+///
+/// The failure this covers is not hypothetical: unpacking moves the old tree aside and deletes
+/// it, and a child process does not notice its own working directory going. It carries on
+/// holding the radio, out of a tree that no longer exists, answering to nobody — and the next
+/// start makes a second one. They were found afterwards at 100% of a CPU each.
+///
+/// So the two halves are asserted separately. Stopped *at install*, because that is the half
+/// that has to happen before the files move; back *on the next tick*, because a driver that is
+/// stopped and never restarted is the same outage by a different route — and `stop` clearing
+/// the backoff is what makes the return immediate rather than in two seconds' time.
+#[test]
+fn updating_an_adapter_replaces_the_process() {
+    let tmp = std::env::temp_dir().join(format!("juno-adapter-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (mut rt, coord) = setup(&tmp);
+
+    let running = |rt: &Runtime| rt.adapters.health().iter().any(|(id, _, _, _)| id == "test.fixture");
+
+    assert!(settle(&mut rt, |rt| running(rt)), "the adapter should have started");
+
+    let again = junod::driver::Package::build(&tmp.join("src"), &tmp.join("out")).expect("packages");
+    rt.install_package(&again, "test").expect("installs over itself");
+    assert!(
+        !running(&rt),
+        "installing over a running adapter must stop it before its files are replaced"
+    );
+
+    assert!(
+        settle(&mut rt, |rt| running(rt)),
+        "the supervisor should start the new tree on the next tick"
+    );
+    // And it is talking, not merely alive: the coordinator was re-opened, which is the half a
+    // process check alone would miss.
+    assert!(
+        settle(&mut rt, |rt| rt.adapter_detail(coord).is_some()),
+        "the coordinator should be open again and publishing"
+    );
 }
