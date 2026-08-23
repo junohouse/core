@@ -15,6 +15,19 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Debug on the terminal, because this is the developer script. A controller in a house runs at
+# `info` — see `src/log.rs` — and what makes this one worth running instead of the container is
+# watching what a driver actually did.
+#
+# Ours only. A bare `debug` turns rustls, hyper, wasmtime and mdns on as well, which is a
+# firehose with the one line you wanted somewhere in it. `juno_ui` is the configurator, which
+# junod starts and which inherits this.
+#
+# This also brings back the state echo — every `on → true`, off at the default filter because a
+# service log is not the place for it. Here it is the point: pressing a button and watching the
+# line appear is what somebody is running this to do. `junod::state=off` if it is in the way.
+export JUNO_LOG="${JUNO_LOG:-junod=debug,juno_ui=debug}"
+
 # The bundle first: `cargo run` prints its own progress, and a browser refreshed the moment the
 # controller says it is up should get the pages that were just built.
 echo "building the configurator…"

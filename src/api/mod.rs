@@ -538,6 +538,16 @@ async fn serve_async(
         std::thread::spawn(move || adapter_event_loop(rt, wake));
     }
 
+    // What is out of date, once, on the way up.
+    //
+    // On its own thread because it is a network fetch and the controller must be answering
+    // before it finishes — a registry that is slow or gone would otherwise hold up the house
+    // starting, to answer a question nobody is waiting on.
+    {
+        let rt = Arc::clone(&rt);
+        std::thread::spawn(move || check_for_updates(&rt));
+    }
+
     // Keep looking. A bridge is plugged in while nobody is on the Discovery pane, and until
     // this existed the house only learned about it if somebody happened to open that pane and
     // press a button. Anything new and actionable raises a notification, which is a view like
@@ -1071,18 +1081,10 @@ fn housekeeping_loop(
         // timeout here and nobody else's. Pump the decisions first, then listen, then immediately
         // pump anything that push fired: leaving a dimmer's new light command on the outbox until
         // the following tick added a whole scheduler interval to every physical automation.
-        for problem in crate::transport::pump(&rt, &io) {
-            tracing::warn!("{problem}");
-            rt.lock()
-                .record_log(None, "warn", format!("transport: {problem}"));
-        }
+        report_transport(&rt, crate::transport::pump(&rt, &io));
         crate::transport::listen(&rt, &io);
         if rt.lock().outbox_len() > 0 {
-            for problem in crate::transport::pump(&rt, &io) {
-                tracing::warn!("{problem}");
-                rt.lock()
-                    .record_log(None, "warn", format!("transport: {problem}"));
-            }
+            report_transport(&rt, crate::transport::pump(&rt, &io));
         }
 
         // A driver changed the project — see `Runtime::project_dirty`. Taken rather than read,
@@ -6803,6 +6805,89 @@ fn route(
     }
 }
 
+/// Which installed drivers the catalog is offering a newer build of.
+///
+/// Run once at start, because a controller that has been up for a month is a controller whose
+/// drivers were current a month ago, and nothing else asks: the Drivers page answers it, but
+/// only for somebody who happens to open the Drivers page.
+///
+/// By commit and not by version — nothing here is released, every driver tracks `main`, and
+/// `version` reads the same on every build a house could be running. A driver with no commit
+/// is a sideload or a hand-built package: unknown is not stale, and telling somebody to update
+/// something the catalog has never heard of is worse than saying nothing.
+///
+/// Says nothing at all when everything is current. A notification is for something a person
+/// has to decide about, and "no news" is not one — see [`Runtime::notify_user`], which holds a
+/// repeat back but cannot un-say a message that should not have been sent.
+fn check_for_updates(rt: &Mutex<Runtime>) {
+    let channel = crate::driver::catalog::Channel::configured();
+    let Ok(index) = crate::driver::catalog::fetch_index(&channel.url()) else {
+        // Not a warning. A house on a network with no route out is a house that works, and a
+        // controller that cannot reach the catalog has nothing wrong with it.
+        tracing::info!("registry unreachable — not checking whether any driver is out of date");
+        return;
+    };
+    let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+    let offered: std::collections::BTreeMap<&str, &str> = index
+        .drivers
+        .iter()
+        .filter_map(|e| {
+            let release = core.as_ref().and_then(|v| e.best_for(v))?;
+            Some((e.id.as_str(), release.commit.as_str()))
+        })
+        .collect();
+
+    let stale: Vec<(String, String)> = rt
+        .lock()
+        .available_drivers()
+        .into_iter()
+        .filter(|d| !d.commit.is_empty())
+        .filter(|d| offered.get(d.driver_id.as_str()).is_some_and(|c| *c != d.commit))
+        .map(|d| (d.driver_id, d.name))
+        .collect();
+
+    if stale.is_empty() {
+        tracing::info!("every installed driver is the build the {channel:?} catalog offers");
+        return;
+    }
+    tracing::info!(
+        "{} driver(s) have a newer build: {}",
+        stale.len(),
+        stale.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")
+    );
+    // And on a screen, because the terminal is not where anybody is. `driver_updates` rather
+    // than one per driver: eleven notifications saying the same thing is a list somebody
+    // dismisses without reading, and Update All is one button on one page.
+    rt.lock().notify_user(
+        "driver_updates",
+        None,
+        match stale.as_slice() {
+            [(_, name)] => format!("{name} has a newer build"),
+            _ => format!("{} drivers have a newer build", stale.len()),
+        },
+        "Open the Drivers page to update them.",
+    );
+}
+
+/// What a pump pass could not do, said once each.
+///
+/// A device that has stopped answering fails every command queued for it, and the failure is
+/// the same sentence every time — a television that lost its certificate produced twelve
+/// identical handshake warnings in one millisecond, which says nothing the first one did not.
+///
+/// One call rather than a log line beside a `record_log`: since [`crate::log`], recording a
+/// line *is* putting it on stderr, so the pair that used to be "tell the terminal, tell the
+/// page" printed everything twice.
+fn report_transport(rt: &Mutex<Runtime>, problems: Vec<String>) {
+    let mut said = std::collections::BTreeSet::new();
+    for problem in problems {
+        if said.insert(problem.clone()) {
+            rt.lock()
+                .record_log(None, "warn", format!("transport: {problem}"));
+        }
+    }
+}
+
 /// Carry out what a request queued, then write down anything it changed.
 ///
 /// Both halves are easy to forget from a handler that frames its own response, and both fail
@@ -6823,9 +6908,7 @@ pub(crate) fn settle(
     // releases the runtime lock itself, so a press waiting on a slow device does not stop the
     // rest of the house from being served meanwhile.
     if rt.lock().outbox_len() > 0 {
-        for problem in crate::transport::pump(rt, io) {
-            tracing::warn!("{problem}");
-        }
+        report_transport(rt, crate::transport::pump(rt, io));
     }
 
     if persist {
