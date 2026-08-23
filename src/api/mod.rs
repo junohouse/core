@@ -6665,6 +6665,25 @@ fn route(
             }
         }
 
+        // What the driver's own screen draws, as its adapter last published it.
+        //
+        // Per coordinator rather than per driver: one adapter process holds every Zigbee network
+        // in the house, and a page showing the garage mesh's neighbour table on the ground floor
+        // radio would be worse than showing nothing. Served rather than folded into `/adapters`
+        // because it is large, it changes whenever anything on the radio moves, and only the
+        // driver's own page has any use for it.
+        ("GET", "/adapter/detail") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            match rt.lock().adapter_detail(device) {
+                Some(data) => json!({ "device": device, "data": data }),
+                // Not an error. An adapter that has not published yet and one that never will
+                // look the same from here, and both mean "nothing to draw".
+                None => json!({ "device": device, "data": Value::Null }),
+            }
+        }
+
         // Nodes an adapter has reported that nothing in the project claims.
         //
         // The mesh equivalent of the discovery list, and offered for the same reason: a
@@ -6715,25 +6734,6 @@ fn route(
             };
 
             // The room a node names wins; this is where the rest go. Falling back to the
-        // What the driver's own screen draws, as its adapter last published it.
-        //
-        // Per coordinator rather than per driver: one adapter process holds every Zigbee network
-        // in the house, and a page showing the garage mesh's neighbour table on the ground floor
-        // radio would be worse than showing nothing. Served rather than folded into `/adapters`
-        // because it is large, it changes whenever anything on the radio moves, and only the
-        // driver's own page has any use for it.
-        ("GET", "/adapter/detail") => {
-            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
-                return json!({ "error": "device is required" });
-            };
-            match rt.lock().adapter_detail(device) {
-                Some(data) => json!({ "device": device, "data": data }),
-                // Not an error. An adapter that has not published yet and one that never will
-                // look the same from here, and both mean "nothing to draw".
-                None => json!({ "device": device, "data": Value::Null }),
-            }
-        }
-
             // coordinator's own room would put a mesh in a cupboard, so it is asked for.
             let fallback = match req.get("room").and_then(Value::as_str) {
                 Some(q) => match ai::resolve_room(&rt.project, q) {

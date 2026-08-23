@@ -3250,8 +3250,13 @@ impl Runtime {
         self.bump_revision();
     }
 
+    /// The line without the wake-up, for the callers that are about to bump the revision
+    /// themselves as part of committing whatever they are logging about.
+    ///
+    /// Always core's own voice, even when it names a device. No driver level applies: the way
+    /// to stop hearing that a bridge has gone offline must not be to turn its driver down.
     fn push_log(
-        &mut self,
+        &self,
         device: Option<DeviceId>,
         level: impl Into<String>,
         message: impl Into<String>,
@@ -3301,12 +3306,7 @@ impl Runtime {
     ///
     /// See [`Runtime::seen_hue_button_reports`] for the same problem solved at the wire.
     pub fn notify_user(
-    /// The line without the wake-up, for the callers that are about to bump the revision
-    /// themselves as part of committing whatever they are logging about.
-    ///
-    /// Always core's own voice, even when it names a device. No driver level applies: the way
-    /// to stop hearing that a bridge has gone offline must not be to turn its driver down.
-        &self,
+        &mut self,
         kind: impl Into<String>,
         device: Option<DeviceId>,
         title: impl Into<String>,
@@ -4631,6 +4631,7 @@ impl Runtime {
                     let (pending, ready) = &*wake;
                     *pending.lock() = true;
                     ready.notify_one();
+                    }
                 })
                 .is_some();
             if !started {
@@ -4671,7 +4672,6 @@ impl Runtime {
         let d = self.project.device(device)?;
         let manifest = self.drivers.get(&d.driver_id)?.manifest.clone();
         manifest
-                    }
             .property
             .iter()
             .find(|p| p.name.to_lowercase().ends_with("address"))
@@ -4745,6 +4745,20 @@ impl Runtime {
                 // (for example a Zigbee network opening for joins), so it needs its own redraw.
                 self.touched();
             }
+            Up::Detail { coord, data } => {
+                // Straight into the adapter's cache and no further. Core does not know what a
+                // driver's screen draws and must not start guessing — this is the same
+                // arrangement as `Up::Config`, minus the persistence, because a live view of a
+                // radio is worthless the moment the process holding it restarts.
+                if let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone()) {
+                    self.adapters.set_coordinator_detail(&driver_id, coord, data);
+                }
+                // Deliberately no `touched()`. Nothing in the house changed, and the only thing
+                // that reads this is the driver's own page, which asks for it on its own timer —
+                // a mesh under load publishes several times a second, and bumping the revision
+                // that often would have every screen in the house re-reading the project to
+                // find out that a battery sensor said 84% again.
+            }
             Up::Config { coord, config } => {
                 // Stored verbatim and never read here — see `Up::Config`. It comes straight
                 // back on the next `Open`.
@@ -4785,18 +4799,6 @@ impl Runtime {
     /// Shared by [`crate::driver::Up::Present`] and [`HostCall::Present`], because an adapter in
     /// its own process and an in-process driver holding one socket are answering the same
     /// question and must reconcile identically. When they were two code paths only the adapter's
-            Up::Detail { coord, data } => {
-                // Straight into the adapter's cache and no further. Core does not know what a
-                // driver's screen draws and must not start guessing — this is the same
-                // arrangement as `Up::Config`, minus the persistence, because a live view of a
-                // radio is worthless the moment the process holding it restarts.
-                if let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone()) {
-                    self.adapters.set_coordinator_detail(&driver_id, coord, data);
-                }
-                // Nothing in the house changed, but the page watching this did. Without a
-                // redraw the configurator only notices when something else happens to touch it.
-                self.touched();
-            }
     /// had the settings refresh, and a native bridge's nodes went permanently stale.
     fn present_nodes(
         &mut self,
@@ -4957,6 +4959,7 @@ impl Runtime {
             Up::Present { coord, .. }
             | Up::Push { coord, .. }
             | Up::Config { coord, .. }
+            | Up::Detail { coord, .. }
             | Up::Status { coord, .. } => Some(*coord),
             Up::Hello { .. } | Up::Result { .. } | Up::Log { .. } => None,
         };
@@ -4972,6 +4975,13 @@ impl Runtime {
         let payload = match frame {
             Up::Config { coord, .. } => {
                 format!(r#"{{\"f\":\"config\",\"coord\":{coord},\"config\":\"[redacted]\"}}"#)
+            }
+            // Summarised, not redacted. A mesh's whole neighbour table is republished whenever
+            // anything on the radio moves, and written out in full it is tens of kilobytes a
+            // line — enough to push everything worth reading out of the log within a minute.
+            Up::Detail { coord, data } => {
+                let size = serde_json::to_string(data).map_or(0, |t| t.len());
+                format!(r#"{{\"f\":\"detail\",\"coord\":{coord},\"data\":\"[{size} bytes]\"}}"#)
             }
             _ => serde_json::to_string(frame)
                 .unwrap_or_else(|_| "[could not serialize frame]".into()),
@@ -4999,7 +5009,6 @@ impl Runtime {
         args: &Args,
     ) -> Result<Vec<Event>, DispatchError> {
         let mut events = Vec::new();
-            | Up::Detail { coord, .. }
         self.dispatch(binding, cmd, args, 0, &mut events)?;
         Ok(events)
     }
@@ -5016,13 +5025,6 @@ impl Runtime {
     fn launch_id_for(&self, device: DeviceId, cmd: &str, args: &Args) -> Option<Args> {
         if cmd != "launch_app" || args.contains_key("launch_id") {
             return None;
-            // Summarised, not redacted. A mesh's whole neighbour table is republished whenever
-            // anything on the radio moves, and written out in full it is tens of kilobytes a
-            // line — enough to push everything worth reading out of the log within a minute.
-            Up::Detail { coord, data } => {
-                let size = serde_json::to_string(data).map_or(0, |t| t.len());
-                format!(r#"{{\"f\":\"detail\",\"coord\":{coord},\"data\":\"[{size} bytes]\"}}"#)
-            }
         }
         let platform = self.manifest_of(device)?.driver.app_platform.as_deref()?;
         let app = args.get("app").and_then(|a| a.as_str())?;
