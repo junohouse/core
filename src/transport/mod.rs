@@ -241,9 +241,18 @@ fn base_for(
     let host = address_of(rt, device)
         .filter(|h| !h.trim().is_empty())
         .ok_or("no address set on this device")?;
+    // A port equal to the scheme's default is left off rather than spelled out, so that a
+    // resolved URL is the same string a driver would have written by hand. It matters beyond
+    // tidiness: Hue's write pacing buckets requests by URL prefix, and a bridge reached as
+    // `https://h` by its setup flow and `https://h:443` by everything else would get two
+    // budgets and twice the rate limit it is allowed.
     let port = declared_port(rt, device).unwrap_or(fallback);
+    let authority = match (scheme, port) {
+        ("https", 443) | ("http", 80) => host.trim().to_string(),
+        _ => format!("{}:{port}", host.trim()),
+    };
     let mut resolved = request.clone();
-    resolved.url = format!("{scheme}://{}:{port}{}", host.trim(), request.url);
+    resolved.url = format!("{scheme}://{authority}{}", request.url);
     Ok(Some(resolved))
 }
 
@@ -1837,7 +1846,9 @@ mod stream_tests {
 
         // Nothing said a port, so the scheme's own default stands in rather than telnet's 23.
         let bare = device(&mut rt, "t.bare", &[("Address", json!("10.0.0.7"))]);
-        assert_eq!(url(&rt, bare, "/clip/v2").as_deref(), Some("https://10.0.0.7:443/clip/v2"));
+        // 443 is https's own default, so it is left off — the string a driver would have
+        // written, and the one Hue's per-bridge write pacing already buckets on.
+        assert_eq!(url(&rt, bare, "/clip/v2").as_deref(), Some("https://10.0.0.7/clip/v2"));
 
         // A child with no transport of its own is reached over its bridge's — the same
         // inheritance `Bridge address` already has. Without it a Hue bulb, whose own manifest
