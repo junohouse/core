@@ -99,6 +99,10 @@ if-addrs = "0.15.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "registry", "std"] }
 
+# The startup banner. Slant, bundled into the binary (`include_str!`, no file on disk to find),
+# so `figlet -f slant` need not be installed on the box this runs on.
+figlet-rs = "1.0.0"
+
 [dev-dependencies]
 if-addrs = "0.15.0"
 tower = "0.5.3"

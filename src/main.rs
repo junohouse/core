@@ -167,13 +167,18 @@ impl From<ChannelArg> for junod::driver::catalog::Channel {
 /// Deliberately not a log line and deliberately not filterable. It carries nothing a log line
 /// should carry; what it is for is being the thing you can find when scrolling back through a
 /// day of output to where *this* run started. Everything after it is [`junod::log`]'s.
-const SPLASH: &str = r"
-     _
-    | |_   _ _ __   ___
- _  | | | | | '_ \ / _ \
-| |_| | |_| | | | | (_) |
- \___/ \__,_|_| |_|\___/
-";
+///
+/// The real `slant` font from `figlet-rs`, bundled with `include_str!` rather than shelled out
+/// to a `figlet` binary — this runs the same way whether or not one happens to be installed.
+fn splash() -> String {
+    let Ok(font) = figlet_rs::FIGlet::slant() else {
+        return "Juno\n".into();
+    };
+    match font.convert("Juno") {
+        Some(figure) => figure.to_string(),
+        None => "Juno\n".into(),
+    }
+}
 
 fn main() -> Result<()> {
     // Before anything that could have something to say. Every subcommand here can load
@@ -504,7 +509,7 @@ fn main() -> Result<()> {
             use parking_lot::Mutex;
             use std::sync::Arc;
 
-            print!("{SPLASH}");
+            print!("{}", splash());
 
             junod::driver::catalog::Channel::from(channel).set_configured();
 
