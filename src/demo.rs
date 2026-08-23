@@ -757,6 +757,34 @@ name = "Audio"
 capabilities = { has_media = true, has_voice = true, has_mixing = true, has_volume = true }
 "#,
     },
+    // A CEC link, and a child rather than a device of its own — which is the whole shape of the
+    // thing. Nobody buys one and nobody adds one: it exists because a screen is plugged into a
+    // television, so a demo house that offered a free-standing one would teach that a CEC link
+    // is somewhere a cable goes rather than what a screen already has. `seed` hangs it under the
+    // virtual screen, and `parent` is what makes that the only place it can go.
+    //
+    // The real one is `juno.ui.navigator.cec`, grown automatically by `Runtime::ensure_cec_link`
+    // and parented to the real navigator. It cannot be reused here for exactly that reason.
+    Kind {
+        id: "juno.virtual.cec_link",
+        proxies: &[(1, "cec_link")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.cec_link"
+name = "Television CEC link (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+parent = "juno.virtual.navigator"
+
+[[proxy]]
+id = 1
+type = "cec_link"
+primary = true
+name = "CEC Controller"
+"#,
+    },
     Kind {
         id: "juno.virtual.voice",
         proxies: &[(1, "voice_speaker")],
@@ -1167,6 +1195,17 @@ pub fn seed(rt: &mut Runtime) -> Result<(), String> {
     add(rt, hall, "juno.virtual.light", "Ceiling Light")?;
     add(rt, hall, "juno.virtual.motion", "Front Door")?;
 
+    // The screen in front of the television, and with it the CEC link core grows underneath —
+    // see `Runtime::ensure_cec_link`. A `cec_link` is the one device contract nobody adds: it
+    // exists because a screen is plugged into a set, so the way to demonstrate one is to have a
+    // screen, not to invent a free-standing virtual link that teaches the wrong shape.
+    // The screen in front of the television, and the CEC line it has by construction. A real
+    // house grows that link on its own — see `Runtime::ensure_cec_link`; here it is placed, so
+    // that `run --demo` can show one at all.
+    let navigator = add(rt, living, "juno.virtual.navigator", "Living Room Screen")?;
+    let cec = add(rt, living, "juno.virtual.cec_link", "Television (CEC)")?;
+    rt.set_parent(cec, navigator)?;
+
     // Where the living room's picture and sound are supposed to end up, so "watch something"
     // has an answer in the one room that can.
     if let Some(screen) = rt.project.binding_of(tv, 1) {
@@ -1346,5 +1385,32 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod cec_demo_tests {
+    use super::*;
+
+    /// The demo flat has a screen, and the screen has the CEC line that drives the television.
+    ///
+    /// A `cec_link` is the one device contract nobody adds — a real house grows it under a
+    /// screen, so the only way `run --demo` can show one is for the flat to be built with it.
+    #[test]
+    fn the_demo_flat_has_a_screen_with_its_cec_link_under_it() {
+        let rt = house(ProxyRegistry::bundled().unwrap()).unwrap();
+        let find = |kind: &str| {
+            rt.project
+                .devices
+                .iter()
+                .find(|d| rt.project.bindings_of(d.id).any(|b| b.proxy_type == kind))
+        };
+        let screen = find("navigator").expect("the flat has a screen");
+        let link = find("cec_link").expect("and the screen's CEC line is a device of its own");
+        assert_eq!(
+            link.parent,
+            Some(screen.id),
+            "a CEC link hangs under the screen whose lead it is, not beside it",
+        );
     }
 }

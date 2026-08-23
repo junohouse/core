@@ -966,6 +966,8 @@ export type DriverAction = {
 export type DriverActionArg = {
   name: string;
   label: string;
+  /** Shown on hover, so the label can stay short enough to sit in a row of controls. */
+  tooltip: string;
   /** `number`, `string`, `bool`, or a string with `values` filled in for a choice. */
   type: string;
   min: number | null;

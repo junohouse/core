@@ -153,7 +153,9 @@ function ActionRow({ device, action, settings = {}, onRan, onRemoved }: {
       <div className="ctl-row wrap" style={{ gap: 8, alignItems: "center" }}>
         {action.arg.map((p) => (
           <div key={p.name} className="ctl-arg">
-            <span className="ctl-argname">{p.label || p.name}</span>
+            <Tip text={p.tooltip}>
+              <span className="ctl-argname">{p.label || p.name}</span>
+            </Tip>
             <ArgWidget arg={p} value={args[p.name]}
                        onChange={(v) => setArg(p.name, v)} />
           </div>
