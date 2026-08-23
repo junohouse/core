@@ -170,16 +170,30 @@ fn address_of(rt: &Runtime, device: DeviceId) -> Option<String> {
 /// A device's own `Port` wins over the manifest's, for the same reason `Address` is a property
 /// rather than a manifest field: a port is per *device* whenever it came from mDNS. A Companion
 /// link and a HAP accessory both pick one at boot and announce it in their SRV record, so the
-/// manifest cannot name one.
+/// manifest cannot name one — and a child with neither falls back to its bridge's, the same
+/// inheritance its address already has.
 fn declared_port(rt: &Runtime, device: DeviceId) -> Option<u16> {
     rt.instance(device)
         .and_then(|inst| inst.property("Port").as_u64())
         .and_then(|p| u16::try_from(p).ok())
-        .or_else(|| {
-            rt.manifest_of(device)
-                .and_then(|m| m.transport.first())
-                .and_then(|t| t.port)
-        })
+        .or_else(|| transport_for(rt, device).and_then(|t| t.port))
+}
+
+/// The transport this device is reached over: its own, or the bridge's it hangs behind.
+///
+/// Cloned rather than borrowed because the two arms come from different manifests and a
+/// borrow would have to outlive whichever one it picked.
+fn transport_for(
+    rt: &Runtime,
+    device: DeviceId,
+) -> Option<driver_sdk::manifest::TransportDecl> {
+    if let Some(own) = rt.manifest_of(device).and_then(|m| m.transport.first()) {
+        return Some(own.clone());
+    }
+    let parent = rt.project.device(device)?.parent?;
+    rt.manifest_of(parent)
+        .and_then(|m| m.transport.first())
+        .cloned()
 }
 
 /// Turn a device-relative request into an absolute one, or leave it alone.
@@ -208,7 +222,13 @@ fn base_for(
     if !request.url.starts_with('/') {
         return Ok(None);
     }
-    let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
+    // A child with no transport of its own uses its bridge's, because it is already using its
+    // bridge's address: a Hue bulb has no socket, no port and no scheme that are its own, and
+    // the alternative is the same three lines copied into all seven of that package's child
+    // manifests — where they would be a claim about the bulb rather than about the bridge it
+    // is reached through, and free to disagree with it.
+    let transport = transport_for(rt, device);
+    let transport = transport.as_ref();
     let (scheme, fallback) = match transport {
         Some(t) if t.kind == "hap" => ("hap", 80),
         Some(t) if t.tls => ("https", 443),
@@ -1778,17 +1798,17 @@ mod stream_tests {
         let manifest = |id: &str, extra: &str| {
             crate::driver::manifest::Manifest::parse(&format!(
                 "[driver]\nid = \"{id}\"\nname = \"T\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\n\n\
-                 [[proxy]]\nid = 1\ntype = \"tv\"\nprimary = true\n\n[[transport]]\n{extra}"
+                 [[proxy]]\nid = 1\ntype = \"tv\"\nprimary = true\n{extra}"
             ))
             .expect("the fixture manifest parses")
         };
         let tv = rt.proxies.get("tv").expect("the tv contract is bundled").clone();
         let spy = std::sync::Arc::new(crate::driver::dummy::Dummy::new("T".into(), tv, 1));
         for (id, extra) in [
-            ("t.plain", "kind = \"network\"\nport = 8060\n"),
-            ("t.tls", "kind = \"network\"\nport = 7345\ntls = true\n"),
-            ("t.hap", "kind = \"hap\"\n"),
-            ("t.bare", "kind = \"network\"\ntls = true\n"),
+            ("t.plain", "\n[[transport]]\nkind = \"network\"\nport = 8060\n"),
+            ("t.tls", "\n[[transport]]\nkind = \"network\"\nport = 7345\ntls = true\n"),
+            ("t.hap", "\n[[transport]]\nkind = \"hap\"\n"),
+            ("t.bare", "\n[[transport]]\nkind = \"network\"\ntls = true\n"),
         ] {
             rt.load_driver(manifest(id, extra), spy.clone()).expect("loads");
         }
@@ -1818,6 +1838,18 @@ mod stream_tests {
         // Nothing said a port, so the scheme's own default stands in rather than telnet's 23.
         let bare = device(&mut rt, "t.bare", &[("Address", json!("10.0.0.7"))]);
         assert_eq!(url(&rt, bare, "/clip/v2").as_deref(), Some("https://10.0.0.7:443/clip/v2"));
+
+        // A child with no transport of its own is reached over its bridge's — the same
+        // inheritance `Bridge address` already has. Without it a Hue bulb, whose own manifest
+        // declares no transport at all, resolved to `http://<bridge>:80`.
+        rt.load_driver(manifest("t.child", ""), spy.clone()).expect("loads");
+        let child = rt.add_device("t.child", "Bulb").expect("installs");
+        rt.project.device_mut(child).expect("the child exists").parent = Some(tls);
+        rt.set_property(child, "Bridge address", json!("10.0.0.5"));
+        assert_eq!(
+            url(&rt, child, "/clip/v2/resource/light").as_deref(),
+            Some("https://10.0.0.5:7345/clip/v2/resource/light"),
+        );
 
         // Absolute stays absolute: a setup flow runs before any of this exists, and an artwork
         // URL is dereferenced by a browser rather than by us.
