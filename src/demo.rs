@@ -480,6 +480,16 @@ impl Virtual {
     /// Reached on adoption and on every re-bind, so a tile is never blank waiting for
     /// somebody to press something.
     fn standing(&self, inst: &mut Instance, proxy: LocalId, ty: &str) -> Vec<HostCall> {
+        // A CEC link reports nothing, including this. Its contract declares no notifications at
+        // all — deliberately, because CEC is a shout down a wire and gives a device no way to
+        // ask — so `online_changed` is undeclared, `process` refuses it, and refusing anything
+        // during a bind schedules a retry and marks the device unreachable. The tile then drew
+        // struck through with "the controller cannot reach this", about the one device in the
+        // house that can never answer by design. The real driver has no `on_bind` at all, which
+        // is the same silence arrived at by not writing anything.
+        if ty == "cec_link" {
+            return Vec::new();
+        }
         let mut calls = vec![HostCall::notify(
             proxy,
             "online_changed",
@@ -1391,6 +1401,31 @@ mod tests {
 #[cfg(test)]
 mod cec_demo_tests {
     use super::*;
+
+    /// Every virtual device binds cleanly — which is a different question from whether it
+    /// exists, and the one that decides how its tile draws.
+    ///
+    /// A refusal during `on_bind` schedules a retry and marks the device unreachable, so a
+    /// driver that reports something its contract does not declare gets a tile struck through
+    /// with "the controller cannot reach this". That is how the virtual CEC link shipped: it
+    /// announced `online_changed` like everything else here, and `cec_link` declares no
+    /// notifications at all, because CEC gives a device no way to answer.
+    #[test]
+    fn every_virtual_device_binds_without_being_refused() {
+        let mut rt = house(ProxyRegistry::bundled().unwrap()).unwrap();
+        rt.bind_all().expect("every virtual device binds");
+        let unreachable: Vec<&str> = rt
+            .project
+            .devices
+            .iter()
+            .filter(|d| !rt.reachable(d.id))
+            .map(|d| d.name.as_str())
+            .collect();
+        assert!(
+            unreachable.is_empty(),
+            "a demo house has no hardware to be out of reach of: {unreachable:?}"
+        );
+    }
 
     /// The demo flat has a screen, and the screen has the CEC line that drives the television.
     ///
