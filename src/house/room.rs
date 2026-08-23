@@ -623,8 +623,11 @@ impl Runtime {
     }
 
     /// The coordinator and any node it presents are one physical product for internal AV.
-    /// Roku is the important shape: the player is the coordinator and its TV screen is a child
-    /// discovered after `/query/device-info`; VIZIO declares both bindings on the coordinator.
+    ///
+    /// Both television drivers now declare their screen and their launcher as two proxies on one
+    /// device, so the common case is `root(d) == root(d)` and trivially true. The walk is for the
+    /// shape Roku used to have and any driver may still take: a coordinator that *presents* its
+    /// screen as a child device after asking the hardware what it is.
     fn same_device_family(&self, left: DeviceId, right: DeviceId) -> bool {
         let root = |mut device: DeviceId| {
             // A malformed parent loop must not hang a controls poll. Projects are tiny, and after
