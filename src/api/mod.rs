@@ -5553,17 +5553,17 @@ fn route(
         // Which device in a room the picture and the sound end at. Inferred when a device is
         // added — see `Runtime::infer_room_endpoints` — and settable here, because a room with two
         // televisions is a choice no rule can make. Explicit null hands it back to inference.
-        /// The pictures a room wants shown, and where to get each one.
-        ///
-        /// Deliberately thin, and deliberately not a delivery mechanism. Core knows two things
-        /// nobody else does — which apps a room can actually play, and the catalog's artwork for
-        /// each — so it answers exactly that and stops. How big the image should be, what pixel
-        /// format the device wants, which of them it already holds, and how bytes get to it are
-        /// all facts about one device, and they belong to that device's driver.
-        ///
-        /// A T2i remote wants 48px RGB565 over a USB frame protocol; a wall panel would want a
-        /// PNG over HTTP. Neither belongs here, and a core that tried to serve both would be
-        /// carrying a picture pipeline for every device anybody ever writes.
+        // The pictures a room wants shown, and where to get each one.
+        //
+        // Deliberately thin, and deliberately not a delivery mechanism. Core knows two things
+        // nobody else does — which apps a room can actually play, and the catalog's artwork for
+        // each — so it answers exactly that and stops. How big the image should be, what pixel
+        // format the device wants, which of them it already holds, and how bytes get to it are
+        // all facts about one device, and they belong to that device's driver.
+        //
+        // A T2i remote wants 48px RGB565 over a USB frame protocol; a wall panel would want a
+        // PNG over HTTP. Neither belongs here, and a core that tried to serve both would be
+        // carrying a picture pipeline for every device anybody ever writes.
         ("GET", "/room/images") => {
             let Some(id) = param("room").and_then(|r| r.parse::<u32>().ok()) else {
                 return json!({ "error": "room is required" });

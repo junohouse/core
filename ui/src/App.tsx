@@ -1,21 +1,32 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { toast, Toaster } from "sonner";
 import { api, type LogEntry, type Project, type SpatialPreview } from "./api";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
 import { Notifications, ADOPT_FROM_HUB_EVENT, SHOW_DISCOVERY_EVENT } from "./components/Notifications";
-import { SystemDesign } from "./pages/design/SystemDesign";
-import { DriversPage } from "./pages/drivers/DriversPage";
-import { AutomationsPage } from "./pages/automations/AutomationsPage";
-import { LogsPage } from "./pages/logs/LogsPage";
-import { HouseSettingsPage } from "./pages/settings/HouseSettingsPage";
-import { WorldModelPage } from "./pages/world/WorldModelPage";
-import { NetworkPage } from "./pages/network/NetworkPage";
-import { PeoplePage } from "./pages/people/PeoplePage";
-import { AiConfigurationPage, type AiConfigurationView } from "./pages/ai/AiConfigurationPage";
-import { ScenesPage } from "./pages/scenes/ScenesPage";
+import type { AiConfigurationView } from "./pages/ai/AiConfigurationPage";
 import logo from "./juno-logo.svg";
+
+// One chunk per tab. Only one of these is ever on screen, and between them they carry every
+// heavyweight dependency the configurator has — the node graph, the terminal emulator, the
+// code editor — which as a single bundle was 1.5MB of JavaScript parsed before the first
+// panel could draw. Loaded on the click that needs them instead, over a LAN, from a
+// controller that is also running the house.
+//
+// `.then` unwrapping because these are named exports; `lazy` wants a module whose `default`
+// is the component. Same shape as `RuleEditor`'s editor and the floorplan's importer, which
+// were split first and for the same reason.
+const SystemDesign = lazy(() => import("./pages/design/SystemDesign").then((m) => ({ default: m.SystemDesign })));
+const DriversPage = lazy(() => import("./pages/drivers/DriversPage").then((m) => ({ default: m.DriversPage })));
+const AutomationsPage = lazy(() => import("./pages/automations/AutomationsPage").then((m) => ({ default: m.AutomationsPage })));
+const LogsPage = lazy(() => import("./pages/logs/LogsPage").then((m) => ({ default: m.LogsPage })));
+const HouseSettingsPage = lazy(() => import("./pages/settings/HouseSettingsPage").then((m) => ({ default: m.HouseSettingsPage })));
+const WorldModelPage = lazy(() => import("./pages/world/WorldModelPage").then((m) => ({ default: m.WorldModelPage })));
+const NetworkPage = lazy(() => import("./pages/network/NetworkPage").then((m) => ({ default: m.NetworkPage })));
+const PeoplePage = lazy(() => import("./pages/people/PeoplePage").then((m) => ({ default: m.PeoplePage })));
+const AiConfigurationPage = lazy(() => import("./pages/ai/AiConfigurationPage").then((m) => ({ default: m.AiConfigurationPage })));
+const ScenesPage = lazy(() => import("./pages/scenes/ScenesPage").then((m) => ({ default: m.ScenesPage })));
 import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simulation";
 
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
@@ -167,6 +178,7 @@ export default function App() {
           panels. Automations is a document, so it gets the scrolling `.pane` the two states
           above use. */}
       <div className="work">
+        <Suspense fallback={<div className="pane"><p className="empty">Loading…</p></div>}>
         {view === "design"
           ? <SystemDesign project={project} refresh={refresh}
               adoptFrom={adoptFrom} onAdoptOpened={() => setAdoptFrom(null)}
@@ -193,6 +205,7 @@ export default function App() {
             : view === "logs"
             ? <LogsPage project={project} />
             : <HouseSettingsPage project={project} refresh={refresh} />}
+        </Suspense>
       </div>
 
       <footer className="status">

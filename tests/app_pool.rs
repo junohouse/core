@@ -200,7 +200,7 @@ fn rack_of(streamers: u32) -> House {
         players.push(rt.project.binding_of(d, 1).unwrap());
     }
 
-    let mut room = |rt: &mut Runtime, key: &str, title: &str, out: u32| {
+    let room = |rt: &mut Runtime, key: &str, title: &str, out: u32| {
         let tv = rt.add_device("test.tv", &format!("{title} TV")).unwrap();
         rt.project.link_signal(SignalLink {
             from_device: matrix,

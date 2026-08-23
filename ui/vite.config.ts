@@ -8,7 +8,17 @@ export default defineConfig({
   // for /assets/… and gets whatever answers at the root instead.
   base: "/ui/",
   plugins: [react()],
-  build: { outDir: "dist", emptyOutDir: true },
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    // Every tab is its own chunk (see `App.tsx`), so the only thing left over the default
+    // 500kB is Monaco, at 2.6MB. It is already behind a dynamic import and is fetched the
+    // first time somebody opens a rule as text — never on the way to the first panel — and
+    // there is nothing to split off it: the barrel is already bypassed for the editor core
+    // and one language. The limit sits just above it so a chunk that grows past Monaco is
+    // still a warning, rather than the warning being switched off.
+    chunkSizeWarningLimit: 2_700,
+  },
   server: {
     port: 5173,
     proxy: Object.fromEntries(
