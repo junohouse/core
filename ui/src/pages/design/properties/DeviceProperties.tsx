@@ -190,13 +190,19 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
 
             {device.is_group && <NativeGroup device={device} />}
 
-            <div className="section">Context for the assistant</div>
-            <p className="hint">
-              Spoken names and details that identify this item or explain its role. These are
-              shown to the assistant with the live state and never sent to the driver.
-            </p>
-            <ContextFields aliases={device.aliases} description={device.description}
-                           onSave={saveContext} />
+            {/* A bridge is plumbing: it sits in no room and is never named to the assistant,
+                so spoken names and a description for it would go nowhere. */}
+            {!isBridge && (
+              <>
+                <div className="section">Context for the assistant</div>
+                <p className="hint">
+                  Spoken names and details that identify this item or explain its role. These are
+                  shown to the assistant with the live state and never sent to the driver.
+                </p>
+                <ContextFields aliases={device.aliases} description={device.description}
+                               onSave={saveContext} />
+              </>
+            )}
 
             {/* A restored/imported project can still contain a device whose required properties
                 are missing. The tree marks it; this is where the marking is answerable, rather
