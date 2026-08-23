@@ -30,6 +30,9 @@ for line in sys.stdin:
     if frame.get("f") == "shutdown":
         break
     if frame.get("f") == "open":
+        # Whatever this stack knows that no proxy contract holds. Core caches it and hands it
+        # back to the driver's own page without reading it.
+        out({"f": "detail", "coord": frame["coord"], "data": {"channel": 15, "links": [["aa", "bb", 180]]}})
         # Two lights that are NOT the same device: one dims, one does not. A single manifest
         # could never say this, which is the whole reason capabilities are per node.
         out({"f": "present", "coord": frame["coord"], "nodes": [
@@ -138,6 +141,15 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
             .get("test.fixture")
             .is_some_and(|n| n.len() == 2)),
         "the adapter should have started and offered its two nodes"
+    );
+
+    // The driver's own screen has something to draw. Kept verbatim: core has no schema for a
+    // link table and must not grow one — a controller release should not stand between a radio
+    // and its own diagnostics.
+    assert_eq!(
+        rt.adapter_detail(coord),
+        Some(serde_json::json!({ "channel": 15, "links": [["aa", "bb", 180]] })),
+        "an adapter's own detail should come back exactly as it was published"
     );
 
     // Offered, not adopted. A coordinator listing a device is not consent to add it.
