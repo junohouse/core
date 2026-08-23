@@ -1133,6 +1133,22 @@ impl Runtime {
             .or_else(|| self.project.device(source).map(|d| d.id))
             .ok_or_else(|| format!("no source {source}"))?;
 
+        // An integrated launcher originates picture and sound inside the television, so it has
+        // no provider jack for the signal graph to start at. The opt-in command is the driver's
+        // statement that this media-player binding is still a real room source, and that it
+        // knows how to select itself — Home on some sets, a dedicated input on others.
+        //
+        // Only a binding placed in this room gets the no-jack exception. A launcher in a rack is
+        // still a physical source and must prove a cable path to this room like every other box.
+        let app_launcher = self
+            .contract_of(source)
+            .is_some_and(|c| c.supports("open_app_launcher"));
+        let local_launcher = app_launcher
+            && self
+                .project
+                .room(room)
+                .is_some_and(|r| r.bindings.contains(&source));
+
         let mut outcome = Outcome::default();
         let mut plans: Vec<Plan> = Vec::new();
 
@@ -1143,6 +1159,9 @@ impl Runtime {
         for signal in signals {
             match path::route(self, device, room, signal) {
                 Ok(plan) => plans.push(plan),
+                Err(path::RouteError::NoSource(from)) if local_launcher && from == device => {
+                    // The driver command below is the route for an integrated source.
+                }
                 Err(e) => {
                     if signal == primary {
                         return Err(e.to_string());
@@ -1177,6 +1196,24 @@ impl Runtime {
             }
             if let Some(v) = plan.volume {
                 outcome.volume = Some(v);
+            }
+        }
+
+        // Routable boxes use the ordinary signal plan above and then open Home. Integrated
+        // launchers use the same command after taking the no-jack exception. The driver owns
+        // both implementations; core only preserves the order: route first, select Home second.
+        if app_launcher {
+            match self.command(source, "open_app_launcher", &Args::new()) {
+                Ok(events) => {
+                    let name = self
+                        .project
+                        .binding(source)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_default();
+                    outcome.steps.push(format!("{name}: open_app_launcher"));
+                    outcome.events.extend(events);
+                }
+                Err(e) => outcome.problems.push(e.to_string()),
             }
         }
 

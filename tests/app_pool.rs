@@ -628,6 +628,159 @@ capabilities = { has_apps = true }
     );
 }
 
+/// A smart television's own launcher is a source without a cable. The driver opts into that
+/// exact exception and owns the action that makes the launcher visible; core only selects the
+/// media-player binding and invokes the generic contract command.
+#[test]
+fn an_integrated_app_launcher_is_a_distinct_selectable_room_source() {
+    const SMART_TV: &str = r#"
+[driver]
+id = "test.smart_tv"
+name = "Smart TV"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_player"
+name = "Smart Apps Home"
+capabilities = { has_apps = true, has_app_launcher = true, is_video_source = true, is_audio_source = true }
+
+[[proxy]]
+id = 2
+type = "tv"
+name = "Screen"
+capabilities = { has_discrete_power = true }
+
+[[connection]]
+id = 1001
+proxy = 2
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 1"
+"#;
+
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
+    rt.load_driver(
+        Manifest::parse(SMART_TV).unwrap(),
+        Arc::new(Spy {
+            who: "smart tv".into(),
+            seen: Arc::clone(&seen),
+        }),
+    )
+    .unwrap();
+
+    let room = rt.project.add_room("den", "Den");
+    let device = rt.add_device("test.smart_tv", "Living Room TV").unwrap();
+    let launcher = rt.project.binding_of(device, 1).unwrap();
+    let screen = rt.project.binding_of(device, 2).unwrap();
+    rt.project.assign(room, launcher);
+    rt.project.assign(room, screen);
+    rt.infer_room_endpoints(room);
+
+    let inputs = rt.room_inputs(room);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].binding, launcher);
+    assert_eq!(inputs[0].name, "Smart Apps Home");
+    assert_eq!(inputs[0].kind, "media_player");
+    assert!(!inputs[0].current);
+
+    let outcome = rt
+        .room_command(
+            room,
+            "watch",
+            &Args::from([("source".to_string(), json!(launcher))]),
+        )
+        .expect("the integrated launcher needs no provider jack");
+    assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+    assert!(
+        seen.lock()
+            .iter()
+            .any(|(_, cmd, _)| cmd == "open_app_launcher")
+    );
+    assert_eq!(
+        rt.room_state(room).get("video_source"),
+        Some(&json!(launcher))
+    );
+    assert!(rt.room_inputs(room)[0].current);
+}
+
+/// The same contract also covers a box in a rack: unlike an integrated set it must first prove
+/// and switch a signal path, then its driver opens the launcher on the routed box.
+#[test]
+fn a_routable_app_launcher_opens_after_its_signal_path_is_selected() {
+    const LAUNCHER: &str = r#"
+[driver]
+id = "test.launcher"
+name = "TV Box"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_player"
+name = "TV Box Home"
+capabilities = { has_apps = true, has_app_launcher = true, is_video_source = true, is_audio_source = true }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+"#;
+
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    let seen: Arc<Mutex<Vec<(String, String, Args)>>> = Arc::default();
+    for (manifest, who) in [(LAUNCHER, "launcher"), (TV, "tv")] {
+        rt.load_driver(
+            Manifest::parse(manifest).unwrap(),
+            Arc::new(Spy {
+                who: who.into(),
+                seen: Arc::clone(&seen),
+            }),
+        )
+        .unwrap();
+    }
+
+    let player = rt.add_device("test.launcher", "Rack Box").unwrap();
+    let television = rt.add_device("test.tv", "Den TV").unwrap();
+    rt.project.link_signal(SignalLink {
+        from_device: player,
+        from_connection: 1,
+        to_device: television,
+        to_connection: 1,
+    });
+    let room = rt.project.add_room("den", "Den");
+    let screen = rt.project.binding_of(television, 1).unwrap();
+    rt.project.assign(room, screen);
+    rt.infer_room_endpoints(room);
+
+    let launcher = rt.project.binding_of(player, 1).unwrap();
+    let outcome = rt
+        .room_command(
+            room,
+            "watch",
+            &Args::from([("source".to_string(), json!(launcher))]),
+        )
+        .unwrap();
+    assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+    let commands: Vec<(String, String)> = seen
+        .lock()
+        .iter()
+        .map(|(who, cmd, _)| (who.clone(), cmd.clone()))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            ("tv".into(), "on".into()),
+            ("tv".into(), "set_input".into()),
+            ("launcher".into(), "open_app_launcher".into()),
+        ]
+    );
+}
+
 /// A room with a shelf shows its shelf.
 ///
 /// The other half of the test above. The catalog knows a SmartCast set *can* open thirty-three
