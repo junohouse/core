@@ -590,7 +590,7 @@ fn drive(
     ))
 }
 
-/// A fresh private key and a certificate signing request for it, both PEM.
+/// A fresh RSA private key and a certificate signing request for it, both PEM.
 ///
 /// Here rather than in the driver that wanted it because a driver is a separately linked
 /// library: `rcgen` and `ring` compiled into one are shared with nothing, while this copy is
@@ -603,7 +603,13 @@ fn make_identity(common_name: &str) -> Result<(String, String), String> {
     } else {
         common_name.trim()
     };
-    let key = rcgen::KeyPair::generate().map_err(|e| format!("generating a key: {e}"))?;
+    // Embedded mutual-TLS servers are much less liberal than browsers. In particular, an IQ
+    // Panel signs an ECDSA request successfully and then its MQTT broker rejects that very
+    // certificate during the first handshake. Its own IQ Remote client and the established
+    // integrations use RSA-2048, so make pairing identities compatible with that class of
+    // device instead of relying on rcgen's ECDSA default.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
+        .map_err(|e| format!("generating a key: {e}"))?;
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -1865,6 +1871,14 @@ pub fn resume(
 mod tests {
     use super::*;
     use crate::driver::host::{PickRow, Response};
+
+    #[test]
+    fn pairing_identities_use_rsa_for_embedded_mutual_tls() {
+        let (key, csr) = make_identity("panel").expect("an RSA identity");
+        let parsed = rcgen::KeyPair::from_pem(&key).expect("the generated private key is PEM");
+        assert_eq!(parsed.algorithm(), &rcgen::PKCS_RSA_SHA256);
+        assert!(csr.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+    }
 
     /// A flow that asks which device this is, and then which of its lights to adopt.
     fn ask(rows: Vec<&str>) -> impl FnMut(Request) -> Result<Response, String> {

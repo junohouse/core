@@ -59,7 +59,7 @@ mdns-sd = "0.20.3"
 srp = "0.6"
 sha2 = "0.10"
 ring = "0.17"
-rcgen = "0.13"
+rcgen = { version = "0.13", features = ["aws_lc_rs"] }
 num-bigint = "0.4"
 libc = "0.2"
 jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
