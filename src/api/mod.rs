@@ -7745,6 +7745,14 @@ fn snapshot(rt: &Runtime) -> Value {
                 //
                 // One entry per service rather than per box: see `Runtime::room_apps`.
                 "apps": rt.room_apps(r.id),
+                // Whether somebody has curated this room, which `apps` alone cannot say: an
+                // empty list is both "nobody has put a shelf in here and nothing is routable
+                // yet" and "somebody took everything off the shelf", and those want opposite
+                // answers on screen. Without it every screen read an emptied shelf as no shelf
+                // and fell back to showing one box's entire channel list — the exact opposite
+                // of what emptying it meant. See `Runtime::shelved_apps`, which is `Option` for
+                // this reason, and `/rooms`, which has always said so.
+                "curated": rt.shelved_apps(r.id).is_some(),
                 // And which players those entries refer to, so a screen can say what is free.
                 "players": rt.room_players(r.id),
                 // What the room can be switched to, which is not the same list: the house's own
