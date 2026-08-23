@@ -14,7 +14,7 @@ import type {
   AiTurn, AiConversation, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
-  Sighted, SystemStats, Agents, Person, AiHealth, VoicePosition,
+  Sighted, SystemStats, Agents, Person, AccessCode, AccessCodes, AiHealth, VoicePosition,
   NativeGroupResponse,
 } from "./types";
 import { enrolmentForm } from "../lib/people";
@@ -357,6 +357,30 @@ export const api = {
 
   addPerson: (person: Pick<Person, "name" | "email" | "role">) =>
     post<{ ok?: boolean; person?: Person; error?: string }>("/people", person),
+
+  /** Credentials are readable as policy and assignment metadata, never as their digits. */
+  accessCodes: () => json<AccessCodes>("/access-codes"),
+
+  addAccessCode: (request: {
+    person: number; label: string; code: string; digits: 4 | 6;
+    kind: AccessCode["kind"]; valid_from: number; valid_until: number; rotation_days: number;
+  }) => post<{ ok?: boolean; access_code?: AccessCode; generated_code?: string; error?: string }>(
+    "/access-codes", request,
+  ),
+
+  rotateAccessCode: (code: number) =>
+    post<{ ok?: boolean; access_code?: AccessCode; generated_code?: string; error?: string }>(
+      "/access-codes/rotate", { code },
+    ),
+
+  assignAccessCode: (code: number, panels: number[]) =>
+    post<{ ok?: boolean; error?: string }>("/access-codes/assign", { code, panels }),
+
+  reconcileAccessCodes: () =>
+    post<{ ok?: boolean; checked?: number; error?: string }>("/access-codes/reconcile", {}),
+
+  removeAccessCode: (code: number) =>
+    post<{ ok?: boolean; error?: string }>("/access-codes/remove", { code }),
 
   voiceHealth,
   recordReSpeaker,

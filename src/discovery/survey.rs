@@ -591,17 +591,34 @@ impl SurveyCache {
             "txt": sighting.announced,
         });
         let empty = serde_json::json!([]);
-        let (mdns, ssdp, udp) = match sighting.via.as_str() {
-            "mdns" => (serde_json::json!([candidate]), empty.clone(), empty),
+        let (mdns, ssdp, sddp, udp) = match sighting.via.as_str() {
+            "mdns" => (
+                serde_json::json!([candidate]),
+                empty.clone(),
+                empty.clone(),
+                empty,
+            ),
             // `probe` answered a TCP knock the driver's own manifest described, which is the
             // same thing it would have found by searching — so it goes in beside SSDP rather
             // than nowhere.
-            "ssdp" | "sddp" | "probe" => (empty.clone(), serde_json::json!([candidate]), empty),
+            "ssdp" | "probe" => (
+                empty.clone(),
+                serde_json::json!([candidate]),
+                empty.clone(),
+                empty,
+            ),
+            "sddp" => (
+                empty.clone(),
+                empty.clone(),
+                serde_json::json!([candidate]),
+                empty,
+            ),
             // Its own key, because unlike the others this one carries an *answer* and not just
             // the fact of one. A driver reads the model, the MAC and — for TP-Link — which
             // encryption scheme the device wants out of it, which is the whole reason the reply
             // is kept whole rather than reduced to an address.
             "udp" => (
+                empty.clone(),
                 empty.clone(),
                 empty,
                 serde_json::json!([{
@@ -618,6 +635,7 @@ impl SurveyCache {
             "chosen_address": sighting.address,
             "mdns_candidates": mdns,
             "ssdp_candidates": ssdp,
+            "sddp_candidates": sddp,
             "udp_candidates": udp,
         }))
     }

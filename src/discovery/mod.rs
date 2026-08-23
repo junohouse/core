@@ -180,6 +180,22 @@ impl Runtime {
             crate::discovery::ssdp::scan(&ssdp_targets, std::time::Duration::from_secs(3))
         };
 
+        // SDDP is unsolicited in ordinary operation, but a setup flow is exactly the moment to
+        // send SEARCH and listen. Qolsys and other Control4-facing hardware already told Core
+        // their address here; omitting it from the wizard seed made the next screen ask a person
+        // to type an IP the controller had just discovered itself.
+        let sddp_rules = manifest
+            .map(|m| m.discovery.sddp.clone())
+            .unwrap_or_default();
+        let sddp = if sddp_rules.is_empty() {
+            Vec::new()
+        } else {
+            crate::discovery::sddp::scan(std::time::Duration::from_secs(4))
+                .into_iter()
+                .filter(|found| sddp_rules.iter().any(|rule| rule.matches(found)))
+                .collect::<Vec<_>>()
+        };
+
         // The broadcast, for hardware that answers nothing else — see `discovery::udp`. Only
         // this driver's own queries: the survey sweeps the whole catalog because it is drawing
         // a list of everything, and a wizard already knows which driver it is opening for.
@@ -222,10 +238,14 @@ impl Runtime {
             .map(|rule| rule.service.clone())
             .collect::<Vec<_>>();
         if types.is_empty() {
-            return if ssdp.is_empty() && udp.is_empty() {
+            return if ssdp.is_empty() && sddp.is_empty() && udp.is_empty() {
                 Value::Null
             } else {
-                json!({ "ssdp_candidates": ssdp, "udp_candidates": udp })
+                json!({
+                    "ssdp_candidates": ssdp,
+                    "sddp_candidates": sddp,
+                    "udp_candidates": udp,
+                })
             };
         }
         // Two seconds is not enough: browsing finds the service, and resolving it into an
@@ -239,10 +259,15 @@ impl Runtime {
             .into_iter()
             .filter(|f| rules.iter().any(|rule| rule.matches(&f.service, &f.txt)))
             .collect::<Vec<_>>();
-        if found.is_empty() && ssdp.is_empty() && udp.is_empty() {
+        if found.is_empty() && ssdp.is_empty() && sddp.is_empty() && udp.is_empty() {
             return Value::Null;
         }
-        json!({ "mdns_candidates": found, "ssdp_candidates": ssdp, "udp_candidates": udp })
+        json!({
+            "mdns_candidates": found,
+            "ssdp_candidates": ssdp,
+            "sddp_candidates": sddp,
+            "udp_candidates": udp,
+        })
     }
 
     /// Begin a flow already knowing something — used to browse a bridge that is set up
@@ -837,6 +862,157 @@ fn self_signed(name: &str) -> Result<(String, String), String> {
 }
 
 impl Runtime {
+    /// Reconcile two setup routes that describe the same physical controller.
+    ///
+    /// A panel may deliberately ship a small, documented integration and a richer privileged
+    /// one. Adding both must not make two panels and two copies of every zone. Drivers opt into
+    /// this generic convention through candidate metadata: `Hardware family`, `Hardware
+    /// identity`, and `Integration priority`. The higher-priority route replaces the lower one
+    /// in place, preserving device/binding ids and every dynamic child beneath it.
+    fn reconcile_physical_candidate(
+        &mut self,
+        candidate: &Candidate,
+        driver_id: &str,
+        parent: Option<DeviceId>,
+    ) -> Result<Option<Adopted>, String> {
+        if parent.is_some() {
+            return Ok(None);
+        }
+        const FAMILY: &str = "Hardware family";
+        const IDENTITY: &str = "Hardware identity";
+        const PRIORITY: &str = "Integration priority";
+        let family = candidate
+            .properties
+            .get(FAMILY)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let identity = candidate
+            .properties
+            .get(IDENTITY)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let (Some(family), Some(identity)) = (family, identity) else {
+            return Ok(None);
+        };
+        let incoming_priority = candidate
+            .properties
+            .get(PRIORITY)
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let matches: Vec<DeviceId> = self
+            .project
+            .devices
+            .iter()
+            .filter(|device| device.parent.is_none())
+            .filter(|device| {
+                device.properties.get(FAMILY).and_then(Value::as_str) == Some(family)
+                    && device.properties.get(IDENTITY).and_then(Value::as_str) == Some(identity)
+            })
+            .map(|device| device.id)
+            .collect();
+        let device = match matches.as_slice() {
+            [] => return Ok(None),
+            [device] => *device,
+            _ => {
+                return Err(format!(
+                    "more than one configured `{family}` device claims hardware identity `{identity}`"
+                ));
+            }
+        };
+
+        let existing_priority = self
+            .project
+            .device(device)
+            .and_then(|device| device.properties.get(PRIORITY))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let existing_driver = self
+            .project
+            .device(device)
+            .map(|device| device.driver_id.clone())
+            .unwrap_or_default();
+        if existing_priority > incoming_priority {
+            return Ok(Some(self.adopted_existing(device, &candidate.verified)));
+        }
+
+        // The replacement has to leave every reference valid. Capability differences are fine;
+        // a different proxy slot or kind is a migration that needs an installer, not a silent
+        // deduplication.
+        let target = self
+            .manifest_of_driver(driver_id)
+            .ok_or_else(|| format!("no driver `{driver_id}` is installed"))?;
+        let mut existing_shape: Vec<_> = self
+            .project
+            .bindings_of(device)
+            .map(|binding| (binding.local, binding.proxy_type.clone()))
+            .collect();
+        let mut target_shape: Vec<_> = target
+            .proxy
+            .iter()
+            .map(|proxy| (proxy.id, proxy.ty.clone()))
+            .collect();
+        existing_shape.sort();
+        target_shape.sort();
+        if existing_shape != target_shape {
+            return Err(format!(
+                "`{driver_id}` cannot replace `{existing_driver}` for this panel because its proxy shape differs"
+            ));
+        }
+
+        let mut properties: BTreeMap<String, Value> = target
+            .property
+            .iter()
+            .filter_map(|property| {
+                property
+                    .default
+                    .clone()
+                    .map(|value| (property.name.clone(), value))
+            })
+            .collect();
+        properties.extend(candidate.properties.clone());
+        if let Some(configured) = self.project.device_mut(device) {
+            configured.driver_id = driver_id.to_string();
+            // Replacement rather than merge: a credential from the lower-priority protocol can
+            // select its runtime mode. Keeping it would make the richer driver speak the old wire.
+            configured.properties = properties;
+        }
+        self.refresh_properties(device);
+        let _ = self.bind_device(device);
+        self.project_dirty = true;
+        self.touched();
+        Ok(Some(self.adopted_existing(device, &candidate.verified)))
+    }
+
+    fn adopted_existing(&self, device: DeviceId, verified: &str) -> Adopted {
+        let binding_ids: Vec<_> = self
+            .project
+            .bindings_of(device)
+            .map(|binding| binding.id)
+            .collect();
+        Adopted {
+            device,
+            name: self
+                .project
+                .device(device)
+                .map(|device| device.name.clone())
+                .unwrap_or_else(|| format!("device {device}")),
+            bindings: self
+                .project
+                .bindings_of(device)
+                .map(|binding| binding.name.clone())
+                .collect(),
+            verified: verified.to_string(),
+            room: self.project.rooms.iter().find_map(|room| {
+                binding_ids
+                    .iter()
+                    .any(|binding| room.bindings.contains(binding))
+                    .then(|| room.title.clone())
+            }),
+        }
+    }
+
     /// Adopt one candidate a driver confirmed. Its properties came off the wire.
     pub fn adopt(
         &mut self,
@@ -874,6 +1050,10 @@ impl Runtime {
         };
         if !self.driver_loaded(driver_id) {
             return Err(format!("no driver `{driver_id}` is installed"));
+        }
+
+        if let Some(adopted) = self.reconcile_physical_candidate(candidate, driver_id, parent)? {
+            return Ok(adopted);
         }
 
         // Browsing an already-configured bridge is also the capability refresh path.  A bridge's
@@ -1549,8 +1729,15 @@ fn refresh_candidates(state: &mut Value, found: Value) {
         return;
     };
     let mut object = state.as_object().cloned().unwrap_or_default();
-    for key in ["mdns_candidates", "ssdp_candidates", "udp_candidates"] {
-        if let Some(value) = found.get(key).filter(|v| !matches!(v, Value::Array(a) if a.is_empty()))
+    for key in [
+        "mdns_candidates",
+        "ssdp_candidates",
+        "sddp_candidates",
+        "udp_candidates",
+    ] {
+        if let Some(value) = found
+            .get(key)
+            .filter(|v| !matches!(v, Value::Array(a) if a.is_empty()))
         {
             object.insert(key.into(), value.clone());
         }

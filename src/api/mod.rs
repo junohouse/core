@@ -19,6 +19,8 @@
 //! ```text
 //!   GET  /health
 //!   GET  /house-settings       identity, clock, location and operating mode; POST updates it
+//!   GET  /access-codes         write-only household credentials, panel assignments and status
+//!   POST /access-codes         create; /assign, /rotate, /reconcile, /remove
 //!   POST /geocode/address      resolve one U.S. address through the Census Bureau
 //!   GET  /rooms                 every room, with aliases
 //!   GET  /room?name=...         the room digest — what the model reads
@@ -1135,6 +1137,7 @@ struct Housekeeping {
     last_mine: Option<std::time::Instant>,
     last_apps: Option<std::time::Instant>,
     last_scratch: Option<std::time::Instant>,
+    last_access: Option<std::time::Instant>,
 }
 
 impl Housekeeping {
@@ -1185,6 +1188,61 @@ impl Housekeeping {
         });
     }
 
+    /// Expire temporary credentials and keep retrying removals that an offline panel refused.
+    ///
+    /// Rotations are confirmed from the People page: the newly generated value is shown exactly
+    /// once there, so background work cannot leave every person's app holding a code nobody can
+    /// retrieve. Temporary expiry is different — delaying removal extends access past policy.
+    fn expire_access(
+        &mut self,
+        rt: &Arc<Mutex<Runtime>>,
+        store: &Arc<Mutex<crate::house::store::Store>>,
+    ) {
+        if self
+            .last_access
+            .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(30))
+        {
+            return;
+        }
+        self.last_access = Some(std::time::Instant::now());
+        let wall = crate::house::automation::unix_now();
+        let codes = match store.lock().access_codes() {
+            Ok(codes) => codes,
+            Err(error) => {
+                eprintln!("access codes: could not read policies: {error:#}");
+                return;
+            }
+        };
+        for code in codes {
+            let expired =
+                code.kind == "temporary" && code.valid_until > 0 && code.valid_until <= wall;
+            let assignments = store
+                .lock()
+                .access_code_assignments_for(code.id)
+                .unwrap_or_default();
+            for assignment in assignments {
+                // Active assignments wait for their policy. Withdrawn assignments are retried
+                // here until their panel accepts the removal.
+                if assignment.desired && !expired {
+                    continue;
+                }
+                let panel_missing = !panel_exists(&rt.lock(), assignment.panel);
+                if assignment.status == "unsupported" || panel_missing {
+                    let _ = store
+                        .lock()
+                        .forget_access_code_assignment(code.id, assignment.panel);
+                    continue;
+                }
+                if assignment.desired {
+                    let _ = store
+                        .lock()
+                        .desire_access_code(code.id, assignment.panel, false);
+                }
+                let _ = reconcile_access_assignment(rt, store, code.id, assignment.panel, false);
+            }
+        }
+    }
+
     fn run(
         &mut self,
         rt: &Arc<Mutex<Runtime>>,
@@ -1198,6 +1256,8 @@ impl Housekeeping {
             rt.lock().take_journal();
             return;
         };
+
+        self.expire_access(rt, store);
 
         // History first, and every tick: this is the feed everything else here reads.
         let entries = {
@@ -1660,6 +1720,163 @@ fn voice_endpoint(rt: &Runtime, name: &str) -> Option<crate::house::project::Bin
         .map(|b| b.id)
 }
 
+/// Security controllers that can receive a household access credential.
+///
+/// The panel is the transport-owning parent of a dynamic partition, or the partition device
+/// itself for a one-piece driver. Detection stays on proxy semantics; Core never needs a list of
+/// alarm manufacturers. Programming is separately capability-checked through driver actions.
+fn access_code_panels(rt: &Runtime) -> Vec<Value> {
+    let mut ids = std::collections::BTreeSet::new();
+    // An offline panel may not have presented its partitions since this boot. Its manifest still
+    // proves what it is, so desired assignments do not depend on the alarm being online first.
+    for device in rt
+        .project
+        .devices
+        .iter()
+        .filter(|device| device.parent.is_none())
+    {
+        let carries_security = rt
+            .manifest_of(device.id)
+            .and_then(|manifest| manifest.children.as_ref())
+            .is_some_and(|children| {
+                children
+                    .proxies
+                    .iter()
+                    .any(|proxy| proxy == "security_partition")
+            });
+        if carries_security {
+            ids.insert(device.id);
+        }
+    }
+    for binding in rt
+        .project
+        .bindings
+        .iter()
+        .filter(|binding| binding.proxy_type == "security_partition")
+    {
+        let panel = rt
+            .project
+            .device(binding.device)
+            .and_then(|device| device.parent)
+            .unwrap_or(binding.device);
+        ids.insert(panel);
+    }
+
+    ids.into_iter()
+        .filter_map(|id| {
+            let device = rt.project.device(id)?;
+            let actions = rt.actions_for(id);
+            let can_set = actions.iter().any(|action| action.name == "set_access_code");
+            let can_remove = actions
+                .iter()
+                .any(|action| action.name == "remove_access_code");
+            Some(json!({
+                "id": id,
+                "name": device.name,
+                "driver_id": device.driver_id,
+                "can_program": can_set && can_remove,
+                "detail": if can_set && can_remove {
+                    "This driver accepts code provisioning requests."
+                } else {
+                    "This driver can use a code but does not expose panel user programming. The assignment stays in Juno until the driver gains that capability."
+                },
+            }))
+        })
+        .collect()
+}
+
+fn panel_exists(rt: &Runtime, panel: u32) -> bool {
+    access_code_panels(rt)
+        .iter()
+        .any(|candidate| candidate.get("id").and_then(Value::as_u64) == Some(panel as u64))
+}
+
+/// Project one desired credential assignment through the driver's optional programming door.
+///
+/// `Ok(true)` means a removal was dispatched and the desired-state row can go away. A set stays
+/// visible as `sent`: driver actions queue work on persistent transports but cannot claim the
+/// panel committed it until a future driver reports that fact back.
+fn dispatch_access_code(
+    rt: &mut Runtime,
+    material: &crate::house::store::AccessCodeMaterial,
+    panel: u32,
+    desired: bool,
+) -> Result<bool, String> {
+    let action = if desired {
+        "set_access_code"
+    } else {
+        "remove_access_code"
+    };
+    if !rt
+        .actions_for(panel)
+        .iter()
+        .any(|declared| declared.name == action)
+    {
+        return Err("unsupported: this panel driver does not expose user-code programming".into());
+    }
+
+    let mut args = crate::driver::Args::new();
+    args.insert("access_code_id".into(), json!(material.access.id));
+    args.insert("person_id".into(), json!(material.access.person));
+    args.insert("label".into(), json!(material.access.label));
+    // Sent only to the driver action. No response body, project document, or log receives it.
+    args.insert("code".into(), json!(material.code));
+    args.insert("kind".into(), json!(material.access.kind));
+    args.insert("valid_from".into(), json!(material.access.valid_from));
+    args.insert("valid_until".into(), json!(material.access.valid_until));
+    let mut events = Vec::new();
+    rt.action(panel, action, &args, &mut events)
+        .map_err(|error| error.to_string())?;
+    Ok(!desired)
+}
+
+fn reconcile_access_assignment(
+    rt: &Arc<Mutex<Runtime>>,
+    store: &Arc<Mutex<crate::house::store::Store>>,
+    code: i64,
+    panel: u32,
+    desired: bool,
+) -> Result<(), String> {
+    let material = store
+        .lock()
+        .access_code_material(code)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "no such access code".to_string())?;
+    let outcome = dispatch_access_code(&mut rt.lock(), &material, panel, desired);
+    let held = store.lock();
+    match outcome {
+        Ok(true) => {
+            held.forget_access_code_assignment(code, panel)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(false) => {
+            held.set_access_code_assignment_status(
+                code,
+                panel,
+                "sent",
+                "The driver accepted the provisioning request; panel confirmation is not available yet.",
+                true,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Err(detail) if detail.starts_with("unsupported:") => {
+            held.set_access_code_assignment_status(
+                code,
+                panel,
+                "unsupported",
+                detail.trim_start_matches("unsupported: "),
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Err(detail) => {
+            held.set_access_code_assignment_status(code, panel, "failed", &detail, false)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn route(
     rt: &Arc<Mutex<Runtime>>,
     survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
@@ -1680,6 +1897,211 @@ fn route(
 
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
+
+        ("GET", "/access-codes") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let stored = {
+                let held = store.lock();
+                (held.access_codes(), held.access_code_assignments())
+            };
+            match stored {
+                (Ok(codes), Ok(assignments)) => json!({
+                    "codes": codes,
+                    "assignments": assignments,
+                    "panels": access_code_panels(&rt.lock()),
+                    "kinds": crate::site::access::KINDS,
+                }),
+                (Err(error), _) | (_, Err(error)) => json!({ "error": error.to_string() }),
+            }
+        }
+
+        ("POST", "/access-codes") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(person) = request.get("person").and_then(Value::as_i64) else {
+                return json!({ "error": "person is required" });
+            };
+            let label = request
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("Access code");
+            let code = request.get("code").and_then(Value::as_str).unwrap_or("");
+            let digits = request.get("digits").and_then(Value::as_i64).unwrap_or(4);
+            let kind = request
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("permanent");
+            let valid_from = request
+                .get("valid_from")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let valid_until = request
+                .get("valid_until")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let rotation_days = request
+                .get("rotation_days")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            match crate::site::access::add(
+                &store.lock(),
+                person,
+                label,
+                code,
+                digits,
+                kind,
+                valid_from,
+                valid_until,
+                rotation_days,
+            ) {
+                Ok(created) => json!({
+                    "ok": true,
+                    "access_code": created.access,
+                    "generated_code": created.generated,
+                }),
+                Err(error) => json!({ "error": error.to_string() }),
+            }
+        }
+
+        ("POST", "/access-codes/rotate") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(code) = request.get("code").and_then(Value::as_i64) else {
+                return json!({ "error": "code is required" });
+            };
+            let created = match crate::site::access::rotate(&store.lock(), code) {
+                Ok(created) => created,
+                Err(error) => return json!({ "error": error.to_string() }),
+            };
+            let assignments = store
+                .lock()
+                .access_code_assignments_for(code)
+                .unwrap_or_default();
+            for assignment in assignments
+                .into_iter()
+                .filter(|assignment| assignment.desired)
+            {
+                let _ = reconcile_access_assignment(rt, store, code, assignment.panel, true);
+            }
+            json!({
+                "ok": true,
+                "access_code": created.access,
+                "generated_code": created.generated,
+            })
+        }
+
+        ("POST", "/access-codes/assign") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(code) = request.get("code").and_then(Value::as_i64) else {
+                return json!({ "error": "code is required" });
+            };
+            let access = store.lock().access_code(code).ok().flatten();
+            let Some(access) = access else {
+                return json!({ "error": "no such access code" });
+            };
+            let wanted: std::collections::BTreeSet<u32> = request
+                .get("panels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|panel| panel.as_u64().map(|id| id as u32))
+                .collect();
+            if !wanted.is_empty()
+                && access.kind == "temporary"
+                && access.valid_until <= crate::house::automation::unix_now()
+            {
+                return json!({ "error": "that temporary access code has expired" });
+            }
+            {
+                let held = rt.lock();
+                if let Some(missing) = wanted.iter().find(|panel| !panel_exists(&held, **panel)) {
+                    return json!({ "error": format!("device {missing} is not a security panel") });
+                }
+            }
+            let existing = store
+                .lock()
+                .access_code_assignments_for(code)
+                .unwrap_or_default();
+            let currently: std::collections::BTreeSet<u32> = existing
+                .iter()
+                .filter(|assignment| assignment.desired)
+                .map(|assignment| assignment.panel)
+                .collect();
+
+            for panel in wanted.difference(&currently).copied().collect::<Vec<_>>() {
+                if let Err(error) = store.lock().desire_access_code(code, panel, true) {
+                    return json!({ "error": error.to_string() });
+                }
+                let _ = reconcile_access_assignment(rt, store, code, panel, true);
+            }
+            for panel in currently.difference(&wanted).copied().collect::<Vec<_>>() {
+                let prior = existing.iter().find(|assignment| assignment.panel == panel);
+                // An unsupported assignment was never written to the panel, so withdrawing the
+                // desired state can forget it immediately. Anything dispatched is retained until
+                // its driver accepts the removal.
+                if prior.is_some_and(|assignment| assignment.status == "unsupported") {
+                    let _ = store.lock().forget_access_code_assignment(code, panel);
+                    continue;
+                }
+                if let Err(error) = store.lock().desire_access_code(code, panel, false) {
+                    return json!({ "error": error.to_string() });
+                }
+                let _ = reconcile_access_assignment(rt, store, code, panel, false);
+            }
+            json!({ "ok": true })
+        }
+
+        ("POST", "/access-codes/reconcile") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let assignments = match store.lock().access_code_assignments() {
+                Ok(assignments) => assignments,
+                Err(error) => return json!({ "error": error.to_string() }),
+            };
+            for assignment in &assignments {
+                let _ = reconcile_access_assignment(
+                    rt,
+                    store,
+                    assignment.code,
+                    assignment.panel,
+                    assignment.desired,
+                );
+            }
+            json!({ "ok": true, "checked": assignments.len() })
+        }
+
+        ("POST", "/access-codes/remove") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(code) = request.get("code").and_then(Value::as_i64) else {
+                return json!({ "error": "code is required" });
+            };
+            match store.lock().remove_access_code(code) {
+                Ok(true) => json!({ "ok": true }),
+                Ok(false) => json!({ "error": "no such access code" }),
+                Err(error) => json!({ "error": error.to_string() }),
+            }
+        }
 
         ("POST", "/geocode/address") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {

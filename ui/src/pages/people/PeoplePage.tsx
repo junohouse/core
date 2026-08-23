@@ -3,6 +3,7 @@ import { Check, Mic, Play, RefreshCw, ShieldCheck, Square, UserPlus, Users } fro
 import { toast } from "sonner";
 import { api, type AiHealth, type Person, type VoicePosition } from "../../api";
 import { ENROLMENT_PHRASES, hasVoice } from "../../lib/people";
+import { AccessCodesPanel } from "./AccessCodesPanel";
 
 const emptyClips = (): (Blob | null)[] => ENROLMENT_PHRASES.map(() => null);
 
@@ -368,5 +369,6 @@ export function PeoplePage() {
         </>}
       </section>
     </div>
+    <AccessCodesPanel people={people} selected={selected} />
   </div>;
 }

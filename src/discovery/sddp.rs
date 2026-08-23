@@ -32,7 +32,7 @@
 //! Nothing here reads, ships, derives from, or executes a Control4 driver. `Driver` is treated
 //! as an opaque label to match against, exactly like a model number.
 
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// SDDP shares the SSDP multicast group and uses its own port.
@@ -66,8 +66,14 @@ pub fn scan(window: Duration) -> Vec<Found> {
 
     // Ask, for the devices that honour it. Failing to send is not fatal: the point of this
     // module is that devices announce whether or not anyone asked.
-    let search = format!("SEARCH * SDDP/1.0\r\nHost: \"{GROUP}:{PORT}\"\r\n\r\n");
-    let _ = socket.send_to(search.as_bytes(), (GROUP, PORT));
+    if let Some(from) = outbound_address() {
+        // Strict SDDP devices (including security panels) follow Control4's original request
+        // shape: `From` and `Tran` are required, and the response is unicast to `From`. `Host`
+        // is also sent for devices following the widely deployed observed variant. The socket
+        // is bound to the advertised port, so either interpretation answers the listener below.
+        let search = search_request(from, window);
+        let _ = socket.send_to(search.as_bytes(), (GROUP, PORT));
+    }
 
     let mut found: Vec<Found> = Vec::new();
     let deadline = Instant::now() + window;
@@ -93,6 +99,24 @@ pub fn scan(window: Duration) -> Vec<Found> {
 
     let _ = socket.leave_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED);
     found
+}
+
+/// Which LAN address the route to the SDDP multicast group uses.
+///
+/// A socket bound to `0.0.0.0:1902` cannot say this. A throwaway connected UDP socket performs
+/// no network exchange, but lets the kernel choose the same interface the real send will use.
+fn outbound_address() -> Option<SocketAddr> {
+    let route = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    route.connect((GROUP, PORT)).ok()?;
+    let address = route.local_addr().ok()?;
+    Some(SocketAddr::new(address.ip(), PORT))
+}
+
+fn search_request(from: SocketAddr, window: Duration) -> String {
+    let timeout = window.as_secs().max(1);
+    format!(
+        "SEARCH * SDDP/1.0\r\nFrom: \"{from}\"\r\nHost: \"{from}\"\r\nTran: 1\r\nTimeout: {timeout}\r\n\r\n"
+    )
 }
 
 /// Bind with address reuse, so this coexists with anything else on the SDDP port.
@@ -218,8 +242,17 @@ mod tests {
     /// loopback. Listing it would mean every controller reporting itself as a device.
     #[test]
     fn our_own_search_is_not_a_device() {
-        let echo = "SEARCH * SDDP/1.0\r\nHost: \"239.255.255.250:1902\"\r\n\r\n";
-        assert!(parse(echo).is_none());
+        let echo = search_request("192.168.1.10:1902".parse().unwrap(), Duration::from_secs(4));
+        assert!(parse(&echo).is_none());
+    }
+
+    #[test]
+    fn a_search_names_the_unicast_reply_address_and_transaction() {
+        let request = search_request("192.168.1.10:1902".parse().unwrap(), Duration::from_secs(4));
+        assert!(request.starts_with("SEARCH * SDDP/1.0\r\n"));
+        assert!(request.contains("From: \"192.168.1.10:1902\"\r\n"));
+        assert!(request.contains("Tran: 1\r\n"));
+        assert!(request.ends_with("\r\n\r\n"));
     }
 
     #[test]

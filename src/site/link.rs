@@ -313,8 +313,16 @@ fn authorise(store: &Store, header: &Value) -> Result<ticket::Claims> {
 /// which is the safe direction — a new management route that was forgotten here is reachable by
 /// a resident, not by a stranger.
 fn scope_for(path: &str) -> &'static str {
-    const MANAGEMENT: [&str; 8] = [
-        "/people", "/consent", "/pair", "/drivers", "/import", "/export", "/site", "/link",
+    const MANAGEMENT: [&str; 9] = [
+        "/people",
+        "/access-codes",
+        "/consent",
+        "/pair",
+        "/drivers",
+        "/import",
+        "/export",
+        "/site",
+        "/link",
     ];
     if MANAGEMENT.iter().any(|p| path.starts_with(p)) {
         return "admin";

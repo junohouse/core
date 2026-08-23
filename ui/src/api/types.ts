@@ -18,6 +18,47 @@ export type Person = {
   remote_at: number;
 };
 
+/** A write-only household credential. The digits are deliberately absent from every read. */
+export type AccessCode = {
+  id: number;
+  person: number;
+  label: string;
+  kind: "permanent" | "temporary" | "rotating";
+  digits: 4 | 6;
+  valid_from: number;
+  valid_until: number;
+  rotation_days: number;
+  rotate_at: number;
+  created: number;
+  updated: number;
+};
+
+export type AccessCodeAssignment = {
+  code: number;
+  panel: number;
+  desired: boolean;
+  status: "pending" | "sent" | "unsupported" | "failed" | string;
+  detail: string;
+  applied_at: number;
+  updated: number;
+};
+
+export type AccessCodePanel = {
+  id: number;
+  name: string;
+  driver_id: string;
+  can_program: boolean;
+  detail: string;
+};
+
+export type AccessCodes = {
+  codes: AccessCode[];
+  assignments: AccessCodeAssignment[];
+  panels: AccessCodePanel[];
+  kinds: AccessCode["kind"][];
+  error?: string;
+};
+
 /** The AI service state needed by the configurator's People page. */
 export type ReSpeaker = {
   device: string;

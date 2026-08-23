@@ -31,6 +31,7 @@
 //! The one exception is a peer: unpairing a phone deletes its pinned key here, immediately, and
 //! that is a local write.
 
+pub mod access;
 pub mod agents;
 pub mod capability;
 pub mod link;
