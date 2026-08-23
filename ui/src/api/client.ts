@@ -10,7 +10,7 @@ import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
   DeviceWiring, Driver, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
-  AutomationVerification, LogEntry, Notification, Floorplan,
+  AutomationVerification, LogEntry, DriverLogLevel, Notification, Floorplan,
   AiTurn, AiConversation, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
@@ -484,6 +484,17 @@ export const api = {
   generateAiTestScenario,
 
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
+
+  logLevels: () => json<{ drivers: DriverLogLevel[]; error?: string }>("/log-levels"),
+
+  /** `null` hands the driver back to whatever its manifest asked for, rather than pinning
+   *  that value as though somebody had chosen it. */
+  setLogLevel: (driver: string, level: string | null) =>
+    json<{ ok?: boolean; level?: string; error?: string }>("/log-levels", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ driver, level }),
+    }),
 
   /** Unread by default: that is what the count on the bell means. */
   notifications: (all = false) =>

@@ -75,6 +75,9 @@
 //!   GET  /apps/shelf            every room's shelf; POST adds or removes one app across rooms
 //!   GET  /player/apps?binding=  one box's own installed apps, for the per-box browser
 //!   POST /simulate              make a sensor report, for demonstrating a rule
+//!   GET  /logs                  the controller's recent diagnostic trail, newest first
+//!   GET  /log-levels            how loud each driver is, and which of them may be adjusted
+//!   POST /log-levels            {"driver":..., "level": "debug"|null} — null clears the choice
 //! ```
 //!
 //! ponytail: no TLS, no auth. It is a LAN service on a trusted network, and the request rate
@@ -1069,14 +1072,14 @@ fn housekeeping_loop(
         // pump anything that push fired: leaving a dimmer's new light command on the outbox until
         // the following tick added a whole scheduler interval to every physical automation.
         for problem in crate::transport::pump(&rt, &io) {
-            eprintln!("io: {problem}");
+            tracing::warn!("{problem}");
             rt.lock()
                 .record_log(None, "warn", format!("transport: {problem}"));
         }
         crate::transport::listen(&rt, &io);
         if rt.lock().outbox_len() > 0 {
             for problem in crate::transport::pump(&rt, &io) {
-                eprintln!("io: {problem}");
+                tracing::warn!("{problem}");
                 rt.lock()
                     .record_log(None, "warn", format!("transport: {problem}"));
             }
@@ -1089,14 +1092,14 @@ fn housekeeping_loop(
         {
             let project = rt.lock().project.clone();
             if let Err(error) = store.lock().save_project(&project) {
-                eprintln!("could not save what a driver reported: {error:#}");
+                tracing::error!("could not save what a driver reported: {error:#}");
             }
         }
 
         if scheduled_changed && let Some(store) = store.as_ref() {
             let scheduled = rt.lock().durable_scheduled_actions().to_vec();
             if let Err(error) = store.lock().save_scheduled_actions(&scheduled) {
-                eprintln!("scheduled actions: could not save completed queue: {error:#}");
+                tracing::error!("scheduled actions: could not save completed queue: {error:#}");
             }
         }
 
@@ -1183,7 +1186,7 @@ impl Housekeeping {
             if let Ok(catalog) = crate::house::apps::Catalog::fetch() {
                 let n = catalog.len();
                 rt.lock().set_app_catalog(catalog);
-                println!("apps: catalog refreshed, {n} services");
+                tracing::info!("apps: catalog refreshed, {n} services");
             }
         });
     }
@@ -1209,7 +1212,7 @@ impl Housekeeping {
         let codes = match store.lock().access_codes() {
             Ok(codes) => codes,
             Err(error) => {
-                eprintln!("access codes: could not read policies: {error:#}");
+                tracing::error!("access codes: could not read policies: {error:#}");
                 return;
             }
         };
@@ -1267,7 +1270,7 @@ impl Housekeeping {
         if !entries.is_empty()
             && let Err(e) = store.lock().record(&entries)
         {
-            eprintln!("history: {e:#}");
+            tracing::error!("history: {e:#}");
         }
 
         let now = std::time::Instant::now();
@@ -1282,22 +1285,22 @@ impl Housekeeping {
             let cutoff = crate::house::automation::unix_now() - Self::retention_days() * 86_400;
             match store.prune_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => println!("history: pruned {n} event(s) past the retention window"),
-                Err(e) => eprintln!("history: could not prune: {e:#}"),
+                Ok(n) => tracing::debug!("history: pruned {n} event(s) past the retention window"),
+                Err(e) => tracing::error!("history: could not prune: {e:#}"),
             }
             // The same window, deliberately. What was *asked for* is at least as personal as what
             // changed — more, since it is the sentence — so it must not outlive it.
             match store.prune_intents_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => println!("history: pruned {n} request(s) past the retention window"),
-                Err(e) => eprintln!("history: could not prune requests: {e:#}"),
+                Ok(n) => tracing::debug!("history: pruned {n} request(s) past the retention window"),
+                Err(e) => tracing::error!("history: could not prune requests: {e:#}"),
             }
             match store.prune_automation_audit_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => println!(
+                Ok(n) => tracing::debug!(
                     "history: pruned {n} automation audit record(s) past the retention window"
                 ),
-                Err(e) => eprintln!("history: could not prune automation audit: {e:#}"),
+                Err(e) => tracing::error!("history: could not prune automation audit: {e:#}"),
             }
         }
 
@@ -1316,7 +1319,7 @@ impl Housekeeping {
             self.last_scratch = Some(now);
             let (mut rt, store) = (rt.lock(), store.lock());
             if let Err(e) = rt.save_scratch(&store) {
-                eprintln!("could not save what a device answered: {e:#}");
+                tracing::error!("could not save what a device answered: {e:#}");
             }
         }
 
@@ -1340,10 +1343,10 @@ impl Housekeeping {
                 crate::house::automation::unix_now(),
             ) {
                 Ok(pending) if !pending.is_empty() => {
-                    println!("insight: {} suggestion(s) waiting", pending.len());
+                    tracing::info!("insight: {} suggestion(s) waiting", pending.len());
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("insight: {e:#}"),
+                Err(e) => tracing::error!("insight: {e:#}"),
             }
         }
     }
@@ -2331,6 +2334,70 @@ fn route(
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(250);
             json!({ "entries": rt.lock().recent_logs(limit) })
+        }
+
+        // How loud each driver is, and which of them may be adjusted. Separate from `/drivers`
+        // — which is a page about what is installed and reaches the registry to answer it —
+        // because the Logs page asks this every time somebody opens the level menu, and it must
+        // not depend on a network the controller may not have.
+        ("GET", "/log-levels") => {
+            let chosen = crate::log::chosen();
+            let rt = rt.lock();
+            let drivers: Vec<Value> = rt
+                .available_drivers()
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "driver_id": d.driver_id,
+                        "name": d.name,
+                        "level": crate::log::lower(&crate::log::level_for(&d.driver_id)),
+                        // Whether its manifest offered the control at all. A driver that did
+                        // not is shown at its level and left alone, rather than given a menu
+                        // that quietly changes nothing.
+                        "adjustable": crate::log::adjustable(&d.driver_id),
+                        "chosen": chosen.contains_key(&d.driver_id),
+                        "devices": d.devices,
+                    })
+                })
+                .collect();
+            json!({ "drivers": drivers })
+        }
+
+        // Turn one driver up or down. `level: null` clears the choice and hands the driver back
+        // to whatever its manifest asked for.
+        ("POST", "/log-levels") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver) = req.get("driver").and_then(Value::as_str) else {
+                return json!({ "error": "driver is required" });
+            };
+            if !crate::log::adjustable(driver) {
+                return json!({
+                    "error": format!("{driver} does not declare a log level, so it cannot be changed")
+                });
+            }
+            let level = match req.get("level") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_str().and_then(crate::log::parse) {
+                    Some(level) => Some(level),
+                    None => {
+                        return json!({
+                            "error": "level must be error, warn, info, debug, trace, or null"
+                        });
+                    }
+                },
+            };
+            crate::log::choose(driver, level);
+            // Written through immediately rather than with the next project save: a level is
+            // set while somebody is watching a log, and a controller restarted mid-investigation
+            // must come back at the level they were watching at.
+            if let Some(store) = store
+                && let Err(e) = store.lock().set_driver_log_levels(&crate::log::chosen())
+            {
+                tracing::error!("could not save the driver log levels: {e:#}");
+            }
+            json!({ "ok": true, "level": crate::log::lower(&crate::log::level_for(driver)) })
         }
 
         // What the house has to say to a person. Unread by default, because that is what a
@@ -6598,6 +6665,25 @@ fn route(
             };
 
             // The room a node names wins; this is where the rest go. Falling back to the
+        // What the driver's own screen draws, as its adapter last published it.
+        //
+        // Per coordinator rather than per driver: one adapter process holds every Zigbee network
+        // in the house, and a page showing the garage mesh's neighbour table on the ground floor
+        // radio would be worse than showing nothing. Served rather than folded into `/adapters`
+        // because it is large, it changes whenever anything on the radio moves, and only the
+        // driver's own page has any use for it.
+        ("GET", "/adapter/detail") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            match rt.lock().adapter_detail(device) {
+                Some(data) => json!({ "device": device, "data": data }),
+                // Not an error. An adapter that has not published yet and one that never will
+                // look the same from here, and both mean "nothing to draw".
+                None => json!({ "device": device, "data": Value::Null }),
+            }
+        }
+
             // coordinator's own room would put a mesh in a cupboard, so it is asked for.
             let fallback = match req.get("room").and_then(Value::as_str) {
                 Some(q) => match ai::resolve_room(&rt.project, q) {
@@ -6688,7 +6774,7 @@ pub(crate) fn settle(
     // rest of the house from being served meanwhile.
     if rt.lock().outbox_len() > 0 {
         for problem in crate::transport::pump(rt, io) {
-            eprintln!("io: {problem}");
+            tracing::warn!("{problem}");
         }
     }
 
@@ -6703,7 +6789,7 @@ pub(crate) fn settle(
         if let Err(e) = rt.save(&store) {
             // Losing a pairing key silently is the failure this whole path exists to avoid,
             // so it is said out loud even though the request itself succeeded.
-            eprintln!("could not save the project — changes will not survive a restart: {e:#}");
+            tracing::error!("could not save the project — changes will not survive a restart: {e:#}");
         }
         // What this request just changed, written now rather than at the next background pass. The
         // background thread would get to it, but a person watching the history pane after
@@ -6712,7 +6798,7 @@ pub(crate) fn settle(
         if !entries.is_empty()
             && let Err(e) = store.record(&entries)
         {
-            eprintln!("history: {e:#}");
+            tracing::error!("history: {e:#}");
         }
     }
 }
@@ -6758,7 +6844,7 @@ fn record_intent(
     let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
     let intent = ai::intent_of(call, result, room, said, surface_of(req).tag());
     if let Err(e) = store.record_intent(&intent) {
-        eprintln!("history: intent: {e:#}");
+        tracing::error!("history: could not record the intent: {e:#}");
     }
     record_tool_audit(store, call, result, surface_of(req).tag());
 }
@@ -6846,7 +6932,7 @@ fn record_automation_audit(
     if let Err(e) = store.record_automation_audit(
         phase, source, automation, suggestion, name, outcome, &detail,
     ) {
-        eprintln!("automation audit: {e:#}");
+        tracing::error!("automation audit: {e:#}");
     }
 }
 
@@ -7080,7 +7166,7 @@ fn start_scan_with(
         let fetched = cached.is_none();
         let index = cached.unwrap_or_else(|| {
             crate::driver::catalog::fetch_index(&channel.url()).unwrap_or_else(|e| {
-                eprintln!("registry unreachable, surveying with installed drivers only: {e}");
+                tracing::warn!("registry unreachable, surveying with installed drivers only: {e}");
                 crate::driver::catalog::Index {
                     schema: crate::driver::catalog::SUPPORTED_SCHEMA,
                     generated: String::new(),
@@ -7126,7 +7212,7 @@ fn start_scan_with(
             let seen = { survey.lock().found.clone() };
             let mut rt = rt.lock();
             for (device, was, now) in rt.follow_addresses(&seen) {
-                eprintln!("device {device} moved from {was} to {now}");
+                tracing::info!(device, "moved from {was} to {now}");
             }
         }
 
@@ -7458,7 +7544,7 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
             // Marked accepted rather than deleted: the fingerprint has to stay, or the next
             // mining run finds the same pattern and offers it again.
             if let Err(e) = store.set_suggestion_status(id, "accepted", 0) {
-                eprintln!("insight: accepted a suggestion but could not record it: {e:#}");
+                tracing::error!("insight: accepted a suggestion but could not record it: {e:#}");
             }
             let name = rt
                 .automation(automation)

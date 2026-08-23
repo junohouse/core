@@ -30,6 +30,7 @@ export default defineConfig({
        "/adapter", "/adapters", "/device", "/group", "/scene", "/position", "/suggestions",
        "/export", "/import", "/job", "/artwork", "/apps", "/connections", "/floorplan",
        "/world-model", "/house-settings", "/testing-mode", "/geocode", "/events", "/logs",
+       "/log-levels",
        "/memory", "/memories", "/people", "/notifications",
        // The Network panel. `netmon` and `sysmon` answer through core, so these are ordinary
        // controller paths — but a prefix missing from this list is a 404 in a panel that works

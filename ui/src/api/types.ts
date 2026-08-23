@@ -376,6 +376,19 @@ export type WorldModel = {
 };
 export type LogEntry = {
   at: number; device?: number; level: string; message: string;
+  /** Which driver said it, where one did. Present without a `device` for anything a driver
+   *  says on its own account — an adapter's stderr, a package that would not load. */
+  driver?: string;
+  /** The controller module it came from, `junod::discovery::mdns`. The same string `JUNO_LOG`
+   *  filters on, which is why it is worth showing. */
+  target: string;
+};
+
+/** One driver's logging, as the Logs page sets it. `adjustable` is the driver's manifest
+ *  having declared a `log_level` at all; the rest are shown but left alone. */
+export type DriverLogLevel = {
+  driver_id: string; name: string; level: string;
+  adjustable: boolean; chosen: boolean; devices: number;
 };
 
 /** Something the house wants to say to somebody. `device` is who it is about, when there is

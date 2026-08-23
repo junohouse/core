@@ -172,6 +172,9 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
             // A simulated box has no platform to launch an app on: whatever `apps` it reports is
             // its own contract-generated list, and a catalog id for it would name nothing.
             app_platform: None,
+            // Nothing to turn down. A simulator's output is core's own narration of what it
+            // pretended to do, so a level control here would be adjusting the controller.
+            log_level: None,
         },
         proxy: vec![ProxyDecl {
             id: 1,

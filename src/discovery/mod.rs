@@ -797,7 +797,7 @@ pub fn announce_controller(port: u16, route: &str) -> Option<Advert> {
     match advertise_with_txt("_junocore._tcp", "juno-core", port, &txt) {
         Ok(a) => Some(a),
         Err(e) => {
-            eprintln!("  not announcing over mDNS: {e}");
+            tracing::warn!("not announcing over mDNS: {e}");
             None
         }
     }

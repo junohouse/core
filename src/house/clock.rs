@@ -94,8 +94,8 @@ impl Zone {
                     Ok(tz) => return Zone::Named(tz),
                     // Said out loud: a typo here is a house that quietly keeps the wrong time,
                     // and every learned routine after it is wrong in the same direction.
-                    Err(e) => eprintln!(
-                        "clock: `{name}` is not a timezone ({e}) — falling back; set JUNO_TZ to an \
+                    Err(e) => tracing::warn!(
+                        "`{name}` is not a timezone ({e}) — falling back; set JUNO_TZ to an \
                          IANA name like Europe/London"
                     ),
                 }

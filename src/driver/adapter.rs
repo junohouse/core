@@ -103,6 +103,9 @@ pub struct Adapter {
     /// can say that a child process is alive while its radio is recovering, and it carries short
     /// operational phases such as Zigbee's join-open / join-closed state to the configurator.
     status: std::collections::BTreeMap<u32, (bool, String)>,
+    /// The last [`Up::Detail`] each coordinator published — whatever the driver's own screen
+    /// draws. Never read here and never persisted; see that frame for why.
+    detail: std::collections::BTreeMap<u32, Value>,
     /// Correlation for commands in flight.
     next_token: u64,
     /// Set by the reader thread when the child's stdout closes, which is the only reliable
@@ -192,7 +195,7 @@ impl Adapter {
         let id = driver_id.to_string();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("{id}: {line}");
+                crate::log::driver_print(&id, None, &line);
             }
         });
 
@@ -219,7 +222,7 @@ impl Adapter {
                     Ok(frame) => on_up(frame),
                     // A frame from a newer adapter, or a genuine bug. Either way it is one line
                     // dropped, not a dead controller.
-                    Err(e) => eprintln!("{id}: unreadable frame ({e})"),
+                    Err(e) => crate::log::driver_line(&id, None, tracing::Level::WARN, &format!("unreadable frame ({e})")),
                 }
             }
             flag.store(true, Ordering::SeqCst);
@@ -232,6 +235,7 @@ impl Adapter {
             nodes: std::collections::BTreeMap::new(),
             status: std::collections::BTreeMap::new(),
             next_token: 1,
+            detail: std::collections::BTreeMap::new(),
             ended,
             dropped: 0,
             restarts: 0,
@@ -290,6 +294,14 @@ impl Adapter {
 
     pub fn status(&self, coord: u32) -> Option<(bool, String)> {
         self.status.get(&coord).cloned()
+    }
+
+    pub fn set_detail(&mut self, coord: u32, data: Value) {
+        self.detail.insert(coord, data);
+    }
+
+    pub fn detail(&self, coord: u32) -> Option<Value> {
+        self.detail.get(&coord).cloned()
     }
 
     /// Whether the child has stopped talking. The only signal worth trusting: a process can
@@ -528,6 +540,7 @@ mod tests {
             nodes: std::collections::BTreeMap::new(),
             status: std::collections::BTreeMap::new(),
             next_token: 1,
+            detail: std::collections::BTreeMap::new(),
             ended: Arc::new(AtomicBool::new(false)),
             dropped: 0,
             restarts: 0,
@@ -633,6 +646,19 @@ impl Adapters {
         }
     }
 
+    /// What the driver's own screen draws for this coordinator, if it has published any.
+    pub fn coordinator_detail(&self, driver_id: &str, coord: u32) -> Option<Value> {
+        let adapter = self.running.lock().get(driver_id).cloned()?;
+        let detail = adapter.lock().detail(coord);
+        detail
+    }
+
+    pub fn set_coordinator_detail(&self, driver_id: &str, coord: u32, data: Value) {
+        if let Some(adapter) = self.running.lock().get(driver_id).cloned() {
+            adapter.lock().set_detail(coord, data);
+        }
+    }
+
     /// Start an adapter that should be running and is not.
     ///
     /// Backoff is per driver and resets on a clean start. Without it, an adapter that dies
@@ -664,8 +690,9 @@ impl Adapters {
                     (std::time::Instant::now() + wait, restarts + 1),
                 );
                 self.open.remove(driver_id);
-                eprintln!(
-                    "{driver_id}: adapter exited, restarting in {}s",
+                tracing::warn!(
+                    driver = driver_id,
+                    "adapter exited, restarting in {}s",
                     wait.as_secs()
                 );
                 return None;
@@ -720,7 +747,7 @@ impl Adapters {
                     driver_id.to_string(),
                     (std::time::Instant::now() + wait, restarts + 1),
                 );
-                eprintln!("{driver_id}: could not start adapter: {e}");
+                tracing::error!(driver = driver_id, "could not start adapter: {e}");
                 None
             }
         }

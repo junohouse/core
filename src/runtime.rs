@@ -33,11 +33,6 @@ const MAX_DEPTH: u32 = 16;
 /// journal is a slow leak in the one process that must not have any.
 const MAX_JOURNAL: usize = 10_000;
 
-/// Recent operational logs are intentionally bounded and live in core rather than the browser.
-/// They are the immediate diagnostic trail for a device stream or driver; durable automation
-/// decisions remain in the separate automation audit.
-const MAX_LOGS: usize = 5_000;
-
 /// Hue event streams may be replayed when a socket reconnects. A repeat of one physical button
 /// report must not turn into a second `clicked` automation, especially when it toggles a light.
 const MAX_SEEN_HUE_BUTTON_REPORTS: usize = 1_000;
@@ -46,15 +41,6 @@ const MAX_SEEN_HUE_BUTTON_REPORTS: usize = 1_000;
 /// logs. Nobody scrolls to the two-hundredth one; if they have piled up that deep, nothing is
 /// reading them and the oldest are worth less than the newest.
 const MAX_NOTIFICATIONS: usize = 200;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LogEntry {
-    pub at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device: Option<DeviceId>,
-    pub level: String,
-    pub message: String,
-}
 
 /// Something the house wants to say to a person, held until they have seen it.
 ///
@@ -503,7 +489,6 @@ pub struct Runtime {
     /// State changes and rule firings waiting for the store. See [`Journalled`].
     journal: VecDeque<Journalled>,
     /// Recent driver, adapter, and wire diagnostics for the configurator's live Logs page.
-    logs: VecDeque<LogEntry>,
     /// Unread and recently-read messages for a person. See [`Notification`].
     ///
     /// ponytail: in memory, so a restart loses them. Acceptable because no notification is the
@@ -594,7 +579,13 @@ pub struct Runtime {
     /// [`Runtime::tick_adapters`] — which already holds `Runtime` — drains them. The reader also
     /// wakes the dedicated adapter-event thread, so a Zigbee AP report is not held until the
     /// next housekeeping pass.
-    inbox: Arc<Mutex<std::collections::VecDeque<crate::driver::Up>>>,
+    /// Frames parked by adapter reader threads, each with the driver that produced it.
+    ///
+    /// The driver id rides along because a frame does not say where it came from and, by the
+    /// time it is drained, the thread that knew is gone. Without it an adapter's own log lines
+    /// are attributed to nobody — which for Zigbee and Z-Wave means the two noisiest drivers in
+    /// a house are the two whose level cannot be turned down.
+    inbox: Arc<Mutex<std::collections::VecDeque<(String, crate::driver::Up)>>>,
     /// Set by an adapter reader after it has parked a frame in [`Self::inbox`]. Kept separate
     /// from the queue lock so a reader never waits for core to finish applying another report.
     adapter_wake: Arc<(Mutex<bool>, parking_lot::Condvar)>,
@@ -709,6 +700,12 @@ pub enum Timer {
 
 impl Runtime {
     pub fn new(proxies: ProxyRegistry) -> Self {
+        // Here as well as in `main`, because the Logs page is fed by the subscriber: without
+        // one installed, every line in the controller goes nowhere and the page is empty. A
+        // library installing a global subscriber is impolite, but this is not a library — and
+        // the alternative was a `junod::log::init()` that every binary, test and embedder had
+        // to remember, discovered by a log page that stayed blank. It is idempotent.
+        crate::log::init();
         Runtime {
             proxies,
             stated: BTreeMap::new(),
@@ -739,7 +736,6 @@ impl Runtime {
             unreachable_since: BTreeMap::new(),
             last_schedule_minute: None,
             journal: VecDeque::new(),
-            logs: VecDeque::new(),
             notifications: VecDeque::new(),
             next_notification: 0,
             seen_hue_button_reports: std::collections::BTreeSet::new(),
@@ -1100,7 +1096,7 @@ impl Runtime {
     fn journal_state(&mut self, binding: BindingId, key: &str, value: &Value) {
         if self.testing_mode() {
             let device = self.project.binding(binding).map(|item| item.device);
-            self.push_log(device, "info", format!("test: {key} → {value}"));
+            crate::log::state(device, &format!("test: {key} → {value}"));
             self.bump_revision();
             return;
         }
@@ -1114,7 +1110,7 @@ impl Runtime {
         // entries within seconds. Keep all other state transitions visible in real time.
         if !matches!(key, "last_report_at" | "last_contact_at" | "last_check_at") {
             let device = self.project.binding(binding).map(|item| item.device);
-            self.push_log(device, "info", format!("{key} → {value}"));
+            crate::log::state(device, &format!("{key} → {value}"));
         }
         self.bump_revision();
         if self.journal.len() >= MAX_JOURNAL {
@@ -1171,7 +1167,7 @@ impl Runtime {
         if self.testing_mode() {
             let device = self.project.binding(binding).map(|item| item.device);
             let detail = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
-            self.push_log(device, "info", format!("test event `{name}` {detail}"));
+            crate::log::state(device, &format!("test event `{name}` {detail}"));
             self.bump_revision();
             return;
         }
@@ -1180,7 +1176,7 @@ impl Runtime {
         }
         let device = self.project.binding(binding).map(|item| item.device);
         let detail = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
-        self.push_log(device, "info", format!("event `{name}` {detail}"));
+        crate::log::state(device, &format!("event `{name}` {detail}"));
         self.bump_revision();
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
@@ -1431,6 +1427,16 @@ impl Runtime {
         }
         let contracts = manifest.resolve_all(&self.proxies)?;
         let warnings = module.unsupported();
+        // What this driver's own output is worth, and whether it may be changed at all. Here
+        // rather than at install: a driver that was already installed is loaded on every start
+        // and would otherwise be adjustable only in the session it arrived in.
+        crate::log::declare(
+            &manifest.driver.id,
+            manifest
+                .driver
+                .log_level
+                .and_then(|level| crate::log::parse(level.as_str())),
+        );
         self.drivers.insert(
             manifest.driver.id.clone(),
             LoadedDriver {
@@ -2015,6 +2021,14 @@ impl Runtime {
                 .join("index.html"),
         )
         .ok()
+    }
+
+    /// What one coordinator's adapter last published about itself — see [`crate::driver::Up`]'s
+    /// `Detail`. `None` when the adapter has never sent one, which is every adapter but the
+    /// ones that ship a screen.
+    pub fn adapter_detail(&self, coord: DeviceId) -> Option<Value> {
+        let driver_id = self.project.device(coord).map(|d| d.driver_id.clone())?;
+        self.adapters.coordinator_detail(&driver_id, coord)
     }
 
     /// Every user-installable driver this controller can use — the list the configurator adds
@@ -3181,10 +3195,11 @@ impl Runtime {
 
     /// Keep a concise, live diagnostic line for the configurator.
     ///
-    /// This is deliberately separate from stderr (which remains useful to someone running the
-    /// service) and the durable automation audit (which records decisions rather than every
-    /// wire observation). A log line is observable operational state, so it wakes `/events` and
-    /// a Logs page can update without polling.
+    /// The line itself is [`crate::log`]'s — it goes to stderr and to the ring the Logs page
+    /// reads, in the same shape as everything else in the controller. What this adds is the
+    /// two things only the runtime knows: which driver a device belongs to, so the driver's
+    /// own level decides whether the line is kept at all, and that an operational line is
+    /// observable state, so `/events` wakes and a Logs page updates without polling.
     pub fn record_log(
         &mut self,
         device: Option<DeviceId>,
@@ -3201,26 +3216,37 @@ impl Runtime {
         level: impl Into<String>,
         message: impl Into<String>,
     ) {
-        if self.logs.len() >= MAX_LOGS {
-            self.logs.pop_front();
-        }
-        self.logs.push_back(LogEntry {
-            at: self.now(),
-            device,
-            level: level.into(),
-            message: message.into(),
-        });
+        let level = crate::log::parse(&level.into()).unwrap_or(tracing::Level::INFO);
+        crate::log::line(device, level, &message.into());
     }
 
-    /// Newest-first bounded operational log. `limit` is capped so a dashboard cannot turn a
-    /// diagnostic request into a large render while a busy mesh is reporting.
-    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
-        self.logs
-            .iter()
-            .rev()
-            .take(limit.min(MAX_LOGS))
-            .cloned()
-            .collect()
+    /// A line the *driver* said, held to that driver's level.
+    ///
+    /// The counterpart to [`Self::push_log`], and the distinction is the whole of the setting:
+    /// this is the driver talking about itself — what it sent, what came back, what it made of
+    /// a frame — and how much of it is worth keeping is somebody's choice. Wakes the revision
+    /// like any other observable line.
+    pub(crate) fn record_driver_log(
+        &mut self,
+        device: Option<DeviceId>,
+        level: tracing::Level,
+        message: &str,
+    ) {
+        let driver = device
+            .and_then(|id| self.project.device(id))
+            .map(|d| d.driver_id.clone());
+        match driver {
+            Some(driver) => crate::log::driver_line(&driver, device, level, message),
+            // A device that has already been forgotten by the time somebody says why. Nothing
+            // left to hold it to, so it is kept.
+            None => crate::log::line(device, level, message),
+        }
+        self.bump_revision();
+    }
+
+    /// Newest-first bounded operational log. See [`crate::log::recent`].
+    pub fn recent_logs(&self, limit: usize) -> Vec<crate::log::LogEntry> {
+        crate::log::recent(limit)
     }
 
     /// Say something to whoever is home. Returns the id, or `None` if this is a repeat.
@@ -3235,7 +3261,12 @@ impl Runtime {
     ///
     /// See [`Runtime::seen_hue_button_reports`] for the same problem solved at the wire.
     pub fn notify_user(
-        &mut self,
+    /// The line without the wake-up, for the callers that are about to bump the revision
+    /// themselves as part of committing whatever they are logging about.
+    ///
+    /// Always core's own voice, even when it names a device. No driver level applies: the way
+    /// to stop hearing that a bridge has gone offline must not be to turn its driver down.
+        &self,
         kind: impl Into<String>,
         device: Option<DeviceId>,
         title: impl Into<String>,
@@ -4550,8 +4581,10 @@ impl Runtime {
             let wake = Arc::clone(&self.adapter_wake);
             let started = self
                 .adapters
-                .ensure(driver_id, &decl, &cwd, &state, &decoders, move |frame| {
-                    inbox.lock().push_back(frame);
+                .ensure(driver_id, &decl, &cwd, &state, &decoders, {
+                    let id = driver_id.to_string();
+                    move |frame| {
+                    inbox.lock().push_back((id.clone(), frame));
                     // The frame is in the queue before notifying, so the worker can never wake
                     // to an empty queue because of this reader. Coalescing is intentional: one
                     // wake drains every report a busy Zigbee mesh delivered back-to-back.
@@ -4579,9 +4612,9 @@ impl Runtime {
             }
         }
 
-        let drained: Vec<crate::driver::Up> = self.inbox.lock().drain(..).collect();
-        for frame in drained {
-            self.apply_up(frame, &mut events);
+        let drained: Vec<(String, crate::driver::Up)> = self.inbox.lock().drain(..).collect();
+        for (driver, frame) in drained {
+            self.apply_up(&driver, frame, &mut events);
         }
 
         self.adapters.flush();
@@ -4598,6 +4631,7 @@ impl Runtime {
         let d = self.project.device(device)?;
         let manifest = self.drivers.get(&d.driver_id)?.manifest.clone();
         manifest
+                    }
             .property
             .iter()
             .find(|p| p.name.to_lowercase().ends_with("address"))
@@ -4607,7 +4641,7 @@ impl Runtime {
     }
 
     /// Turn one frame from an adapter into whatever it means here.
-    fn apply_up(&mut self, frame: crate::driver::Up, events: &mut Vec<Event>) {
+    fn apply_up(&mut self, driver: &str, frame: crate::driver::Up, events: &mut Vec<Event>) {
         use crate::driver::Up;
         // This is the adapter ingress boundary. Keep the decoded wire frame before a converter,
         // proxy contract, or state comparison can reject part of it: when a mesh device looks
@@ -4617,7 +4651,17 @@ impl Runtime {
         match frame {
             Up::Hello { .. } | Up::Result { .. } => {}
             Up::Log { level, message } => {
-                self.record_log(None, level.clone(), message.clone());
+                // The adapter's own line, held to the adapter driver's level like anything
+                // else it says. Not attributed to a device: an adapter speaks for a radio and
+                // everything behind it, and picking one of its nodes would be inventing a
+                // source.
+                crate::log::driver_line(
+                    driver,
+                    None,
+                    crate::log::parse(&level).unwrap_or(tracing::Level::INFO),
+                    &message,
+                );
+                self.bump_revision();
                 events.push(Event::Log {
                     device: 0,
                     level,
@@ -4701,6 +4745,18 @@ impl Runtime {
     /// Shared by [`crate::driver::Up::Present`] and [`HostCall::Present`], because an adapter in
     /// its own process and an in-process driver holding one socket are answering the same
     /// question and must reconcile identically. When they were two code paths only the adapter's
+            Up::Detail { coord, data } => {
+                // Straight into the adapter's cache and no further. Core does not know what a
+                // driver's screen draws and must not start guessing — this is the same
+                // arrangement as `Up::Config`, minus the persistence, because a live view of a
+                // radio is worthless the moment the process holding it restarts.
+                if let Some(driver_id) = self.project.device(coord).map(|d| d.driver_id.clone()) {
+                    self.adapters.set_coordinator_detail(&driver_id, coord, data);
+                }
+                // Nothing in the house changed, but the page watching this did. Without a
+                // redraw the configurator only notices when something else happens to touch it.
+                self.touched();
+            }
     /// had the settings refresh, and a native bridge's nodes went permanently stale.
     fn present_nodes(
         &mut self,
@@ -4880,7 +4936,9 @@ impl Runtime {
             _ => serde_json::to_string(frame)
                 .unwrap_or_else(|_| "[could not serialize frame]".into()),
         };
-        self.record_log(device, "debug", format!("raw {source} ← {payload}"));
+        // The driver's own wire, so the driver's level decides whether it is kept — this is
+        // the raw-printing case, and `debug` is what raw printing is worth.
+        self.record_driver_log(device, tracing::Level::DEBUG, &format!("raw {source} ← {payload}"));
     }
 
     /// The module and its driver id for a device. Returns an `Arc` clone so the caller can
@@ -4901,6 +4959,7 @@ impl Runtime {
         args: &Args,
     ) -> Result<Vec<Event>, DispatchError> {
         let mut events = Vec::new();
+            | Up::Detail { coord, .. }
         self.dispatch(binding, cmd, args, 0, &mut events)?;
         Ok(events)
     }
@@ -4917,6 +4976,13 @@ impl Runtime {
     fn launch_id_for(&self, device: DeviceId, cmd: &str, args: &Args) -> Option<Args> {
         if cmd != "launch_app" || args.contains_key("launch_id") {
             return None;
+            // Summarised, not redacted. A mesh's whole neighbour table is republished whenever
+            // anything on the radio moves, and written out in full it is tens of kilobytes a
+            // line — enough to push everything worth reading out of the log within a minute.
+            Up::Detail { coord, data } => {
+                let size = serde_json::to_string(data).map_or(0, |t| t.len());
+                format!(r#"{{\"f\":\"detail\",\"coord\":{coord},\"data\":\"[{size} bytes]\"}}"#)
+            }
         }
         let platform = self.manifest_of(device)?.driver.app_platform.as_deref()?;
         let app = args.get("app").and_then(|a| a.as_str())?;
@@ -5300,7 +5366,11 @@ impl Runtime {
                     events.push(e);
                 }
                 HostCall::Log { level, msg } => {
-                    self.record_log(Some(device), level.clone(), msg.clone());
+                    self.record_driver_log(
+                        Some(device),
+                        crate::log::parse(&level).unwrap_or(tracing::Level::INFO),
+                        &msg,
+                    );
                     events.push(Event::Log { device, level, msg });
                 }
                 // The hardware is gone at its source, so the device goes with it. `forget_device`

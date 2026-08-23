@@ -406,7 +406,10 @@ impl WasmDriver {
 
     fn dispatch(&self, request: &Request) -> Response {
         match self.try_dispatch(request) {
-            Ok(response) => response,
+            Ok(response) => {
+                self.drain_printed();
+                response
+            }
             Err(e) => {
                 // A trap poisons the store, and every subsequent call would fail against it.
                 // Rebuilding is safe precisely because a driver holds no state: everything a
@@ -431,6 +434,27 @@ impl WasmDriver {
                 }
                 Self::failed(format!("{}: {e:#}{detail}", self.inner.name))
             }
+        }
+    }
+
+    /// Whatever the driver wrote to stdout or stderr on the way through.
+    ///
+    /// A `println!` in a driver is not addressed to anybody and carries no level, so it is
+    /// taken as `debug` — a driver's own working-out, kept because it is often the only
+    /// account of what it thought it was doing, and held to that driver's level like anything
+    /// else it says. It used to be read only when the driver trapped, which meant a driver
+    /// that printed its way through a problem it survived printed into nothing.
+    ///
+    /// Not attributed to a device: this layer is the module, one instance of which serves
+    /// every device the package drives, and guessing which one printed would be a guess.
+    fn drain_printed(&self) {
+        let Ok(mut live) = self.inner.live.lock() else {
+            return;
+        };
+        let said = std::mem::take(&mut live.store.data_mut().said);
+        drop(live);
+        if !said.trim().is_empty() {
+            crate::log::driver_print(&self.driver_id, None, &said);
         }
     }
 

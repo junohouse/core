@@ -90,7 +90,7 @@ pub fn run(url: &str, store: Arc<Mutex<Store>>, api: String) {
             // off, or every deploy up there costs every house a minute of being unreachable.
             Ok(()) => backoff = RETRY_MIN,
             Err(e) => {
-                eprintln!("link: {e:#}");
+                tracing::warn!("{e:#}");
                 backoff = (backoff * 2).min(RETRY_MAX);
             }
         }
@@ -140,7 +140,7 @@ fn serve(url: &str, store: &Arc<Mutex<Store>>, api: &str) -> Result<()> {
 
     let (socket, _) = tungstenite::client::client_with_config(request, line, None)
         .map_err(|e| anyhow!("link handshake: {e}"))?;
-    println!("link: connected to {host} as site {}", identity.site_id);
+    tracing::info!("connected to {host} as site {}", identity.site_id);
 
     let socket: Socket = Arc::new(Mutex::new(socket));
     let streams: Arc<Mutex<HashMap<u64, Stream>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -202,7 +202,7 @@ fn pump(
         };
 
         let Some((header, body)) = decode(&bytes) else {
-            eprintln!("link: a frame arrived that is not a Juno frame; ignoring it");
+            tracing::warn!("a frame arrived that is not a Juno frame; ignoring it");
             continue;
         };
 
@@ -264,7 +264,7 @@ fn pump(
             "ping" => {
                 let _ = write(socket, &json!({ "t": "pong", "id": id }), &[]);
             }
-            other => eprintln!("link: ignoring a `{other}` frame"),
+            other => tracing::debug!("ignoring a `{other}` frame"),
         }
     }
 }

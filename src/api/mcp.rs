@@ -197,7 +197,7 @@ impl ServerHandler for House {
                         crate::runtime::Surface::Voice.tag(),
                     );
                     if let Err(e) = store.record_intent(&intent) {
-                        eprintln!("history: intent: {e:#}");
+                        tracing::error!("could not record the intent: {e:#}");
                     }
                 }
                 outcome

@@ -940,7 +940,7 @@ fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
             if let Ok(spec) = spec
                 && let Err(e) = io.mqtt_send(device, spec, &client_id, &topic, None)
             {
-                eprintln!("device {device}: reopening the MQTT connection: {e}");
+                tracing::warn!(device, "reopening the MQTT connection: {e}");
             }
         }
     }
@@ -965,7 +965,7 @@ fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
             at,
         );
         if let Err(e) = issued.apply(&mut rt) {
-            eprintln!("device {device}: MQTT message: {e}");
+            tracing::warn!(device, "MQTT message: {e}");
         }
     }
 }
@@ -1137,7 +1137,7 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         let mut io = io.lock();
         for (device, spec) in specs {
             if let Err(e) = io.reopen_stream(device, spec) {
-                eprintln!("device {device}: reopening the event stream: {e}");
+                tracing::warn!(device, "reopening the event stream: {e}");
             }
         }
     }
@@ -1498,7 +1498,7 @@ fn deliver_stream_frame(rt: &mut Runtime, device: DeviceId, args: &Args, at: i64
             Ok(outcome) => claimed |= !outcome.events.is_empty(),
             // `pump` already reports these; there was no reason for the streaming path to be
             // quieter about the same failure.
-            Err(e) => eprintln!("device {target}: event stream frame: {e}"),
+            Err(e) => tracing::warn!(device = target, "event stream frame: {e}"),
         }
     }
     claimed

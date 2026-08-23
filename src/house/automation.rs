@@ -986,8 +986,8 @@ impl Runtime {
         // ignored somebody. Said out loud rather than left to be inferred from a light that
         // did not come on — the codebase's own rule about caps that truncate.
         if !pending.is_empty() {
-            eprintln!(
-                "automation: stopped after {rounds} rounds with {} event(s) still to consider \
+            tracing::error!(
+                "stopped after {rounds} rounds with {} event(s) still to consider \
                  — a rule's actions are re-triggering rules, which is a loop rather than a \
                  workload. The rules involved will not have run.",
                 pending.len()

@@ -72,6 +72,7 @@ fn env_or(key: &str, fallback: impl Into<String>) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    junod::log::init();
     let listen = env_or("JUNO_LISTEN", "127.0.0.1:7421");
     let core = env_or("JUNO_CORE", "http://127.0.0.1:7420")
         .trim_end_matches('/')

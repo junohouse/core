@@ -163,6 +163,10 @@ impl From<ChannelArg> for junod::driver::catalog::Channel {
 }
 
 fn main() -> Result<()> {
+    // Before anything that could have something to say. Every subcommand here can load
+    // drivers or touch the store, and a diagnostic emitted before the subscriber exists goes
+    // nowhere at all — which is the one failure mode a logging change must not introduce.
+    junod::log::init();
     let cli = Cli::parse();
     let proxies = cli.proxies.clone();
 
@@ -520,7 +524,7 @@ fn main() -> Result<()> {
             if drivers.is_dir() {
                 let (loaded, failed) = rt.install_dir(&drivers, "package");
                 for problem in &failed {
-                    eprintln!("driver package failed to load: {problem}");
+                    tracing::error!("driver package failed to load: {problem}");
                 }
                 println!(
                     "{} driver package(s) from {}",
@@ -528,7 +532,7 @@ fn main() -> Result<()> {
                     drivers.display()
                 );
             } else {
-                eprintln!(
+                tracing::warn!(
                     "no driver packages at {} — nothing to drive",
                     drivers.display()
                 );
@@ -543,7 +547,7 @@ fn main() -> Result<()> {
             );
 
             for problem in rt.restore(&store)? {
-                eprintln!("restoring: {problem}");
+                tracing::warn!("restoring: {problem}");
             }
 
             // A group's contract is the intersection of its members', so it can only be worked

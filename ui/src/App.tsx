@@ -286,11 +286,12 @@ function LatestEvent({ project }: { project: Project }) {
 
   const read = useCallback(async () => {
     try {
-      // Skip `debug`: that level is the raw adapter frames, and one `present` inventory is a
-      // screenful of JSON that would sit here hiding the button press underneath it. What is
-      // wanted is what the house *did* — a press arriving, a state changing, a command going out.
+      // Skip `debug` and `trace`: those levels are the raw adapter frames and whatever a driver
+      // printed on its way through, and one `present` inventory is a screenful of JSON that
+      // would sit here hiding the button press underneath it. What is wanted is what the house
+      // *did* — a press arriving, a state changing, a command going out.
       const r = await api.logs(40);
-      setLatest(r.entries?.find((e) => e.level !== "debug") ?? null);
+      setLatest(r.entries?.find((e) => e.level !== "debug" && e.level !== "trace") ?? null);
     } catch {
       // The footer already says "reconnecting…" beside this. Keep the last line rather than
       // blanking it, so a brief hiccup does not erase what you were watching for.
