@@ -952,6 +952,22 @@ impl Project {
         }
     }
 
+    // -- order --------------------------------------------------------------------------
+
+    /// Put these rooms in this order. Rooms not named keep their place.
+    pub fn reorder_rooms(&mut self, order: &[RoomId]) {
+        reorder_in_place(&mut self.rooms, order, |room| room.id);
+    }
+
+    /// Put these devices in this order. Devices not named keep their place.
+    ///
+    /// The tree draws a room's devices by filtering this list, so a room's own order is a
+    /// subsequence of it — which is why reordering a subset in place is the operation, rather
+    /// than a per-room index that would have to be kept in step with which room a device is in.
+    pub fn reorder_devices(&mut self, order: &[DeviceId]) {
+        reorder_in_place(&mut self.devices, order, |device| device.id);
+    }
+
     // -- lookups ------------------------------------------------------------------------
 
     pub fn device(&self, id: DeviceId) -> Option<&Device> {
@@ -1182,5 +1198,73 @@ mod tests {
         );
 
         assert_eq!(project.rename_machine_named_navigators(&proxies), 0, "and only once");
+    }
+}
+
+/// Shuffle the named items into the given order without disturbing anything else.
+///
+/// The slots the named items occupy stay theirs; only which item sits in which slot changes. A
+/// list naming three of nine devices therefore reorders those three among their own three
+/// positions and leaves the other six exactly where they were — which is what a drag inside one
+/// room has to mean, since the caller has no business asserting anything about the other rooms.
+///
+/// An id in `order` that is not in `items` is ignored; an item not named keeps its place.
+fn reorder_in_place<T>(items: &mut Vec<T>, order: &[u32], id: impl Fn(&T) -> u32) {
+    let rank = |item: &T| order.iter().position(|o| *o == id(item));
+    if !items.iter().any(|item| rank(item).is_some()) {
+        return;
+    }
+    let mut moving: Vec<T> = Vec::new();
+    // `None` marks a slot one of the moving items came out of, so they can be poured back into
+    // exactly those positions.
+    let mut slots: Vec<Option<T>> = Vec::with_capacity(items.len());
+    for item in std::mem::take(items) {
+        if order.iter().any(|o| *o == id(&item)) {
+            slots.push(None);
+            moving.push(item);
+        } else {
+            slots.push(Some(item));
+        }
+    }
+    moving.sort_by_key(|item| rank(item).unwrap_or(usize::MAX));
+    let mut moving = moving.into_iter();
+    *items = slots
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| moving.next().expect("one moved item per hole")))
+        .collect();
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::reorder_in_place;
+
+    /// Ids stand in for whole devices; the point is which slot each ends up in.
+    fn ids(v: &[u32]) -> Vec<u32> {
+        v.to_vec()
+    }
+
+    #[test]
+    fn a_full_list_is_a_plain_reorder() {
+        let mut items = ids(&[1, 2, 3]);
+        reorder_in_place(&mut items, &[3, 1, 2], |n| *n);
+        assert_eq!(items, ids(&[3, 1, 2]));
+    }
+
+    #[test]
+    fn a_subset_moves_only_within_its_own_slots() {
+        // 2 and 4 occupy slots 1 and 3. Swapping them must not touch 1, 3 or 5.
+        let mut items = ids(&[1, 2, 3, 4, 5]);
+        reorder_in_place(&mut items, &[4, 2], |n| *n);
+        assert_eq!(items, ids(&[1, 4, 3, 2, 5]));
+    }
+
+    #[test]
+    fn unknown_ids_are_ignored_rather_than_dropping_anything() {
+        let mut items = ids(&[1, 2]);
+        reorder_in_place(&mut items, &[99, 2, 1], |n| *n);
+        assert_eq!(items, ids(&[2, 1]));
+        // And a list naming nothing present leaves the whole thing alone.
+        reorder_in_place(&mut items, &[99], |n| *n);
+        assert_eq!(items, ids(&[2, 1]));
     }
 }

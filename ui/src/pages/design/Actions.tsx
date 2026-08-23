@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, type DriverAction, type DriverActionArg } from "../../api";
-import { Tip } from "../../components/Dialogs";
+import { Tip, useDialog } from "../../components/Dialogs";
 
 /** What a device's driver can be asked to do beyond its proxy contract.
  *
@@ -79,6 +79,7 @@ function ActionRow({ device, action, settings = {}, onRan, onRemoved }: {
   // until they leave or send it.
   const [changed, setChanged] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const dialog = useDialog();
 
   useEffect(() => {
     const current = defaults(action, settings);
@@ -99,12 +100,18 @@ function ActionRow({ device, action, settings = {}, onRan, onRemoved }: {
   async function run() {
     // `confirm` is the driver's own flag, so the driver decides what deserves a question
     // rather than this file guessing from the name. `danger` decides how it is worded.
-    if (action.confirm) {
-      const what = action.danger
-        ? `${action.label}\n\n${action.description}\n\nThis cannot be undone.`
-        : `${action.label}\n\n${action.description}`;
-      if (!window.confirm(what)) return;
-    }
+    //
+    // The application's dialog rather than the browser's: `window.confirm` is unstyleable, on
+    // some platforms suppressed outright — a question that silently answers no — and the one
+    // remaining place in this UI that looked like it belonged to something else.
+    if (action.confirm && !await dialog.confirm({
+      title: action.label,
+      description: action.danger
+        ? `${action.description} This cannot be undone.`
+        : action.description,
+      confirmLabel: action.label,
+      danger: action.danger,
+    })) return;
     setBusy(true);
     const t = toast.loading(action.label);
     try {

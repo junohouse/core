@@ -652,8 +652,18 @@ export const api = {
   setParent: (device: number, parent: number) =>
     post<{ ok?: boolean; error?: string }>("/device/parent", { device, parent }),
 
-  removeDevice: (device: number) =>
-    post<{ ok?: boolean; error?: string }>("/device/remove", { device }),
+  /** `cascade` takes everything behind it as well, deepest first. Without it a bridge is
+   *  refused — its children would be left pointing at a parent that is gone — and the error
+   *  carries `children` so the caller can offer to take them rather than parse the sentence. */
+  removeDevice: (device: number, cascade = false) =>
+    post<{ ok?: boolean; error?: string; children?: number }>(
+      "/device/remove", cascade ? { device, cascade } : { device }),
+
+  /** The order rooms and devices are drawn in. A partial list reorders that subset among the
+   *  positions it already occupies, so one room's devices can be reordered without saying
+   *  anything about where the rest of the house sits. */
+  reorder: (order: { rooms?: number[]; devices?: number[] }) =>
+    post<{ ok?: boolean; error?: string }>("/project/order", order),
 
   setProperty: (device: number, name: string, value: unknown) =>
     post<{ ok?: boolean; error?: string }>("/device/property", { device, name, value }),

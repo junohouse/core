@@ -2543,13 +2543,19 @@ impl Runtime {
         }
 
         let bindings: Vec<BindingId> = self.project.bindings_of(device).map(|b| b.id).collect();
-        let rules = self
+        let touched = self
             .automations
             .iter()
             .filter(|a| crate::house::automation::mentions(a, &bindings))
             .count();
+        let before = self.automations.len();
 
         self.forget_device(device);
+        // Most rules that used it survive with that much of themselves removed; the ones that
+        // cannot run without it are gone. Both are worth saying, and saying "1 rule" about an
+        // edit reads as a deletion to the person who has to decide whether to rebuild it.
+        let dropped = before - self.automations.len();
+        let edited = touched - dropped;
         self.record_log(None, "info", format!("removed {name} — {reason}"));
         // Named "device_removed" rather than reusing "device_added"'s kind so a client can style
         // the two differently: one is an offer with a button, this one is already done.
@@ -2557,10 +2563,15 @@ impl Runtime {
             "device_removed",
             None,
             format!("{name} was removed"),
-            match rules {
-                0 => format!("{reason}. It has been taken out of the house."),
-                1 => format!("{reason}. It has been taken out of the house, with 1 rule that used it."),
-                n => format!("{reason}. It has been taken out of the house, with {n} rules that used it."),
+            {
+                let mut said = format!("{reason}. It has been taken out of the house");
+                if dropped > 0 {
+                    said += &format!(", with {dropped} rule(s) that could not run without it");
+                }
+                if edited > 0 {
+                    said += &format!("; {edited} other rule(s) kept, without it");
+                }
+                said + "."
             },
         );
     }
@@ -2591,9 +2602,23 @@ impl Runtime {
         // Its box on the connections diagram too, or the next device to be issued this id
         // opens on top of where the old one stood.
         self.project.wiring_layout.remove(&device);
-        // A rule pointing at a device that no longer exists would fail on every run.
-        self.automations
-            .retain(|a| !crate::house::automation::mentions(a, &bindings));
+        // A rule pointing at a device that no longer exists would fail on every run — but only
+        // the part of it that pointed there. `forget_bindings` edits the rule and says whether
+        // what is left can still run; a rule with no trigger or no action left is the only one
+        // that goes. Through `rules_mut` so the trigger index is recompiled: this used to write
+        // the field directly and left `program` dispatching at rules that were no longer there.
+        self.rules_mut()
+            .retain_mut(|a| crate::house::automation::forget_bindings(a, &bindings));
+
+        // Same rule for scenes: an "Evening" that set six fixtures should still set the five
+        // that are still there. One left with no steps at all does nothing when activated,
+        // which is worse than not being in the list — but only the ones this emptied, since a
+        // scene somebody has not filled in yet is theirs to finish.
+        self.project.scenes.retain_mut(|scene| {
+            let before = scene.steps.len();
+            scene.steps.retain(|step| !bindings.contains(&step.binding));
+            scene.steps.len() == before || !scene.steps.is_empty()
+        });
 
         // Removing a group releases its members rather than taking them with it — they are
         // ordinary lights that were being controlled together, and the grouping is the only
@@ -2638,6 +2663,21 @@ impl Runtime {
         if let Some(group) = was_in {
             self.recompute_group_contract(group);
         }
+    }
+
+    /// Remove a device and everything behind it, deepest first.
+    ///
+    /// A bridge on its own cannot go: its children would be left with a parent id that resolves
+    /// to nothing and an address they can only reach through it. So the choice is not "refuse or
+    /// strand" — it is "refuse, or take the subtree". Recursive rather than one level, because
+    /// an adapter holds radios which hold nodes, and stopping at the first level would strand
+    /// the third.
+    pub fn forget_subtree(&mut self, device: DeviceId) {
+        let children: Vec<DeviceId> = self.project.children_of(device).map(|d| d.id).collect();
+        for child in children {
+            self.forget_subtree(child);
+        }
+        self.forget_device(device);
     }
 
     /// Every loaded driver's manifest. What the controller can already drive, as opposed to

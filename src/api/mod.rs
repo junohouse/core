@@ -6096,16 +6096,66 @@ fn route(
             let Some(device) = req.get("device").and_then(Value::as_u64) else {
                 return json!({ "error": "device is required" });
             };
+            // Take everything behind it as well. Not the default: removing a hub is usually a
+            // mistake somebody is one click from making, and the devices behind it are the ones
+            // they would miss. Asked for explicitly, it is the only sane answer — the caller has
+            // been shown what goes.
+            let cascade = req
+                .get("cascade")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut rt = rt.lock();
             let device = device as u32;
             // Removing a bridge would strand everything behind it.
             let children = rt.project.children_of(device).count();
-            if children > 0 {
+            if children > 0 && !cascade {
                 return json!({
                     "error": format!("{children} device(s) live behind this one — remove them first"),
+                    // Named so a caller can offer to take them rather than parse the sentence.
+                    "children": children,
                 });
             }
-            rt.forget_device(device);
+            if cascade {
+                rt.forget_subtree(device);
+            } else {
+                rt.forget_device(device);
+            }
+            json!({ "ok": true })
+        }
+
+        // The order rooms and devices are drawn in, which is the installer's own order and not
+        // one this can derive. A house is walked in a sequence — front door, hall, living room —
+        // and a tree sorted by the order things happened to be adopted in is a tree nobody can
+        // find anything in.
+        //
+        // A partial list is a reorder of that subset in place: the positions those ids occupy
+        // stay theirs, and only their contents are shuffled. That is what lets the tree reorder
+        // one room's devices by sending that room's devices, without claiming anything about
+        // where every other device in the house sits.
+        ("POST", "/project/order") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let ids = |key: &str| -> Option<Vec<u32>> {
+                Some(
+                    req.get(key)?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as u32))
+                        .collect(),
+                )
+            };
+            let (rooms, devices) = (ids("rooms"), ids("devices"));
+            if rooms.is_none() && devices.is_none() {
+                return json!({ "error": "rooms and/or devices is required, as a list of ids" });
+            }
+            let mut rt = rt.lock();
+            if let Some(rooms) = rooms {
+                rt.project.reorder_rooms(&rooms);
+            }
+            if let Some(devices) = devices {
+                rt.project.reorder_devices(&devices);
+            }
             json!({ "ok": true })
         }
 

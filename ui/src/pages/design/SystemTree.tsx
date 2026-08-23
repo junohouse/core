@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { House, Plus, Router, TriangleAlert, Wand2 } from "lucide-react";
 import type { Device, Project, Room } from "../../api";
-import { dragPayload, draggedDevices } from "../../lib/dragsel";
+import {
+  DEVICE_DRAG, ROOM_DRAG, dragPayload, draggedDevices, draggedRoom, roomPayload,
+} from "../../lib/dragsel";
 import { activate, cx } from "../../lib/ui";
-import { ownedByItsParent } from "../../lib/project";
+import { ownedByItsParent, roomOf } from "../../lib/project";
 import { classIcon, RoomIcon, Twisty } from "../../components/icons";
 import { Tip } from "../../components/Dialogs";
 import { bridgesOf, devicesIn, summaryOf, unplacedOf } from "./tree";
@@ -22,13 +24,43 @@ function dragGhost(count: number): HTMLElement {
   return el;
 }
 
+/** Where in a row the pointer is: near an edge, or in the body of it.
+ *
+ *  A room row means two things to a drop. Over its middle it is a container — "put these devices
+ *  in the Kitchen" — and near its top or bottom edge it is a position, "the Kitchen goes here".
+ *  Splitting the row rather than adding a separate gutter between rows keeps the target big
+ *  enough to hit: a 4px gap is not a drop target anybody can land on.
+ *
+ *  `band` is the fraction of the row's height each edge claims. A device row passes 0.5, which
+ *  is to say it has no middle: nothing is dropped *into* a device.
+ */
+function edgeOf(e: React.DragEvent, band: number): "before" | "after" | null {
+  const box = e.currentTarget.getBoundingClientRect();
+  const down = (e.clientY - box.top) / (box.height || 1);
+  if (down < band) return "before";
+  if (down > 1 - band) return "after";
+  return null;
+}
+
+/** Where the thing being dragged will land. Zero net height, so rows do not shuffle under the
+ *  pointer as the line moves between them — the same trick the rule editor's zones use. */
+const Line = ({ indent }: { indent: number }) =>
+  <div className="drop-line" style={{ marginLeft: indent }} />;
+
+/** What a drop is carrying, read off the drag's types — `getData` is not readable until the
+ *  drop itself. See `dragsel`. */
+const carrying = (e: React.DragEvent) =>
+  e.dataTransfer.types.includes(ROOM_DRAG) ? "room"
+  : e.dataTransfer.types.includes(DEVICE_DRAG) ? "device"
+  : "driver";
+
 /** The house as it is: bridges, then rooms and what is in them, then anything nobody has
  *  filed yet. Selection, expansion and what a drag carries live above this — see
  *  `SystemDesign` — because a shift-range and the context menu both need them. */
 export function SystemTree({
   project, sel, marked, expanded, open, openBridges,
   onSelect, onPick, onExpand, onToggleRoom, onToggleBridges, onMenu,
-  onDropDevices, onDropDriver, onDeleteMarked, onAddRoom,
+  onDropDevices, onDropDriver, onMoveDevices, onMoveRoom, onDeleteMarked, onAddRoom,
 }: {
   project: Project;
   sel: Sel;
@@ -47,6 +79,9 @@ export function SystemTree({
   onMenu: (e: React.MouseEvent, t: MenuTarget) => void;
   onDropDevices: (ids: number[], roomTitle: string) => void;
   onDropDriver: (driverId: string, room: Room | null) => void;
+  /** Put these devices where the line was: next to `target`, and in its room if that differs. */
+  onMoveDevices: (ids: number[], target: number, edge: "before" | "after") => void;
+  onMoveRoom: (room: number, target: number, edge: "before" | "after") => void;
   onDeleteMarked: () => void;
   onAddRoom: () => void;
 }) {
@@ -55,6 +90,15 @@ export function SystemTree({
   // true answer to "which room", and every room row being the only target meant the gesture
   // needed a lie to complete.
   const [dropRoom, setDropRoom] = useState<number | "project" | null>(null);
+  // Where an insertion line is showing, if one is: the row it is against and which side. Kept
+  // apart from `dropRoom` because they are two different answers to the same gesture — a line
+  // means "here, in this order" and a highlighted room means "in there" — and showing both at
+  // once would leave the drop ambiguous at the moment somebody lets go.
+  const [dropAt, setDropAt] =
+    useState<{ kind: "room" | "device"; id: number; edge: "before" | "after" } | null>(null);
+  const clear = () => { setDropRoom(null); setDropAt(null); };
+  const lineAt = (kind: "room" | "device", id: number, edge: "before" | "after") =>
+    dropAt?.kind === kind && dropAt.id === id && dropAt.edge === edge;
   const bridges = bridgesOf(project);
   const unplaced = unplacedOf(project);
 
@@ -62,11 +106,16 @@ export function SystemTree({
   // `addTo`'s to decide — a bridge is placed nowhere, and anything else is told to pick a room
   // rather than being filed into whichever one was first in the list.
   const intoProject = {
-    onDragOver: (e: React.DragEvent) => { e.preventDefault(); setDropRoom("project"); },
+    onDragOver: (e: React.DragEvent) => {
+      if (carrying(e) === "room") return; // a room is ordered among rooms, not filed in the house
+      e.preventDefault();
+      setDropAt(null);
+      setDropRoom("project");
+    },
     onDragLeave: () => setDropRoom(null),
     onDrop: (e: React.DragEvent) => {
       e.preventDefault();
-      setDropRoom(null);
+      clear();
       const p = e.dataTransfer.getData("text/plain");
       // Devices are moved between rooms, and there is no room here to move them to.
       if (draggedDevices(p)) return;
@@ -122,7 +171,8 @@ export function SystemTree({
               <DeviceNode key={d.id} device={d} project={project} depth={1}
                           sel={sel} marked={marked} expanded={expanded}
                           onExpand={onExpand} onPick={onPick}
-                          onMenu={onMenu} />
+                          onMenu={onMenu} onMoveDevices={onMoveDevices}
+                          dropAt={dropAt} setDropAt={setDropAt} clearDrop={clear} />
             ))}
           </>
         )}
@@ -132,11 +182,13 @@ export function SystemTree({
           const isOpen = open.has(room.id);
           return (
             <div key={room.id}>
+              {lineAt("room", room.id, "before") && <Line indent={14} />}
               <div className={cx("tw-row",
                                  sel.kind === "room" && sel.id === room.id && "sel",
                                  dropRoom === room.id && "drop")}
                    style={{ paddingLeft: 14 }}
                    role="treeitem" tabIndex={0}
+                   draggable
                    aria-selected={sel.kind === "room" && sel.id === room.id}
                    aria-expanded={isOpen}
                    onKeyDown={(e) => activate(e, () => onSelect({ kind: "room", id: room.id }))}
@@ -145,11 +197,36 @@ export function SystemTree({
                      onMenu(e, { kind: "room", room });
                    }}
                    onClick={() => onSelect({ kind: "room", id: room.id })}
-                   onDragOver={(e) => { e.preventDefault(); setDropRoom(room.id); }}
+                   onDragStart={(e) => {
+                     e.dataTransfer.setData("text/plain", roomPayload(room.id));
+                     // Read during `dragover`, when the payload above is not. See `dragsel`.
+                     e.dataTransfer.setData(ROOM_DRAG, "");
+                   }}
+                   onDragEnd={clear}
+                   onDragOver={(e) => {
+                     e.preventDefault();
+                     // Only a room is ordered against a room. Devices and drivers go *in* one,
+                     // wherever on the row they were let go of — "put this bulb above the
+                     // Kitchen" is not a thing anybody means.
+                     const edge = carrying(e) === "room" ? edgeOf(e, 0.5) : null;
+                     if (edge) { setDropRoom(null); setDropAt({ kind: "room", id: room.id, edge }); }
+                     else { setDropAt(null); setDropRoom(carrying(e) === "room" ? null : room.id); }
+                   }}
                    onDragLeave={() => setDropRoom(null)}
                    onDrop={(e) => {
-                     e.preventDefault(); setDropRoom(null);
+                     e.preventDefault();
+                     clear();
                      const p = e.dataTransfer.getData("text/plain");
+                     const movedRoom = draggedRoom(p);
+                     if (movedRoom !== null) {
+                       // Measured again here rather than read back off `dropAt`. That state
+                       // exists to draw the line; taking the decision from it would make the
+                       // drop depend on a re-render having landed between the last `dragover`
+                       // and this, which is true in a real drag and not guaranteed.
+                       const edge = edgeOf(e, 0.5);
+                       if (edge && movedRoom !== room.id) onMoveRoom(movedRoom, room.id, edge);
+                       return;
+                     }
                      const dragged = draggedDevices(p);
                      if (dragged) onDropDevices(dragged, room.title);
                      else onDropDriver(p, room);
@@ -167,8 +244,12 @@ export function SystemTree({
                 <DeviceNode key={d.id} device={d} project={project} depth={1}
                             sel={sel} marked={marked} expanded={expanded}
                             onExpand={onExpand} onPick={onPick}
-                            onMenu={onMenu} />
+                            onMenu={onMenu} onMoveDevices={onMoveDevices}
+                            dropAt={dropAt} setDropAt={setDropAt} clearDrop={clear} />
               ))}
+              {/* After the room's devices, not after its header row: a room dropped "below the
+                  Kitchen" goes below the Kitchen and everything in it. */}
+              {lineAt("room", room.id, "after") && <Line indent={14} />}
             </div>
           );
         })}
@@ -185,7 +266,8 @@ export function SystemTree({
               <DeviceNode key={d.id} device={d} project={project} depth={1}
                           sel={sel} marked={marked} expanded={expanded}
                           onExpand={onExpand} onPick={onPick}
-                          onMenu={onMenu} />
+                          onMenu={onMenu} onMoveDevices={onMoveDevices}
+                          dropAt={dropAt} setDropAt={setDropAt} clearDrop={clear} />
             ))}
           </>
         )}
@@ -195,13 +277,17 @@ export function SystemTree({
   );
 }
 
+type DropAt = { kind: "room" | "device"; id: number; edge: "before" | "after" } | null;
+
 function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, onPick,
-                      onMenu, showRoom }: {
+                      onMenu, onMoveDevices, dropAt, setDropAt, clearDrop, showRoom }: {
   device: Device; project: Project; depth: number;
   sel: Sel; marked: Set<number>;
   expanded: Set<number>; onExpand: (id: number) => void;
   onPick: (id: number, e: React.MouseEvent | React.KeyboardEvent) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "device"; device: Device }) => void;
+  onMoveDevices: (ids: number[], target: number, edge: "before" | "after") => void;
+  dropAt: DropAt; setDropAt: (at: DropAt) => void; clearDrop: () => void;
   showRoom?: boolean;
 }) {
   const open = expanded.has(device.id);
@@ -230,12 +316,23 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   const nested = device.is_group ? device.members : device.children;
   const children = project.devices.filter((d) => nested.includes(d.id));
 
+  const indent = 14 + depth * 16;
+  // Only a row that is in a room takes an insertion line. Dropping *into* the Bridges group or
+  // "Not in a room" would have to unfile the device, and there is no way to say that — core's
+  // `/device/room` resolves a name and has no "none". So those rows are not targets at all,
+  // rather than targets that accept the drop and then quietly leave the row where it was. The
+  // other direction works: an unplaced device dropped between two Kitchen lights is filed there.
+  const orderable = !!roomOf(project, device);
+  const line = (edge: "before" | "after") =>
+    orderable && dropAt?.kind === "device" && dropAt.id === device.id && dropAt.edge === edge;
+
   return (
     <>
+      {line("before") && <Line indent={indent} />}
       <div className={cx("tw-row",
                          sel.kind === "device" && sel.id === device.id && "sel",
                          marked.has(device.id) && "marked")}
-           style={{ paddingLeft: 14 + depth * 16 }}
+           style={{ paddingLeft: indent }}
            draggable
            role="treeitem" tabIndex={0}
            aria-selected={sel.kind === "device" && sel.id === device.id}
@@ -243,9 +340,31 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
              // Dragging inside the selection takes all of it; dragging outside acts on that
              // row alone — the same rule the context menu below follows.
              e.dataTransfer.setData("text/plain", dragPayload(device.id, marked));
+             // Read during `dragover`, when the payload above is not. See `dragsel`.
+             e.dataTransfer.setData(DEVICE_DRAG, "");
              if (marked.has(device.id) && marked.size > 1) {
                e.dataTransfer.setDragImage(dragGhost(marked.size), 12, 12);
              }
+           }}
+           onDragEnd={clearDrop}
+           onDragOver={(e) => {
+             // No middle: nothing is dropped *into* a device, so the row is halves. A driver
+             // dragged out of the catalog is not offered a position — it has no place in the
+             // order until it exists — and a room is ordered against rooms, not against this.
+             if (carrying(e) !== "device" || !orderable) return;
+             e.preventDefault();
+             const edge = edgeOf(e, 0.5);
+             if (edge) setDropAt({ kind: "device", id: device.id, edge });
+           }}
+           onDrop={(e) => {
+             e.preventDefault();
+             clearDrop();
+             if (!orderable) return;
+             const dragged = draggedDevices(e.dataTransfer.getData("text/plain"));
+             const edge = edgeOf(e, 0.5);
+             // Dropping a row on itself is a click that wandered, not a move.
+             if (!dragged || !edge || dragged.includes(device.id)) return;
+             onMoveDevices(dragged, device.id, edge);
            }}
            onKeyDown={(e) => activate(e, () => onPick(device.id, e))}
            onContextMenu={(e) => {
@@ -308,7 +427,7 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
       </div>
 
       {open && device.bindings.length > 1 && device.bindings.map((b) => (
-        <div key={b.id} className="tw-row" style={{ paddingLeft: 14 + (depth + 1) * 16 }}>
+        <div key={b.id} className="tw-row" style={{ paddingLeft: indent + 16 }}>
           <span className="tw-tw" />
           <span className="tw-ic" style={{ opacity: .6 }}>{classIcon(b.kind, 12)}</span>
           <span className="tw-label" style={{ color: "var(--dim)" }}>{b.name}</span>
@@ -320,8 +439,11 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
       {open && children.map((c) => (
         <DeviceNode key={c.id} device={c} project={project} depth={depth + 1}
                     sel={sel} marked={marked} expanded={expanded} onExpand={onExpand}
-                    onPick={onPick} onMenu={onMenu} showRoom />
+                    onPick={onPick} onMenu={onMenu} onMoveDevices={onMoveDevices}
+                    dropAt={dropAt} setDropAt={setDropAt} clearDrop={clearDrop} showRoom />
       ))}
+      {/* Below everything this row owns, so "after the bridge" is after its children too. */}
+      {line("after") && <Line indent={indent} />}
     </>
   );
 }

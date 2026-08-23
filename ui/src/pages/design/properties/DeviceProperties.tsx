@@ -19,7 +19,7 @@ import { Row } from "./PropertyRow";
 import { Simulate } from "./Simulate";
 
 export function DeviceProperties({ device, project, refresh, room, onBrowse, onPair, onAddDriver,
-                            onGone, onOpenDevice }: {
+                            onGone, onOpenDevice, onRemove }: {
   device: Device; project: Project; refresh: () => void; room: Room | null;
   onBrowse: (device: number, driver: Driver) => void;
   /** Run the driver's own setup and write the answers onto this device. */
@@ -29,6 +29,10 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   onGone: () => void;
   /** Show another device — the bridge whose settings this one inherits. */
   onOpenDevice: (device: number) => void;
+  /** Remove it, asking first and naming whatever lives behind it. One implementation, in
+   *  `SystemDesign`, so this pane and the tree's context menu cannot disagree about what
+   *  removing a bridge means. */
+  onRemove: () => void;
 }) {
   const [tab, setTab] =
     useState<
@@ -271,7 +275,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                         <select value={device.parent ?? ""}
                                 onChange={async (e) => {
                                   const r = await api.setParent(device.id, Number(e.target.value));
-                                  if (r.error) alert(r.error); else refresh();
+                                  if (r.error) toast.error(r.error); else refresh();
                                 }}>
                           <option value="" disabled>choose a bridge</option>
                           {bridges.map((b) => (
@@ -320,10 +324,14 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
             )}
 
             <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
-              <button className="act danger" onClick={async () => {
-                const r = await api.removeDevice(device.id);
-                if (r.error) alert(r.error); else { onGone(); refresh(); }
-              }}>Remove device</button>
+              {/* This used to call the API straight and report a refusal through the browser's
+                  own `alert`, which in a dark UI looks like a phishing box and said only
+                  "remove them first" — leaving the person to work out what "them" was. */}
+              <button className="act danger" onClick={onRemove}>
+                {device.children.length > 0
+                  ? `Remove device and ${device.children.length} behind it`
+                  : "Remove device"}
+              </button>
             </div>
           </>
         )}

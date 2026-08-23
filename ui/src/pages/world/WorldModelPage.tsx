@@ -11,6 +11,7 @@ import { coveragePolygon, dragCoverage, dragMicrophoneUsbHeading, dragSpaceCorne
   spatialDeviceKind, microphoneUsbPoint, MICROPHONE_RANGE_METERS, pointBetweenFloors, poseAppearsOnFloor, poseOnFloor,
   type CoverageHandle } from "../../lib/world";
 import { OpenPlanFurniture } from "./OpenPlanFurniture";
+import { useDialog } from "../../components/Dialogs";
 
 type Tool = "select" | "space" | "wall" | "open" | "half_wall" | "door" | "window" | "archway" | "stairs" | "furniture" | "column";
 type Selection = { kind: "space"; id: string } | { kind: "boundary"; id: string }
@@ -56,6 +57,7 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
   project: Project; refresh: () => Promise<void>; simulation?: SpatialPreview | null;
   onCloseSimulation?: () => void;
 }) {
+  const dialog = useDialog();
   const [world, setWorld] = useState<WorldModel | null>(null);
   const [floorId, setFloorId] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>("select");
@@ -199,8 +201,8 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
   const changeFloor = (change: (current: WorldFloor) => WorldFloor, keepHistory = true) => update((current) => ({
     ...current, floors: current.floors.map((f) => f.id === floorId ? change(f) : f),
   }), keepHistory);
-  const askName = (label: string, current: string, apply: (name: string) => void) => {
-    const name = window.prompt(label, current)?.trim();
+  const askName = async (label: string, current: string, apply: (name: string) => void) => {
+    const name = await dialog.ask({ title: label, initial: current, confirmLabel: "Rename" });
     if (name) apply(name);
   };
   const renameSpace = (id: string, current: string) => askName("Room name", current, (name) =>
@@ -485,11 +487,15 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     }
     const end = point(event); const box = norm(start, end);
     if (tool === "space" && box.w >= 1 && box.h >= 1) {
-      const space: WorldSpace = { id: uid("space"), name: window.prompt("Room name", "New room")?.trim() || "New room", points: [
+      const space: WorldSpace = { id: uid("space"), name: "New room", points: [
         { x: box.x, y: box.y }, { x: box.x + box.w, y: box.y },
         { x: box.x + box.w, y: box.y + box.h }, { x: box.x, y: box.y + box.h },
       ], color: "", floor_texture: "", category: "" };
       changeFloor((f) => ({ ...f, spaces: [...f.spaces, space] })); setSelection({ kind: "space", id: space.id });
+      // Named after it exists rather than before it does. The dialog is asynchronous now, and
+      // holding the shape behind it meant a drag that ended in a cancelled prompt drew nothing
+      // at all — the rectangle you had just let go of simply vanished.
+      renameSpace(space.id, space.name);
     } else if (["wall", "open", "half_wall"].includes(tool)) {
       const horizontal = Math.abs(end.x - start.x) >= Math.abs(end.y - start.y);
       const wall: WorldBoundary = { id: uid("boundary"), start,
@@ -840,9 +846,13 @@ export function WorldModelPage({ project, refresh, simulation, onCloseSimulation
     a.click(); URL.revokeObjectURL(a.href);
   }
 
-  function clearFloor() {
+  async function clearFloor() {
     if (!floor) return;
-    if (!window.confirm(`Clear walls, spaces, stairs, and placed devices from ${floor.name}?`)) return;
+    if (!await dialog.confirm({
+      title: `Clear ${floor.name}?`,
+      description: "Walls, spaces, stairs and placed devices all go.",
+      confirmLabel: "Clear", danger: true,
+    })) return;
     update((current) => {
       const placements = Object.fromEntries(Object.entries(current.placements).flatMap(([id, pose]) => {
         const additional = (pose.additional_floor_ids ?? []).filter((candidate) => candidate !== floor.id);

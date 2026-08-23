@@ -217,6 +217,80 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     refresh();
   }
 
+  /** Drop between two rows: put these devices there, and in that row's room if it differs.
+   *
+   *  Both halves of one gesture. Dragging a bulb from the Hall to sit between two Kitchen lights
+   *  is obviously a move to the Kitchen; doing only the reorder would leave it drawn in the Hall
+   *  in a position nobody can see, which reads as the drag having failed.
+   *
+   *  The order is the whole device list with the dragged ones lifted out and put back at the
+   *  target, rather than just the room's — a device arriving from another room has no position
+   *  in this room's list to reorder within. */
+  async function placeDevices(ids: number[], target: number, edge: "before" | "after") {
+    const into = roomOf(project, project.devices.find((d) => d.id === target)!);
+    const moving = ids.filter((id) => {
+      const device = project.devices.find((d) => d.id === id);
+      return device && into && roomOf(project, device)?.id !== into.id;
+    });
+    // Order first. `moveDevices` refreshes, and reordering against a project the tree has
+    // already redrawn from would be computing positions in the list somebody is looking at.
+    const order = project.devices.map((d) => d.id).filter((id) => !ids.includes(id));
+    const at = order.indexOf(target) + (edge === "after" ? 1 : 0);
+    order.splice(at, 0, ...ids);
+    const r = await api.reorder({ devices: order });
+    if (r.error) { setErr(r.error); return; }
+    if (moving.length) await moveDevices(moving, into!.title);
+    else refresh();
+  }
+
+  /** Rooms in the order the house is walked, which is not the order they were added in. */
+  async function placeRoom(room: number, target: number, edge: "before" | "after") {
+    const order = project.rooms.map((r) => r.id).filter((id) => id !== room);
+    const at = order.indexOf(target) + (edge === "after" ? 1 : 0);
+    order.splice(at, 0, room);
+    const r = await api.reorder({ rooms: order });
+    if (r.error) setErr(r.error); else refresh();
+  }
+
+  /** Every device behind this one, at every level. What a cascading remove is about to take,
+   *  which is the list somebody has to be shown before they agree to it. */
+  function behind(device: Device): Device[] {
+    const kids = project.devices.filter((d) => d.parent === device.id);
+    return kids.flatMap((k) => [k, ...behind(k)]);
+  }
+
+  /** Remove one device, taking whatever lives behind it once that has been agreed to.
+   *
+   *  A bridge cannot go on its own — its children would be left with a parent id resolving to
+   *  nothing — and the old answer was a menu item greyed out with no explanation and, in the
+   *  properties pane, a browser `alert` saying to remove them first. Both left the person to
+   *  work out what "them" meant and delete a dozen rows by hand. This says what goes and does it.
+   */
+  async function removeDevice(device: Device) {
+    const kids = behind(device);
+    if (kids.length && !await dialog.confirm({
+      title: `Remove ${device.name} and the ${kids.length} device`
+        + `${kids.length === 1 ? "" : "s"} behind it?`,
+      description: kids.map((k) => k.name).join(", ")
+        + ". They cannot stay without it — it is how they are reached.",
+      confirmLabel: `Remove all ${kids.length + 1}`, danger: true,
+    })) return;
+    if (!kids.length && !await dialog.confirm({
+      title: `Remove ${device.name}?`,
+      description: "Its scenes and rules keep working without it; anything that was only "
+        + "about this device goes with it.",
+      confirmLabel: "Remove", danger: true,
+    })) return;
+
+    const r = await api.removeDevice(device.id, kids.length > 0);
+    if (r.error) toast.error(`${device.name}: ${r.error}`);
+    else toast.success(kids.length
+      ? `Removed ${device.name} and ${kids.length} behind it`
+      : `Removed ${device.name}`);
+    if (sel.kind === "device" && sel.id === device.id) setSel({ kind: "project" });
+    refresh();
+  }
+
   /** Make a group out of the selection. The name is asked for up front because "Group" with a
    *  number after it is not something anyone would say out loud, and the whole point of a
    *  group is being able to ask for it by name. */
@@ -302,19 +376,34 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     if (ids.length === 0) return;
     const named = ids
       .map((id) => project.devices.find((d) => d.id === id)?.name ?? String(id));
+    // Anything behind a selected bridge that was not itself selected. It goes too — it cannot
+    // stay — so it is named here rather than discovered afterwards.
+    const alsoGoing = ids
+      .flatMap((id) => {
+        const device = project.devices.find((d) => d.id === id);
+        return device ? behind(device) : [];
+      })
+      .filter((d) => !ids.includes(d.id));
     if (!await dialog.confirm({
       title: `Remove ${ids.length} devices?`,
-      description: named.join(", "),
+      description: alsoGoing.length
+        ? `${named.join(", ")}. Also, behind them: `
+          + `${[...new Set(alsoGoing.map((d) => d.name))].join(", ")}.`
+        : named.join(", "),
       confirmLabel: "Remove", danger: true,
     })) return;
 
-    // Children first: core refuses to remove a bridge while anything is still behind it, so
-    // removing a bridge and its bulbs together only works in that order.
+    // Children first, and cascading: core refuses to remove a bridge while anything is still
+    // behind it, so a selection holding a bridge and its bulbs only works in that order — and
+    // one holding a bridge whose bulbs were *not* selected only works by taking them too, which
+    // the confirmation above listed by name.
     const depth = (id: number) =>
       project.devices.find((d) => d.id === id)?.children.length ?? 0;
     const failed: string[] = [];
     for (const id of ids.sort((a, b) => depth(a) - depth(b))) {
-      const r = await api.removeDevice(id);
+      // Already gone, taken by a bridge earlier in the run.
+      if (!project.devices.some((d) => d.id === id)) continue;
+      const r = await api.removeDevice(id, true);
       if (r.error) failed.push(`${project.devices.find((d) => d.id === id)?.name}: ${r.error}`);
     }
     setMarked(new Set());
@@ -413,14 +502,14 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                onSelect: () => ungroup(device) }]
           : []),
         { divider: true, label: "" },
-        { label: "Remove device", icon: <Trash2 size={14} />, danger: true,
-          disabled: device.children.length > 0,
-          onSelect: async () => {
-            const r = await api.removeDevice(device.id);
-            if (r.error) toast.error(`${device.name}: ${r.error}`);
-            else toast.success(`Removed ${device.name}`);
-            refresh();
-          } },
+        // Not disabled for a bridge any more. A greyed-out item explains nothing and leaves
+        // the person to delete a dozen rows by hand; `removeDevice` names what goes and offers
+        // to take it.
+        { label: device.children.length > 0
+            ? `Remove device and ${device.children.length} behind it`
+            : "Remove device",
+          icon: <Trash2 size={14} />, danger: true,
+          onSelect: () => removeDevice(device) },
       ];
     }
 
@@ -474,6 +563,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                   onToggleBridges={() => setOpenBridges(!openBridges)}
                   onMenu={menu.show}
                   onDropDevices={moveDevices} onDropDriver={addTo}
+                  onMoveDevices={placeDevices} onMoveRoom={placeRoom}
                   onDeleteMarked={removeMarked} onAddRoom={() => setNewRoom(true)} />
 
       {/* ---- properties ------------------------------------------------------------ */}
@@ -492,7 +582,8 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                                   setWizard({ driver, room: "", applyTo: d })}
                                 onAddDriver={addTo}
                                 onGone={() => setSel({ kind: "project" })}
-                                onOpenDevice={(id) => setSel({ kind: "device", id })} />
+                                onOpenDevice={(id) => setSel({ kind: "device", id })}
+                                onRemove={() => removeDevice(selectedDevice)} />
             : <ProjectProperties project={project} refresh={refresh} />}
       </div>
 

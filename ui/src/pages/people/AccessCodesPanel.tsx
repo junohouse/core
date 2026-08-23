@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Check, Clipboard, KeyRound, RefreshCw, RotateCw, ShieldAlert, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, type AccessCode, type AccessCodes, type Person } from "../../api";
+import { useDialog } from "../../components/Dialogs";
 
 type Props = {
   people: Person[];
@@ -21,6 +22,7 @@ function describePolicy(code: AccessCode): string {
 }
 
 export function AccessCodesPanel({ people, selected }: Props) {
+  const dialog = useDialog();
   const [directory, setDirectory] = useState<AccessCodes>(emptyDirectory);
   const [problem, setProblem] = useState("");
   const [loading, setLoading] = useState(true);
@@ -115,7 +117,11 @@ export function AccessCodesPanel({ people, selected }: Props) {
   }
 
   async function remove(code: AccessCode) {
-    if (!window.confirm(`Remove ${code.label} from ${selected?.name ?? "this person"}?`)) return;
+    if (!await dialog.confirm({
+      title: `Remove ${code.label}?`,
+      description: `From ${selected?.name ?? "this person"}. They will not be able to use it again.`,
+      confirmLabel: "Remove", danger: true,
+    })) return;
     setBusy(code.id);
     try {
       const answer = await api.removeAccessCode(code.id);
