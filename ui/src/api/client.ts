@@ -11,10 +11,10 @@ import type {
   DeviceWiring, Driver, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, DriverLogLevel, Notification, Floorplan,
-  AiTurn, AiConversation, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
+  AiTurn, AiConversation, AiSystemDocument, AiSystemTool, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
-  Sighted, SystemStats, Agents, Person, AccessCode, AccessCodes, AiHealth, VoicePosition,
+  Sighted, SystemStats, Agents, Person, AccessCode, AccessCodes, AiHealth, ReasoningHealth, VoicePosition,
   NativeGroupResponse,
 } from "./types";
 import { enrolmentForm } from "../lib/people";
@@ -45,6 +45,48 @@ const post = <T>(path: string, body: unknown) =>
 function aiBase(): string {
   const selected = new URLSearchParams(window.location.search).get("ai");
   return (selected || `http://${window.location.hostname}:7101`).replace(/\/+$/, "");
+}
+
+async function reasoningHealth(): Promise<ReasoningHealth> {
+  const path = `${aiBase()}/health`;
+  let response: Response;
+  try {
+    response = await fetch(path);
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const answer = await response.json().catch(() => ({})) as Partial<ReasoningHealth> & { error?: string };
+  if (!response.ok || answer.service !== "juno-ai") {
+    throw new Error(answer.error || `${path} is not the Juno AI service`);
+  }
+  return {
+    ok: answer.ok === true,
+    service: answer.service,
+    model_route: answer.model_route || "unknown",
+    api_key_configured: answer.api_key_configured === true,
+  };
+}
+
+/** Submit-only credential boundary. No companion method can retrieve the stored value. */
+async function submitAiApiKey(api_key: string): Promise<{ ok?: boolean; configured?: boolean; error?: string }> {
+  const path = `${aiBase()}/config/api-key`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ api_key }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const answer = await response.json().catch(() => ({})) as {
+    ok?: boolean; configured?: boolean; error?: string;
+  };
+  if (!response.ok || answer.ok !== true) {
+    throw new Error(answer.error || `${path}: ${response.status}`);
+  }
+  return answer;
 }
 
 /** Voice owns STT, TTS, speaker identity, enrolment and physical microphone arrays. It stays on
@@ -383,6 +425,8 @@ export const api = {
     post<{ ok?: boolean; error?: string }>("/access-codes/remove", { code }),
 
   voiceHealth,
+  reasoningHealth,
+  submitAiApiKey,
   recordReSpeaker,
   identifyReSpeaker,
   enrolVoice,
@@ -451,6 +495,18 @@ export const api = {
   ),
   contextGraph: (person?: string) => json<ContextGraph>(
     `/context/graph${person ? `?person=${encodeURIComponent(person)}` : ""}`,
+  ),
+  aiSystem: (context: { scope: "room" | "house"; room?: string; daypart?: string; person?: string }) => {
+    const query = new URLSearchParams({ scope: context.scope });
+    if (context.room) query.set("room", context.room);
+    if (context.daypart) query.set("daypart", context.daypart);
+    if (context.person) query.set("person", context.person);
+    return json<AiSystemDocument>(`/ai-system?${query}`);
+  },
+  saveAiSystem: (configuration: { scope: "room" | "house"; template: string;
+    tools: Pick<AiSystemTool, "name" | "enabled" | "description" | "parameters">[];
+    reset_all?: boolean }) => post<{ ok?: boolean; updated_at?: number; error?: string }>(
+    "/ai-system", configuration,
   ),
   beginAiTestProject: () => post<{ ok?: boolean; token?: string; testing_mode?: boolean; error?: string }>(
     "/tests/project/begin", {},

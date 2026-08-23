@@ -486,6 +486,92 @@ fn saved_benchmark_revisions_live_in_core_without_candidate_output() {
 }
 
 #[test]
+fn editable_ai_system_configuration_is_active_and_durable() {
+    let store = Arc::new(Mutex::new(Store::memory().expect("AI configuration store")));
+    let first = start_with(Some(Arc::clone(&store)));
+    let defaults = get_json(first, "/ai-system?scope=room");
+    assert_eq!(defaults["scope"], "room");
+    assert_eq!(defaults["customized"], false);
+    assert!(
+        defaults["template"]
+            .as_str()
+            .is_some_and(|template| template.contains("{{runtime_context}}"))
+    );
+    assert_eq!(defaults["fields"].as_array().map(Vec::len), Some(9));
+
+    let mut tools = defaults["tools"].clone();
+    let tool_list = tools.as_array_mut().expect("editable tool list");
+    let disabled_name = tool_list[0]["name"].as_str().unwrap().to_string();
+    tool_list[0]["enabled"] = json!(false);
+    tool_list[1]["description"] = json!("A deliberately customized model-facing description.");
+    let template = "CUSTOM HOUSE MANAGER\n{{house_name}}\n{{runtime_context}}";
+    let saved = post_json(
+        first,
+        "/ai-system",
+        json!({ "scope": "room", "template": template, "tools": tools }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let active = get_json(first, "/ai-system?scope=room");
+    assert_eq!(active["customized"], true);
+    assert!(
+        active["active_prompt"]
+            .as_str()
+            .is_some_and(|prompt| prompt.starts_with("CUSTOM HOUSE MANAGER"))
+    );
+    assert!(
+        !get_json(first, "/tools")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == disabled_name)
+    );
+
+    let restarted = start_with(Some(Arc::clone(&store)));
+    let durable = get_json(restarted, "/ai-system?scope=room");
+    assert_eq!(durable["template"], template);
+    assert_eq!(
+        get_json(restarted, "/prompt?scope=room")["prompt"],
+        durable["active_prompt"]
+    );
+
+    let mut invalid_tools = durable["tools"].clone();
+    invalid_tools.as_array_mut().unwrap()[0]["parameters"]["type"] = json!("string");
+    let invalid = post_json(
+        restarted,
+        "/ai-system",
+        json!({ "scope": "room", "template": template, "tools": invalid_tools }),
+    );
+    assert!(
+        invalid["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("type") && error.contains("object"))
+    );
+    assert_eq!(
+        get_json(restarted, "/ai-system?scope=room")["template"],
+        template
+    );
+
+    assert_eq!(
+        post_json(
+            restarted,
+            "/ai-system",
+            json!({ "scope": "room", "template": "", "tools": [], "reset_all": true }),
+        )["ok"],
+        true
+    );
+    let reset = get_json(restarted, "/ai-system?scope=room");
+    assert_eq!(reset["customized"], false);
+    assert!(
+        reset["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["enabled"] == true && tool["customized"] == false)
+    );
+}
+
+#[test]
 fn browser_ai_test_project_knowledge_is_restored_after_its_oracle_reads_it() {
     let store = Arc::new(Mutex::new(Store::memory().unwrap()));
     let server = start_with(Some(Arc::clone(&store)));

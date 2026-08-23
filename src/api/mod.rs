@@ -28,6 +28,8 @@
 //!   GET  /tools                 tool definitions, OpenAI function-calling shape
 //!   GET  /prompt?room=...       the system prompt for a room
 //!        &scope=house           the whole-house prompt, for the frontier tier
+//!   GET  /ai-system             editable prompt template, resolved fields and tool definitions
+//!   POST /ai-system             validate and atomically activate that model-facing configuration
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"...", "said":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
 //!   POST /conversation/context  durable, relevance-bounded prompt history and live references
@@ -801,6 +803,7 @@ async fn json_route(
             path.as_str(),
             "/geocode/address"
                 | "/prompt"
+                | "/ai-system"
                 | "/memories/match"
                 | "/conversation/context"
                 | "/conversation/turn"
@@ -1665,6 +1668,288 @@ fn benchmark_case(value: &Value) -> Result<Value, String> {
     clean.remove("result");
     clean.remove("verdict");
     Ok(Value::Object(clean))
+}
+
+const AI_SYSTEM_CONFIG_KEY: &str = "ai_system_config_v1";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct StoredAiSystemConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    room_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    house_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<StoredAiToolOverride>,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoredAiToolOverride {
+    name: String,
+    enabled: bool,
+    description: String,
+    parameters: Value,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AiSystemSave {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    template: String,
+    #[serde(default)]
+    tools: Vec<StoredAiToolOverride>,
+    #[serde(default)]
+    reset_all: bool,
+}
+
+fn read_ai_system_config(
+    store: Option<&Arc<Mutex<crate::house::store::Store>>>,
+) -> Result<StoredAiSystemConfig, String> {
+    let Some(store) = store else {
+        return Ok(StoredAiSystemConfig::default());
+    };
+    let raw = store
+        .lock()
+        .meta(AI_SYSTEM_CONFIG_KEY)
+        .map_err(|error| format!("could not read AI configuration: {error}"))?;
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("stored AI configuration is invalid: {error}"))
+        .map(|config| config.unwrap_or_default())
+}
+
+fn default_tool_documents() -> Vec<Value> {
+    ai::tools().as_array().cloned().unwrap_or_default()
+}
+
+fn tool_name(tool: &Value) -> &str {
+    tool.get("function")
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn effective_tools(config: &StoredAiSystemConfig) -> Value {
+    let overrides = config
+        .tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    Value::Array(
+        default_tool_documents()
+            .into_iter()
+            .filter_map(|mut tool| {
+                if let Some(configured) = overrides.get(tool_name(&tool)) {
+                    if !configured.enabled {
+                        return None;
+                    }
+                    if let Some(function) = tool.get_mut("function").and_then(Value::as_object_mut)
+                    {
+                        function.insert("description".into(), json!(&configured.description));
+                        function.insert("parameters".into(), configured.parameters.clone());
+                    }
+                }
+                Some(tool)
+            })
+            .collect(),
+    )
+}
+
+fn tool_editor_documents(config: &StoredAiSystemConfig) -> Vec<Value> {
+    let overrides = config
+        .tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    default_tool_documents()
+        .into_iter()
+        .map(|tool| {
+            let name = tool_name(&tool);
+            let function = tool.get("function").and_then(Value::as_object);
+            let default_description = function
+                .and_then(|value| value.get("description"))
+                .cloned()
+                .unwrap_or_else(|| json!(""));
+            let default_parameters = function
+                .and_then(|value| value.get("parameters"))
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object" }));
+            let configured = overrides.get(name).copied();
+            let enabled = configured.map(|value| value.enabled).unwrap_or(true);
+            let description = configured
+                .map(|value| json!(&value.description))
+                .unwrap_or_else(|| default_description.clone());
+            let parameters = configured
+                .map(|value| value.parameters.clone())
+                .unwrap_or_else(|| default_parameters.clone());
+            json!({
+                "name": name,
+                "mode": tool.get("x-juno-mode").and_then(Value::as_str).unwrap_or("write"),
+                "enabled": enabled,
+                "description": description,
+                "parameters": parameters,
+                "default_description": default_description,
+                "default_parameters": default_parameters,
+                "customized": !enabled || configured.is_some_and(|value| {
+                    json!(&value.description) != default_description || value.parameters != default_parameters
+                }),
+            })
+        })
+        .collect()
+}
+
+fn configured_prompt(
+    rt: &Runtime,
+    config: &StoredAiSystemConfig,
+    current_room: Option<crate::house::project::RoomId>,
+    daypart: Option<ai::Daypart>,
+    person: Option<&str>,
+    whole_house: bool,
+) -> Result<String, String> {
+    let default = ai::prompt_template(whole_house);
+    let template = if whole_house {
+        config.house_template.as_deref()
+    } else {
+        config.room_template.as_deref()
+    }
+    .unwrap_or(&default);
+    let fields = ai::prompt_template_fields(rt, current_room, daypart, person, whole_house);
+    ai::render_prompt_template(template, &fields)
+}
+
+fn ai_system_document(
+    rt: &Runtime,
+    config: &StoredAiSystemConfig,
+    current_room: Option<crate::house::project::RoomId>,
+    daypart: Option<ai::Daypart>,
+    person: Option<&str>,
+    whole_house: bool,
+) -> Value {
+    let default_template = ai::prompt_template(whole_house);
+    let template = if whole_house {
+        config.house_template.as_deref()
+    } else {
+        config.room_template.as_deref()
+    }
+    .unwrap_or(&default_template);
+    let fields = ai::prompt_template_fields(rt, current_room, daypart, person, whole_house);
+    match ai::render_prompt_template(template, &fields) {
+        Ok(active_prompt) => json!({
+            "scope": if whole_house { "house" } else { "room" },
+            "template": template,
+            "default_template": default_template,
+            "customized": template != default_template,
+            "active_prompt": active_prompt,
+            "fields": fields,
+            "tools": tool_editor_documents(config),
+            "updated_at": config.updated_at,
+        }),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
+fn validate_tool_parameters(name: &str, parameters: &Value) -> Result<(), String> {
+    let Some(schema) = parameters.as_object() else {
+        return Err(format!("tool `{name}` parameters must be a JSON object"));
+    };
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(format!(
+            "tool `{name}` parameter schema must declare `type` as `object`"
+        ));
+    }
+    if schema
+        .get("properties")
+        .is_some_and(|properties| !properties.is_object())
+    {
+        return Err(format!(
+            "tool `{name}` parameter schema `properties` must be an object"
+        ));
+    }
+    if schema.get("required").is_some_and(|required| {
+        !required
+            .as_array()
+            .is_some_and(|fields| fields.iter().all(Value::is_string))
+    }) {
+        return Err(format!(
+            "tool `{name}` parameter schema `required` must be an array of field names"
+        ));
+    }
+    Ok(())
+}
+
+fn normalized_ai_system_config(
+    rt: &Runtime,
+    mut current: StoredAiSystemConfig,
+    request: AiSystemSave,
+) -> Result<StoredAiSystemConfig, String> {
+    if request.reset_all {
+        return Ok(StoredAiSystemConfig {
+            updated_at: crate::house::automation::unix_now(),
+            ..Default::default()
+        });
+    }
+    let whole_house = match request.scope.as_str() {
+        "room" => false,
+        "house" => true,
+        _ => return Err("scope must be `room` or `house`".into()),
+    };
+    let fields = ai::prompt_template_fields(
+        rt,
+        rt.project.rooms.first().map(|room| room.id),
+        None,
+        None,
+        whole_house,
+    );
+    ai::render_prompt_template(&request.template, &fields)?;
+    let default_template = ai::prompt_template(whole_house);
+    let stored_template = (request.template != default_template).then_some(request.template);
+    if whole_house {
+        current.house_template = stored_template;
+    } else {
+        current.room_template = stored_template;
+    }
+
+    let defaults = default_tool_documents();
+    let default_names = defaults
+        .iter()
+        .map(tool_name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let incoming_names = request
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if incoming_names.len() != request.tools.len() || incoming_names != default_names {
+        return Err("tools must contain every built-in tool exactly once".into());
+    }
+    let mut overrides = Vec::new();
+    for tool in request.tools {
+        if tool.description.chars().count() > 8_000 {
+            return Err(format!("tool `{}` description is too long", tool.name));
+        }
+        validate_tool_parameters(&tool.name, &tool.parameters)?;
+        let default = defaults
+            .iter()
+            .find(|candidate| tool_name(candidate) == tool.name)
+            .expect("the name set was checked");
+        let function = default["function"]
+            .as_object()
+            .expect("Core tools have functions");
+        let default_description = function["description"].as_str().unwrap_or_default();
+        let default_parameters = &function["parameters"];
+        if !tool.enabled
+            || tool.description != default_description
+            || &tool.parameters != default_parameters
+        {
+            overrides.push(tool);
+        }
+    }
+    current.tools = overrides;
+    current.updated_at = crate::house::automation::unix_now();
+    Ok(current)
 }
 
 /// Rooms named by id or by what people call them, in one place.
@@ -2704,7 +2989,51 @@ fn route(
             None => json!({ "error": "id is required" }),
         },
 
-        ("GET", "/tools") => ai::tools(),
+        ("GET", "/tools") => read_ai_system_config(store)
+            .map(|config| effective_tools(&config))
+            .unwrap_or_else(|_| ai::tools()),
+
+        ("GET", "/ai-system") => {
+            let config = match read_ai_system_config(store) {
+                Ok(config) => config,
+                Err(error) => return json!({ "error": error }),
+            };
+            let rt = rt.lock();
+            let room = param("room").and_then(|name| ai::resolve_room(&rt.project, &name).ok());
+            let daypart = param("daypart").as_deref().and_then(ai::Daypart::named);
+            let person = param("person");
+            let whole_house = param("scope").as_deref() == Some("house");
+            ai_system_document(&rt, &config, room, daypart, person.as_deref(), whole_house)
+        }
+
+        ("POST", "/ai-system") => {
+            let Ok(request) = serde_json::from_slice::<AiSystemSave>(body) else {
+                return json!({ "error": "body must be an AI system configuration" });
+            };
+            let Some(store) = store else {
+                return json!({ "error": "AI configuration storage is unavailable" });
+            };
+            let current = match read_ai_system_config(Some(store)) {
+                Ok(config) => config,
+                Err(error) => return json!({ "error": error }),
+            };
+            let next = match normalized_ai_system_config(&rt.lock(), current, request) {
+                Ok(config) => config,
+                Err(error) => return json!({ "error": error }),
+            };
+            let encoded = match serde_json::to_string(&next) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    return json!({ "error": format!("could not encode AI configuration: {error}") });
+                }
+            };
+            match store.lock().set_meta(AI_SYSTEM_CONFIG_KEY, &encoded) {
+                Ok(()) => json!({ "ok": true, "updated_at": next.updated_at }),
+                Err(error) => {
+                    json!({ "error": format!("could not save AI configuration: {error}") })
+                }
+            }
+        }
 
         ("GET", "/rooms") => {
             let mut rt = rt.lock();
@@ -2741,6 +3070,7 @@ fn route(
         }
 
         ("GET", "/prompt") => {
+            let config = read_ai_system_config(store).unwrap_or_default();
             let rt = rt.lock();
             let room = param("room").and_then(|r| ai::resolve_room(&rt.project, &r).ok());
             // `daypart` comes from the caller because the caller is the one with a real
@@ -2753,11 +3083,14 @@ fn route(
             // frontier tier's prompt — every room, the weather, the clock, and far fewer
             // instructions, because a request only reaches it when the small one could not.
             let whole_house = param("scope").as_deref() == Some("house");
-            let prompt = if whole_house {
-                ai::house_prompt(&rt, room, daypart)
-            } else {
-                ai::system_prompt(&rt, room, daypart)
-            };
+            let prompt = configured_prompt(&rt, &config, room, daypart, None, whole_house)
+                .unwrap_or_else(|_| {
+                    if whole_house {
+                        ai::house_prompt(&rt, room, daypart)
+                    } else {
+                        ai::system_prompt(&rt, room, daypart)
+                    }
+                });
             json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
         }
 
@@ -2765,6 +3098,7 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
+            let config = read_ai_system_config(store).unwrap_or_default();
             let rt = rt.lock();
             let room = req
                 .get("room")
@@ -2776,11 +3110,14 @@ fn route(
                 .and_then(ai::Daypart::named);
             let person = req.get("person").and_then(Value::as_str);
             let whole_house = req.get("scope").and_then(Value::as_str) == Some("house");
-            let prompt = if whole_house {
-                ai::house_prompt_for(&rt, room, daypart, person)
-            } else {
-                ai::system_prompt_for(&rt, room, daypart, person)
-            };
+            let prompt = configured_prompt(&rt, &config, room, daypart, person, whole_house)
+                .unwrap_or_else(|_| {
+                    if whole_house {
+                        ai::house_prompt_for(&rt, room, daypart, person)
+                    } else {
+                        ai::system_prompt_for(&rt, room, daypart, person)
+                    }
+                });
             json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
         }
 
