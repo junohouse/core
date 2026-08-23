@@ -32,6 +32,9 @@ id = 1
 type = "bridge"
 primary = true
 
+[discovery]
+adopt_as = "test.slowchild"
+
 # Declared with no default, so it is only ever answered by finishing setup. That is what makes
 # it the test for whether one was.
 [[property]]
@@ -283,6 +286,11 @@ fn a_skipped_device_is_added_and_marked_unfinished() {
     assert!(
         adopted.contains("\"ok\":true"),
         "skipping setup should still add the device: {adopted}"
+    );
+    let adopted_json: Value = serde_json::from_str(&adopted).expect("adopt response is JSON");
+    assert_eq!(
+        adopted_json["browse"], adopted_json["added"][0]["device"],
+        "an invisible bridge continues into browsing the devices that led to it"
     );
 
     let project: Value = serde_json::from_str(&get(port, "/project")).unwrap();

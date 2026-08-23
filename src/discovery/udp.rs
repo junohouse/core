@@ -145,9 +145,15 @@ mod tests {
         // Reaching the responder directly: the scan's own broadcast will not arrive on
         // loopback, so this stands in for it.
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
-        socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-        socket.send_to(b"hello", (Ipv4Addr::LOCALHOST, port)).unwrap();
-        socket.send_to(b"hello", (Ipv4Addr::LOCALHOST, port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        socket
+            .send_to(b"hello", (Ipv4Addr::LOCALHOST, port))
+            .unwrap();
+        socket
+            .send_to(b"hello", (Ipv4Addr::LOCALHOST, port))
+            .unwrap();
 
         let mut buf = [0u8; 128];
         let mut heard = Vec::new();
@@ -168,11 +174,20 @@ mod tests {
     fn the_window_bounds_how_long_a_scan_takes() {
         let started = Instant::now();
         let _ = scan(
-            &[Want { port: 20002, payload: vec![0x02] }],
+            &[Want {
+                port: 20002,
+                payload: vec![0x02],
+            }],
             Duration::from_millis(600),
         );
         let took = started.elapsed();
-        assert!(took >= Duration::from_millis(500), "returned early: {took:?}");
-        assert!(took < Duration::from_secs(3), "overran the window: {took:?}");
+        assert!(
+            took >= Duration::from_millis(500),
+            "returned early: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(3),
+            "overran the window: {took:?}"
+        );
     }
 }

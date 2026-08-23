@@ -91,10 +91,18 @@ pub fn check(public_key: &[u8], site_id: &str, token: &str) -> Result<Claims> {
         Some("v1") => {}
         _ => bail!("not a Juno ticket"),
     }
-    let payload = hex::decode(parts.next().ok_or_else(|| anyhow!("ticket has no claims"))?)
-        .map_err(|_| anyhow!("ticket claims are not hex"))?;
-    let signature = hex::decode(parts.next().ok_or_else(|| anyhow!("ticket is not signed"))?)
-        .map_err(|_| anyhow!("ticket signature is not hex"))?;
+    let payload = hex::decode(
+        parts
+            .next()
+            .ok_or_else(|| anyhow!("ticket has no claims"))?,
+    )
+    .map_err(|_| anyhow!("ticket claims are not hex"))?;
+    let signature = hex::decode(
+        parts
+            .next()
+            .ok_or_else(|| anyhow!("ticket is not signed"))?,
+    )
+    .map_err(|_| anyhow!("ticket signature is not hex"))?;
     if parts.next().is_some() {
         bail!("ticket has trailing rubbish");
     }

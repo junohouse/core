@@ -1317,9 +1317,9 @@ Four processes, and they find each other rather than being wired together:
   ┌───────────────────────────────────────────────┐   _junoai._tcp   ┌────────┐
   │  voice-switch   turn-taking, barge-in, echo   │ ───────────────► │   ai   │
   └───────────────────────────────────────────────┘ ◄─────────────── └────────┘
-         │  reply audio, back down the same socket        transcript, reply, speech
-         ▼
-   played on the endpoint — never on the switch's machine
+         │                                  transcript, reply, speech
+         ├── reply audio ──► endpoint speaker (fallback)
+         └── reply WAV ────► selected navigator voice endpoint
 ```
 
 **Who owns what.** The endpoint owns wake word detection and nothing else: it hears its name,
@@ -1342,12 +1342,11 @@ Tomorrow it could be a second switch per floor, or `ai` directly on a small hous
 reaches the firmware, which is the point: the endpoint speaks one protocol for its whole service
 life while what answers it is replaced.
 
-**The reply goes back to the device, unless the room has somewhere better.** By default, out of
-the speaker that heard it, and never out of a speaker on the machine running the switch. That
-default is not a preference — the ReSpeaker's echo canceller subtracts whatever it is fed over I2S
-as its far-end reference, so a reply that reaches the room by any other path is a reply it cannot
-remove from its own microphone, and interruption stops working. The endpoint plays what it is sent,
-which makes cancellation the hardware's problem rather than a heuristic's.
+**The reply goes back to the device, unless the room has a selected voice endpoint.** The fallback
+is the speaker that heard it, and never a speaker on the machine running the switch. That fallback
+also gives the ReSpeaker's echo canceller the exact I2S far-end reference. A navigator is the other
+first-class answer: voice-switch sends the complete TTS WAV directly to its advertised voice
+player. Core decides the address and never carries the audio.
 
 It is also the wrong answer in a room where somebody is listening to something. A house that
 answers a question out of a 40 mm speaker under a film has not answered it. So at every wake the
@@ -1359,10 +1358,10 @@ cannot see that the television is off.
 The rules are in `Runtime::voice_output`, and the two settings behind them are deliberately in
 different places:
 
-- **A tick per output** (`Binding::voice_out`), because a room can have more than one place sound
-  comes out of and they are not equally suitable to be spoken to from. It carries what happens to
-  the media already playing — duck under it, or pause and resume — narrowed by what the output
-  says it can actually do. An output with one audio slot can only pause however it was ticked.
+- **One selected voice output per room**, stored as `Binding::voice_out` on the chosen binding.
+  The configurator presents it like the room's audio endpoint rather than as a set of independent
+  ticks: one reply coming from two places is an echo. It also carries what happens to media already
+  playing — duck under it, or pause and resume — narrowed by what the output says it can do.
 - **A switch per room** (`Room::voice_wake`), for whether a reply is worth waking the room's audio
   for. Off by default, and that default is the point: somebody in a dark bedroom at one in the
   morning asking what time it is does not want the television to come on to answer them, and the
@@ -1374,26 +1373,26 @@ false`): there is nothing to fall back to, so the room gets woken rather than th
 unanswered. A house that hears you and says nothing reads as broken in a way a television coming
 on does not.
 
-**A routed reply cannot be interrupted**, and that is a real limitation. The array cancels what it
-is *fed*; a reply coming out of the television is a reply it hears as clearly as it hears a person,
-so loudness alone would interrupt every answer within a second. The word-overlap check still runs
-when the transcript comes back. Feeding the endpoint a far-end reference for audio it is not
-playing needs a second stream down its socket, and is worth doing when somebody actually wants to
-talk over the television.
+**A routed reply can be interrupted.** Voice-switch sends `POST /voice/stop`, which cuts only the
+navigator's voice process and restores media it ducked or paused. Echo rejection is weaker than on
+the endpoint speaker: the array cannot subtract television audio it was never fed as a far-end
+reference. The word-overlap check prevents that echo becoming a second AI turn, though a loud room
+echo can still cut the first reply early. A reference stream back to the array is the next step if
+that proves material on hardware.
 
-**`media_output` is where sound ends up.** A separate contract from the device it belongs to —
-the Pi behind a television is a `navigator` *and* a `media_output`; a Juno speaker with an amp in
-it is a `voice_speaker` with `has_speaker`. One proxy is one question ("which bindings in this room
-can be given audio, and what happens to what is already playing"), rather than the same four
-capabilities written into five contracts and drifting apart. It carries no audio: the driver
-reports where its output is reachable and the switching layer delivers, on the same terms
-`set_route` does not name a transport.
+**The Pi's two ALSA channels belong to two different bindings.** Its `navigator` binding is the
+voice endpoint and advertises the address voice-switch calls. Its companion `media_output` is the
+Music Assistant Sendspin endpoint and is deliberately not selectable for voice. That separation
+lets a distributed-audio room disable HDMI media while leaving spoken responses on the television.
+Both addresses happen to be supervised by `juno-audio`; their contracts and ALSA streams are still
+independent. A Juno array remains a `voice_speaker` with `has_speaker` for local fallback.
 
-**The switch reports where a conversation is** — `POST /voice/state`, on every edge. Core turns it
-into `activity_changed` on the speaker's binding, which is what puts "Listening" on the television
-in the room. Nothing else can report it: the endpoint knows it was woken and nothing more, and
-whether a reply is still playing is a fact only the switch holds. Best effort — a controller that
-is down costs the indicator, not the conversation.
+**The switch reports where a conversation is** — `POST /voice/state`, on every edge, with the
+current transcript and reply when they exist. Core turns it into `activity_changed` on the
+speaker's binding. The OSD reads that ordinary state stream and draws the animated bottom bar; it
+does not open a second conversation socket. Nothing else can report it: the endpoint knows it was
+woken and nothing more, and whether a reply is still playing is a fact only the switch holds. Best
+effort — a controller that is down costs the indicator, not the conversation.
 
 **One process holds the sockets.** The switch, and only the switch. `ai` used to hold a connection per
 speaker as well — it ran wake-word inference, endpointed turns and posted them to its own `/voice` —
@@ -1434,24 +1433,21 @@ Two ways to make sound in a room, and they are not variations of each other.
 pathfinder powers the chain on and switches each box to the right input. Nothing is fetched,
 nothing is a URL, and the audio is on a wire somebody ran. §5.
 
-**The media engine is the network.** An output is a `media_output` binding, it fetches what it is
-told to, and there is no chain to switch — which is exactly why four of them can play the same
-thing and a matrix cannot be in four places at once. `src/house/media.rs`.
+**The media engine is the network.** An output is a `media_output` binding. Music Assistant sends
+it synchronized Sendspin audio, and there is no AV matrix input to allocate — which is exactly why
+four rooms can join one queue. `src/house/media.rs`.
 
-Both live in one house and often in one room. Keeping them separate is what stops either becoming
-a special case of the other, and the seam is visible in what they are addressed by: `listen` names
-a *source binding*, and `media_play` names a *URL*.
+Both live in one house and often in one room. Keeping them separate stops either becoming a
+special case of the other: `listen` names a physical source binding, while `media_play` names
+media for a service queue and room outputs.
 
-**Core coordinates; it never carries audio.** The same rule that keeps a microphone's stream out
-of this process — a controller with an album running through it is a controller that stops
-answering doors while somebody listens to one. `play` hands an output a URL and it fetches for
-itself, which also means a source too fast for the controller's link is not thereby too fast for
-the house.
+**Core coordinates; it never carries audio.** It maps rooms onto project output IDs and commands
+the Music Assistant service. Sendspin carries audio directly from Music Assistant to endpoints.
+The controller link therefore never becomes the bandwidth or uptime requirement for a track.
 
-**Core does not own a library either.** What to play arrives as a URL and some metadata; the thing
-that turns "play the Beatles" into that is a media server that has not been written. This is what
-it will hand its answer to, and the boundary is deliberate — a controller that indexed a music
-collection would be a controller that has to be restarted to re-index one.
+**Core does not own a library either.** Music Assistant owns provider accounts, indexing, media
+resolution and queues. Juno's UI configures that service and carries a Music Assistant URI or URL
+across the driver contract; it does not copy Music Assistant's library or player inventory.
 
 **Sessions are sets of rooms, not zones.** There is no zone object and there should not be:
 "kitchen and living room" is a fact a person says, "zone 3" is a fact a system made up. A room
@@ -1459,70 +1455,43 @@ resolves to whatever outputs are in it, so a room that gains a second speaker ga
 session it is part of with nobody re-drawing a group. A room is in at most one session, because
 two things playing in one room would mean deciding which of them the volume control refers to.
 
-**One instant, handed to everybody.** `play` carries `at` — an RFC 3339 moment about a second and
-a half out. Every output loads, waits for its own clock, and starts together; without it each room
-starts when its own download finished, which on an open-plan floor is an echo. It is a wall clock
-rather than a countdown because a countdown is wrong by however long the request took, which is
-precisely the error being removed. Everything here runs NTP, and an output whose clock is wrong
-plays early — which is worth fixing rather than working around, and which the endpoint bounds so a
-badly wrong clock cannot make a room silent.
+**Synchronization belongs to Sendspin.** Music Assistant groups private player IDs and its
+Sendspin server schedules and corrects the streams. Core's `at` field remains in the generic media
+contract for other services, but the Music Assistant driver does not reproduce synchronization at
+each endpoint.
 
-**Rough, not sample-locked.** This lines rooms up to within whatever NTP and a network give,
-which is fine through a doorway and is not what Snapcast or AirPlay do. There is no drift
-correction: a long track will separate. Doing it properly means a shared clock and a resampling
-buffer in the endpoint, and it is worth doing when somebody complains rather than before.
+**A room joining late joins the existing Music Assistant queue.** The service groups the new
+player with the current leader. If the leader leaves, the driver transfers the queue to a remaining
+project output before rebuilding the group, so room membership never turns into a second queue.
 
-**A room joining late joins now**, not where the others are. Catching up mid-track needs a `seek`
-the contract does not have and a source that supports one; live streams — radio, an announcement —
-join in sync because there is only one place in them to be.
+### Music Assistant consumes the project
 
-### Services — Spotify Connect, AirPlay, and whatever is next
+**Music Assistant is one `media_service` device.** It owns provider integrations, accounts,
+library, queues and playback. Its Juno package presents no child players and never calls
+`HostCall::Present`; players discovered by Music Assistant therefore cannot become project
+outputs accidentally.
 
-**A service is a device**, added like anything else: `juno.media.service`, a built-in beside the
-shelf and for the same reason — configuration wearing a device's clothes, with nothing of anybody
-else's to certify. A house that has Spotify has a Spotify in its item list, with a settings page
-and a project that remembers it.
+**Outputs flow only from Juno to Music Assistant.** `Runtime::publish_services` derives the full
+set from placed, reachable `media_output` bindings whose contract declares `music_assistant`.
+Each receives a stable private ID (`juno-output-<device>-<proxy>`) plus the Sendspin server, and the
+service receives the same allowlist. Moving or renaming a room, disabling navigator media, or
+removing the service is a complete desired-state reconciliation rather than a delta.
 
-**There is nothing behind one.** What a service *is*, technically, is one word: the protocol an
-output has to speak. The daemon that answers Spotify Connect — `librespot` — runs on the box the
-speakers are wired to, because that is where the audio has to arrive and there is no sense
-carrying it twice. So `media_output` declares a `services` capability (what its software can host)
-and takes `set_services` (what to run, and what to advertise it as).
+**The allowlist is enforced at both ends.** The driver accepts play/group/transport targets only
+when their IDs came from the latest project sync. It enables and names those Music Assistant
+players and disables foreign players when `Enforce Project Outputs` is set. It also configures
+their Music Assistant volume, mute and power controls as none: the HDMI television or receiver at
+the end of the physical signal path owns room volume and power.
 
-**Which outputs offer it is not stored.** Every output that can host the protocol does. A house
-that has added Spotify wants Spotify wherever it can play, and a tick per room would be a screen
-of switches that are all on.
+**The first endpoint is the Pi behind the television.** `pi-osd-os` supervises the pinned upstream
+Sendspin player on ALSA `juno_music` and plays replies through `juno_voice`. ALSA `dmix` lets both
+share HDMI while separate `softvol` controls let voice duck media; pause mode temporarily suspends
+the renderer and resumes it after the reply. The navigator remains a voice endpoint when its
+companion media output is disabled for a distributed-audio room.
 
-**Reconciled, not pushed.** `Runtime::publish_services` runs on the housekeeping tick and sends
-only when the answer differs from what that output was last told. The set is a function of three
-things that move independently — which services the project has, what the output says it can host,
-what room it is in — and there is no single event meaning "one of those changed". A driver
-reporting late, a room renamed, a screen back from a reboot: each would need its own hook, and the
-one nobody wires is the one where a room silently vanishes from the Spotify picker.
-
-**Nobody asks Juno to play these.** `is_pushed` is true for both, and it is the thing about them
-that most surprises a controller: somebody picks a room in the Spotify app and audio arrives. The
-house learns what is playing by the output telling it, after the fact. That is why `media_service`
-has no `play` — a service Juno could drive, one with an API behind it, would say `is_pushed =
-false` and grow commands, and the distinction is on the contract so whoever writes the second kind
-finds it rather than discovers it.
-
-**A phone takes the room.** When an output reports a source that is not `url`, the reconcile drops
-that room from whatever session core thought it was in — without stopping anything, because what
-is playing there is somebody's phone. Core would otherwise list a session that is not audible.
-Only a *named* other source counts: empty is what an output reports between tracks and while
-paused.
-
-**One session per box, so multi-room Spotify is Spotify's.** Each room appears in the picker as
-its own device; grouping them is Spotify's own feature. `has_multiroom` is the capability that
-would say otherwise, and nothing sets it yet. The way to get there is one daemon feeding several
-boxes — which is Snapcast, and is the same missing piece as sample-accurate sync above.
-
-**The first endpoint is the Pi behind the television.** It was already wired into the room's
-speakers to answer questions; `pi-osd-os`'s `juno-audio` holds an mpv on a unix socket and plays
-what it is handed. Two ALSA streams out of one HDMI port, so a reply can duck or pause the music
-without either owning the card — which is the same arrangement §9a needed and the reason
-`media_output` carries `has_mixing` at all.
+The old built-in `juno.media.service` remains loadable only so saved projects restore. Its setup
+fails with a migration message; new Spotify, AirPlay and other providers are configured inside the
+Music Assistant service rather than installed as Juno output daemons.
 
 ---
 

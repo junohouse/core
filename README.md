@@ -88,8 +88,14 @@ These load everywhere, not only in a container. There was a `JUNO_DEV` switch do
 keeping them out of a real house; it had stopped being read long before this was written —
 `load_simulators()` runs unconditionally — so the flag was removed rather than left in three
 files promising a guarantee nothing enforced. Simulators are not only a development convenience
-now: persistent contract-accurate device copies and whole-house Testing Mode are built on the
-same generic behavior, which is why they are always present.
+now: persistent contract-accurate device copies and tagged test sessions are built on the same
+generic behavior, which is why they are always present.
+
+An AI test never switches the controller globally. `POST /tests/sessions` forks the current
+runtime and SQLite data into memory and returns a random `session_id`. Send that value as
+`X-Juno-Test-Session` on every Core request made by the test, then `DELETE /tests/session` with
+the same header. Untagged traffic continues to use physical drivers and persistent state;
+different tags see different simulated houses. Idle sessions are discarded after 30 minutes.
 
 If a controller in someone's house should not offer them, that is a real gate somebody has to
 write, in the runtime, with a test. An environment variable nothing consults is worse than

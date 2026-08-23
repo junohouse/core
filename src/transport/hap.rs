@@ -604,7 +604,11 @@ impl Session {
         } else {
             body
         };
-        Ok(HttpResponse { status, body, ..Default::default() })
+        Ok(HttpResponse {
+            status,
+            body,
+            ..Default::default()
+        })
     }
 
     /// Frame and encrypt. Each frame is a 2-byte little-endian length, which doubles as the

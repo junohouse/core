@@ -183,14 +183,10 @@ export function HouseSettingsPage({ project, refresh }: {
           when pressed. The selected address and coordinates are stored by Core.</p>
       </SettingsCard>
 
-      <SettingsCard className={details.testing_mode ? "testing active" : "testing"}
-        icon={<TestTube2 size={17} />} title="Testing Mode"
-        detail="Test automations and the world model without commanding physical bridges.">
-        <div className="settings-mode-row"><div><b>{details.testing_mode ? "Simulation active" : "Live house"}</b>
-          <span>{details.testing_mode ? "All configured bindings use temporary simulators." :
-            "Configured devices use their physical drivers."}</span></div>
-          <button className="act" disabled={saving} onClick={() => void commit(
-            { testing_mode: !details.testing_mode }, details.testing_mode ? "Live house restored" : "Testing Mode enabled")}>{details.testing_mode ? "Return to live" : "Enable testing"}</button>
+      <SettingsCard className="testing" icon={<TestTube2 size={17} />} title="Test isolation"
+        detail="AI benchmarks run in tagged, temporary sessions while the live house stays active.">
+        <div className="settings-mode-row"><div><b>Live house stays active</b>
+          <span>Each test gets private simulated state and an in-memory database. Sessions can run concurrently and expire after 30 minutes of inactivity.</span></div>
         </div>
       </SettingsCard>
 

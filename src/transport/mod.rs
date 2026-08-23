@@ -390,7 +390,10 @@ impl Io {
                 Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
                 Secure::No => Line::connect(&spec.host, spec.port)?,
             };
-            let auth = spec.mqtt_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+            let auth = spec
+                .mqtt_auth
+                .as_ref()
+                .map(|(u, p)| (u.as_str(), p.as_str()));
             let mut client = Mqtt::connect(line, client_id, auth)?;
             // Everything this device had asked for, asked for again. Without this a reconnect
             // leaves a panel connected and silent, which looks exactly like a quiet house.
@@ -704,7 +707,14 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         let mut images: Vec<(DeviceId, &str, &str, u32, u32, &str)> = Vec::new();
         for event in &pending {
             match event {
-                Event::Image { device, url, tag, width, height, format } => {
+                Event::Image {
+                    device,
+                    url,
+                    tag,
+                    width,
+                    height,
+                    format,
+                } => {
                     images.push((*device, url, tag, *width, *height, format));
                 }
                 Event::Http { device, request } => requests.push((*device, request)),
@@ -1840,7 +1850,11 @@ fn convert_all(
     wanted
         .iter()
         .map(|(device, url, tag, w, h, format)| {
-            (*device, (*tag).to_string(), convert_one(url, *w, *h, format))
+            (
+                *device,
+                (*tag).to_string(),
+                convert_one(url, *w, *h, format),
+            )
         })
         .collect()
 }
@@ -1878,14 +1892,14 @@ pub(crate) fn convert_bytes(
                 let a = u32::from(p[3]);
                 let mix = |c: u8| ((u32::from(c) * a) / 255) as u8;
                 let (r, g, b) = (mix(p[0]), mix(p[1]), mix(p[2]));
-                let v = (u16::from(r & 0xF8) << 8)
-                    | (u16::from(g & 0xFC) << 3)
-                    | u16::from(b >> 3);
+                let v = (u16::from(r & 0xF8) << 8) | (u16::from(g & 0xFC) << 3) | u16::from(b >> 3);
                 out.extend_from_slice(&v.to_le_bytes());
             }
             Ok((out, w, h))
         }
-        other => Err(format!("`{other}` is not a picture format core can produce")),
+        other => Err(format!(
+            "`{other}` is not a picture format core can produce"
+        )),
     }
 }
 
@@ -1899,12 +1913,19 @@ mod image_tests {
         let png = include_bytes!("../../tests/fixtures/netflix.png");
         let (bytes, w, h) = super::convert_bytes(png, 48, 48, "rgb565").expect("converts");
         assert_eq!((w, h), (48, 48));
-        assert_eq!(bytes.len(), 48 * 48 * 2, "two bytes a pixel, no alpha, no padding");
+        assert_eq!(
+            bytes.len(),
+            48 * 48 * 2,
+            "two bytes a pixel, no alpha, no padding"
+        );
 
         let (rgba, _, _) = super::convert_bytes(png, 32, 32, "rgba").expect("converts");
         assert_eq!(rgba.len(), 32 * 32 * 4);
 
-        assert!(super::convert_bytes(png, 48, 48, "tiff").is_err(), "and says so when it cannot");
+        assert!(
+            super::convert_bytes(png, 48, 48, "tiff").is_err(),
+            "and says so when it cannot"
+        );
         assert!(super::convert_bytes(b"not a picture", 48, 48, "rgb565").is_err());
     }
 }

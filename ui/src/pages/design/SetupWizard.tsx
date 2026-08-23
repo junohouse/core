@@ -25,7 +25,8 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
    *  Pairing later has to fill *that* device in. Adopting would leave the first one sitting
    *  there, unfinished, next to a working duplicate. */
   applyTo?: number;
-  onDone: () => void; onCancel: () => void;
+  /** `browse` continues a two-stage adoption on the bridge that was just added. */
+  onDone: (browse?: number) => void; onCancel: () => void;
 }) {
   const [session, setSession] = useState<Session | null>(null);
   const [started, setStarted] = useState(false);
@@ -35,7 +36,10 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [room, setRoom] = useState(presetRoom);
   // `room` from the hub's own placement — see `Candidate.room`.
-  const [added, setAdded] = useState<{ name: string; verified: string; room?: string }[] | null>(null);
+  const [added, setAdded] = useState<{
+    device: number; name: string; verified: string; room?: string;
+  }[] | null>(null);
+  const [browseAfter, setBrowseAfter] = useState<number | undefined>();
   /** Automations brought over from the far side. All switched off — see `ImportedRule`. */
   const [imported, setImported] = useState<string[]>([]);
   /** Named arrangements brought over. Live, unlike the rules: a scene waits to be asked for. */
@@ -161,10 +165,13 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
       );
       if (r.error) setErr(r.error);
       else if (quietly && !r.problems?.length) {
-        // Straight out. The device is in the tree, which is where they were looking.
-        onDone();
+        // Straight out, or straight into stage two for an invisible bridge. The device is in
+        // the tree already; browsing it now is what turns account credentials into the named
+        // dimmers the person originally dragged in.
+        onDone(r.browse);
       } else {
         setAdded(r.added ?? []);
+        setBrowseAfter(r.browse);
         setImported(r.imported ?? []);
         setScenes(r.scenes ?? []);
         if (r.problems?.length) setErr(r.problems.join("; "));
@@ -215,7 +222,9 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
         )}
         <div className="wiz-foot">
           {added
-            ? <button className="act primary" onClick={onDone}>Done</button>
+            ? <button className="act primary" onClick={() => onDone(browseAfter)}>
+                {browseAfter === undefined ? "Done" : "Continue to devices"}
+              </button>
             : <button className="act" onClick={onCancel}>Cancel</button>}
         </div>
       </div>

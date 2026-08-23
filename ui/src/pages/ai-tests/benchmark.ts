@@ -10,17 +10,27 @@ export function markBenchmarkDraft(scenario: AiTestScenario): AiTestScenario {
       status: "draft",
       revision: wasSaved ? scenario.benchmark.revision + 1 : scenario.benchmark.revision,
       saved_at: undefined,
+      approved_by: undefined,
+      approved_at: undefined,
+      approved_run_at: undefined,
     },
   };
 }
 
-export function saveBenchmark(scenario: AiTestScenario): AiTestScenario {
+export function approveBenchmark(scenario: AiTestScenario): AiTestScenario {
+  if (!scenario.result || scenario.result.error) {
+    throw new Error("Run this scenario successfully before approving it");
+  }
+  const approvedAt = new Date().toISOString();
   return {
     ...scenario,
     benchmark: {
       ...scenario.benchmark,
       status: "saved",
-      saved_at: new Date().toISOString(),
+      saved_at: approvedAt,
+      approved_by: "human",
+      approved_at: approvedAt,
+      approved_run_at: scenario.result.ranAt,
     },
   };
 }

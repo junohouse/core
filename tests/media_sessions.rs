@@ -26,7 +26,10 @@ impl DriverModule for Speaker {
         cmd: &str,
         args: &Args,
     ) -> Vec<HostCall> {
-        self.said.lock().unwrap().push((cmd.to_string(), args.clone()));
+        self.said
+            .lock()
+            .unwrap()
+            .push((cmd.to_string(), args.clone()));
         match cmd {
             "play" => {
                 let mut a = Args::new();
@@ -62,8 +65,71 @@ runtime = "wasm"
 id = 1
 type = "media_output"
 primary = true
-capabilities = { has_media = true, has_voice = true, has_pause = true, has_volume = true, services = "url,spotify,airplay" }
+capabilities = { has_media = true, has_voice = true, has_pause = true, has_volume = true, services = "url,music_assistant" }
 "#;
+
+const MUSIC_ASSISTANT_ONLY_OUTPUT: &str = r#"
+[driver]
+id = "test.ma_output"
+name = "Music Assistant Output"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_output"
+primary = true
+capabilities = { has_media = true, services = "music_assistant" }
+"#;
+
+const MUSIC_ASSISTANT: &str = r#"
+[driver]
+id = "music_assistant.server"
+name = "Music Assistant"
+version = "0.2.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "media_service"
+primary = true
+capabilities = { protocol = "music_assistant", is_pushed = false, has_multiroom = true }
+
+[[property]]
+name = "Address"
+type = "string"
+
+[[property]]
+name = "Sendspin Port"
+type = "number"
+default = 8927
+"#;
+
+struct MusicService {
+    said: Arc<Mutex<Vec<(String, Args)>>>,
+}
+
+impl DriverModule for MusicService {
+    fn on_bind(&self, _inst: &mut Instance) -> Vec<HostCall> {
+        let mut args = Args::new();
+        args.insert("online".into(), json!(true));
+        vec![HostCall::notify(1, "online_changed", args)]
+    }
+
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
+        self.said
+            .lock()
+            .unwrap()
+            .push((cmd.to_string(), args.clone()));
+        Vec::new()
+    }
+}
 
 /// A room with nothing in it that can play. Its own driver so the room is genuinely empty of
 /// outputs rather than holding one that is switched off.
@@ -92,11 +158,14 @@ struct House {
 fn house() -> House {
     let said = Arc::new(Mutex::new(Vec::new()));
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
-    // The house's own service driver, so `add_service` can adopt one.
-    junod::builtin_drivers::service::load(&mut rt).unwrap();
     rt.load_driver(
         Manifest::parse(OUTPUT).unwrap(),
         Arc::new(Speaker { said: said.clone() }),
+    )
+    .unwrap();
+    rt.load_driver(
+        Manifest::parse(MUSIC_ASSISTANT).unwrap(),
+        Arc::new(MusicService { said: said.clone() }),
     )
     .unwrap();
     rt.load_driver(
@@ -113,7 +182,8 @@ fn house() -> House {
         // What a driver reports on bind. Done by hand because nothing here stands a transport up.
         let mut a = Args::new();
         a.insert("endpoint".into(), json!("http://speaker:9020"));
-        rt.report_from_device(binding, "endpoint_changed", &a).unwrap();
+        rt.report_from_device(binding, "endpoint_changed", &a)
+            .unwrap();
         room
     };
     let kitchen = with_output("Kitchen", "kitchen");
@@ -144,10 +214,17 @@ fn source() -> Source {
     }
 }
 
-/// Add a media service to the house, the way its setup flow does.
-fn add_service(rt: &mut Runtime, protocol: &str) -> u32 {
-    let device = rt.add_device("juno.media.service", protocol).unwrap();
-    rt.set_property(device, "Protocol", json!(protocol));
+fn add_music_assistant(rt: &mut Runtime) -> u32 {
+    let device = rt
+        .add_device("music_assistant.server", "Music Assistant")
+        .unwrap();
+    rt.set_property(device, "Address", json!("mass.local"));
+    rt.set_property(device, "Sendspin Port", json!(8927));
+    let binding = rt.project.binding_of(device, 1).unwrap();
+    let mut online = Args::new();
+    online.insert("online".into(), json!(true));
+    rt.report_from_device(binding, "online_changed", &online)
+        .unwrap();
     device
 }
 
@@ -175,10 +252,9 @@ fn two_rooms_are_told_the_same_thing_and_the_same_moment() {
     // The whole reason `at` is on the contract. Two rooms handed the same URL a second apart is
     // an echo in an open-plan floor, and nothing downstream of here could detect it.
     let mut h = house();
-    let started = h
-        .rt
-        .media_play(&[h.kitchen, h.living], source())
-        .expect("both rooms can play");
+    let started =
+        h.rt.media_play(&[h.kitchen, h.living], source())
+            .expect("both rooms can play");
     assert_eq!(started.rooms, vec![h.kitchen, h.living]);
     assert!(started.problems.is_empty(), "{:?}", started.problems);
 
@@ -196,19 +272,47 @@ fn two_rooms_are_told_the_same_thing_and_the_same_moment() {
 #[test]
 fn a_room_with_nothing_to_play_on_is_named_rather_than_silently_dropped() {
     let mut h = house();
-    let started = h
-        .rt
-        .media_play(&[h.kitchen, h.study], source())
-        .expect("the kitchen can still play");
+    let started =
+        h.rt.media_play(&[h.kitchen, h.study], source())
+            .expect("the kitchen can still play");
     assert_eq!(started.rooms, vec![h.kitchen]);
     assert_eq!(started.problems.len(), 1);
-    assert!(started.problems[0].contains("Study"), "{:?}", started.problems);
+    assert!(
+        started.problems[0].contains("Study"),
+        "{:?}",
+        started.problems
+    );
 }
 
 #[test]
 fn asking_for_a_room_with_no_output_at_all_is_an_error_not_a_silent_success() {
     let mut h = house();
     assert!(h.rt.media_play(&[h.study], source()).is_err());
+}
+
+#[test]
+fn a_music_assistant_only_output_never_falls_back_to_direct_url_playback() {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(
+        Manifest::parse(MUSIC_ASSISTANT_ONLY_OUTPUT).unwrap(),
+        Arc::new(Speaker { said: said.clone() }),
+    )
+    .unwrap();
+    let room = rt.project.add_room("living", "Living Room");
+    let device = rt
+        .add_device("test.ma_output", "Navigator Media Output")
+        .unwrap();
+    let binding = rt.project.binding_of(device, 1).unwrap();
+    rt.project.assign(room, binding);
+    let mut endpoint = Args::new();
+    endpoint.insert("endpoint".into(), json!("http://navigator:9020"));
+    rt.report_from_device(binding, "endpoint_changed", &endpoint)
+        .unwrap();
+
+    let error = rt.media_play(&[room], source()).unwrap_err();
+    assert!(error.contains("nowhere to play media"), "{error}");
+    assert!(plays(&said).is_empty());
 }
 
 #[test]
@@ -219,9 +323,8 @@ fn a_room_can_only_be_listening_to_one_thing() {
     let first = h.rt.media_play(&[h.kitchen, h.living], source()).unwrap();
     h.said.lock().unwrap().clear();
 
-    let second = h
-        .rt
-        .media_play(
+    let second =
+        h.rt.media_play(
             &[h.kitchen],
             Source {
                 url: "http://radio/6music".into(),
@@ -242,7 +345,9 @@ fn a_room_can_only_be_listening_to_one_thing() {
     assert_eq!(order, vec!["stop", "play"], "{order:?}");
 
     // And the living room kept the first one, on its own.
-    let still = h.rt.media_session_of(h.living).expect("living room plays on");
+    let still =
+        h.rt.media_session_of(h.living)
+            .expect("living room plays on");
     assert_eq!(still.id, first.session);
     assert_eq!(still.rooms, vec![h.living]);
 }
@@ -268,7 +373,10 @@ fn joining_puts_a_room_on_what_the_others_are_already_playing() {
     h.rt.media_join(started.session, h.living).unwrap();
     let told = plays(&h.said);
     assert_eq!(told.len(), 1);
-    assert_eq!(told[0].get("url"), Some(&json!("http://music/ok-computer.flac")));
+    assert_eq!(
+        told[0].get("url"),
+        Some(&json!("http://music/ok-computer.flac"))
+    );
     assert_eq!(
         h.rt.media_session_of(h.living).map(|s| s.id),
         Some(started.session)
@@ -303,7 +411,12 @@ fn transport_reaches_every_room_in_the_session() {
 
     h.rt.media_transport(started.session, "pause").unwrap();
     assert_eq!(
-        h.said.lock().unwrap().iter().filter(|(c, _)| c == "pause").count(),
+        h.said
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(c, _)| c == "pause")
+            .count(),
         2
     );
     assert!(h.rt.media_sessions()[0].paused);
@@ -323,20 +436,17 @@ fn an_output_that_has_not_said_where_it_is_is_not_playable() {
     let mut a = Args::new();
     a.insert("endpoint".into(), json!(""));
     let binding = h.rt.media_outputs_in(h.kitchen)[0];
-    h.rt.report_from_device(binding, "endpoint_changed", &a).unwrap();
+    h.rt.report_from_device(binding, "endpoint_changed", &a)
+        .unwrap();
 
     assert!(h.rt.media_outputs_in(h.kitchen).is_empty());
     assert!(h.rt.media_play(&[h.kitchen], source()).is_err());
 }
 
 #[test]
-fn an_output_is_told_the_services_the_house_has_and_it_can_host() {
-    // The intersection is the whole rule. A house that has added Spotify and AirPlay gets both
-    // wherever the box can run them, and neither where it cannot — an output told to run a daemon
-    // it has never heard of is a house with a room that silently does nothing.
+fn project_media_outputs_are_the_only_music_assistant_outputs() {
     let mut h = house();
-    add_service(&mut h.rt, "spotify");
-    add_service(&mut h.rt, "airplay");
+    add_music_assistant(&mut h.rt);
     h.said.lock().unwrap().clear();
 
     h.rt.publish_services();
@@ -350,34 +460,49 @@ fn an_output_is_told_the_services_the_house_has_and_it_can_host() {
         .collect();
     assert_eq!(told.len(), 2, "both outputs should have been told");
     for args in &told {
-        let mut got: Vec<&str> = args
-            .get("services")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .split(',')
-            .collect();
-        got.sort();
-        assert_eq!(got, vec!["airplay", "spotify"]);
+        assert_eq!(args.get("services"), Some(&json!("music_assistant")));
+        let configuration: Value =
+            serde_json::from_str(args.get("configuration").and_then(Value::as_str).unwrap())
+                .unwrap();
+        assert_eq!(
+            configuration["music_assistant"]["server"],
+            "mass.local:8927"
+        );
     }
-    // Each under its own room's name, because nobody picking a speaker from a sofa knows which
-    // box is behind which television — and two rooms sharing one name is a picker nobody can use.
     let names: Vec<&str> = told
         .iter()
         .filter_map(|a| a.get("name").and_then(Value::as_str))
         .collect();
     assert_eq!(names, vec!["Kitchen", "Living Room"]);
+
+    let sync = last(&h.said, "sync_outputs").expect("service gets full project state");
+    let routes: Value = serde_json::from_str(sync["outputs"].as_str().unwrap()).unwrap();
+    assert_eq!(routes.as_array().unwrap().len(), 2);
+    assert!(routes.as_array().unwrap().iter().all(|route| {
+        route["player_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("juno-output-")
+    }));
 }
 
 #[test]
-fn a_service_the_box_cannot_host_is_dropped_here_rather_than_there() {
+fn a_disabled_output_is_removed_from_music_assistant_but_voice_can_remain() {
     let mut h = house();
-    add_service(&mut h.rt, "spotify");
-    add_service(&mut h.rt, "tidal");
+    add_music_assistant(&mut h.rt);
+    h.rt.publish_services();
     h.said.lock().unwrap().clear();
 
+    let binding = h.rt.media_outputs_in(h.kitchen)[0];
+    let mut endpoint = Args::new();
+    endpoint.insert("endpoint".into(), json!(""));
+    h.rt.report_from_device(binding, "endpoint_changed", &endpoint)
+        .unwrap();
     h.rt.publish_services();
-    let told = last(&h.said, "set_services").unwrap();
-    assert_eq!(told.get("services"), Some(&json!("spotify")));
+    let sync = last(&h.said, "sync_outputs").unwrap();
+    let routes: Value = serde_json::from_str(sync["outputs"].as_str().unwrap()).unwrap();
+    assert_eq!(routes.as_array().unwrap().len(), 1);
+    assert_eq!(last(&h.said, "set_services").unwrap()["services"], "");
 }
 
 #[test]
@@ -385,7 +510,7 @@ fn an_output_is_told_once_and_then_only_when_something_changes() {
     // It runs on every housekeeping tick — twenty times a second — so anything but "only on a
     // change" would be an HTTP request per output per tick, for ever.
     let mut h = house();
-    add_service(&mut h.rt, "spotify");
+    add_music_assistant(&mut h.rt);
     h.rt.publish_services();
     h.said.lock().unwrap().clear();
 
@@ -393,17 +518,24 @@ fn an_output_is_told_once_and_then_only_when_something_changes() {
     h.rt.publish_services();
     assert!(last(&h.said, "set_services").is_none(), "nothing changed");
 
-    add_service(&mut h.rt, "airplay");
+    h.rt.project
+        .rooms
+        .iter_mut()
+        .find(|room| room.id == h.kitchen)
+        .unwrap()
+        .title = "Galley".into();
     h.rt.publish_services();
-    assert!(last(&h.said, "set_services").is_some(), "a service was added");
+    assert!(
+        last(&h.said, "set_services").is_some(),
+        "a room rename changes the endpoint and service configuration"
+    );
 }
 
 #[test]
 fn a_house_with_no_services_takes_them_all_away() {
-    // The empty list is meaningful — it is how a room leaves the Spotify picker — so removing the
-    // last service has to send it rather than saying nothing.
+    // Removing the coordinator stops Sendspin without affecting the navigator's voice endpoint.
     let mut h = house();
-    let service = add_service(&mut h.rt, "spotify");
+    let service = add_music_assistant(&mut h.rt);
     h.rt.publish_services();
     h.said.lock().unwrap().clear();
 
@@ -414,6 +546,41 @@ fn a_house_with_no_services_takes_them_all_away() {
         last(&h.said, "set_services").and_then(|a| a.get("services").cloned()),
         Some(json!(""))
     );
+}
+
+#[test]
+fn music_sessions_are_owned_by_music_assistant_not_endpoint_players() {
+    let mut h = house();
+    add_music_assistant(&mut h.rt);
+    h.rt.publish_services();
+    h.said.lock().unwrap().clear();
+
+    let started = h.rt.media_play(&[h.kitchen, h.living], source()).unwrap();
+    assert!(started.problems.is_empty());
+    let plays = plays(&h.said);
+    assert_eq!(
+        plays.len(),
+        1,
+        "one service queue command, not one URL per Pi"
+    );
+    let outputs: Value = serde_json::from_str(plays[0]["outputs"].as_str().unwrap()).unwrap();
+    assert_eq!(outputs.as_array().unwrap().len(), 2);
+
+    h.said.lock().unwrap().clear();
+    h.rt.media_transport(started.session, "pause").unwrap();
+    let pause = last(&h.said, "pause").unwrap();
+    assert!(
+        pause["leader"]
+            .as_str()
+            .unwrap()
+            .starts_with("juno-output-")
+    );
+
+    h.said.lock().unwrap().clear();
+    h.rt.media_leave(h.kitchen);
+    let leave = last(&h.said, "leave").unwrap();
+    let remaining: Value = serde_json::from_str(leave["remaining"].as_str().unwrap()).unwrap();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -428,11 +595,18 @@ fn a_phone_taking_the_speakers_takes_the_room_out_of_its_session() {
     let mut a = Args::new();
     a.insert("url".into(), json!("spotify:track:x"));
     a.insert("source".into(), json!("spotify"));
-    h.rt.report_from_device(binding, "now_playing_changed", &a).unwrap();
+    h.rt.report_from_device(binding, "now_playing_changed", &a)
+        .unwrap();
     h.rt.publish_services();
 
-    assert!(h.rt.media_session_of(h.kitchen).is_none(), "the kitchen was taken");
-    assert!(h.rt.media_session_of(h.living).is_some(), "the living room plays on");
+    assert!(
+        h.rt.media_session_of(h.kitchen).is_none(),
+        "the kitchen was taken"
+    );
+    assert!(
+        h.rt.media_session_of(h.living).is_some(),
+        "the living room plays on"
+    );
     // Not stopped: what is playing there is somebody's phone, and only the house's claim on the
     // room is given up.
     assert!(last(&h.said, "stop").is_none());
@@ -449,7 +623,8 @@ fn a_pause_does_not_evict_a_room_from_its_own_session() {
     let mut a = Args::new();
     a.insert("url".into(), json!(""));
     a.insert("source".into(), json!(""));
-    h.rt.report_from_device(binding, "now_playing_changed", &a).unwrap();
+    h.rt.report_from_device(binding, "now_playing_changed", &a)
+        .unwrap();
     h.rt.publish_services();
 
     assert_eq!(

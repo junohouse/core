@@ -13,10 +13,8 @@
 //!   what it cannot know is *which room it is in*, and putting a device in a room is how that is
 //!   said everywhere else in Juno. Built in because a fresh house should not have to download a
 //!   driver before it can assign the screen already showing on the television.
-//! - [`service`] — Spotify Connect and AirPlay, as things a house *has*. There is nothing behind
-//!   one: a service is the name of a protocol an output has to speak, and the daemon that speaks
-//!   it runs on the box the speakers are wired to. Built in for the same reason a shelf is —
-//!   configuration wearing a device's clothes, with nothing of anybody else's to certify.
+//! - [`service`] — a migration shell for old Spotify/AirPlay project devices. New projects add the
+//!   Music Assistant package; it owns providers while core publishes project `media_output`s.
 //! - [`voice`] — the voice path is core's own: core is what tells a speaker where to send its
 //!   audio. A house cannot be set up by talking to it if the driver that adopts the microphone has
 //!   to be downloaded first, and certifying a driver against a protocol core itself defines is a

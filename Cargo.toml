@@ -24,14 +24,10 @@ description = "Juno automation core"
 publish = false
 
 [dependencies]
-# Tracks `main`. No tags: this is alpha, nothing outside these repos depends on a version
-# number, and tagging cost far more than it bought — a contract change that missed a tag, a
-# consumer that would not compile because of it, and four versions cut in one afternoon chasing
-# types that were on `main` the whole time.
-#
-# The lockfile still records the exact commit, so a build is reproducible until somebody runs
-# `cargo update -p driver-sdk` on purpose.
-driver-sdk = { git = "https://github.com/junohouse/driver-sdk", branch = "main", features = ["pack"] }
+# Core and its contracts are one coordinated workspace change. The container build takes the
+# Juno workspace root as its context so it compiles these exact local contracts too; otherwise a
+# new driver command can be valid in the SDK and silently absent from the controller image.
+driver-sdk = { path = "../driver-sdk", features = ["pack"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,7 +35,7 @@ toml = "0.8"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 semver = "1.0.28"
-rusqlite = { version = "0.40.1", features = ["bundled"] }
+rusqlite = { version = "0.40.1", features = ["backup", "bundled"] }
 libloading = "0.9.0"
 
 wasmtime = { version = "47.0.3", default-features = false, features = [
@@ -59,7 +55,7 @@ mdns-sd = "0.20.3"
 srp = "0.6"
 sha2 = "0.10"
 ring = "0.17"
-rcgen = "0.13"
+rcgen = { version = "0.13", features = ["aws_lc_rs"] }
 num-bigint = "0.4"
 libc = "0.2"
 jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
@@ -67,6 +63,11 @@ hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 form_urlencoded = "1"
 ureq = "3"
+# ureq 3 serializes HTTP/1 header names in lowercase. That is standards-compliant, but some
+# embedded devices (including Tapo S500D dimmers) reject a lowercase `content-length`. Keep the
+# old serializer only for plain-HTTP binary device protocols, where its original header spelling
+# is part of interoperability rather than TLS or registry traffic.
+ureq_legacy = { package = "ureq", version = "2.12.1", default-features = false }
 sunrise = "3"
 chrono = { version = "0.4.45", default-features = false }
 strsim = "0.11"

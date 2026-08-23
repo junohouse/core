@@ -719,8 +719,7 @@ impl Project {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
-            let bindings: Vec<BindingId> =
-                self.bindings_of(*device).map(|b| b.id).collect();
+            let bindings: Vec<BindingId> = self.bindings_of(*device).map(|b| b.id).collect();
             // A shelf in no room had nothing to say about any room, and its list goes with it.
             for room in &mut self.rooms {
                 if !room.bindings.iter().any(|b| bindings.contains(b)) {
@@ -910,9 +909,7 @@ impl Project {
             for room in &mut self.rooms {
                 room.bindings.retain(|b| !bindings.contains(b));
             }
-            let named_after_its_screen = self
-                .device(link)
-                .is_some_and(|d| d.name != CEC_LINK_NAME);
+            let named_after_its_screen = self.device(link).is_some_and(|d| d.name != CEC_LINK_NAME);
             if let Some(d) = self.devices.iter_mut().find(|d| d.id == link) {
                 d.name = CEC_LINK_NAME.to_string();
             }
@@ -1079,7 +1076,6 @@ impl Project {
             .as_deref()
             .unwrap_or(&manifest.connection)
     }
-
 }
 
 #[cfg(test)]
@@ -1110,7 +1106,8 @@ mod tests {
             ]
         }"#;
 
-        let mut project: Project = serde_json::from_str(saved).expect("an old project still parses");
+        let mut project: Project =
+            serde_json::from_str(saved).expect("an old project still parses");
         assert_eq!(project.absorb_shelf_devices(), 1);
 
         assert_eq!(
@@ -1164,14 +1161,21 @@ mod tests {
         let mut project: Project = serde_json::from_str(saved).expect("an old project parses");
         let proxies = BTreeMap::from([(
             "juno.ui.navigator".to_string(),
-            vec![Some("Navigator".to_string()), Some("Media Output".to_string())],
+            vec![
+                Some("Navigator".to_string()),
+                Some("Media Output".to_string()),
+            ],
         )]);
         assert_eq!(project.rename_machine_named_navigators(&proxies), 1);
 
-        assert_eq!(project.device(4).map(|d| d.name.as_str()), Some("Navigator 45AA"));
+        assert_eq!(
+            project.device(4).map(|d| d.name.as_str()),
+            Some("Navigator 45AA")
+        );
         let named = |id: BindingId| project.binding(id).map(|b| b.name.clone());
         assert_eq!(
-            named(40).as_deref(), Some("Navigator"),
+            named(40).as_deref(),
+            Some("Navigator"),
             "a binding built from the old device name goes back to what its manifest called it"
         );
         assert_eq!(named(41).as_deref(), Some("Media Output"));
@@ -1181,6 +1185,10 @@ mod tests {
             "a binding somebody named by hand does not start with the old device name"
         );
 
-        assert_eq!(project.rename_machine_named_navigators(&proxies), 0, "and only once");
+        assert_eq!(
+            project.rename_machine_named_navigators(&proxies),
+            0,
+            "and only once"
+        );
     }
 }

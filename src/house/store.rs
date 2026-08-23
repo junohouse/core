@@ -140,6 +140,56 @@ pub struct Person {
     pub remote_at: i64,
 }
 
+/// One access credential owned by a household identity.
+///
+/// The numeric value is deliberately absent. This is the shape served to browsers and remote
+/// clients; the write-only value lives in [`AccessCodeMaterial`] and only crosses the driver
+/// boundary while Core is reconciling a panel assignment.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessCode {
+    pub id: i64,
+    pub person: i64,
+    pub label: String,
+    /// `permanent`, `temporary`, or `rotating`.
+    pub kind: String,
+    /// Four or six today. Kept with the record so a generated rotation preserves the panel's
+    /// configured code width without ever reading the old value back to a client.
+    pub digits: i64,
+    pub valid_from: i64,
+    /// Unix seconds; 0 means no expiry.
+    pub valid_until: i64,
+    /// Days between rotations; 0 for a code that does not rotate.
+    pub rotation_days: i64,
+    /// Unix seconds when the next rotation is due; 0 otherwise.
+    pub rotate_at: i64,
+    pub created: i64,
+    pub updated: i64,
+}
+
+/// The write-only half of an access credential.
+///
+/// Never serializable: a new UI process, a paired phone, and an export may carry this through
+/// their purpose-built paths, but an ordinary `GET /access-codes` cannot reveal it by accident.
+#[derive(Debug, Clone)]
+pub struct AccessCodeMaterial {
+    pub access: AccessCode,
+    pub code: String,
+}
+
+/// Desired placement of one Core-owned credential on one security panel.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccessCodeAssignment {
+    pub code: i64,
+    pub panel: u32,
+    /// False is a removal that a temporarily unreachable panel has not acknowledged yet.
+    pub desired: bool,
+    /// `pending`, `sent`, `unsupported`, or `failed`.
+    pub status: String,
+    pub detail: String,
+    pub applied_at: i64,
+    pub updated: i64,
+}
+
 /// A device that has been paired, and its pinned key.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Peer {
@@ -215,6 +265,29 @@ impl Store {
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Take a transactionally consistent, in-memory copy for one isolated test session.
+    ///
+    /// A test needs the same approved notes, conversation context and history as the live house,
+    /// but must never write any of them back. SQLite's online backup API copies each database
+    /// while the live connection remains usable; dropping the returned `Store` destroys every
+    /// write the session made.
+    pub(crate) fn fork_for_test(&self) -> Result<Self> {
+        fn copy(from: &Connection, to: &mut Connection) -> Result<()> {
+            rusqlite::backup::Backup::new(from, to)?.run_to_completion(
+                128,
+                std::time::Duration::from_millis(1),
+                None,
+            )?;
+            Ok(())
+        }
+
+        let mut fork = Store::memory()?;
+        copy(&self.config, &mut fork.config)?;
+        copy(&self.state, &mut fork.state)?;
+        copy(&self.history, &mut fork.history)?;
+        Ok(fork)
     }
 
     fn migrate(&self) -> Result<()> {
@@ -370,6 +443,36 @@ impl Store {
                  remote_at INTEGER NOT NULL DEFAULT 0);
              CREATE UNIQUE INDEX IF NOT EXISTS people_email
                  ON people(email) WHERE email <> '';
+
+             -- Door/alarm credentials belong to people, not phones and not panels. The value is
+             -- write-only at the API boundary and this table is part of config.db for the same
+             -- reason driver pairing keys are: a restore without it silently locks people out.
+             CREATE TABLE IF NOT EXISTS access_codes (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 person        INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                 label         TEXT NOT NULL,
+                 code          TEXT NOT NULL,
+                 kind          TEXT NOT NULL DEFAULT 'permanent',
+                 digits        INTEGER NOT NULL,
+                 valid_from    INTEGER NOT NULL DEFAULT 0,
+                 valid_until   INTEGER NOT NULL DEFAULT 0,
+                 rotation_days INTEGER NOT NULL DEFAULT 0,
+                 rotate_at     INTEGER NOT NULL DEFAULT 0,
+                 created       INTEGER NOT NULL,
+                 updated       INTEGER NOT NULL);
+
+             -- Desired state rather than a copy of what a panel last reported. `desired = 0`
+             -- retains a failed removal so losing connectivity cannot turn a removal request
+             -- into a green checkmark. A successful removal deletes the row.
+             CREATE TABLE IF NOT EXISTS access_code_assignments (
+                 code       INTEGER NOT NULL REFERENCES access_codes(id) ON DELETE CASCADE,
+                 panel      INTEGER NOT NULL,
+                 desired    INTEGER NOT NULL DEFAULT 1,
+                 status     TEXT NOT NULL DEFAULT 'pending',
+                 detail     TEXT NOT NULL DEFAULT '',
+                 applied_at INTEGER NOT NULL DEFAULT 0,
+                 updated    INTEGER NOT NULL,
+                 PRIMARY KEY (code, panel));
 
              -- A phone, tablet or panel that has been paired, and its pinned public key.
              --
@@ -1837,10 +1940,184 @@ impl Store {
     pub fn remove_person(&self, id: i64) -> Result<bool> {
         self.config
             .execute("DELETE FROM peers WHERE person = ?1", params![id])?;
+        // Do not depend on SQLite's connection-local foreign-key pragma for a security
+        // credential. A person who has been removed must not leave an active code behind.
+        self.config.execute(
+            "DELETE FROM access_code_assignments
+             WHERE code IN (SELECT id FROM access_codes WHERE person = ?1)",
+            params![id],
+        )?;
+        self.config
+            .execute("DELETE FROM access_codes WHERE person = ?1", params![id])?;
         let n = self
             .config
             .execute("DELETE FROM people WHERE id = ?1", params![id])?;
         Ok(n > 0)
+    }
+
+    // -- identity-owned access credentials ----------------------------------------------
+
+    pub fn access_codes(&self) -> Result<Vec<AccessCode>> {
+        let mut stmt = self.config.prepare(
+            "SELECT id, person, label, kind, digits, valid_from, valid_until, rotation_days,
+                    rotate_at, created, updated
+             FROM access_codes ORDER BY person, created, id",
+        )?;
+        let rows = stmt.query_map([], access_code_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn access_code(&self, id: i64) -> Result<Option<AccessCode>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT id, person, label, kind, digits, valid_from, valid_until, rotation_days,
+                        rotate_at, created, updated
+                 FROM access_codes WHERE id = ?1",
+                params![id],
+                access_code_row,
+            )
+            .optional()?)
+    }
+
+    pub fn access_code_material(&self, id: i64) -> Result<Option<AccessCodeMaterial>> {
+        Ok(self
+            .config
+            .query_row(
+                "SELECT id, person, label, kind, digits, valid_from, valid_until, rotation_days,
+                        rotate_at, created, updated, code
+                 FROM access_codes WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(AccessCodeMaterial {
+                        access: access_code_row(row)?,
+                        code: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_access_code(
+        &self,
+        person: i64,
+        label: &str,
+        code: &str,
+        kind: &str,
+        valid_from: i64,
+        valid_until: i64,
+        rotation_days: i64,
+        rotate_at: i64,
+    ) -> Result<i64> {
+        let now = unix_now();
+        self.config.execute(
+            "INSERT INTO access_codes
+             (person, label, code, kind, digits, valid_from, valid_until, rotation_days,
+              rotate_at, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            params![
+                person,
+                label,
+                code,
+                kind,
+                code.len() as i64,
+                valid_from,
+                valid_until,
+                rotation_days,
+                rotate_at,
+                now,
+            ],
+        )?;
+        Ok(self.config.last_insert_rowid())
+    }
+
+    /// Replace the secret while preserving the record and every desired panel assignment.
+    pub fn rotate_access_code(&self, id: i64, code: &str, rotate_at: i64) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE access_codes SET code = ?2, digits = ?3, rotate_at = ?4, updated = ?5
+             WHERE id = ?1",
+            params![id, code, code.len() as i64, rotate_at, unix_now()],
+        )?;
+        if n > 0 {
+            self.config.execute(
+                "UPDATE access_code_assignments
+                 SET desired = 1, status = 'pending', detail = '', updated = ?2
+                 WHERE code = ?1 AND desired = 1",
+                params![id, unix_now()],
+            )?;
+        }
+        Ok(n > 0)
+    }
+
+    pub fn remove_access_code(&self, id: i64) -> Result<bool> {
+        let assigned: i64 = self.config.query_row(
+            "SELECT COUNT(*) FROM access_code_assignments WHERE code = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if assigned > 0 {
+            anyhow::bail!("unassign this code from every panel before removing it");
+        }
+        Ok(self
+            .config
+            .execute("DELETE FROM access_codes WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    pub fn access_code_assignments(&self) -> Result<Vec<AccessCodeAssignment>> {
+        let mut stmt = self.config.prepare(
+            "SELECT code, panel, desired, status, detail, applied_at, updated
+             FROM access_code_assignments ORDER BY code, panel",
+        )?;
+        let rows = stmt.query_map([], access_code_assignment_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn access_code_assignments_for(&self, code: i64) -> Result<Vec<AccessCodeAssignment>> {
+        let mut stmt = self.config.prepare(
+            "SELECT code, panel, desired, status, detail, applied_at, updated
+             FROM access_code_assignments WHERE code = ?1 ORDER BY panel",
+        )?;
+        let rows = stmt.query_map(params![code], access_code_assignment_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn desire_access_code(&self, code: i64, panel: u32, desired: bool) -> Result<()> {
+        self.config.execute(
+            "INSERT INTO access_code_assignments
+             (code, panel, desired, status, detail, applied_at, updated)
+             VALUES (?1, ?2, ?3, 'pending', '', 0, ?4)
+             ON CONFLICT(code, panel) DO UPDATE SET
+                 desired = excluded.desired, status = 'pending', detail = '', updated = excluded.updated",
+            params![code, panel, desired, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_access_code_assignment_status(
+        &self,
+        code: i64,
+        panel: u32,
+        status: &str,
+        detail: &str,
+        applied: bool,
+    ) -> Result<bool> {
+        let n = self.config.execute(
+            "UPDATE access_code_assignments
+             SET status = ?3, detail = ?4, applied_at = CASE WHEN ?5 THEN ?6 ELSE applied_at END,
+                 updated = ?6
+             WHERE code = ?1 AND panel = ?2",
+            params![code, panel, status, detail, applied, unix_now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn forget_access_code_assignment(&self, code: i64, panel: u32) -> Result<bool> {
+        Ok(self.config.execute(
+            "DELETE FROM access_code_assignments WHERE code = ?1 AND panel = ?2",
+            params![code, panel],
+        )? > 0)
     }
 
     pub fn peers(&self) -> Result<Vec<Peer>> {
@@ -1896,13 +2173,20 @@ impl Store {
     /// Unpair. The one revocation here that is immediate rather than an expiry — see the note
     /// on [`crate::site`].
     pub fn forget_peer(&self, fingerprint: &str) -> Result<bool> {
-        let n = self
-            .config
-            .execute("DELETE FROM peers WHERE fingerprint = ?1", params![fingerprint])?;
+        let n = self.config.execute(
+            "DELETE FROM peers WHERE fingerprint = ?1",
+            params![fingerprint],
+        )?;
         Ok(n > 0)
     }
 
-    pub fn begin_pairing(&self, pin: &str, expires: i64, person: Option<i64>, label: &str) -> Result<()> {
+    pub fn begin_pairing(
+        &self,
+        pin: &str,
+        expires: i64,
+        person: Option<i64>,
+        label: &str,
+    ) -> Result<()> {
         self.config.execute(
             "INSERT OR REPLACE INTO pairings (pin, expires, person, label) VALUES (?1, ?2, ?3, ?4)",
             params![pin, expires, person, label],
@@ -1982,7 +2266,6 @@ impl Store {
         )?;
         Ok(n > 0)
     }
-
 }
 
 fn person_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Person> {
@@ -1994,6 +2277,34 @@ fn person_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Person> {
         created: r.get(4)?,
         remote: r.get(5)?,
         remote_at: r.get(6)?,
+    })
+}
+
+fn access_code_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccessCode> {
+    Ok(AccessCode {
+        id: r.get(0)?,
+        person: r.get(1)?,
+        label: r.get(2)?,
+        kind: r.get(3)?,
+        digits: r.get(4)?,
+        valid_from: r.get(5)?,
+        valid_until: r.get(6)?,
+        rotation_days: r.get(7)?,
+        rotate_at: r.get(8)?,
+        created: r.get(9)?,
+        updated: r.get(10)?,
+    })
+}
+
+fn access_code_assignment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccessCodeAssignment> {
+    Ok(AccessCodeAssignment {
+        code: r.get(0)?,
+        panel: r.get(1)?,
+        desired: r.get(2)?,
+        status: r.get(3)?,
+        detail: r.get(4)?,
+        applied_at: r.get(5)?,
+        updated: r.get(6)?,
     })
 }
 
@@ -2019,7 +2330,6 @@ fn consent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Consent> {
         revoked_at: r.get(6)?,
     })
 }
-
 
 #[cfg(test)]
 mod audit_tests {
@@ -2155,7 +2465,8 @@ impl Runtime {
         }
         // A device removed from the project stops being compared against, so a later device
         // that reuses its id is written rather than mistaken for it.
-        self.scratch_saved.retain(|device, _| devices.contains(device));
+        self.scratch_saved
+            .retain(|device, _| devices.contains(device));
         Ok(())
     }
 

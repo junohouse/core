@@ -60,9 +60,7 @@ pub fn add(store: &Store, name: &str, email: &str, role: &str) -> Result<Person>
     }
     check_role(role)?;
     check_email(email)?;
-    if !email.trim().is_empty()
-        && store.person_by_email(email)?.is_some()
-    {
+    if !email.trim().is_empty() && store.person_by_email(email)?.is_some() {
         bail!("somebody here already uses that address");
     }
     let id = store.add_person(name, email, role)?;
@@ -118,7 +116,10 @@ pub fn set_remote(store: &Store, id: i64, allowed: bool) -> Result<Person> {
         bail!("no such person");
     };
     if allowed && person.email.trim().is_empty() {
-        bail!("{} needs an email address before they can sign in remotely", person.name);
+        bail!(
+            "{} needs an email address before they can sign in remotely",
+            person.name
+        );
     }
     store.set_person_remote(id, if allowed { "active" } else { "revoked" })?;
     store

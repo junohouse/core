@@ -11,10 +11,10 @@ import type {
   DeviceWiring, Driver, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, Notification, Floorplan,
-  AiTurn, AiConversation, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
+  AiTurn, AiConversation, AiSystemDocument, AiSystemTool, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
-  Sighted, SystemStats, Agents, Person, AiHealth, VoicePosition,
+  Sighted, SystemStats, Agents, Person, AccessCode, AccessCodes, AiHealth, ReasoningHealth, VoicePosition,
   NativeGroupResponse,
 } from "./types";
 import { enrolmentForm } from "../lib/people";
@@ -40,11 +40,63 @@ const post = <T>(path: string, body: unknown) =>
     body: JSON.stringify(body),
   });
 
+const testJson = <T>(path: string, testSession: string) => json<T>(path, {
+  headers: { "x-juno-test-session": testSession },
+});
+
+const testPost = <T>(path: string, body: unknown, testSession: string) => json<T>(path, {
+  method: "POST",
+  headers: { "content-type": "application/json", "x-juno-test-session": testSession },
+  body: JSON.stringify(body),
+});
+
 /** The AI server is deliberately separate from both Core and Voice. It owns reasoning/model
  * weights and can move to a stronger host without moving microphone audio with it. */
 function aiBase(): string {
   const selected = new URLSearchParams(window.location.search).get("ai");
   return (selected || `http://${window.location.hostname}:7101`).replace(/\/+$/, "");
+}
+
+async function reasoningHealth(): Promise<ReasoningHealth> {
+  const path = `${aiBase()}/health`;
+  let response: Response;
+  try {
+    response = await fetch(path);
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const answer = await response.json().catch(() => ({})) as Partial<ReasoningHealth> & { error?: string };
+  if (!response.ok || answer.service !== "juno-ai") {
+    throw new Error(answer.error || `${path} is not the Juno AI service`);
+  }
+  return {
+    ok: answer.ok === true,
+    service: answer.service,
+    model_route: answer.model_route || "unknown",
+    api_key_configured: answer.api_key_configured === true,
+  };
+}
+
+/** Submit-only credential boundary. No companion method can retrieve the stored value. */
+async function submitAiApiKey(api_key: string): Promise<{ ok?: boolean; configured?: boolean; error?: string }> {
+  const path = `${aiBase()}/config/api-key`;
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ api_key }),
+    });
+  } catch (error) {
+    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
+  }
+  const answer = await response.json().catch(() => ({})) as {
+    ok?: boolean; configured?: boolean; error?: string;
+  };
+  if (!response.ok || answer.ok !== true) {
+    throw new Error(answer.error || `${path}: ${response.status}`);
+  }
+  return answer;
 }
 
 /** Voice owns STT, TTS, speaker identity, enrolment and physical microphone arrays. It stays on
@@ -60,13 +112,17 @@ async function askAi(
   sessionId: string,
   surface = "configurator",
   person?: string,
+  testSession?: string,
 ): Promise<AiTurn> {
   const path = `${aiBase()}/ask`;
   let response: Response;
   try {
     response = await fetch(path, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(testSession ? { "x-juno-test-session": testSession } : {}),
+      },
       body: JSON.stringify({ said, room, sessionId, surface, person, minimal: true }),
     });
   } catch (error) {
@@ -159,11 +215,14 @@ async function enrolVoice(name: string, clips: readonly Blob[]) {
   return { ...answer, voices: answer.voices ?? [] };
 }
 
-async function forgetAiConversation(sessionId: string): Promise<void> {
+async function forgetAiConversation(sessionId: string, testSession?: string): Promise<void> {
   try {
     await fetch(`${aiBase()}/conversation/forget`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(testSession ? { "x-juno-test-session": testSession } : {}),
+      },
       body: JSON.stringify({ sessionId }),
     });
   } catch {
@@ -358,7 +417,33 @@ export const api = {
   addPerson: (person: Pick<Person, "name" | "email" | "role">) =>
     post<{ ok?: boolean; person?: Person; error?: string }>("/people", person),
 
+  /** Credentials are readable as policy and assignment metadata, never as their digits. */
+  accessCodes: () => json<AccessCodes>("/access-codes"),
+
+  addAccessCode: (request: {
+    person: number; label: string; code: string; digits: 4 | 6;
+    kind: AccessCode["kind"]; valid_from: number; valid_until: number; rotation_days: number;
+  }) => post<{ ok?: boolean; access_code?: AccessCode; generated_code?: string; error?: string }>(
+    "/access-codes", request,
+  ),
+
+  rotateAccessCode: (code: number) =>
+    post<{ ok?: boolean; access_code?: AccessCode; generated_code?: string; error?: string }>(
+      "/access-codes/rotate", { code },
+    ),
+
+  assignAccessCode: (code: number, panels: number[]) =>
+    post<{ ok?: boolean; error?: string }>("/access-codes/assign", { code, panels }),
+
+  reconcileAccessCodes: () =>
+    post<{ ok?: boolean; checked?: number; error?: string }>("/access-codes/reconcile", {}),
+
+  removeAccessCode: (code: number) =>
+    post<{ ok?: boolean; error?: string }>("/access-codes/remove", { code }),
+
   voiceHealth,
+  reasoningHealth,
+  submitAiApiKey,
   recordReSpeaker,
   identifyReSpeaker,
   enrolVoice,
@@ -399,7 +484,7 @@ export const api = {
   houseSettings: () => json<HouseSettings>("/house-settings"),
 
   saveHouseSettings: (patch: Partial<Pick<HouseSettings,
-    "name" | "description" | "address" | "timezone" | "testing_mode">> & {
+    "name" | "description" | "address" | "timezone">> & {
       latitude?: number; longitude?: number; clear_position?: boolean;
     }) => post<HouseSettings & { error?: string }>("/house-settings", patch),
 
@@ -407,10 +492,6 @@ export const api = {
     post<{ ok?: boolean; provider?: string; matches?: AddressMatch[]; error?: string }>(
       "/geocode/address", { address },
     ),
-
-  /** Temporarily isolate every physical bridge and run the configured house in simulation. */
-  setTestingMode: (enabled: boolean) =>
-    post<{ ok?: boolean; testing_mode?: boolean; error?: string }>("/testing-mode", { enabled }),
 
   /** Add a real driver's device shape while keeping all I/O inside Core's simulator. */
   addSimulatedDriver: (driver_id: string, room?: number) =>
@@ -428,12 +509,32 @@ export const api = {
   contextGraph: (person?: string) => json<ContextGraph>(
     `/context/graph${person ? `?person=${encodeURIComponent(person)}` : ""}`,
   ),
-  beginAiTestProject: () => post<{ ok?: boolean; token?: string; testing_mode?: boolean; error?: string }>(
-    "/tests/project/begin", {},
+  aiSystem: (context: { scope: "room" | "house"; room?: string; daypart?: string; person?: string }) => {
+    const query = new URLSearchParams({ scope: context.scope });
+    if (context.room) query.set("room", context.room);
+    if (context.daypart) query.set("daypart", context.daypart);
+    if (context.person) query.set("person", context.person);
+    return json<AiSystemDocument>(`/ai-system?${query}`);
+  },
+  saveAiSystem: (configuration: { scope: "room" | "house"; template: string;
+    tools: Pick<AiSystemTool, "name" | "enabled" | "description" | "parameters">[];
+    reset_all?: boolean }) => post<{ ok?: boolean; updated_at?: number; error?: string }>(
+    "/ai-system", configuration,
   ),
-  restoreAiTestProject: (token: string) => post<{ ok?: boolean; restored?: boolean; testing_mode?: boolean; error?: string }>(
-    "/tests/project/restore", { token },
+  beginAiTestSession: () => post<{ ok?: boolean; session_id?: string; testing_mode?: boolean;
+    live_testing_mode?: boolean; expires_in_seconds?: number; error?: string }>("/tests/sessions", {}),
+  endAiTestSession: (testSession: string) => json<{ ok?: boolean; ended?: boolean; error?: string }>(
+    "/tests/session", { method: "DELETE", headers: { "x-juno-test-session": testSession } },
   ),
+  testSnapshot: (testSession: string) => testJson<HouseSnapshot>("/snapshot", testSession),
+  testMemories: (testSession: string) => testJson<{ memories: WorkingMemory[]; count: number }>(
+    "/memories", testSession,
+  ),
+  testContextGraph: (testSession: string, person?: string) => testJson<ContextGraph>(
+    `/context/graph${person ? `?person=${encodeURIComponent(person)}` : ""}`, testSession,
+  ),
+  testCall: (testSession: string, name: string, args: unknown, room?: string) =>
+    testPost<Record<string, unknown>>("/call", { name, arguments: args, room }, testSession),
   aiBenchmarks: () => json<{ cases: Record<string, unknown>[]; count: number; error?: string }>(
     "/ai-benchmarks",
   ),
@@ -584,7 +685,10 @@ export const api = {
   ) =>
     post<{
       ok?: boolean;
-      added?: { name: string; verified: string; room?: string }[];
+      added?: { device: number; name: string; verified: string; room?: string }[];
+      /** A newly adopted invisible bridge that must immediately be browsed for the devices
+       *  whose network replies led to it. */
+      browse?: number;
       imported?: string[];
       scenes?: string[];
       problems?: string[];
@@ -645,9 +749,18 @@ export const api = {
     post<{ ok?: boolean; error?: string; video_sink?: number; audio_sink?: number }>(
       "/room/endpoints", { room, ...patch }),
 
-  /** Whether a spoken reply may wake this room's audio, or comes out of the endpoint instead. */
-  setRoomVoice: (room: number, wake: boolean) =>
-    post<{ ok?: boolean; error?: string }>("/room/voice", { room, wake }),
+  /** Choose the room's voice endpoint and interruption mode atomically. Leaving `output`
+   *  undefined changes only the wake policy; null chooses the speaker that heard the request. */
+  setRoomVoice: (
+    room: number,
+    wake: boolean,
+    output?: number | null,
+    over_media?: "duck" | "pause" | null,
+  ) => post<{ ok?: boolean; error?: string }>("/room/voice", {
+    room,
+    wake,
+    ...(output !== undefined ? { output, over_media: over_media ?? null } : {}),
+  }),
 
   /** Tick an output as somewhere voice may come out, and say what it does to the music.
    *  `null` unticks it. */

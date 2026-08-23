@@ -87,6 +87,14 @@ pub enum Channel {
 static BETA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Channel {
+    /// The spelling used by the CLI and API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Beta => "beta",
+        }
+    }
+
     /// Set once, at startup, from `--channel`.
     pub fn set_configured(self) {
         BETA.store(self == Channel::Beta, std::sync::atomic::Ordering::Relaxed);

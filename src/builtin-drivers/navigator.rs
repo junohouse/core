@@ -57,29 +57,24 @@ primary = true
 # does not need to say that device's name again — see `Runtime::adopt_under`, which used to
 # prefix it and gave `Navigator 45AA Screen`.
 name = "Navigator"
-capabilities = { has_cec = true, has_control = true, is_video_source = true, is_audio_source = true }
+capabilities = { has_cec = true, has_control = true, is_video_source = true, is_audio_source = true, has_voice = true, has_mixing = true, has_pause = true }
 
-# The Pi's HDMI audio, which is a different thing from the screen it draws on and belongs to a
-# different contract: what a room wants to know about a navigator is where it is, and what it
-# wants to know about this is whether a reply can be played here without stopping the music.
+# The Pi's HDMI media player, which is a different thing from the screen it draws on and belongs
+# to a different contract. Voice remains on the navigator above: a distributed-audio room can
+# exclude this media output while leaving replies on the television enabled.
 #
 # `has_mixing` is true because the sound card is arranged as two streams — see `pi-osd-os`'s
 # `asound.conf`, where a `dmix` gives the music player and the voice player one HDMI output each.
-# `has_pause` is true now that there is something to pause: `juno-audio` holds an mpv and can stop
-# and restart it in place. A live stream resumed after a long pause is behind where it would have
-# been, which is what a stream is rather than a fault in the pause.
+# `has_pause` is true because the endpoint can suspend the Sendspin renderer around a short voice
+# reply without touching the independent voice PCM stream.
 #
-# `services` is what this box's software can host, not what it is hosting: `url` is core handing it
-# something to fetch, and the other two are daemons it runs for somebody's phone to push to. A
-# house that has added none of them still gets `url`, which is the half core drives.
+# Music Assistant owns providers, library and queues. This endpoint only runs Sendspin and accepts
+# the private player id Core derived from this existing media_output binding.
 [[proxy]]
 id = 2
 type = "media_output"
 name = "Media Output"
-# `has_mute` because it does: `set_mute` is handled below and every report carries a mute
-# flag. Without it declared, core rejected the `mute_changed` in that report as a notification
-# the device had not said it could make — correctly, and several times a second, forever.
-capabilities = { has_media = true, has_voice = true, has_mixing = true, has_pause = true, has_volume = true, has_mute = true, services = "url,spotify,airplay" }
+capabilities = { has_media = true, has_voice = false, has_mixing = true, has_pause = true, has_volume = false, has_mute = false, services = "music_assistant" }
 
 # The screen's HDMI lead. Wired in the connections graph to a TV's input; the pathfinder then
 # knows which input to switch the set to when this screen is the room's active source.
@@ -120,6 +115,16 @@ name = "Audio port"
 type = "string"
 default = "9020"
 tooltip = "Port the screen's audio player listens on. Blank if it has none."
+
+# Kept apart from voice on purpose. In a distributed-audio room the media server feeds ceiling
+# speakers and this Pi must not join network media sessions, while Juno's short replies should
+# still come out of the television. Turning this off reports no media endpoint but leaves the
+# navigator's voice endpoint alone.
+[[property]]
+name = "Media output enabled"
+type = "bool"
+default = true
+tooltip = "Let this navigator play media. Turn off when the room uses a separate distributed-audio output; voice remains available."
 
 # CEC is a *second* way to reach the television, separate from the television's own driver, and
 # the two are not equally good on every set. A VIZIO with working IP control should be driven by
@@ -176,13 +181,17 @@ pub fn load(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
 
 impl DriverModule for Navigator {
     fn discover(&self, _driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
-        match state.get("phase").and_then(Value::as_str).unwrap_or("start") {
+        match state
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("start")
+        {
             "adopt" => adopt(state, input),
             _ => offer_screens(state),
         }
     }
 
-    /// Say where the audio half of this screen can be reached, and that it is there at all.
+    /// Say where the independently selectable voice and media halves can be reached.
     ///
     /// Reported rather than left for core to build out of two properties, because the contract
     /// says the driver answers this — a Sonos or a media-server player reached some other way
@@ -193,28 +202,56 @@ impl DriverModule for Navigator {
     /// plays nothing. It reports an empty endpoint rather than staying quiet, so a room looking
     /// for somewhere to answer from skips it instead of sending a reply into the dark.
     fn on_bind(&self, inst: &mut Instance) -> Vec<HostCall> {
-        let address = inst.property("Address").as_str().unwrap_or_default().trim().to_string();
-        let port = inst.property("Audio port").as_str().unwrap_or_default().trim().to_string();
-        let endpoint = if address.is_empty() || port.is_empty() {
+        let address = inst
+            .property("Address")
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let port = inst
+            .property("Audio port")
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let voice_endpoint = if address.is_empty() || port.is_empty() {
             String::new()
         } else {
             format!("http://{address}:{port}")
         };
-        let mut args = Args::new();
-        args.insert("endpoint".into(), json!(endpoint.clone()));
-        let mut calls = vec![HostCall::Notify {
-            proxy: 2,
-            name: "endpoint_changed".into(),
-            args,
-        }];
+        let media_enabled = inst
+            .property("Media output enabled")
+            .as_bool()
+            .unwrap_or(true);
+        let media_endpoint = if media_enabled {
+            voice_endpoint.clone()
+        } else {
+            String::new()
+        };
+        let mut voice_args = Args::new();
+        voice_args.insert("endpoint".into(), json!(voice_endpoint.clone()));
+        let mut media_args = Args::new();
+        media_args.insert("endpoint".into(), json!(media_endpoint.clone()));
+        let mut calls = vec![
+            HostCall::Notify {
+                proxy: 1,
+                name: "voice_endpoint_changed".into(),
+                args: voice_args,
+            },
+            HostCall::Notify {
+                proxy: 2,
+                name: "endpoint_changed".into(),
+                args: media_args,
+            },
+        ];
         // And ask what it is playing. `on_bind` is also what a poll calls — see
         // `Runtime::poll_due` — so this one request is both "where do you stand" at startup and
         // the ten-second heartbeat that notices a track ending. A stream ending is the one thing
         // about a screen that changes with nobody having asked, and nothing else would see it.
-        if !endpoint.is_empty() {
+        if !media_endpoint.is_empty() {
             calls.push(HostCall::Http(HttpRequest::new(
                 "GET",
-                format!("{endpoint}/status"),
+                format!("{media_endpoint}/status"),
             )));
         }
         calls
@@ -281,20 +318,10 @@ impl DriverModule for Navigator {
         let mut position = Args::new();
         position.insert("seconds".into(), json!(count("position")));
 
-        // Volume and mute come back too, because the player is what actually holds them: a box
-        // that was restarted, or one somebody changed some other way, would otherwise show the
-        // level core last set rather than the level coming out of the speakers.
-        let mut volume = Args::new();
-        volume.insert("level".into(), json!(count("volume")));
-        let mut mute = Args::new();
-        mute.insert("mute".into(), json!(flag("mute")));
-
         vec![
             HostCall::notify(2, "playing_changed", playing),
             HostCall::notify(2, "now_playing_changed", now),
             HostCall::notify(2, "position_changed", position),
-            HostCall::notify(2, "volume_changed", volume),
-            HostCall::notify(2, "mute_changed", mute),
         ]
     }
 
@@ -305,7 +332,13 @@ impl DriverModule for Navigator {
     /// It is an instruction with a half-second's relevance to whoever is looking at that screen,
     /// which is exactly what [`HostCall::Control`] is for. The page picks it up on `/control`
     /// and moves its own focus; core neither knows nor cares where the cursor ends up.
-    fn on_command(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+    fn on_command(
+        &self,
+        inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        args: &Args,
+    ) -> Vec<HostCall> {
         // The audio half is a `media_output` and takes its own commands, which have nothing to do
         // with driving the screen. Answered first so the two never have to know about each other.
         if proxy == 2 {
@@ -401,7 +434,11 @@ fn offer_screens(state: &Value) -> (SetupStep, Value) {
                 let n = get("name");
                 if n.is_empty() {
                     let advertised = f.get("name").and_then(Value::as_str).unwrap_or("navigator");
-                    advertised.split('.').next().unwrap_or(advertised).to_string()
+                    advertised
+                        .split('.')
+                        .next()
+                        .unwrap_or(advertised)
+                        .to_string()
                 } else {
                     n
                 }
@@ -411,8 +448,16 @@ fn offer_screens(state: &Value) -> (SetupStep, Value) {
                 cells: vec![
                     name,
                     address.clone(),
-                    if model.is_empty() { "—".into() } else { model },
-                    if mac.is_empty() { "—".into() } else { mac.clone() },
+                    if model.is_empty() {
+                        "—".into()
+                    } else {
+                        model
+                    },
+                    if mac.is_empty() {
+                        "—".into()
+                    } else {
+                        mac.clone()
+                    },
                 ],
                 // A screen with no MAC in its advert can still be adopted, but the assignment then
                 // has nothing durable to hang on — worth seeing before choosing it rather than
@@ -446,15 +491,33 @@ fn offer_screens(state: &Value) -> (SetupStep, Value) {
     )
 }
 
-/// Drive the audio player behind the screen.
+/// Configure the Sendspin renderer behind the screen.
 ///
-/// Only what a *house* asks of an output: stop, volume, mute. Playing something is not here and
-/// should not be — audio reaches this player from the voice switch or from a media server, and a
-/// command that carried a stream through core would put every byte of it through the one process
-/// the house cannot afford to have busy.
+/// Music Assistant owns play, grouping and transport. The companion proxy only receives the
+/// project-derived service route; voice is addressed through the navigator proxy above.
 fn audio_command(inst: &mut Instance, cmd: &str, args: &Args) -> Vec<HostCall> {
-    let address = inst.property("Address").as_str().unwrap_or_default().trim().to_string();
-    let port = inst.property("Audio port").as_str().unwrap_or_default().trim().to_string();
+    let address = inst
+        .property("Address")
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let port = inst
+        .property("Audio port")
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let media_enabled = inst
+        .property("Media output enabled")
+        .as_bool()
+        .unwrap_or(true);
+    if !media_enabled && cmd != "set_services" {
+        return vec![HostCall::Log {
+            level: "warn".into(),
+            msg: "this navigator's media output is disabled; voice remains available".into(),
+        }];
+    }
     if address.is_empty() || port.is_empty() {
         return vec![HostCall::Log {
             level: "warn".into(),
@@ -468,51 +531,21 @@ fn audio_command(inst: &mut Instance, cmd: &str, args: &Args) -> Vec<HostCall> {
         )]
     };
     match cmd {
-        // A URL and a moment, straight through. Core never sees the audio and neither does this
-        // driver — the player fetches for itself, which is the whole arrangement `media_output`'s
-        // `play` describes.
-        //
-        // `wake` is always on for media, and that asymmetry with voice is deliberate. A reply is
-        // something the house says back and may not be worth turning a television on for; music is
-        // something a person just asked for, and playing it into a set that is off is answering a
-        // request with silence.
-        "play" => {
-            // Copied across rather than rebuilt, so a title that was not given arrives absent
-            // rather than as an empty string. "There is no artwork" and "the artwork is the empty
-            // string" are different claims, and only one of them is true.
-            let mut body = serde_json::Map::new();
-            for key in ["url", "at", "title", "artist", "artwork"] {
-                if let Some(value) = args.get(key).and_then(Value::as_str).filter(|v| !v.is_empty())
-                {
-                    body.insert(key.into(), json!(value));
-                }
-            }
-            post("/play?wake=1", Value::Object(body))
-        }
-        // The whole list, every time. `juno-audio` starts what is named and stops what is not,
-        // so one message is the state rather than a change to it — which is what makes a
-        // reconnect, a restart and a controller replacement all the same event.
+        // The whole desired route every time. A disabled media half sends an empty set, which
+        // stops Sendspin without touching the navigator voice endpoint.
         "set_services" => post(
             "/services",
             json!({
-                "services": args.get("services").and_then(Value::as_str).unwrap_or_default(),
+                "services": if media_enabled { args.get("services").and_then(Value::as_str).unwrap_or_default() } else { "" },
                 "name": args.get("name").and_then(Value::as_str).unwrap_or_default(),
+                "configuration": if media_enabled { args.get("configuration").and_then(Value::as_str).unwrap_or_default() } else { "" },
             }),
-        ),
-        "pause" => post("/pause", json!({})),
-        "resume" => post("/resume", json!({})),
-        "stop" => post("/stop", json!({})),
-        "set_volume" => post(
-            "/volume",
-            json!({ "level": args.get("level").and_then(Value::as_u64).unwrap_or(0) }),
-        ),
-        "set_mute" => post(
-            "/mute",
-            json!({ "mute": args.get("mute").and_then(Value::as_bool).unwrap_or(false) }),
         ),
         _ => vec![HostCall::Log {
             level: "warn".into(),
-            msg: format!("unknown audio command {cmd}"),
+            msg: format!(
+                "Music Assistant owns this media output's playback and volume; direct `{cmd}` ignored"
+            ),
         }],
     }
 }
@@ -557,9 +590,8 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|list| {
-            list.iter().find(|c| {
-                c.get("address").and_then(Value::as_str) == Some(address.as_str())
-            })
+            list.iter()
+                .find(|c| c.get("address").and_then(Value::as_str) == Some(address.as_str()))
         })
         .cloned()
         .unwrap_or(Value::Null);
@@ -641,6 +673,39 @@ mod tests {
         let reg = driver_sdk::proxy::ProxyRegistry::bundled().unwrap();
         let manifest = crate::driver::manifest::Manifest::parse(MANIFEST).unwrap();
         assert_eq!(manifest.validate(&reg), Vec::<String>::new());
+    }
+
+    #[test]
+    fn voice_stays_reachable_when_the_companion_media_output_is_disabled() {
+        let mut inst = Instance::new(1);
+        inst.properties
+            .insert("Address".into(), json!("navigator.local"));
+        inst.properties.insert("Audio port".into(), json!("9020"));
+        inst.properties
+            .insert("Media output enabled".into(), json!(false));
+
+        let calls = Navigator.on_bind(&mut inst);
+        let endpoint = |proxy, notification| {
+            calls.iter().find_map(|call| match call {
+                HostCall::Notify {
+                    proxy: local,
+                    name,
+                    args,
+                } if *local == proxy && name == notification => {
+                    args.get("endpoint").and_then(Value::as_str)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(
+            endpoint(1, "voice_endpoint_changed"),
+            Some("http://navigator.local:9020")
+        );
+        assert_eq!(endpoint(2, "endpoint_changed"), Some(""));
+        assert!(
+            !calls.iter().any(|call| matches!(call, HostCall::Http(_))),
+            "a disabled media endpoint must not be polled or offered to media sessions"
+        );
     }
 
     #[test]

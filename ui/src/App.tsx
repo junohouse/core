@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { toast, Toaster } from "sonner";
+import { Toaster } from "sonner";
 import { api, type LogEntry, type Project, type SpatialPreview } from "./api";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
@@ -47,8 +47,6 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<View>("design");
   const [aiView, setAiView] = useState<AiConfigurationView>("commands");
-  const [switchingTest, setSwitchingTest] = useState(false);
-  const [aiTestRunning, setAiTestRunning] = useState(false);
   const [worldSimulation, setWorldSimulation] = useState<SpatialPreview | null>(null);
   const [simulationReturnView, setSimulationReturnView] = useState<View>("automations");
   // A hub whose new hardware somebody pressed Adopt on. Handed down as a prop rather than
@@ -76,11 +74,6 @@ export default function App() {
   useEffect(() => { void refresh(); }, [refresh]);
   useHouseEvents(refresh);
 
-  useEffect(() => {
-    const running = (event: Event) => setAiTestRunning(Boolean((event as CustomEvent<boolean>).detail));
-    window.addEventListener("juno:ai-test-running", running);
-    return () => window.removeEventListener("juno:ai-test-running", running);
-  }, []);
 
   useEffect(() => {
     const open = (event: Event) => {
@@ -109,20 +102,6 @@ export default function App() {
     return () => window.removeEventListener(ADOPT_FROM_HUB_EVENT, adopt);
   }, []);
 
-  const toggleTesting = async (enabled: boolean) => {
-    setSwitchingTest(true);
-    try {
-      const result = await api.setTestingMode(enabled);
-      if (result.error) toast.error(result.error);
-      else toast.success(enabled ? "Testing" : "Live");
-      await refresh();
-    } catch (e) {
-      toast.error(String(e));
-    } finally {
-      setSwitchingTest(false);
-    }
-  };
-
   if (error && !project) return <Unreachable says={error} retry={refresh} />;
   if (!project) return <div className="pane"><p className="empty">Loading…</p></div>;
 
@@ -141,26 +120,7 @@ export default function App() {
         ))}
         <span className="grow" />
         <Notifications />
-        <button
-          className={`testing-toggle${project.testing_mode ? " on" : ""}`}
-          disabled={switchingTest || aiTestRunning}
-          onClick={() => void toggleTesting(!project.testing_mode)}
-          title={aiTestRunning ? "Testing Mode is locked while an AI scenario runs"
-            : "Disconnect physical bridges and simulate the configured house"}
-        >
-          {project.testing_mode ? "Testing Mode · On" : "Testing Mode"}
-        </button>
       </div>
-
-      {project.testing_mode && (
-        <div className="testing-banner" role="status">
-          <b>TESTING</b>
-          <span>Physical bridges are disconnected. Every configured device is simulated.</span>
-          <button disabled={switchingTest || aiTestRunning} onClick={() => void toggleTesting(false)}>
-            Return to live house
-          </button>
-        </div>
-      )}
 
       {/* System Design and the World Model fill `.work` themselves — it is
           `flex:1; min-height:0; overflow:hidden` and both are a full-height layout with their own

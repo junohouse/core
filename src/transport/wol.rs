@@ -29,7 +29,8 @@ fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
         return Err(format!("`{mac}` is not a MAC address"));
     }
     for (byte, part) in out.iter_mut().zip(parts) {
-        *byte = u8::from_str_radix(part, 16).map_err(|_| format!("`{mac}` is not a MAC address"))?;
+        *byte =
+            u8::from_str_radix(part, 16).map_err(|_| format!("`{mac}` is not a MAC address"))?;
     }
     Ok(out)
 }
@@ -74,8 +75,14 @@ mod tests {
 
     #[test]
     fn a_mac_parses_with_colons_or_dashes() {
-        assert_eq!(parse_mac("AA:BB:CC:DD:EE:FF").unwrap(), [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
-        assert_eq!(parse_mac("aa-bb-cc-dd-ee-ff").unwrap(), [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        assert_eq!(
+            parse_mac("AA:BB:CC:DD:EE:FF").unwrap(),
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+        );
+        assert_eq!(
+            parse_mac("aa-bb-cc-dd-ee-ff").unwrap(),
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+        );
     }
 
     #[test]

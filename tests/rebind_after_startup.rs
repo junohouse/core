@@ -11,8 +11,8 @@ use junod::driver::manifest::Manifest;
 use junod::driver::{Args, DriverModule, HostCall, Instance};
 use junod::runtime::Runtime;
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Refuses the first `fails` binds — an unreachable device — and answers after that.
 struct Waking {
@@ -74,7 +74,10 @@ fn runtime(driver: Arc<dyn DriverModule>) -> Runtime {
 /// bind at startup meant the device was never asked again.
 #[test]
 fn a_device_that_could_not_answer_at_startup_is_asked_again() {
-    let waking = Arc::new(Waking { binds: AtomicUsize::new(0), fails: 1 });
+    let waking = Arc::new(Waking {
+        binds: AtomicUsize::new(0),
+        fails: 1,
+    });
     let mut rt = runtime(waking.clone());
     let device = rt.add_device("test.lamp", "Landing").unwrap();
     let binding = rt.project.binding_of(device, 1).unwrap();
@@ -112,7 +115,10 @@ fn a_device_that_could_not_answer_at_startup_is_asked_again() {
 /// One that never comes back is backed off rather than asked forever at five-second intervals.
 #[test]
 fn something_genuinely_gone_is_not_asked_all_afternoon() {
-    let waking = Arc::new(Waking { binds: AtomicUsize::new(0), fails: usize::MAX });
+    let waking = Arc::new(Waking {
+        binds: AtomicUsize::new(0),
+        fails: usize::MAX,
+    });
     let mut rt = runtime(waking.clone());
     rt.add_device("test.lamp", "Shed").unwrap();
     let _ = rt.bind_all();
@@ -121,7 +127,11 @@ fn something_genuinely_gone_is_not_asked_all_afternoon() {
         rt.retry_binds_now();
         rt.poll_due();
     }
-    assert_eq!(waking.binds.load(Ordering::SeqCst), 5, "one bind plus four retries");
+    assert_eq!(
+        waking.binds.load(Ordering::SeqCst),
+        5,
+        "one bind plus four retries"
+    );
 
     // Each failure waits longer than the last, so by here the next attempt is minutes away
     // rather than seconds — nothing is due without winding the clock forward again.
@@ -135,7 +145,10 @@ fn something_genuinely_gone_is_not_asked_all_afternoon() {
 /// at the wall reported "off" — the same word as one somebody switched off with the remote.
 #[test]
 fn a_device_that_does_not_answer_is_shown_as_unreachable() {
-    let mut rt = runtime(Arc::new(Waking { binds: AtomicUsize::new(0), fails: 0 }));
+    let mut rt = runtime(Arc::new(Waking {
+        binds: AtomicUsize::new(0),
+        fails: 0,
+    }));
     let device = rt.add_device("test.lamp", "Shed").unwrap();
     assert!(rt.reachable(device), "absent before anything had failed");
 
@@ -151,24 +164,34 @@ fn a_device_that_does_not_answer_is_shown_as_unreachable() {
 /// A driver that *does* know — an adapter reporting each Zigbee node — stays the authority.
 #[test]
 fn a_driver_that_knows_is_believed() {
-    let mut rt = runtime(Arc::new(Waking { binds: AtomicUsize::new(0), fails: 0 }));
+    let mut rt = runtime(Arc::new(Waking {
+        binds: AtomicUsize::new(0),
+        fails: 0,
+    }));
     let device = rt.add_device("test.lamp", "Landing").unwrap();
     let binding = rt.project.binding_of(device, 1).unwrap();
 
     // The route a driver's own word takes: a notification, the way an adapter reports a node.
-    rt.deliver(device, "online_changed", &[("online".to_string(), json!(false))]
-        .into_iter()
-        .collect())
-        .expect("the report lands");
-    assert!(!rt.reachable(device), "the driver said it is not there and was not believed");
+    rt.deliver(
+        device,
+        "online_changed",
+        &[("online".to_string(), json!(false))].into_iter().collect(),
+    )
+    .expect("the report lands");
+    assert!(
+        !rt.reachable(device),
+        "the driver said it is not there and was not believed"
+    );
     assert_eq!(
         rt.state_of(binding).and_then(|s| s.get("online").cloned()),
         Some(json!(false)),
     );
 
-    rt.deliver(device, "online_changed", &[("online".to_string(), json!(true))]
-        .into_iter()
-        .collect())
-        .expect("the report lands");
+    rt.deliver(
+        device,
+        "online_changed",
+        &[("online".to_string(), json!(true))].into_iter().collect(),
+    )
+    .expect("the report lands");
     assert!(rt.reachable(device));
 }

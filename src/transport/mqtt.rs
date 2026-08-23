@@ -92,7 +92,11 @@ impl Mqtt {
     /// `auth` is the manifest's fixed credentials, not a pairing secret — see
     /// [`driver_sdk::manifest::TransportDecl::username`]. `None` sends a CONNECT with neither
     /// flag set, which is what every broker before this one expected.
-    pub fn connect(mut line: Line, client_id: &str, auth: Option<(&str, &str)>) -> Result<Mqtt, String> {
+    pub fn connect(
+        mut line: Line,
+        client_id: &str,
+        auth: Option<(&str, &str)>,
+    ) -> Result<Mqtt, String> {
         let connect = connect_packet(client_id, auth);
         line.send(&encode(&connect)?)?;
 

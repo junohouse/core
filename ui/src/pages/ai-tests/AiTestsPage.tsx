@@ -11,7 +11,7 @@ import { seedScenarios } from "./scenarios";
 import { consumeImportedSelection, mergeSharedAiTestSuite, restoreAiTestSuite, saveAiTestSuite } from "./storage";
 import { WorldDiff } from "./WorldDiff";
 import { TestMemoryViewer } from "./TestMemoryViewer";
-import { expectedStatePreview, markBenchmarkDraft, saveBenchmark } from "./benchmark";
+import { approveBenchmark, expectedStatePreview, markBenchmarkDraft } from "./benchmark";
 import { AiTraceViewer } from "./AiTraceViewer";
 
 export function AiTestsPage({ project, refresh }: {
@@ -25,10 +25,11 @@ export function AiTestsPage({ project, refresh }: {
   const [running, setRunning] = useState<string | null>(null);
   const [world, setWorld] = useState<WorldModel | null>(null);
   const [editing, setEditing] = useState(false);
+  const [editingExpected, setEditingExpected] = useState(false);
   const [creating, setCreating] = useState(false);
   const [aiRequest, setAiRequest] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
-  const [sharedLoaded, setSharedLoaded] = useState(false);
+  const [approving, setApproving] = useState(false);
 
   useEffect(() => {
     try {
@@ -44,20 +45,9 @@ export function AiTestsPage({ project, refresh }: {
       if (active) setScenarios((current) => mergeSharedAiTestSuite(current, answer.cases));
     }).catch((error) => {
       toast.error(`Could not load the shared benchmark: ${String(error)}`);
-    }).finally(() => {
-      if (active) setSharedLoaded(true);
     });
     return () => { active = false; };
   }, []);
-  useEffect(() => {
-    if (!sharedLoaded) return;
-    const cases = scenarios.filter((scenario) => scenario.benchmark.status === "saved")
-      .map(({ result: _candidateRun, ...scenario }) =>
-        JSON.parse(JSON.stringify(scenario)) as Record<string, unknown>);
-    void api.saveAiBenchmarkCases(cases).then((saved) => {
-      if (saved.error) throw new Error(saved.error);
-    }).catch((error) => toast.error(`Could not persist the benchmark in Core: ${String(error)}`));
-  }, [scenarios, sharedLoaded]);
   useEffect(() => { void api.world().then(setWorld).catch(() => setWorld(null)); }, []);
 
   const selected = scenarios.find((scenario) => scenario.id === selectedId) ?? scenarios[0];
@@ -81,31 +71,32 @@ export function AiTestsPage({ project, refresh }: {
     const exchanges: TestExchange[] = [];
     const sessionIds = [browserUuid()];
     let sessionId = sessionIds[0];
-    let sandboxToken = "";
+    let testSession = "";
     let beforeMemories = [] as Awaited<ReturnType<typeof api.memories>>["memories"];
     let afterMemories = [] as Awaited<ReturnType<typeof api.memories>>["memories"];
     let beforeGraph = undefined as Awaited<ReturnType<typeof api.contextGraph>> | undefined;
     let afterGraph = undefined as Awaited<ReturnType<typeof api.contextGraph>> | undefined;
-    async function restoreSandbox() {
-      if (!sandboxToken) return;
-      const token = sandboxToken;
-      const restored = await api.restoreAiTestProject(token);
-      if (restored.error || !restored.restored) {
-        throw new Error(restored.error || "Core did not restore the AI test project sandbox");
+    async function cleanupSession() {
+      if (!testSession) return;
+      const current = testSession;
+      for (const id of sessionIds) await api.forgetAiConversation(id, current);
+      const ended = await api.endAiTestSession(current);
+      if (ended.error || !ended.ended) {
+        throw new Error(ended.error || "Core did not end the isolated AI test session");
       }
-      sandboxToken = "";
+      testSession = "";
     }
     try {
-      const sandbox = await api.beginAiTestProject();
-      if (sandbox.error || !sandbox.token) {
-        throw new Error(sandbox.error || "Core did not create an AI test project sandbox");
+      const sandbox = await api.beginAiTestSession();
+      if (sandbox.error || !sandbox.session_id || sandbox.live_testing_mode) {
+        throw new Error(sandbox.error || "Core did not create an isolated AI test session");
       }
-      sandboxToken = sandbox.token;
-      before = await api.snapshot();
+      testSession = sandbox.session_id;
+      before = await api.testSnapshot(testSession);
       for (const condition of scenario.setup) {
-        const safety = await api.snapshot();
-        if (!safety.testing_mode) throw new Error("Testing Mode ended; the scenario was stopped before its next action.");
-        const result = await api.call("room_command", {
+        const safety = await api.testSnapshot(testSession);
+        if (!safety.testing_mode) throw new Error("The isolated test session ended before its next action.");
+        const result = await api.testCall(testSession, "room_command", {
           room: condition.room,
           command: condition.state === "on" ? "all_lights_on" : "all_lights_off",
           ...(condition.state === "on" && condition.level != null ? { args: { level: condition.level } } : {}),
@@ -113,7 +104,8 @@ export function AiTestsPage({ project, refresh }: {
         if (result.error) throw new Error(String(result.error));
       }
       [before, { memories: beforeMemories }, beforeGraph] = await Promise.all([
-        api.snapshot(), api.memories(), api.contextGraph(scenario.person),
+        api.testSnapshot(testSession), api.testMemories(testSession),
+        api.testContextGraph(testSession, scenario.person),
       ]);
       let currentRoom = scenario.room;
       let after = before;
@@ -122,19 +114,22 @@ export function AiTestsPage({ project, refresh }: {
           sessionId = browserUuid();
           sessionIds.push(sessionId);
         }
-        const safety = await api.snapshot();
-        if (!safety.testing_mode) throw new Error("Testing Mode ended; the scenario was stopped before its next AI turn.");
-        const turn = await api.askAi(prompt, currentRoom, sessionId, "ai_tests", scenario.person);
-        after = await api.snapshot();
+        const safety = await api.testSnapshot(testSession);
+        if (!safety.testing_mode) throw new Error("The isolated test session ended before its next AI turn.");
+        const turn = await api.askAi(
+          prompt, currentRoom, sessionId, "ai_tests", scenario.person, testSession,
+        );
+        after = await api.testSnapshot(testSession);
         exchanges.push({ prompt, turn, after });
         if (turn.room) currentRoom = turn.room;
       }
       [after, { memories: afterMemories }, afterGraph] = await Promise.all([
-        api.snapshot(), api.memories(), api.contextGraph(scenario.person),
+        api.testSnapshot(testSession), api.testMemories(testSession),
+        api.testContextGraph(testSession, scenario.person),
       ]);
       const knowledge = { beforeMemories, afterMemories, beforeGraph, afterGraph };
       const checks = evaluateExpectations(scenario.expected, before, after, exchanges, knowledge);
-      await restoreSandbox();
+      await cleanupSession();
       replace({ ...scenario, result: {
         ranAt: new Date().toISOString(), before, after, exchanges, checks, ...knowledge,
       } });
@@ -142,13 +137,15 @@ export function AiTestsPage({ project, refresh }: {
         ? "Scenario matched every expected condition" : "Run complete — review the differences");
       void refresh();
     } catch (error) {
+      const after = testSession
+        ? await api.testSnapshot(testSession).catch(() => before)
+        : before;
       let cleanup = "";
       try {
-        await restoreSandbox();
+        await cleanupSession();
       } catch (restoreError) {
         cleanup = ` Project cleanup also failed: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
       }
-      const after = await api.snapshot().catch(() => before);
       replace({ ...scenario, result: {
         ranAt: new Date().toISOString(), before, after, exchanges, checks: [],
         beforeMemories, afterMemories, beforeGraph, afterGraph,
@@ -156,7 +153,7 @@ export function AiTestsPage({ project, refresh }: {
       } });
       toast.error(`${error instanceof Error ? error.message : String(error)}${cleanup}`);
     } finally {
-      for (const id of sessionIds) void api.forgetAiConversation(id);
+      if (testSession) void cleanupSession();
       window.dispatchEvent(new CustomEvent("juno:ai-test-running", { detail: false }));
       setRunning(null);
     }
@@ -192,36 +189,67 @@ export function AiTestsPage({ project, refresh }: {
   }
 
   function resetSuite() {
-    if (!window.confirm("Replace this browser’s benchmark set with the 20 current project scenarios?")) return;
+    if (!window.confirm("Replace this browser’s benchmark set with the 24 current project scenarios?")) return;
     const next = seedScenarios(project);
     setScenarios(next);
     setSelectedId(next[0]?.id ?? "");
     setEditing(false);
-    toast.success("Restored 20 benchmark scenarios");
+    setEditingExpected(false);
+    toast.success("Restored 24 benchmark scenarios");
+  }
+
+  function addScenario() {
+    setCreating(true);
+    setEditing(false);
+    setEditingExpected(false);
+  }
+
+  function editScenario() {
+    setEditing(true);
+    setEditingExpected(false);
+    requestAnimationFrame(() => document.getElementById("ai-test-editor")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" }));
   }
 
   function removeScenario() {
-    if (!selected || !selected.custom || !window.confirm(`Remove “${selected.title}”?`)) return;
+    if (!selected || !window.confirm(`Remove “${selected.title}”?`)) return;
     const index = scenarios.findIndex((scenario) => scenario.id === selected.id);
     const next = scenarios.filter((scenario) => scenario.id !== selected.id);
     setScenarios(next);
     setSelectedId(next[Math.min(index, next.length - 1)]?.id ?? "");
+    setEditing(false);
   }
 
-  function saveSelectedBenchmark() {
+  async function approveSelectedBenchmark() {
     if (!selected?.prompts.length || !selected.expected.length
       || !selected.benchmark.expected_result.trim()) {
       return toast.error("A benchmark needs user input and a materialized expected result");
     }
-    replace(saveBenchmark(selected));
-    toast.success(`Saved revision ${selected.benchmark.revision} to the benchmark`);
+    if (!selected.result || selected.result.error) {
+      return toast.error("Run this scenario successfully before approving it");
+    }
+    setApproving(true);
+    try {
+      const approved = approveBenchmark(selected);
+      const { result: _candidateRun, ...definition } = approved;
+      const saved = await api.saveAiBenchmarkCases([
+        JSON.parse(JSON.stringify(definition)) as Record<string, unknown>,
+      ]);
+      if (saved.error) throw new Error(saved.error);
+      replace(approved);
+      toast.success(`Human-approved revision ${approved.benchmark.revision} saved to Core`);
+    } catch (error) {
+      toast.error(`Could not save the approved benchmark: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setApproving(false);
+    }
   }
 
   return <div className="ai-tests-page">
     <aside className="ai-tests-sidebar">
       <div className="ai-tests-sidebar-head">
         <div><b>AI benchmark</b><span>{saved} saved case{saved === 1 ? "" : "s"}</span></div>
-        <button className="icon-btn" title="Add situation" onClick={() => setCreating(true)}><Plus size={17} /></button>
+        <button className="icon-btn" title="Add situation" onClick={addScenario}><Plus size={17} /></button>
       </div>
       <div className="ai-tests-progress" aria-label={`${saved} of ${scenarios.length} saved to the benchmark`}>
         <i style={{ width: `${scenarios.length ? saved / scenarios.length * 100 : 0}%` }} />
@@ -232,7 +260,7 @@ export function AiTestsPage({ project, refresh }: {
           const autoPassed = scenario.result && !scenario.result.error && scenario.result.checks.length > 0
             && scenario.result.checks.every((check) => check.passed);
           return <button key={scenario.id} className={`${selected?.id === scenario.id ? "on" : ""} ${scenario.benchmark.status}`}
-            onClick={() => { setSelectedId(scenario.id); setCreating(false); setEditing(false); }}>
+            onClick={() => { setSelectedId(scenario.id); setCreating(false); setEditing(false); setEditingExpected(false); }}>
             <i>{index + 1}</i><span><b>{scenario.title}</b><small>Complexity {scenario.complexity}</small></span>
             {scenario.result ? autoPassed ? <Check size={15} /> : <X size={15} />
               : scenario.benchmark.status === "saved" ? <Database size={14} /> : <Pencil size={14} />}
@@ -254,7 +282,12 @@ export function AiTestsPage({ project, refresh }: {
             <p>{selected.why}</p>
           </div>
           <div className="ai-test-head-actions">
-            {selected.custom && <button className="icon-btn" title="Remove custom situation" onClick={removeScenario}><Trash2 size={16} /></button>}
+            {selected.benchmark.status === "draft" && selected.result && !selected.result.error
+              && <button className="act" disabled={Boolean(running) || approving}
+                onClick={() => void approveSelectedBenchmark()}>
+                {approving ? <LoaderCircle className="spin-icon" size={14} /> : <Save size={14} />}
+                {approving ? "Saving" : "Approve & save"}
+              </button>}
             <button className={`act quiet${editing ? " on" : ""}`} onClick={() => setEditing((value) => !value)}><Pencil size={14} /> Edit</button>
             <button className="act primary" disabled={Boolean(running)}
               onClick={() => void runScenario(selected)}>
@@ -298,10 +331,16 @@ export function AiTestsPage({ project, refresh }: {
           after={selected.result.afterMemories} exchanges={selected.result.exchanges} />}
 
         <section className="ai-test-oracle card">
-          <div className="ai-test-section-head"><b>Expected result</b>
+          <div className="ai-test-section-head"><b>Expected result</b><div className="ai-test-section-head-actions">
+            <button className={`act quiet${editingExpected ? " on" : ""}`}
+              onClick={() => setEditingExpected((value) => !value)}><Pencil size={13} /> Edit conditions</button>
             {selected.result && !selected.result.error && <span className={passed ? "pass" : "fail"}>{passed ? "All conditions matched" : "Needs review"}</span>}
           </div>
+          </div>
           <p className="ai-test-ground-truth">{selected.benchmark.expected_result}</p>
+          {editingExpected && <ExpectedConditionsEditor expected={selected.expected}
+            rooms={project.rooms.map((room) => room.title)} defaultRoom={selected.room} onChange={(expected) =>
+              replace(markBenchmarkDraft(recheck(selected, expected)))} />}
           <div className="ai-test-checks">
             {visibleChecks.map((check, index) =>
                 <div key={index} className={`ai-test-check${selected.result && !selected.result.error ? check.passed ? " pass" : " fail" : ""}`}>
@@ -324,16 +363,17 @@ export function AiTestsPage({ project, refresh }: {
           <p className="ai-test-ai-note">The auditor sees the complete test, house graph, state, memories, scenes, automations, people, and microphone context. It may rewrite any part of the test, but has no controller tools and cannot run or change the house.</p>
         </section>
 
-        <footer className={`ai-test-benchmark-bar ${selected.benchmark.status}`}>
-          <Database size={17} />
-          <div><b>{selected.benchmark.status === "saved" ? "Saved benchmark case" : "Draft benchmark revision"}</b>
-            <span>{selected.benchmark.status === "saved"
-              ? `Request + expected result · revision ${selected.benchmark.revision}. Candidate runs are scored separately.`
-              : "Save this materialized request + result pair to include it in backend optimization."}</span></div>
-          {selected.benchmark.status === "draft"
-            ? <button className="act primary" disabled={Boolean(running)} onClick={saveSelectedBenchmark}><Save size={15} /> Save to benchmark</button>
-            : <span className="ai-test-saved"><CheckCircle2 size={15} /> In benchmark</span>}
-        </footer>
+        {selected.result && <footer className="ai-test-run-actions" aria-label="Scenario actions">
+          {selected.benchmark.status === "draft" && !selected.result.error
+            && <button className="act primary" disabled={approving}
+              onClick={() => void approveSelectedBenchmark()}>
+              {approving ? <LoaderCircle className="spin-icon" size={14} /> : <CheckCircle2 size={14} />}
+              {approving ? "Saving" : "Approve & save"}
+            </button>}
+          <button className="act" onClick={addScenario}><Plus size={14} /> Add</button>
+          <button className="act" onClick={editScenario}><Pencil size={14} /> Edit</button>
+          <button className="act remove" onClick={removeScenario}><Trash2 size={14} /> Remove</button>
+        </footer>}
       </> : <p className="empty">Add a situation to begin.</p>}
     </main>
   </div>;
@@ -345,9 +385,7 @@ function ScenarioEditor({ scenario, rooms, onChange }: {
 }) {
   const patch = (change: Partial<AiTestScenario>, expectationOnly = false) => onChange({ ...scenario, ...change }, expectationOnly);
   const updateSetup = (id: string, change: Partial<TestSetup>) => patch({ setup: scenario.setup.map((item) => item.id === id ? { ...item, ...change } : item) });
-  const updateExpected = (id: string, change: Partial<TestExpectation>) => patch({ expected: scenario.expected.map((item) =>
-    item.id === id ? { ...item, ...change } as TestExpectation : item) }, true);
-  return <section className="ai-test-editor card">
+  return <section id="ai-test-editor" className="ai-test-editor card">
     <div className="ai-test-section-head"><b>Manual scenario editor</b><span>Changes are saved in this browser</span></div>
     <div className="ai-test-editor-grid">
       <label>Title<input value={scenario.title} onChange={(event) => patch({ title: event.target.value })} /></label>
@@ -374,14 +412,25 @@ function ScenarioEditor({ scenario, rooms, onChange }: {
       </div>)}
       <button className="act quiet" onClick={() => patch({ setup: [...scenario.setup, { id: uid("setup"), room: scenario.room, state: "off" }] })}><Plus size={13} /> Add starting condition</button>
     </div>
-    <div className="ai-test-edit-block"><b>Expected conditions</b>
-      {scenario.expected.map((item) => <ExpectedRow key={item.id} item={item} rooms={rooms}
-        onChange={(change) => updateExpected(item.id, change)}
-        onRemove={() => patch({ expected: scenario.expected.filter((candidate) => candidate.id !== item.id) }, true)} />)}
-      <button className="act quiet" onClick={() => patch({ expected: [...scenario.expected,
-        { id: uid("expected"), type: "room_lights", room: scenario.room, state: "on" }] }, true)}><Plus size={13} /> Add expected condition</button>
-    </div>
+    <ExpectedConditionsEditor expected={scenario.expected} rooms={rooms} defaultRoom={scenario.room}
+      onChange={(expected) => patch({ expected }, true)} />
   </section>;
+}
+
+function ExpectedConditionsEditor({ expected, rooms, defaultRoom = rooms[0] ?? "", onChange }: {
+  expected: TestExpectation[]; rooms: string[]; defaultRoom?: string;
+  onChange: (expected: TestExpectation[]) => void;
+}) {
+  return <div className="ai-test-edit-block ai-test-expected-editor"><b>Expected conditions · manually editable</b>
+    {expected.map((item) => <ExpectedRow key={item.id} item={item} rooms={rooms}
+      onChange={(change) => onChange(expected.map((candidate) => candidate.id === item.id
+        ? { ...candidate, ...change } as TestExpectation : candidate))}
+      onRemove={() => onChange(expected.filter((candidate) => candidate.id !== item.id))} />)}
+    <button className="act quiet" onClick={() => onChange([...expected,
+      { id: uid("expected"), type: "room_lights", room: defaultRoom, state: "on" }])}>
+      <Plus size={13} /> Add expected condition
+    </button>
+  </div>;
 }
 
 function ExpectedRow({ item, rooms, onChange, onRemove }: {
@@ -548,10 +597,10 @@ function NewScenario({ project, onCancel, onCreate }: {
     }
   }
 
-  function save() {
+  function addDraft() {
     if (!materialized) return;
-    onCreate(saveBenchmark(materialized.scenario));
-    toast.success("Request + expected result saved to the benchmark");
+    onCreate(materialized.scenario);
+    toast.success("Draft added locally — run and approve it before it is saved to Core");
   }
 
   return <section className="ai-test-new card">
@@ -600,14 +649,16 @@ function NewScenario({ project, onCancel, onCreate }: {
         {busy ? <LoaderCircle className="spin-icon" size={14} /> : <Sparkles size={14} />}
         {busy ? "Materializing" : materialized ? "Materialize again" : "Materialize expected result"}
       </button></div>
-    {materialized && <MaterializedBenchmarkPreview project={project} materialized={materialized} onSave={save} />}
+    {materialized && <MaterializedBenchmarkPreview project={project} materialized={materialized}
+      onChange={(scenario) => setMaterialized({ ...materialized, scenario })} onAdd={addDraft} />}
   </section>;
 }
 
-function MaterializedBenchmarkPreview({ project, materialized, onSave }: {
+function MaterializedBenchmarkPreview({ project, materialized, onChange, onAdd }: {
   project: Project;
   materialized: { scenario: AiTestScenario; snapshot: HouseSnapshot; world: WorldModel | null; summary: string };
-  onSave: () => void;
+  onChange: (scenario: AiTestScenario) => void;
+  onAdd: () => void;
 }) {
   const { scenario, snapshot, world, summary } = materialized;
   const preview = expectedStatePreview(snapshot, scenario.setup, scenario.expected);
@@ -628,10 +679,13 @@ function MaterializedBenchmarkPreview({ project, materialized, onSave }: {
       <p>{scenario.benchmark.expected_result}</p>
       {scenario.expected.map((condition) => <span key={condition.id}><CheckCircle2 size={14} />{expectationLabel(condition)}</span>)}
     </div>
+    <ExpectedConditionsEditor expected={scenario.expected}
+      rooms={project.rooms.map((room) => room.title)} defaultRoom={scenario.room}
+      onChange={(expected) => onChange(markBenchmarkDraft({ ...scenario, expected }))} />
     <div className="ai-test-preview-world-label"><b>Hypothetical state preview</b><span>Flexible constraints remain flexible; this is not a candidate-AI run.</span></div>
     <WorldDiff project={project} world={world} before={preview.before} after={preview.after} exchanges={[exchange]} />
-    <div className="ai-test-materialized-save"><span><Database size={16} /> Saving creates benchmark revision 1. Future candidate runs are stored and scored separately.</span>
-      <button className="act primary" onClick={onSave}><Save size={15} /> Save to benchmark</button></div>
+    <div className="ai-test-materialized-save"><span><Pencil size={16} /> This stays in your browser as a draft. Run it, inspect the result, then approve it before Core stores it.</span>
+      <button className="act primary" onClick={onAdd}><Plus size={15} /> Add draft</button></div>
   </div>;
 }
 

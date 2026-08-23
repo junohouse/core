@@ -3,6 +3,8 @@ import { CommandTesterPage } from "../commands/CommandTesterPage";
 import { AiTestsPage } from "../ai-tests/AiTestsPage";
 import { MemoryPage } from "../memory/MemoryPage";
 import { AI_CONFIGURATION_PAGES, type AiConfigurationView } from "./model";
+import { ApiKeySubmit } from "./ApiKeySubmit";
+import { SystemPromptPage } from "./SystemPromptPage";
 
 export type { AiConfigurationView } from "./model";
 
@@ -31,9 +33,12 @@ export function AiConfigurationPage({
           onClick={() => setPage(item.id)}
         >{item.label}</button>)}
       </div>
+      <ApiKeySubmit />
     </nav>
     <div className="ai-configuration-content">
-      {page === "commands"
+      {page === "system"
+        ? <SystemPromptPage project={project} />
+        : page === "commands"
         ? <CommandTesterPage project={project} refresh={refresh} onOpenTests={() => setPage("tests")} />
         : page === "tests"
         ? <AiTestsPage project={project} refresh={refresh} />

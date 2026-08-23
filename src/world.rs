@@ -15,6 +15,8 @@ pub const WORLD_VERSION: u32 = 1;
 const MIN_SPAN: f64 = 0.1;
 const MIN_FLOOR: f64 = 3.0;
 const MAX_FLOOR: f64 = 200.0;
+const MIN_CEILING: f64 = 1.8;
+const MAX_CEILING: f64 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct Point {
@@ -549,8 +551,8 @@ impl WorldModel {
                 &at,
                 "ceiling height",
                 floor.ceiling_height,
-                1.8,
-                8.0,
+                MIN_CEILING,
+                MAX_CEILING,
                 &mut out,
             );
 
@@ -1668,6 +1670,28 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
         // coordinate system.
         let span = (max_x - min_x).max(max_y - min_y);
         let scale = if span > MAX_FLOOR { 100.0 } else { 1.0 };
+        // OpenPlan captures carry the real wall heights but no floor-level ceiling field. Using
+        // Juno's 2.6 m default anyway rejects a perfectly valid 2.71 m opening on a captured
+        // 3.26 m wall. Prefer an explicit floor value when one exists; otherwise the tallest
+        // usable wall is the only honest ceiling that preserves every captured opening. The
+        // normal world-model bounds still apply, so a corrupt source height is ignored rather
+        // than widening validation.
+        let explicit_ceiling = ["ceilingHeight", "ceiling_height"]
+            .into_iter()
+            .find_map(|key| number(raw, key))
+            .map(|height| height / scale);
+        let wall_ceiling = walls
+            .iter()
+            .filter_map(|wall| number(wall, "height"))
+            .map(|height| height / scale)
+            .filter(|height| height.is_finite() && (MIN_CEILING..=MAX_CEILING).contains(height))
+            .reduce(f64::max);
+        if let Some(height) = explicit_ceiling
+            .filter(|height| height.is_finite() && (MIN_CEILING..=MAX_CEILING).contains(height))
+            .or(wall_ceiling)
+        {
+            floor.ceiling_height = height;
+        }
         for boundary in &mut floor.boundaries {
             // Preserve the source coordinates exactly. A scanner's three-centimeter skew can
             // be a genuine angled wall, and an imported drawing must not silently redraw it.
@@ -1676,7 +1700,7 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
             boundary.end.x = (boundary.end.x - min_x) / scale + 0.5;
             boundary.end.y = (boundary.end.y - min_y) / scale + 0.5;
             boundary.thickness = (boundary.thickness / scale).clamp(0.01, 1.0);
-            boundary.height = (boundary.height / scale).clamp(0.0, default_ceiling());
+            boundary.height = (boundary.height / scale).clamp(0.0, floor.ceiling_height);
             if let Some(curve) = &mut boundary.curve {
                 curve.x = (curve.x - min_x) / scale + 0.5;
                 curve.y = (curve.y - min_y) / scale + 0.5;
@@ -1811,7 +1835,7 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
                 width: (width / scale).clamp(MIN_SPAN, 20.0),
                 depth: (depth / scale).clamp(MIN_SPAN, 20.0),
                 height: (number(item, "height").unwrap_or(0.0) / scale)
-                    .clamp(0.0, default_ceiling()),
+                    .clamp(0.0, floor.ceiling_height),
                 heading_deg: number(item, "rotation").unwrap_or(0.0),
                 color: text(item, "color"),
                 material: text(item, "material"),
@@ -1836,7 +1860,7 @@ pub fn import_value(value: Value) -> Result<(WorldModel, Vec<String>), String> {
                 diameter: (number(column, "diameter").unwrap_or(30.0).abs() / scale)
                     .clamp(MIN_SPAN, 10.0),
                 height: (number(column, "height").unwrap_or(0.0).abs() / scale)
-                    .clamp(0.0, default_ceiling()),
+                    .clamp(0.0, floor.ceiling_height),
                 heading_deg: number(column, "rotation").unwrap_or(0.0),
                 color: text(column, "color"),
             });
@@ -3110,10 +3134,10 @@ capabilities = { dimmer = true }
             "floors": [{
                 "id": "ground", "name": "Ground Floor",
                 "walls": [
-                    { "id": "top", "start": {"x": -129.0, "y": -449.0}, "end": {"x": 287.0, "y": -449.0} },
-                    { "id": "side", "start": {"x": 653.0, "y": -349.0}, "end": {"x": 650.0, "y": 120.0} }
+                    { "id": "top", "start": {"x": -129.0, "y": -449.0}, "end": {"x": 287.0, "y": -449.0}, "height": 326.0 },
+                    { "id": "side", "start": {"x": 653.0, "y": -349.0}, "end": {"x": 650.0, "y": 120.0}, "height": 280.0 }
                 ],
-                "doors": [{ "id": "door", "wallId": "top", "position": 0.7597, "width": 98.0 }],
+                "doors": [{ "id": "door", "wallId": "top", "position": 0.7597, "width": 98.0, "height": 271.0 }],
                 "windows": [{ "id": "wide-window", "wallId": "top", "position": 0.5518, "width": 311.0 }],
                 "furniture": [
                     { "id": "sofa", "catalogId": "sofa", "position": { "x": 425.0, "y": -300.0 }, "rotation": 90.0, "width": 227.0, "depth": 109.0, "height": 108.0 },
@@ -3124,7 +3148,19 @@ capabilities = { dimmer = true }
         });
         let (world, _) = import_value(capture).expect("capture imports");
         assert!(world.check().is_empty(), "{:#?}", world.check());
+        assert!((world.floors[0].ceiling_height - 3.26).abs() < 0.0001);
         let top = &world.floors[0].boundaries[0];
+        assert!(
+            (top.openings
+                .iter()
+                .find(|opening| opening.id == "door")
+                .unwrap()
+                .height
+                - 2.71)
+                .abs()
+                < 0.0001,
+            "a captured opening taller than Juno's default remains valid under its captured wall"
+        );
         assert!(
             top.openings
                 .iter()

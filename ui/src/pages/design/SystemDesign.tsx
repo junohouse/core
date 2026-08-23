@@ -154,17 +154,31 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
       }
     }
     if (driver.parent) {
-      const bridge = project.drivers.find((d) => d.driver_id === driver.parent);
-      setErr(`${driver.name} lives behind a ${bridge?.name ?? driver.parent}. Add that; its ` +
-             `devices come with it.`);
-      return;
+      const parents = project.devices.filter((device) => device.driver_id === driver!.parent);
+      // A discovery row may already identify the child even though its account/bridge has not
+      // been added. Redirect through that parent's wizard; `adopt_as` makes its successful
+      // adoption continue directly into browsing the children.
+      if (parents.length === 0) {
+        const bridge = project.drivers.find((candidate) => candidate.driver_id === driver!.parent);
+        if (!bridge) {
+          setErr(`${driver.name} needs ${driver.parent}, which is not installed.`);
+          return;
+        }
+        setWizard({ driver: bridge, room: "", foundAt: found?.[1] });
+        return;
+      }
+      if (parents.length > 1) {
+        setErr(`${driver.name} has ${parents.length} possible ${driver.parent} parents. ` +
+               "Open the right one and add its devices from there.");
+        return;
+      }
     }
     // A bridge is infrastructure, not furniture. It lives in a cupboard and serves the whole
     // house, so "which room" is a question with no true answer, and refusing to add one until
     // it is answered makes somebody invent a lie to get past the button. Its devices are placed
     // one at a time afterwards — usually by the hub itself, which knows its own rooms better
     // than a dropdown does.
-    if (!room && !driver.proxies.includes("bridge")) {
+    if (!room && !found && !driver.proxies.includes("bridge")) {
       setErr("Pick a room first.");
       return;
     }
@@ -580,10 +594,15 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
               <button aria-label="Close" onClick={() => setWizard(null)}>✕</button>
             </div>
             <div className="modal-body">
-              <SetupWizard driver={wizard.driver} room={wizard.room} project={project}
+              <SetupWizard key={`${wizard.driver.driver_id}:${wizard.browse ?? "new"}:${wizard.foundAt ?? ""}`}
+                           driver={wizard.driver} room={wizard.room} project={project}
                            roomFixed={wizard.roomFixed} browseDevice={wizard.browse}
                            applyTo={wizard.applyTo} foundAt={wizard.foundAt}
-                           onDone={() => { setWizard(null); refresh(); }}
+                           onDone={(browse) => {
+                             refresh();
+                             if (browse === undefined) setWizard(null);
+                             else setWizard({ driver: wizard.driver, room: "", browse });
+                           }}
                            onCancel={() => setWizard(null)} />
             </div>
           </div>

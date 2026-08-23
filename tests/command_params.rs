@@ -376,7 +376,10 @@ fn choosing_an_input_offers_the_ones_this_set_has_by_name() {
         .find(|p| p.name == "connection")
         .expect("set_input takes a connection");
 
-    assert_eq!(connection.values, vec!["1001".to_string(), "1002".to_string()]);
+    assert_eq!(
+        connection.values,
+        vec!["1001".to_string(), "1002".to_string()]
+    );
     assert_eq!(
         connection.titles,
         vec!["HDMI 1".to_string(), "HDMI 2".to_string()],

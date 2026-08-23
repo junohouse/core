@@ -4162,7 +4162,10 @@ fn correct_device(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
 // identically in both prompts.
 
 const PREAMBLE: &str = "You are Juno, the assistant for this home. You control the house \
-                        through tools.\n\n";
+                        through tools. If speech begins by addressing you as Juno, or with a \
+                        likely transcription such as Juna, Juneau, Junneau, or \"you know\", \
+                        that leading address is only the wake word. Ignore only that prefix when \
+                        interpreting the request; the same words later still matter.\n\n";
 
 const SPEAKING: &str = "SPEAKING\n\
          Everything you say is read aloud. One sentence, two at most. No lists, no markdown, \
@@ -4533,6 +4536,156 @@ const MEMORY_GUIDANCE: &str = "MEMORY\n\
          it to a broad daypart; [\"21:00\",\"05:00\"] means after 9 PM through early morning.\n\
          \n";
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PromptTemplateField {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub source: &'static str,
+    pub value: String,
+}
+
+fn prompt_prefix(whole_house: bool) -> String {
+    let mut prompt = String::from(PREAMBLE);
+    prompt.push_str(SPEAKING);
+    prompt.push_str(if whole_house { HOUSE_BODY } else { LOCAL_BODY });
+    prompt.push_str(IMPLICIT_ENVIRONMENT_GUIDANCE);
+    prompt.push_str(GOAL_ORIENTED_GUIDANCE);
+    prompt.push_str(SPATIAL_GUIDANCE);
+    prompt.push_str(AUTOMATION_GUARDRAIL);
+    prompt.push_str(SCENE_GUIDANCE);
+    prompt.push_str(MEMORY_GUIDANCE);
+    prompt.push_str(TRUTH);
+    prompt
+}
+
+/// The editable stable prefix plus one field for the volatile, live house suffix. Advanced
+/// templates may use the smaller fields returned by [`prompt_template_fields`] instead.
+pub fn prompt_template(whole_house: bool) -> String {
+    let mut template = prompt_prefix(whole_house);
+    template.push_str("{{runtime_context}}");
+    template
+}
+
+pub fn prompt_template_fields(
+    rt: &Runtime,
+    current_room: Option<RoomId>,
+    daypart: Option<Daypart>,
+    person: Option<&str>,
+    whole_house: bool,
+) -> Vec<PromptTemplateField> {
+    let prefix = prompt_prefix(whole_house);
+    let default_prompt = if whole_house {
+        house_prompt_for(rt, current_room, daypart, person)
+    } else {
+        system_prompt_for(rt, current_room, daypart, person)
+    };
+    let runtime_context = default_prompt
+        .strip_prefix(&prefix)
+        .unwrap_or_default()
+        .to_string();
+    let room_names = rt
+        .project
+        .rooms
+        .iter()
+        .map(|room| room.title.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let current_room_value = current_room
+        .and_then(|room| rt.project.room(room).map(|_| room_digest(rt, room)))
+        .unwrap_or_default();
+    let daypart_value = daypart
+        .or_else(|| whole_house.then(Daypart::current))
+        .map(|part| part.phrase().to_string())
+        .unwrap_or_default();
+    let speaker = person
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("Unrecognized speaker")
+        .to_string();
+    let memory = memory_digest(rt, current_room, person, whole_house);
+    vec![
+        PromptTemplateField {
+            name: "runtime_context",
+            description: "The complete live suffix used by the built-in prompt for this model tier.",
+            source: "Core · composed live",
+            value: runtime_context,
+        },
+        PromptTemplateField {
+            name: "house_name",
+            description: "The configured household name.",
+            source: "House Settings",
+            value: rt.project.settings.name.clone(),
+        },
+        PromptTemplateField {
+            name: "house_description",
+            description: "Installer-authored context about the household.",
+            source: "House Settings",
+            value: rt.project.settings.description.clone(),
+        },
+        PromptTemplateField {
+            name: "room_names",
+            description: "A comma-separated list of every configured room title.",
+            source: "System Design",
+            value: room_names,
+        },
+        PromptTemplateField {
+            name: "current_room",
+            description: "The current room card with devices, state, descriptions, and sightlines.",
+            source: "Room + live state",
+            value: current_room_value,
+        },
+        PromptTemplateField {
+            name: "speaker",
+            description: "The person recognized by the microphone, or an unrecognized-speaker label.",
+            source: "Voice session",
+            value: speaker,
+        },
+        PromptTemplateField {
+            name: "daypart",
+            description: "The selected or current daypart in natural language.",
+            source: "House clock",
+            value: daypart_value,
+        },
+        PromptTemplateField {
+            name: "exact_clock",
+            description: "The exact local date and time used by the whole-house model.",
+            source: "House clock",
+            value: crate::house::clock::describe_now(),
+        },
+        PromptTemplateField {
+            name: "memory",
+            description: "Applicable approved household and personal memory for this context.",
+            source: "Approved memory",
+            value: memory,
+        },
+    ]
+}
+
+pub fn render_prompt_template(
+    template: &str,
+    fields: &[PromptTemplateField],
+) -> Result<String, String> {
+    if template.trim().is_empty() {
+        return Err("the prompt template cannot be empty".into());
+    }
+    if template.chars().count() > 250_000 {
+        return Err("the prompt template cannot exceed 250,000 characters".into());
+    }
+    let mut rendered = template.to_string();
+    for field in fields {
+        rendered = rendered.replace(&format!("{{{{{}}}}}", field.name), &field.value);
+    }
+    if let Some(start) = rendered.find("{{") {
+        let tail = &rendered[start + 2..];
+        let unknown = tail
+            .find("}}")
+            .map(|end| tail[..end].trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("unclosed field");
+        return Err(format!("unknown prompt field `{{{{{unknown}}}}}`"));
+    }
+    Ok(rendered)
+}
+
 fn memory_digest(
     rt: &Runtime,
     current_room: Option<RoomId>,
@@ -4645,16 +4798,7 @@ pub fn system_prompt_for(
     daypart: Option<Daypart>,
     person: Option<&str>,
 ) -> String {
-    let mut p = String::from(PREAMBLE);
-    p.push_str(SPEAKING);
-    p.push_str(LOCAL_BODY);
-    p.push_str(IMPLICIT_ENVIRONMENT_GUIDANCE);
-    p.push_str(GOAL_ORIENTED_GUIDANCE);
-    p.push_str(SPATIAL_GUIDANCE);
-    p.push_str(AUTOMATION_GUARDRAIL);
-    p.push_str(SCENE_GUIDANCE);
-    p.push_str(MEMORY_GUIDANCE);
-    p.push_str(TRUTH);
+    let mut p = prompt_prefix(false);
     // Volatile from here down, so everything above stays byte-identical between turns and
     // the local runtime's KV cache survives. The daypart changes a handful of times a day;
     // the room card changes when the house does.
@@ -4725,16 +4869,7 @@ pub fn house_prompt_for(
     daypart: Option<Daypart>,
     person: Option<&str>,
 ) -> String {
-    let mut p = String::from(PREAMBLE);
-    p.push_str(SPEAKING);
-    p.push_str(HOUSE_BODY);
-    p.push_str(IMPLICIT_ENVIRONMENT_GUIDANCE);
-    p.push_str(GOAL_ORIENTED_GUIDANCE);
-    p.push_str(SPATIAL_GUIDANCE);
-    p.push_str(AUTOMATION_GUARDRAIL);
-    p.push_str(SCENE_GUIDANCE);
-    p.push_str(MEMORY_GUIDANCE);
-    p.push_str(TRUTH);
+    let mut p = prompt_prefix(true);
 
     let part = daypart.unwrap_or_else(Daypart::current);
     let _ = write!(p, "\nRight now it is {}.", part.phrase());

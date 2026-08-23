@@ -9,6 +9,10 @@ export type BenchmarkDefinition = {
   setup_mode: "auditor" | "manual";
   materialized_at?: string;
   saved_at?: string;
+  /** Durable benchmark storage is reserved for an explicit human approval of a completed run. */
+  approved_by?: "human";
+  approved_at?: string;
+  approved_run_at?: string;
 };
 
 export type TestSetup = {

@@ -1,6 +1,6 @@
 # The controller, in a container.
 #
-#   docker build -t juno-core .
+#   docker build -f core/Dockerfile -t juno-core .
 #   docker run --rm -p 7420:7420 -p 7421:7421 -v juno-data:/var/lib/juno juno-core
 #
 # Then http://localhost:7420/health for the controller, and the configurator at
@@ -23,9 +23,9 @@
 # --------------------------------------------------------------------------------------
 FROM node:24-bookworm-slim AS ui
 WORKDIR /ui
-COPY ui/package.json ui/package-lock.json ./
+COPY core/ui/package.json core/ui/package-lock.json ./
 RUN npm ci
-COPY ui ./
+COPY core/ui ./
 RUN npm run build
 
 # --------------------------------------------------------------------------------------
@@ -35,21 +35,21 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 
 # `rusqlite` builds SQLite from source and `ring` compiles C, so a toolchain is not optional.
-# git is here because the SDK is a git dependency, not a crates.io one.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential git \
+ && apt-get install -y --no-install-recommends build-essential \
  && rm -rf /var/lib/apt/lists/*
 
 # Dependencies first, against a stub main, so editing core does not re-download and rebuild
 # the whole tree. rustls, bundled SQLite and zip are several minutes on their own.
-COPY Cargo.toml Cargo.lock ./
+COPY core/Cargo.toml core/Cargo.lock ./
+COPY driver-sdk /driver-sdk
 RUN mkdir -p src \
  && echo 'fn main() {}' > src/main.rs \
  && echo '' > src/lib.rs \
  && cargo build --release \
  && rm -rf src
 
-COPY src ./src
+COPY core/src ./src
 # Cargo skips a rebuild when only mtimes moved, and the stub above left one behind. Touching
 # the real sources is what stops the stub binary being what ships.
 RUN touch src/main.rs src/lib.rs \
@@ -58,18 +58,19 @@ RUN touch src/main.rs src/lib.rs \
 # --------------------------------------------------------------------------------------
 # Run
 # --------------------------------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM node:24-bookworm-slim
 LABEL org.opencontainers.image.source=https://github.com/junohouse/core
 
 # ca-certificates so the controller can verify the driver registry. curl is for the
-# healthcheck below and nothing else.
+# healthcheck below. Node is the runtime for protocol adapters such as Juno Zigbee; keeping it
+# in this final image lets those supervised adapter processes start beside the controller.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/target/release/junod /usr/local/bin/junod
 COPY --from=build /src/target/release/juno-ui /usr/local/bin/juno-ui
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY core/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # The proxy contracts are compiled in, from driver-sdk — there is nothing to copy here any
 # more. JUNO_PROXIES still overrides them with a directory, which is for editing a contract
 # against a running container; set in the image it would only be a path that has to exist.

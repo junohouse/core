@@ -141,9 +141,10 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
     );
 
     // Offered, not adopted. A coordinator listing a device is not consent to add it.
-    assert!(
-        rt.project.devices.len() == 1,
-        "offers must not become devices on their own"
+    assert_eq!(
+        rt.project.devices.len(),
+        2,
+        "only the adapter system and its configured coordinator should exist; offers must not become devices on their own"
     );
 
     let offered: Vec<junod::driver::Node> = rt.pending_nodes()["test.fixture"]

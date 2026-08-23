@@ -7,9 +7,7 @@
 //! Keypad and remote presses land here too, not on a device, which is what lets the same
 //! button mean the right thing in every room.
 
-use crate::driver::{
-    Args, DeviceId, GroupDisposition, SceneOperation, SceneRecall,
-};
+use crate::driver::{Args, DeviceId, GroupDisposition, SceneOperation, SceneRecall};
 use crate::house::path::{self, Plan, Signal};
 use crate::house::project::{BindingId, OverMedia, RoomId};
 use crate::runtime::{Event, Runtime};
@@ -301,7 +299,11 @@ impl Runtime {
 
             // The room already owns "which box is the volume" — see `select_source`.
             "volume_up" | "volume_down" | "mute_toggle" => {
-                let command = if key == "mute_toggle" { "set_mute" } else { key };
+                let command = if key == "mute_toggle" {
+                    "set_mute"
+                } else {
+                    key
+                };
                 self.room_command(room, command, args).ok()
             }
 
@@ -318,7 +320,11 @@ impl Runtime {
     /// Checked against the pathfinder rather than assumed, so a navigator nobody has wired up is
     /// skipped instead of becoming a source that fails every time it is selected.
     fn room_navigator(&self, room: RoomId) -> Option<BindingId> {
-        let here = self.project.room(room).map(|r| r.bindings.clone()).unwrap_or_default();
+        let here = self
+            .project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default();
         here.iter().copied().find(|b| {
             let Some(binding) = self.project.binding(*b) else {
                 return false;
@@ -942,9 +948,11 @@ impl Runtime {
             .and_then(|s| s.get("connection"))
             .and_then(Value::as_u64)
         {
-            let wired = self.project.signal_links.iter().find(|link| {
-                link.to_device == screen && u64::from(link.to_connection) == on
-            });
+            let wired = self
+                .project
+                .signal_links
+                .iter()
+                .find(|link| link.to_device == screen && u64::from(link.to_connection) == on);
             if let Some(link) = wired
                 && let Some(b) = navigable(link.from_device)
             {
@@ -998,9 +1006,8 @@ impl Runtime {
                     .get("key")
                     .and_then(Value::as_str)
                     .ok_or("dpad needs a key")?;
-                self.route_to_source(room, key).ok_or_else(|| {
-                    format!("nothing this room is showing takes `{key}`")
-                })
+                self.route_to_source(room, key)
+                    .ok_or_else(|| format!("nothing this room is showing takes `{key}`"))
             }
             "play" | "pause" | "play_pause" | "stop" | "skip_forward" | "skip_back"
             | "scan_forward" | "scan_reverse" => self

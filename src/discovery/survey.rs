@@ -14,6 +14,7 @@
 use crate::driver::catalog::{self, Discovered, Index, norm_mac};
 use crate::runtime::Runtime;
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -135,6 +136,18 @@ fn absorb(previous: &mut Sighting, incoming: Sighting) {
 /// A long unbroken run of hex is the tell, and it is the only test here: anything cleverer
 /// would start having opinions about languages it cannot read.
 fn named_well(name: &str) -> bool {
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    // The honest fallback for a nameless device is its manufacturer and the last three
+    // octets of its MAC. Useful enough to tell two identical switches apart, but still an
+    // identifier: a later authenticated or driver-reported name must replace it.
+    if let Some(last) = name.split_whitespace().next_back() {
+        let mac = norm_mac(last);
+        if mac.len() == 6 && last.chars().any(|c| matches!(c, ':' | '-')) {
+            return false;
+        }
+    }
     let mut hex = 0usize;
     for c in name.chars() {
         if c.is_ascii_hexdigit() {
@@ -149,6 +162,61 @@ fn named_well(name: &str) -> bool {
         }
     }
     true
+}
+
+/// The JSON portion of a vendor discovery reply.
+///
+/// Several protocols put a fixed binary header in front of a JSON document. Searching for the
+/// braces instead of assuming byte zero keeps this generic and, for a reply that is not JSON at
+/// all, simply returns nothing.
+fn reply_json(reply: &[u8]) -> Option<Value> {
+    let first = reply.iter().position(|b| *b == b'{')?;
+    let last = reply.iter().rposition(|b| *b == b'}')?;
+    (first <= last)
+        .then(|| serde_json::from_slice(&reply[first..=last]).ok())
+        .flatten()
+}
+
+/// Pull printable scalar fields out of a discovery document.
+///
+/// The complete reply stays available under `reply`; these fields make stable identifiers such
+/// as `mac` useful to both the discovery identity and its display name without teaching core a
+/// vendor's envelope (`result`, `system`, and so on).
+fn announced_json(value: &Value, out: &mut BTreeMap<String, String>) {
+    let Value::Object(fields) = value else { return };
+    for (key, value) in fields {
+        let scalar = match value {
+            Value::String(value) => Some(value.clone()),
+            Value::Number(value) => Some(value.to_string()),
+            Value::Bool(value) => Some(value.to_string()),
+            _ => None,
+        };
+        if let Some(value) = scalar.filter(|value| !value.trim().is_empty()) {
+            out.entry(key.clone()).or_insert(value);
+        } else {
+            announced_json(value, out);
+        }
+    }
+}
+
+/// A useful name for a reply that does not expose the name its owner chose.
+///
+/// The manufacturer comes from the manifest that claimed it and the suffix comes from the
+/// device itself. It is deliberately recognized as a weak name by [`named_well`], so a local
+/// driver that can authenticate and report `Hall Dimmer` wins later.
+fn manufacturer_mac_name(
+    manufacturer: &str,
+    announced: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mac = announced
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("mac"))
+        .map(|(_, value)| norm_mac(value))
+        .filter(|value| value.len() >= 6)?;
+    let tail = &mac[mac.len() - 6..];
+    let suffix = format!("{}:{}:{}", &tail[0..2], &tail[2..4], &tail[4..6]).to_uppercase();
+    let manufacturer = manufacturer.trim();
+    (!manufacturer.is_empty()).then(|| format!("{manufacturer} {suffix}"))
 }
 
 /// What to call a package holding more than one driver.
@@ -206,7 +274,15 @@ impl Sighting {
     /// address — which is the behaviour everything had before.
     pub fn identity(&self) -> Option<String> {
         const FIELDS: &[&str] = &[
-            "bridgeid", "serialnumber", "serial", "deviceid", "uuid", "usn", "id", "mac", "ap",
+            "bridgeid",
+            "serialnumber",
+            "serial",
+            "deviceid",
+            "uuid",
+            "usn",
+            "id",
+            "mac",
+            "ap",
         ];
         let announced: BTreeMap<String, String> = self
             .announced
@@ -214,7 +290,11 @@ impl Sighting {
             .map(|(k, v)| (k.to_lowercase(), v.clone()))
             .collect();
         for field in FIELDS {
-            if let Some(value) = announced.get(*field).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            if let Some(value) = announced
+                .get(*field)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+            {
                 return Some(format!("{field}:{}", value.to_lowercase()));
             }
         }
@@ -473,6 +553,50 @@ impl SurveyCache {
         before != serde_json::to_vec(&self.found).ok()
     }
 
+    /// Replace an identifier-shaped survey label with the name an installed driver confirmed.
+    ///
+    /// Some hardware deliberately withholds its human name from unauthenticated discovery. The
+    /// survey still shows a stable manufacturer/MAC fallback, then a setup flow authenticates and
+    /// returns the real name in its candidate. Keep that better answer instead of making the card
+    /// forget it as soon as the wizard closes.
+    ///
+    /// Both the driver id and address must agree. A bridge setup can return children which all use
+    /// the bridge's address; those are not alternate names for the bridge itself.
+    pub fn learn_names(&mut self, devices: &[crate::driver::host::Candidate]) -> bool {
+        let mut changed = false;
+        for candidate in devices {
+            let name = candidate.label.trim();
+            if candidate.driver_id.is_empty() || name.is_empty() || !named_well(name) {
+                continue;
+            }
+
+            let addresses = candidate.properties.iter().filter_map(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                (key == "address" || key.ends_with(" address"))
+                    .then(|| value.as_str())
+                    .flatten()
+            });
+            for address in addresses {
+                let host = address
+                    .parse::<std::net::SocketAddr>()
+                    .map(|endpoint| endpoint.ip().to_string())
+                    .unwrap_or_else(|_| address.to_string());
+                let Some(sighting) = self.found.iter_mut().find(|sighting| {
+                    sighting.address == host
+                        && sighting.installed.as_deref() == Some(candidate.driver_id.as_str())
+                }) else {
+                    continue;
+                };
+                if !named_well(&sighting.name) && sighting.name != name {
+                    sighting.name = name.to_string();
+                    changed = true;
+                }
+                break;
+            }
+        }
+        changed
+    }
+
     /// What a driver's setup flow would have found, for one device the survey already found.
     ///
     /// The wizard opens by listening: four seconds of multicast to work out what is out there,
@@ -500,17 +624,34 @@ impl SurveyCache {
             "txt": sighting.announced,
         });
         let empty = serde_json::json!([]);
-        let (mdns, ssdp, udp) = match sighting.via.as_str() {
-            "mdns" => (serde_json::json!([candidate]), empty.clone(), empty),
+        let (mdns, ssdp, sddp, udp) = match sighting.via.as_str() {
+            "mdns" => (
+                serde_json::json!([candidate]),
+                empty.clone(),
+                empty.clone(),
+                empty,
+            ),
             // `probe` answered a TCP knock the driver's own manifest described, which is the
             // same thing it would have found by searching — so it goes in beside SSDP rather
             // than nowhere.
-            "ssdp" | "sddp" | "probe" => (empty.clone(), serde_json::json!([candidate]), empty),
+            "ssdp" | "probe" => (
+                empty.clone(),
+                serde_json::json!([candidate]),
+                empty.clone(),
+                empty,
+            ),
+            "sddp" => (
+                empty.clone(),
+                empty.clone(),
+                serde_json::json!([candidate]),
+                empty,
+            ),
             // Its own key, because unlike the others this one carries an *answer* and not just
             // the fact of one. A driver reads the model, the MAC and — for TP-Link — which
             // encryption scheme the device wants out of it, which is the whole reason the reply
             // is kept whole rather than reduced to an address.
             "udp" => (
+                empty.clone(),
                 empty.clone(),
                 empty,
                 serde_json::json!([{
@@ -527,6 +668,7 @@ impl SurveyCache {
             "chosen_address": sighting.address,
             "mdns_candidates": mdns,
             "ssdp_candidates": ssdp,
+            "sddp_candidates": sddp,
             "udp_candidates": udp,
         }))
     }
@@ -575,7 +717,10 @@ impl Runtime {
                 let Some(payload) = rule.payload().filter(|_| rule.port != 0) else {
                     continue;
                 };
-                let want = super::udp::Want { port: rule.port, payload };
+                let want = super::udp::Want {
+                    port: rule.port,
+                    payload,
+                };
                 // Two drivers declaring the same query is one broadcast, not two: the reply
                 // comes back to both of them either way, and it is each driver's own rule that
                 // decides which of them claims it.
@@ -584,7 +729,15 @@ impl Runtime {
                 }
             }
         };
-        for entry in &index.drivers {
+        // A loaded manifest is the controller's source of truth for that driver id. This is
+        // especially important while developing or sideloading a driver: leaving the public
+        // entry active as well means its older discovery query still goes on the wire and can
+        // claim devices the local manifest deliberately stopped claiming.
+        for entry in index
+            .drivers
+            .iter()
+            .filter(|entry| !self.driver_loaded(&entry.id))
+        {
             mdns_types.extend(entry.discovery.mdns.iter().map(|m| m.service.clone()));
             ssdp_targets.extend(entry.discovery.ssdp.iter().cloned());
             want_udp(&entry.discovery.udp);
@@ -647,7 +800,11 @@ impl Runtime {
                 core_version.as_ref(),
                 &seen,
                 Sighting {
-                    name: if name.is_empty() { f.address.clone() } else { name },
+                    name: if name.is_empty() {
+                        f.address.clone()
+                    } else {
+                        name
+                    },
                     address: f.address,
                     via: "mdns".into(),
                     service: f.service,
@@ -724,11 +881,15 @@ impl Runtime {
             // `USN` carries the device's own UUID and survives a reboot and a new lease, which
             // is what makes it worth keeping — see `Sighting::identity`. The rest is what a
             // person needs to write a rule against it.
-            let announced = [("usn", &f.usn), ("server", &f.server), ("location", &f.location)]
-                .into_iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(k, v)| (k.to_string(), v.clone()))
-                .collect();
+            let announced = [
+                ("usn", &f.usn),
+                ("server", &f.server),
+                ("location", &f.location),
+            ]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
             out.push(self.describe(
                 index,
                 core_version.as_ref(),
@@ -765,9 +926,12 @@ impl Runtime {
                 .filter(|c| !c.is_control() && *c != '\u{FFFD}')
                 .take(200)
                 .collect();
-            let announced = (!printable.trim().is_empty())
+            let mut announced: BTreeMap<String, String> = (!printable.trim().is_empty())
                 .then(|| [("reply".to_string(), printable)].into_iter().collect())
                 .unwrap_or_default();
+            if let Some(document) = reply_json(&f.reply) {
+                announced_json(&document, &mut announced);
+            }
             let address = f.address.clone();
             let port = f.port;
             let reply = f.reply.clone();
@@ -826,7 +990,10 @@ impl Runtime {
             // looks like, and it made it as far as a notification offering to set up a
             // television at it.
             !mine.contains(&sighting.address)
-                && !matches!(sighting.address.as_str(), "127.0.0.1" | "0.0.0.0" | "::" | "")
+                && !matches!(
+                    sighting.address.as_str(),
+                    "127.0.0.1" | "0.0.0.0" | "::" | ""
+                )
         });
 
         // One physical device answers several times — a Roku speaks SSDP and mDNS both, and a
@@ -854,7 +1021,10 @@ impl Runtime {
         let mut merged: Vec<Sighting> = Vec::new();
         let mut named = std::collections::BTreeSet::new();
         for sighting in out {
-            let Some(kept) = merged.iter_mut().find(|kept| kept.address == sighting.address) else {
+            let Some(kept) = merged
+                .iter_mut()
+                .find(|kept| kept.address == sighting.address)
+            else {
                 merged.push(sighting);
                 continue;
             };
@@ -895,7 +1065,15 @@ impl Runtime {
         seen: &Discovered,
         mut sighting: Sighting,
     ) -> Sighting {
-        let matches = index.match_discovery(seen);
+        // Installed manifests shadow the public entry with the same id. A locally configured
+        // driver must be able to narrow, replace, or remove its published discovery rules;
+        // otherwise the registry continues claiming on its behalf even when the code actually
+        // loaded on this controller says not to.
+        let matches: Vec<_> = index
+            .match_discovery(seen)
+            .into_iter()
+            .filter(|entry| !self.driver_loaded(&entry.id))
+            .collect();
 
         // The catalog is not the only thing that knows what a driver claims. `survey_targets`
         // already reads both the index and the installed manifests to decide what to *look*
@@ -941,12 +1119,22 @@ impl Runtime {
                 })
         });
 
-        sighting.installed = installed_match.map(|m| m.driver.id.clone()).or_else(|| {
-            matches
-                .iter()
-                .map(|e| e.id.clone())
-                .find(|id| self.driver_loaded(id))
-        });
+        sighting.installed = installed_match.map(|m| m.driver.id.clone());
+
+        // Vendor broadcasts commonly expose a model and MAC but withhold the human name until
+        // authentication. An address-only row makes identical switches impossible to tell
+        // apart, so use a stable, explicitly weak fallback until a configured driver can say
+        // what its owner called it.
+        if sighting.via == "udp" && sighting.name == sighting.address {
+            let manufacturer = installed_match
+                .map(|manifest| manifest.driver.manufacturer.as_str())
+                .or_else(|| matches.first().map(|entry| entry.manufacturer.as_str()));
+            if let Some(name) = manufacturer
+                .and_then(|manufacturer| manufacturer_mac_name(manufacturer, &sighting.announced))
+            {
+                sighting.name = name;
+            }
+        }
 
         // A bridge whose *children* are what answer — see `Discovery::adopt_as`.
         //
@@ -988,10 +1176,7 @@ impl Runtime {
                 let Some(release) = core_version.and_then(|v| entry.best_for(v)) else {
                     continue;
                 };
-                match by_package
-                    .iter_mut()
-                    .find(|(url, _)| *url == release.url)
-                {
+                match by_package.iter_mut().find(|(url, _)| *url == release.url) {
                     // Already offered. Widen the name to what the package as a whole is,
                     // rather than leaving whichever of its drivers happened to be matched
                     // first — "Roku Player" on a television is worse than "Roku".
@@ -1140,7 +1325,7 @@ pub fn fetch_for_install(
     let index = catalog::fetch_index(&channel.url())?;
     let entry = index
         .get(driver_id)
-        .ok_or_else(|| format!("no driver `{driver_id}` in the catalog"))?;
+        .ok_or_else(|| format!("no driver `{driver_id}` in the {} catalog", channel.name()))?;
 
     let core_version = semver::Version::parse(core_version).map_err(|e| e.to_string())?;
     let release = entry.best_for(&core_version).ok_or_else(|| {

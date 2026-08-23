@@ -421,7 +421,8 @@ impl Hall {
     /// being rewritten is the device's own.
     pub fn add_bridge_at(&mut self, name: &str, address: &str) -> u32 {
         let device = self.rt.add_device("test.lamp", name).unwrap();
-        self.rt.set_property(device, "Address", serde_json::json!(address));
+        self.rt
+            .set_property(device, "Address", serde_json::json!(address));
         device
     }
 

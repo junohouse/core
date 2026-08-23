@@ -440,7 +440,10 @@ fn the_d_pad_steers_the_source_not_the_television() {
     // Watching the Roku: the d-pad belongs to the Roku, which is the thing being steered.
     r.rt.room_command(r.room, "watch", &{
         let mut a = Args::new();
-        a.insert("source".into(), json!(r.rt.project.binding_of(r.roku, 1).unwrap()));
+        a.insert(
+            "source".into(),
+            json!(r.rt.project.binding_of(r.roku, 1).unwrap()),
+        );
         a
     })
     .expect("the room can watch the Roku");
@@ -456,7 +459,10 @@ fn volume_lands_on_the_receiver_and_not_the_set() {
     let remote = with_remote(&mut r);
     r.rt.room_command(r.room, "watch", &{
         let mut a = Args::new();
-        a.insert("source".into(), json!(r.rt.project.binding_of(r.roku, 1).unwrap()));
+        a.insert(
+            "source".into(),
+            json!(r.rt.project.binding_of(r.roku, 1).unwrap()),
+        );
         a
     })
     .unwrap();
@@ -465,7 +471,9 @@ fn volume_lands_on_the_receiver_and_not_the_set() {
     // the television in the same chain must not be the one that moves.
     let receiver_binding = r.rt.project.binding_of(r.receiver, 1).unwrap();
     assert_eq!(
-        r.rt.room_state(r.room).get("volume_owner").and_then(|v| v.as_u64()),
+        r.rt.room_state(r.room)
+            .get("volume_owner")
+            .and_then(|v| v.as_u64()),
         Some(receiver_binding as u64),
         "the receiver owns the room's volume"
     );
@@ -479,7 +487,10 @@ fn power_on_runs_the_whole_chain_and_switches_the_inputs() {
     let remote = with_remote(&mut r);
     r.rt.room_command(r.room, "watch", &{
         let mut a = Args::new();
-        a.insert("source".into(), json!(r.rt.project.binding_of(r.roku, 1).unwrap()));
+        a.insert(
+            "source".into(),
+            json!(r.rt.project.binding_of(r.roku, 1).unwrap()),
+        );
         a
     })
     .unwrap();
@@ -542,7 +553,8 @@ fn a_room_whose_television_has_a_driver_does_not_reach_for_cec() {
 
     // And the screen is still a screen — it just is not the control path.
     assert!(
-        r.rt.contract_of(screen).is_some_and(|c| c.proxy_type == "navigator"),
+        r.rt.contract_of(screen)
+            .is_some_and(|c| c.proxy_type == "navigator"),
         "the navigator is still there, doing its own job"
     );
 }
@@ -566,7 +578,11 @@ fn a_room_works_out_where_its_picture_and_sound_end_up() {
     // Nothing has been said about this room, and it still has to be routable.
     rt.infer_room_endpoints(room);
     let here = rt.project.room(room).unwrap();
-    assert_eq!(here.video_sink, Some(tv_binding), "the picture ends at the set");
+    assert_eq!(
+        here.video_sink,
+        Some(tv_binding),
+        "the picture ends at the set"
+    );
     assert_eq!(
         here.audio_sink,
         Some(receiver_binding),
@@ -622,7 +638,14 @@ runtime = "wasm"
 [[proxy]]
 id = 1
 type = "navigator"
+primary = true
 capabilities = { has_control = true, is_video_source = true, is_audio_source = true }
+
+[[proxy]]
+id = 2
+type = "media_output"
+name = "Media Output"
+capabilities = { has_media = true, has_voice = false, has_volume = false, has_mute = false, services = "music_assistant" }
 
 # A navigator is a box on the end of a cable like any other source. Without the port the
 # pathfinder cannot route to it, and nothing that checks reachability will ever select it.
@@ -664,7 +687,9 @@ fn with_wired_navigator(r: &mut Rack) -> u32 {
     // Onto the receiver, on the input the Apple TV had -- this test does not use it, and one
     // input takes one cable. A navigator hung straight off the set has no way back to the
     // amplifier in this rack, and `watch` wants a path for the sound as well as the picture.
-    r.rt.project.signal_links.retain(|l| l.to_device != r.receiver || l.to_connection != 2);
+    r.rt.project
+        .signal_links
+        .retain(|l| l.to_device != r.receiver || l.to_connection != 2);
     r.rt.project.link_signal(junod::house::project::SignalLink {
         from_device: nav,
         from_connection: 1,
@@ -674,6 +699,57 @@ fn with_wired_navigator(r: &mut Rack) -> u32 {
     let binding = r.rt.project.binding_of(nav, 1).unwrap();
     r.rt.project.assign(r.room, binding);
     binding
+}
+
+#[test]
+fn navigator_media_uses_hdmi_while_the_tv_owns_room_volume() {
+    let mut r = rack();
+    r.rt.load_driver(Manifest::parse(NAVIGATOR).unwrap(), Arc::new(Obedient))
+        .unwrap();
+    let navigator = r.rt.add_device("test.navigator", "Navigator").unwrap();
+    let navigator_binding = r.rt.project.binding_of(navigator, 1).unwrap();
+    let media_output = r.rt.project.binding_of(navigator, 2).unwrap();
+    let tv_binding = r.rt.project.binding_of(r.tv, 1).unwrap();
+
+    // This room is the Pi plugged straight into the set. Sendspin renders on the companion
+    // media_output, but both navigator bindings share this physical HDMI provider.
+    r.rt.project
+        .signal_links
+        .retain(|link| link.to_device != r.tv);
+    r.rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: navigator,
+        from_connection: 1,
+        to_device: r.tv,
+        to_connection: 2,
+    });
+    for binding in [navigator_binding, media_output] {
+        r.rt.project.assign(r.room, binding);
+    }
+    if let Some(room) = r.rt.project.rooms.iter_mut().find(|room| room.id == r.room) {
+        room.video_sink = Some(tv_binding);
+        room.audio_sink = Some(tv_binding);
+    }
+
+    let media_contract = r.rt.contract_of(media_output).unwrap();
+    assert_eq!(
+        media_contract.cap("services").as_str(),
+        Some("music_assistant")
+    );
+    assert_eq!(media_contract.cap("has_volume").as_bool(), Some(false));
+
+    let plan = path::route(&r.rt, navigator, r.room, Signal::Audio).unwrap();
+    assert_eq!(
+        plan.hops
+            .iter()
+            .map(|hop| hop.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Navigator", "Living Room TV"]
+    );
+    assert_eq!(
+        plan.volume,
+        Some(tv_binding),
+        "the final TV owns volume; the Sendspin media proxy never does"
+    );
 }
 
 #[test]
@@ -689,7 +765,9 @@ fn power_on_goes_back_to_the_navigator_even_with_the_set_already_awake() {
     a.insert("source".into(), json!(other));
     r.rt.room_command(r.room, "watch", &a).unwrap();
     assert_eq!(
-        r.rt.room_state(r.room).get("video_source").and_then(|v| v.as_u64()),
+        r.rt.room_state(r.room)
+            .get("video_source")
+            .and_then(|v| v.as_u64()),
         Some(other as u64),
         "the other box is what is on before the press"
     );
@@ -701,7 +779,9 @@ fn power_on_goes_back_to_the_navigator_even_with_the_set_already_awake() {
     // the button look broken on an already-lit set: the one thing it could visibly have done is
     // change the input, and that is exactly what it declined to do.
     assert_eq!(
-        r.rt.room_state(r.room).get("video_source").and_then(|v| v.as_u64()),
+        r.rt.room_state(r.room)
+            .get("video_source")
+            .and_then(|v| v.as_u64()),
         Some(navigator as u64),
         "power on goes back to the navigator, awake set or not"
     );
@@ -749,7 +829,9 @@ fn a_spare_key_puts_on_what_the_room_has_shelved() {
     // It reaches the shelf and is acted on. Whether this particular rack can *play* Hulu is the
     // room's business — what matters here is that the key resolved to a service and something
     // answered for it, rather than the press evaporating.
-    let out = r.rt.route_remote(remote, "digit", &a).expect("a digit reaches the shelf");
+    let out =
+        r.rt.route_remote(remote, "digit", &a)
+            .expect("a digit reaches the shelf");
     assert!(
         !out.steps.is_empty() || !out.problems.is_empty(),
         "pressing 2 did something: steps={:?} problems={:?}",

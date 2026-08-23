@@ -105,7 +105,8 @@ expect = "mgt_encrypt_schm"
 fn a_broadcast_is_asked_for_by_a_manifest_and_its_answer_claimed_by_one() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
     let m = junod::driver::manifest::Manifest::parse(BROADCASTS).expect("parses");
-    rt.load_driver(m, std::sync::Arc::new(Nothing)).expect("loads");
+    rt.load_driver(m, std::sync::Arc::new(Nothing))
+        .expect("loads");
     let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("the offline case");
 
     // What core will put on the wire, decoded from the manifest's hex.
@@ -119,8 +120,9 @@ fn a_broadcast_is_asked_for_by_a_manifest_and_its_answer_claimed_by_one() {
         udp: vec![driver_sdk::udp::Found {
             address: "192.168.1.60".into(),
             port: 20002,
-            reply: br#"{"result":{"device_model":"S500D","mgt_encrypt_schm":{"encrypt_type":"KLAP"}}}"#
-                .to_vec(),
+            // A vendor header before the JSON is normal for this protocol. The useful fields
+            // still need to become structured announcement data and a readable fallback name.
+            reply: b"\x02\x00@o{\"result\":{\"device_model\":\"S500D\",\"mac\":\"58-D8-12-2E-3F-40\",\"mgt_encrypt_schm\":{\"encrypt_type\":\"KLAP\"}}}".to_vec(),
         }],
         ..Default::default()
     };
@@ -128,12 +130,105 @@ fn a_broadcast_is_asked_for_by_a_manifest_and_its_answer_claimed_by_one() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].installed.as_deref(), Some("test.broadcast"));
     assert_eq!(seen[0].via, "udp");
+    assert_eq!(
+        seen[0].name, "Test 2E:3F:40",
+        "a nameless switch is still distinguishable from the identical one beside it"
+    );
+    assert_eq!(
+        seen[0].announced.get("mac").map(String::as_str),
+        Some("58-D8-12-2E-3F-40")
+    );
     // The reply reaches the row, so somebody looking at an unclaimed one can read what the
     // device said about itself rather than running a packet capture.
     assert!(
-        seen[0].announced.get("reply").is_some_and(|r| r.contains("S500D")),
+        seen[0]
+            .announced
+            .get("reply")
+            .is_some_and(|r| r.contains("S500D")),
         "what the device said has to be shown: {:?}",
         seen[0].announced
+    );
+}
+
+/// The same fallback works before the package is installed, using the registry entry that
+/// claimed the reply. That is the out-of-box case: discovery must name two switches differently
+/// even though no vendor code has run yet.
+#[test]
+fn a_registry_claimed_broadcast_uses_the_manufacturer_and_mac_before_install() {
+    let rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"tapo.account","name":"TP-Link Account","manufacturer":"TP-Link",
+             "repo":"junohouse/tapo","discovery":{"udp":[
+               {"port":20002,"send_hex":"02000001","expect":"mgt_encrypt_schm"}
+             ]},"versions":[
+               {"version":"1.0.0","core":"","url":"https://x/tapo.junodrv","sha256":"a","size":1}
+             ]}
+        ]}"#,
+    )
+    .expect("catalog parses");
+    let found = rt.describe_scan(
+        &index,
+        junod::discovery::survey::RawScan {
+            udp: vec![driver_sdk::udp::Found {
+                address: "192.168.1.158".into(),
+                port: 20002,
+                reply: br#"{"result":{"mac":"58-D8-12-2E-3F-40","mgt_encrypt_schm":{}}}"#.to_vec(),
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(found[0].name, "TP-Link 2E:3F:40");
+    assert_eq!(found[0].candidates[0].driver_id, "tapo.account");
+}
+
+/// A locally loaded manifest owns discovery for its driver id.
+///
+/// Without this precedence, changing a sideloaded driver's discovery rule did not actually
+/// change discovery: core sent both its query and the public registry's old one, and the public
+/// rule could still claim a reply the local driver deliberately declined.
+#[test]
+fn a_local_manifest_replaces_the_public_discovery_for_the_same_driver() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    rt.load_driver(
+        junod::driver::manifest::Manifest::parse(BROADCASTS).expect("parses"),
+        std::sync::Arc::new(Nothing),
+    )
+    .expect("loads");
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"test.broadcast","name":"Published Broadcast","manufacturer":"Old Vendor",
+             "repo":"junohouse/test","discovery":{"udp":[
+               {"port":20002,"send_hex":"ffffffff","expect":"public_rule"}
+             ]},"versions":[
+               {"version":"1.0.0","core":"","url":"https://x/test.junodrv","sha256":"a","size":1}
+             ]}
+        ]}"#,
+    )
+    .expect("catalog parses");
+
+    let (_, _, _, wants) = rt.survey_targets(&index);
+    assert_eq!(wants.len(), 1, "only the local rule is active");
+    assert_eq!(wants[0].payload, vec![0x02, 0x00, 0x00, 0x01]);
+
+    let seen = rt.describe_scan(
+        &index,
+        junod::discovery::survey::RawScan {
+            udp: vec![driver_sdk::udp::Found {
+                address: "192.168.1.62".into(),
+                port: 20002,
+                reply: br#"{"result":{"public_rule":true}}"#.to_vec(),
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        seen[0].installed, None,
+        "the local manifest did not claim this reply"
+    );
+    assert!(
+        seen[0].candidates.is_empty(),
+        "the shadowed public rule must not claim it either"
     );
 }
 
@@ -196,7 +291,8 @@ fn what_answers_for_an_invisible_bridge_is_offered_as_the_bridge_until_one_exist
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
     for src in [INVISIBLE_BRIDGE, CHILD] {
         let m = junod::driver::manifest::Manifest::parse(src).expect("parses");
-        rt.load_driver(m, std::sync::Arc::new(Nothing)).expect("loads");
+        rt.load_driver(m, std::sync::Arc::new(Nothing))
+            .expect("loads");
     }
     let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("the offline case");
 
@@ -215,13 +311,45 @@ fn what_answers_for_an_invisible_bridge_is_offered_as_the_bridge_until_one_exist
     assert_eq!(seen[0].installed.as_deref(), Some("test.account"));
 
     // Sign in. The same reply now means "there is a light here".
-    rt.add_device("test.account", "TP-Link Account").expect("adds");
+    rt.add_device("test.account", "TP-Link Account")
+        .expect("adds");
     let seen = rt.describe_scan(&empty, found());
     assert_eq!(
         seen[0].installed.as_deref(),
         Some("test.child"),
         "once the bridge exists, discovery finds the things behind it"
     );
+}
+
+/// A discovered child starts with the sole parent's configured properties as well as the raw
+/// network reply. That is what lets a local driver authenticate and replace the MAC fallback
+/// with the name the owner chose before the child is adopted.
+#[test]
+fn a_discovered_child_inherits_its_single_parents_setup_seed() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    for src in [INVISIBLE_BRIDGE, CHILD] {
+        rt.load_driver(
+            junod::driver::manifest::Manifest::parse(src).expect("parses"),
+            std::sync::Arc::new(Nothing),
+        )
+        .expect("loads");
+    }
+    let account = rt.add_device("test.account", "Account").expect("adds");
+    rt.set_property(account, "Email", serde_json::json!("person@example.com"));
+    rt.set_property(account, "Password", serde_json::json!("secret"));
+
+    let seed = junod::discovery::start_seed_with(
+        &rt,
+        "test.child",
+        serde_json::json!({ "chosen_address": "192.168.1.70" }),
+    );
+    assert_eq!(
+        seed["chosen_address"], "192.168.1.70",
+        "the survey seed survives"
+    );
+    assert_eq!(seed["parent"], account);
+    assert_eq!(seed["Email"], "person@example.com");
+    assert_eq!(seed["Password"], "secret");
 }
 
 /// A bridge that answers *as itself* keeps its own find, so adopting one does not turn every
@@ -258,10 +386,7 @@ impl driver_sdk::host::DriverModule for Offering {
         Vec::new()
     }
 
-    fn on_bind(
-        &self,
-        _i: &mut driver_sdk::host::Instance,
-    ) -> Vec<driver_sdk::host::HostCall> {
+    fn on_bind(&self, _i: &mut driver_sdk::host::Instance) -> Vec<driver_sdk::host::HostCall> {
         vec![driver_sdk::host::HostCall::Offers {
             devices: self.0.lock().unwrap().clone(),
         }]
@@ -317,20 +442,33 @@ fn what_a_driver_reports_it_can_see_becomes_a_find_and_stops_being_one_when_take
     // Adopt one. It stops being offered immediately — filtered on the way out, so it does not
     // wait for the bridge to notice and report again.
     let adopted = rt
-        .adopt_under(&offered("10.0.0.4", "Hall"), "test.child", None, None, Some(bridge))
+        .adopt_under(
+            &offered("10.0.0.4", "Hall"),
+            "test.child",
+            None,
+            None,
+            Some(bridge),
+        )
         .expect("adopts under the bridge");
     assert_eq!(
         rt.project.device(adopted.device).and_then(|d| d.parent),
         Some(bridge),
         "a reported child belongs behind the bridge that reported it"
     );
-    assert_eq!(names(&rt), vec!["Landing"], "what was taken is no longer on offer");
+    assert_eq!(
+        names(&rt),
+        vec!["Landing"],
+        "what was taken is no longer on offer"
+    );
 
     // A snapshot replaces. A bulb unpaired at the hub stops appearing, which a merge of deltas
     // would never have noticed.
     seeing.0.lock().unwrap().clear();
     rt.bind_device(bridge).expect("binds again");
-    assert!(rt.offered_devices().is_empty(), "an empty snapshot means nothing is left");
+    assert!(
+        rt.offered_devices().is_empty(),
+        "an empty snapshot means nothing is left"
+    );
 }
 
 /// A reply on the right port that is somebody else's is not this driver's find.
@@ -338,7 +476,8 @@ fn what_a_driver_reports_it_can_see_becomes_a_find_and_stops_being_one_when_take
 fn a_broadcast_answered_by_the_wrong_vendor_is_not_claimed() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
     let m = junod::driver::manifest::Manifest::parse(BROADCASTS).expect("parses");
-    rt.load_driver(m, std::sync::Arc::new(Nothing)).expect("loads");
+    rt.load_driver(m, std::sync::Arc::new(Nothing))
+        .expect("loads");
     let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("the offline case");
 
     let raw = junod::discovery::survey::RawScan {
@@ -353,7 +492,10 @@ fn a_broadcast_answered_by_the_wrong_vendor_is_not_claimed() {
     };
     let seen = rt.describe_scan(&empty, raw);
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].installed, None, "the port is not the claim; the reply is");
+    assert_eq!(
+        seen[0].installed, None,
+        "the port is not the claim; the reply is"
+    );
 }
 
 /// And something nobody declared is still unclaimed — the fix must not claim everything.
@@ -419,7 +561,9 @@ fn only_new_and_actionable_sightings_are_announced() {
     );
 
     assert!(
-        cache.newly_actionable(&found, &Default::default()).is_empty(),
+        cache
+            .newly_actionable(&found, &Default::default())
+            .is_empty(),
         "the next scan finds the same bridge and must say nothing",
     );
 }
@@ -482,18 +626,74 @@ fn a_device_that_misses_one_window_stays_listed() {
     };
 
     let mut cache = SurveyCache::default();
-    assert!(cache.merge(vec![sighting("192.168.1.174")]), "a first sighting is a change");
+    assert!(
+        cache.merge(vec![sighting("192.168.1.174")]),
+        "a first sighting is a change"
+    );
     assert!(
         !cache.merge(vec![sighting("192.168.1.174")]),
         "the same bridge again is not news, and must not wake every screen in the house",
     );
 
     // The bridge was busy this window. It answered ninety seconds ago; it has not gone.
-    assert!(!cache.merge(Vec::new()), "one silent window changes nothing");
+    assert!(
+        !cache.merge(Vec::new()),
+        "one silent window changes nothing"
+    );
     assert_eq!(
-        cache.found.iter().map(|s| s.address.as_str()).collect::<Vec<_>>(),
+        cache
+            .found
+            .iter()
+            .map(|s| s.address.as_str())
+            .collect::<Vec<_>>(),
         ["192.168.1.174"],
         "still listed, so Install is still there to press",
+    );
+}
+
+/// A vendor can withhold the owner's name until setup authenticates. Once the installed driver
+/// confirms that name, discovery should stop showing the manufacturer/MAC placeholder.
+#[test]
+fn authenticated_setup_replaces_a_weak_discovery_name() {
+    use driver_sdk::host::Candidate;
+    use junod::discovery::survey::{Sighting, SurveyCache};
+
+    let mut cache = SurveyCache::default();
+    cache.merge(vec![Sighting {
+        name: "TP-Link 41:5B:CC".into(),
+        address: "192.168.1.158".into(),
+        via: "udp".into(),
+        service: "udp/20002".into(),
+        port: 20002,
+        installed: Some("tapo.dimmer".into()),
+        ..Default::default()
+    }]);
+
+    assert!(
+        cache.learn_names(&[Candidate {
+            label: "Entry Lights".into(),
+            driver_id: "tapo.dimmer".into(),
+            properties: [("Address".into(), serde_json::json!("192.168.1.158"))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }])
+    );
+    assert_eq!(cache.found[0].name, "Entry Lights");
+
+    assert!(
+        !cache.learn_names(&[Candidate {
+            label: "A child behind this bridge".into(),
+            driver_id: "some.other.driver".into(),
+            properties: [("Address".into(), serde_json::json!("192.168.1.158:20002"))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }])
+    );
+    assert_eq!(
+        cache.found[0].name, "Entry Lights",
+        "a candidate from another driver cannot rename this row"
     );
 }
 
@@ -513,7 +713,10 @@ fn the_controllers_own_host_is_not_a_sighting() {
         .filter(|a| a != "127.0.0.1" && !a.contains(':'))
         .collect::<Vec<_>>();
     mine.sort();
-    let ours = mine.first().expect("at least one non-loopback address").clone();
+    let ours = mine
+        .first()
+        .expect("at least one non-loopback address")
+        .clone();
 
     let at = |address: &str| junod::discovery::mdns::Found {
         name: format!("thing._test-finder._tcp.local."),
@@ -675,7 +878,10 @@ fn a_package_name_is_what_its_drivers_agree_on() {
         seen[0].candidates[0].name.clone()
     };
 
-    assert_eq!(claim("Philips Hue Bridge", "Philips Hue Bulb"), "Philips Hue");
+    assert_eq!(
+        claim("Philips Hue Bridge", "Philips Hue Bulb"),
+        "Philips Hue"
+    );
     assert_eq!(
         claim("Screen", "Screenshot"),
         "Screen",
@@ -717,10 +923,15 @@ fn a_row_seeds_the_setup_flow_it_starts() {
         },
     ));
 
-    let seed = cache.seed_for("192.168.1.174").expect("the row that was pressed");
+    let seed = cache
+        .seed_for("192.168.1.174")
+        .expect("the row that was pressed");
     let candidate = &seed["mdns_candidates"][0];
     assert_eq!(candidate["address"], "192.168.1.174");
-    assert_eq!(candidate["port"], 443, "the port the flow would have had to listen again for");
+    assert_eq!(
+        candidate["port"], 443,
+        "the port the flow would have had to listen again for"
+    );
     assert_eq!(
         candidate["txt"]["bridgeid"], "001788fffe6010c6",
         "and what it said about itself, which a flow uses to tell two of them apart",
@@ -755,9 +966,12 @@ fn adopting_a_device_withdraws_the_prompt_that_offered_it() {
             kind: "bridge".into(),
             driver_id: "test.finder".into(),
             // The port the driver stores; the survey only ever knew the host.
-            properties: [("Address".to_string(), serde_json::json!("192.168.1.174:443"))]
-                .into_iter()
-                .collect(),
+            properties: [(
+                "Address".to_string(),
+                serde_json::json!("192.168.1.174:443"),
+            )]
+            .into_iter()
+            .collect(),
             verified: String::new(),
             room: String::new(),
             capabilities: Default::default(),
@@ -798,7 +1012,10 @@ fn the_name_kept_is_the_one_a_person_chose() {
         &empty,
         junod::discovery::survey::RawScan {
             mdns: vec![
-                at("_googlecast._tcp", "V505-H9-5a8aae4d0515af67d4f8a711ee2f17d6"),
+                at(
+                    "_googlecast._tcp",
+                    "V505-H9-5a8aae4d0515af67d4f8a711ee2f17d6",
+                ),
                 at("_airplay._tcp", "Living Room"),
             ],
             ..Default::default()
@@ -813,7 +1030,10 @@ fn the_name_kept_is_the_one_a_person_chose() {
         &empty,
         junod::discovery::survey::RawScan {
             mdns: vec![
-                at("_remotepairing._tcp", "5B07FE77-DFCE-44B4-B55A-8C4A1F0D9E22"),
+                at(
+                    "_remotepairing._tcp",
+                    "5B07FE77-DFCE-44B4-B55A-8C4A1F0D9E22",
+                ),
                 at("_airplay._tcp", "Kitchen Speaker"),
             ],
             ..Default::default()
@@ -853,7 +1073,10 @@ fn nothing_is_announced_about_a_device_already_in_the_project() {
 
     // And the same sighting is worth saying when it is not in the project.
     let mut cache = SurveyCache::default();
-    assert_eq!(cache.newly_actionable(&[bridge], &Default::default()).len(), 1);
+    assert_eq!(
+        cache.newly_actionable(&[bridge], &Default::default()).len(),
+        1
+    );
 }
 
 /// A Roku answers `roku:ecp`, not mDNS. Seeding only the mDNS list meant it got no seed at
@@ -876,13 +1099,20 @@ fn a_seed_lands_under_the_protocol_that_found_it() {
     };
 
     let mut cache = SurveyCache::default();
-    cache.merge(vec![at("ssdp", "192.168.1.157"), at("mdns", "192.168.1.174")]);
+    cache.merge(vec![
+        at("ssdp", "192.168.1.157"),
+        at("mdns", "192.168.1.174"),
+    ]);
 
-    let roku = cache.seed_for("192.168.1.157").expect("the row that was pressed");
+    let roku = cache
+        .seed_for("192.168.1.157")
+        .expect("the row that was pressed");
     assert_eq!(roku["ssdp_candidates"][0]["address"], "192.168.1.157");
     assert_eq!(roku["mdns_candidates"].as_array().map(Vec::len), Some(0));
 
-    let hue = cache.seed_for("192.168.1.174").expect("and the other way round");
+    let hue = cache
+        .seed_for("192.168.1.174")
+        .expect("and the other way round");
     assert_eq!(hue["mdns_candidates"][0]["address"], "192.168.1.174");
     assert_eq!(hue["ssdp_candidates"].as_array().map(Vec::len), Some(0));
 }
@@ -910,13 +1140,21 @@ fn removing_a_device_makes_it_offerable_again() {
 
     let mut cache = SurveyCache::default();
     // Announced once while it was not in the project.
-    assert_eq!(cache.newly_actionable(&[bridge.clone()], &Default::default()).len(), 1);
+    assert_eq!(
+        cache
+            .newly_actionable(&[bridge.clone()], &Default::default())
+            .len(),
+        1
+    );
     // Added: nothing more to say, and the scan records that it is in the project.
     cache.forget_removed(&here);
     assert!(cache.newly_actionable(&[bridge.clone()], &here).is_empty());
 
     // Deleted. It should be offered again rather than remembered as already announced.
-    assert_eq!(cache.forget_removed(&Default::default()), vec!["192.168.1.174".to_string()]);
+    assert_eq!(
+        cache.forget_removed(&Default::default()),
+        vec!["192.168.1.174".to_string()]
+    );
     assert_eq!(
         cache.newly_actionable(&[bridge], &Default::default()).len(),
         1,

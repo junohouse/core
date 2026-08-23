@@ -443,14 +443,19 @@ fn a_candidate_says_what_that_one_device_can_do() {
         rt.contract_of(binding)
             .expect("a resolved contract")
             .commands
-            .iter().any(|c| c == "set_color"),
+            .iter()
+            .any(|c| c == "set_color"),
         "a light told it has color cannot be asked for one",
     );
 
     // And the manifest's own claim survives underneath: the candidate answers for what varies
     // between units, not for everything.
     assert!(
-        rt.contract_of(binding).unwrap().commands.iter().any(|c| c == "set_level"),
+        rt.contract_of(binding)
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c == "set_level"),
         "`dimmer` is declared in the manifest and was dropped on the floor",
     );
 
@@ -460,7 +465,11 @@ fn a_candidate_says_what_that_one_device_can_do() {
         .expect("adopts");
     let binding = rt.project.bindings_of(plain.device).next().unwrap().id;
     assert!(
-        !rt.contract_of(binding).unwrap().commands.iter().any(|c| c == "set_color"),
+        !rt.contract_of(binding)
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c == "set_color"),
         "every light on this manifest was offered color",
     );
 }

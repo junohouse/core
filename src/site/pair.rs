@@ -87,10 +87,13 @@ pub fn begin(store: &Store, person: Option<i64>, label: &str) -> Result<Begun> {
 
 /// Finish pairing: consume the PIN, pin the key.
 pub fn complete(store: &Store, identity: &Identity, request: &Complete) -> Result<Paired> {
-    let public = hex::decode(request.pubkey.trim())
-        .map_err(|_| anyhow!("the public key is not hex"))?;
+    let public =
+        hex::decode(request.pubkey.trim()).map_err(|_| anyhow!("the public key is not hex"))?;
     if public.len() != 32 {
-        bail!("an Ed25519 public key is 32 bytes; this one is {}", public.len());
+        bail!(
+            "an Ed25519 public key is 32 bytes; this one is {}",
+            public.len()
+        );
     }
 
     // Consumes the row. A wrong or expired PIN is indistinguishable from here on purpose:
@@ -226,7 +229,11 @@ pub fn session(store: &Store, identity: &Identity, answer: &Answer) -> Result<(S
 /// client does not have to know the vocabulary. A request that asks for `admin` gets it only if
 /// the person holding the device is an owner — which is the check that stops a guest's phone
 /// from issuing itself the ticket that adds people.
-fn granted(store: &Store, peer: &crate::house::store::Peer, asked: &[String]) -> Result<Vec<String>> {
+fn granted(
+    store: &Store,
+    peer: &crate::house::store::Peer,
+    asked: &[String],
+) -> Result<Vec<String>> {
     let role = match peer.person {
         Some(id) => store.person(id)?.map(|p| p.role).unwrap_or_default(),
         // A shared panel with no person behind it drives the house and nothing else. It cannot
@@ -345,7 +352,11 @@ mod tests {
         let paired = complete(
             &store,
             &identity,
-            &Complete { pubkey: hex::encode(&public), pin: begun.pin, label: String::new() },
+            &Complete {
+                pubkey: hex::encode(&public),
+                pin: begun.pin,
+                label: String::new(),
+            },
         )
         .unwrap();
 
@@ -384,7 +395,11 @@ mod tests {
         let paired = complete(
             &store,
             &identity,
-            &Complete { pubkey: hex::encode(&public), pin: begun.pin, label: String::new() },
+            &Complete {
+                pubkey: hex::encode(&public),
+                pin: begun.pin,
+                label: String::new(),
+            },
         )
         .unwrap();
 

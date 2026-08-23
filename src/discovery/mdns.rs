@@ -140,7 +140,9 @@ fn bonjour_service_types(window: Duration) -> Option<Vec<String>> {
     std::thread::sleep(window);
     let _ = child.kill();
     let output = child.wait_with_output().ok()?;
-    Some(parse_bonjour_types(&String::from_utf8_lossy(&output.stdout)))
+    Some(parse_bonjour_types(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// `dns-sd -B` prints one line per type, with the domain and the type split across the last
@@ -170,7 +172,6 @@ fn parse_bonjour_types(listing: &str) -> Vec<String> {
 /// adapter's coordinator, the AI server) and take the first hit, so a function that quietly
 /// returned the whole network would hand them somebody else's television.
 pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
-
     // macOS's Local Network privacy gate applies to a launchd agent's raw multicast socket even
     // after the interactive app that installed it was allowed. Bonjour's system resolver is the
     // platform-owned path through that gate, and is also the one `dns-sd` itself uses. Keeping
@@ -356,10 +357,7 @@ fn parse_bonjour_zone(service: &str, zone: &str) -> Vec<Found> {
                         service: service.to_string(),
                         address: String::new(),
                         port,
-                        txt: BTreeMap::from([(
-                            "__host".to_string(),
-                            fields[5].to_string(),
-                        )]),
+                        txt: BTreeMap::from([("__host".to_string(), fields[5].to_string())]),
                     },
                 );
             }

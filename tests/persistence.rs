@@ -366,7 +366,12 @@ fn a_key_a_device_handed_back_is_written_without_anybody_pressing_anything() {
     store.save_scratch(dev, &planted).unwrap();
     before.save_scratch(&store).unwrap();
     assert_eq!(
-        store.load_scratch().unwrap().get(&dev).unwrap().get("session"),
+        store
+            .load_scratch()
+            .unwrap()
+            .get(&dev)
+            .unwrap()
+            .get("session"),
         Some(&json!("not written by the runtime")),
         "a scratch that has not changed since it was written must not be written again"
     );

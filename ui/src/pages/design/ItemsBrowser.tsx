@@ -166,10 +166,12 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   const [catalog, setCatalog] = useState<CatalogDriver[] | null>(null);
 
   // The catalog is installed drivers plus everything the registry offers. Someone searching
-  // for "Roku" wants to find it whether or not this controller has it yet.
+  // for "Roku" wants to find it whether or not this controller has it yet. No channel here:
+  // listing and installing must follow the controller's configured channel together, or a
+  // beta-only driver appears addable and then fails because installation correctly asks stable.
   const load = useCallback(async () => {
     try {
-      setCatalog((await api.catalog("beta")).drivers);
+      setCatalog((await api.catalog()).drivers);
     } catch {
       // No registry is not an error: fall back to what is installed, which still works.
       setCatalog(project.drivers.map((d) => ({

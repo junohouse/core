@@ -15,7 +15,9 @@ fn seen(address: &str, bridgeid: &str) -> Sighting {
         port: 443,
         installed: Some("signify.hue.bridge".into()),
         candidates: Vec::new(),
-        announced: [("bridgeid".to_string(), bridgeid.to_string())].into_iter().collect(),
+        announced: [("bridgeid".to_string(), bridgeid.to_string())]
+            .into_iter()
+            .collect(),
         ..Default::default()
     }
 }
@@ -31,9 +33,15 @@ fn a_device_that_moves_is_followed() {
     let rt = &mut hall.rt;
 
     // Answering where it is expected: learn what it calls itself.
-    assert!(rt.follow_addresses(&[seen("192.168.1.174", "001788fffe6010c6")]).is_empty());
+    assert!(
+        rt.follow_addresses(&[seen("192.168.1.174", "001788fffe6010c6")])
+            .is_empty()
+    );
     assert_eq!(
-        rt.project.device(bridge).and_then(|d| d.found_as.clone()).as_deref(),
+        rt.project
+            .device(bridge)
+            .and_then(|d| d.found_as.clone())
+            .as_deref(),
         Some("bridgeid:001788fffe6010c6"),
     );
 
@@ -41,7 +49,9 @@ fn a_device_that_moves_is_followed() {
     let moved = rt.follow_addresses(&[seen("192.168.1.190", "001788fffe6010c6")]);
     assert_eq!(moved.len(), 1, "it should have been followed");
     assert_eq!(
-        rt.project.device(bridge).and_then(|d| d.properties.get("Address").cloned()),
+        rt.project
+            .device(bridge)
+            .and_then(|d| d.properties.get("Address").cloned()),
         Some(json!("192.168.1.190:443")),
         "the port is ours, not the lease's — rewriting the whole value would drop it",
     );
@@ -60,7 +70,9 @@ fn a_stranger_at_the_old_address_is_not_followed() {
     let other = seen("192.168.1.190", "somebody-elses-bridge");
     assert!(rt.follow_addresses(&[other]).is_empty());
     assert_eq!(
-        rt.project.device(bridge).and_then(|d| d.properties.get("Address").cloned()),
+        rt.project
+            .device(bridge)
+            .and_then(|d| d.properties.get("Address").cloned()),
         Some(json!("192.168.1.174:443")),
         "left alone: nothing it recognises has answered",
     );
@@ -78,5 +90,8 @@ fn a_device_with_no_identity_is_left_alone() {
     anonymous.announced.clear();
     anonymous.name = "192.168.1.174".into(); // a name that is only the address
     assert!(rt.follow_addresses(&[anonymous]).is_empty());
-    assert_eq!(rt.project.device(bridge).and_then(|d| d.found_as.clone()), None);
+    assert_eq!(
+        rt.project.device(bridge).and_then(|d| d.found_as.clone()),
+        None
+    );
 }

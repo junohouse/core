@@ -174,7 +174,9 @@ pub fn ask(agent: Agent, method: &str, path: &str, body: Option<String>) -> Resu
 
     let mut request = crate::driver::host::HttpRequest::new(method, format!("{base}{path}"));
     if let Some(token) = agent.token() {
-        request.headers.push(("authorization".into(), format!("Bearer {token}")));
+        request
+            .headers
+            .push(("authorization".into(), format!("Bearer {token}")));
     }
     if let Some(body) = body {
         request = request.json(body);
@@ -232,10 +234,17 @@ mod tests {
             "http://127.0.0.1:7440",
             "http://127.0.0.1:7440/",
         ] {
-            assert_eq!(normalize(written), "http://127.0.0.1:7440", "written as {written:?}");
+            assert_eq!(
+                normalize(written),
+                "http://127.0.0.1:7440",
+                "written as {written:?}"
+            );
         }
         // An explicit scheme is kept, because somebody putting one there means it.
-        assert_eq!(normalize("https://netmon.example:443"), "https://netmon.example:443");
+        assert_eq!(
+            normalize("https://netmon.example:443"),
+            "https://netmon.example:443"
+        );
     }
 
     /// A single cache shared between the two would hand a controller the system monitor's

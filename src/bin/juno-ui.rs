@@ -124,7 +124,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-
 /// How far behind the sources the built bundle is, if it is behind at all.
 ///
 /// Compared against the newest file under `src`, which is what was built from. Returns `None`
@@ -295,7 +294,6 @@ async fn upgrade(host: Host, mut request: Request) -> Response {
     Response::from_parts(parts, Body::empty())
 }
 
-
 #[cfg(test)]
 mod staleness_tests {
     use super::stale_by;
@@ -337,7 +335,10 @@ mod staleness_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("after the epoch")
             .as_secs() as i64;
-        let times = [libc::timeval { tv_sec: secs, tv_usec: 0 }; 2];
+        let times = [libc::timeval {
+            tv_sec: secs,
+            tv_usec: 0,
+        }; 2];
         let c = std::ffi::CString::new(path.to_string_lossy().as_bytes()).expect("path");
         assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
     }

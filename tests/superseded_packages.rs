@@ -14,12 +14,7 @@ fn package(dir: &std::path::Path, file: &str, name: &str) -> std::path::PathBuf 
     package_named(dir, file, "test.tv", name)
 }
 
-fn package_named(
-    dir: &std::path::Path,
-    file: &str,
-    id: &str,
-    name: &str,
-) -> std::path::PathBuf {
+fn package_named(dir: &std::path::Path, file: &str, id: &str, name: &str) -> std::path::PathBuf {
     let manifest = format!(
         r#"
 [driver]
@@ -80,7 +75,10 @@ fn the_newest_build_wins_however_the_files_are_named() {
         .clone();
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert_eq!(ran, "New Build", "ran the oldest build it had ever downloaded");
+    assert_eq!(
+        ran, "New Build",
+        "ran the oldest build it had ever downloaded"
+    );
 }
 
 /// The other half: an update takes the build it replaces off the disk, so the directory stops
@@ -102,7 +100,13 @@ fn installing_a_build_retires_the_one_it_replaces() {
 
     let (gone, kept, untouched) = (old.exists(), new.exists(), other.exists());
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(!gone, "the build it replaced is still on disk and will load again at restart");
+    assert!(
+        !gone,
+        "the build it replaced is still on disk and will load again at restart"
+    );
     assert!(kept, "deleted the one just installed");
-    assert!(untouched, "deleted a package for a driver it knows nothing about");
+    assert!(
+        untouched,
+        "deleted a package for a driver it knows nothing about"
+    );
 }

@@ -59,7 +59,10 @@ pub struct Capability {
 pub fn pin_cloud_key(store: &Store, pubkey_hex: &str) -> Result<()> {
     let key = hex::decode(pubkey_hex.trim()).map_err(|_| anyhow!("the cloud key is not hex"))?;
     if key.len() != 32 {
-        bail!("an Ed25519 public key is 32 bytes; this one is {}", key.len());
+        bail!(
+            "an Ed25519 public key is 32 bytes; this one is {}",
+            key.len()
+        );
     }
     // A cleared key is stored as an empty string rather than deleted, so `Some("")` has to read
     // as unpinned here or `clear_cloud_key` would make rotation impossible instead of possible.
@@ -86,7 +89,9 @@ pub fn admit(store: &Store, identity: &Identity, token: &str) -> Result<(String,
     let pinned = store
         .meta(super::CLOUD_KEY)?
         .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow!("this controller is not registered, so no dealer can be admitted"))?;
+        .ok_or_else(|| {
+            anyhow!("this controller is not registered, so no dealer can be admitted")
+        })?;
     let cloud_key = hex::decode(&pinned).map_err(|_| anyhow!("the pinned cloud key is not hex"))?;
 
     let capability = read(&cloud_key, &identity.site_id, token)?;
@@ -246,7 +251,9 @@ mod tests {
         store.record_consent("acme-av", "", None, 0).unwrap();
 
         let elsewhere = sign(&cloud, &capability("some-other-site"));
-        let refused = admit(&store, &identity, &elsewhere).unwrap_err().to_string();
+        let refused = admit(&store, &identity, &elsewhere)
+            .unwrap_err()
+            .to_string();
         assert!(refused.contains("site"), "got: {refused}");
 
         // And a capability the cloud did not sign at all.

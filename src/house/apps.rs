@@ -196,7 +196,10 @@ impl Catalog {
     /// over the right row; what the value means belongs to the one driver that speaks that
     /// protocol.
     pub fn launch_id(&self, spelling: &str, platform: &str) -> Option<&str> {
-        self.find(spelling)?.launch.get(platform).map(String::as_str)
+        self.find(spelling)?
+            .launch
+            .get(platform)
+            .map(String::as_str)
     }
 
     /// Everything in it, in the order the file lists them.
@@ -273,7 +276,10 @@ mod tests {
     fn a_launch_id_per_platform() {
         let c = Catalog::bundled();
         assert_eq!(c.launch_id("Netflix", "roku"), Some("12"));
-        assert_eq!(c.launch_id("netflix", "apple_tv"), Some("com.netflix.Netflix"));
+        assert_eq!(
+            c.launch_id("netflix", "apple_tv"),
+            Some("com.netflix.Netflix")
+        );
         assert_eq!(
             c.launch_id("Amazon Instant Video", "roku"),
             Some("13"),

@@ -196,11 +196,8 @@ fn rt() -> Runtime {
 fn native_rt(accept: Arc<AtomicBool>, calls: Arc<AtomicUsize>) -> Runtime {
     let mut rt = rt();
     let bridge = junod::driver::manifest::Manifest::parse(GROUP_BRIDGE).expect("bridge parses");
-    rt.load_driver(
-        bridge,
-        Arc::new(NativeGroupProvider { accept, calls }),
-    )
-    .expect("bridge loads");
+    rt.load_driver(bridge, Arc::new(NativeGroupProvider { accept, calls }))
+        .expect("bridge loads");
     let light = junod::driver::manifest::Manifest::parse(GROUP_LIGHT).expect("light parses");
     let contract = rt.proxies.get("light").expect("a light contract").clone();
     rt.load_driver(
@@ -243,13 +240,17 @@ fn an_adopted_controller_imports_runtime_scenes_as_read_only_borrowed_handles() 
     rt.set_parent(light, bridge).expect("light joins bridge");
     rt.set_property(light, "Remote id", json!("light-one"));
 
-    rt.bind_device(bridge).expect("bridge rebind imports inventory");
+    rt.bind_device(bridge)
+        .expect("bridge rebind imports inventory");
     rt.bind_device(bridge)
         .expect("a repeated snapshot is idempotent");
 
     assert_eq!(rt.project.scenes.len(), 1);
     let scene = &rt.project.scenes[0];
-    assert_eq!(scene.authority, junod::house::scene::SceneAuthority::Borrowed);
+    assert_eq!(
+        scene.authority,
+        junod::house::scene::SceneAuthority::Borrowed
+    );
     assert_eq!(scene.title, "Provider Relax");
     assert_eq!(scene.rooms, vec![room]);
     assert_eq!(scene.steps[0].binding, light_binding(&rt, light));

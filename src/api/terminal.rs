@@ -36,8 +36,8 @@
 //! is a shell on somebody's switch: when this port stops being LAN-only, this route needs the
 //! ticket check *before* the upgrade, not after.
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::Query;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -56,7 +56,10 @@ enum Frame {
     Binary(Vec<u8>),
 }
 
-pub async fn route(Query(query): Query<HashMap<String, String>>, upgrade: WebSocketUpgrade) -> Response {
+pub async fn route(
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     let Some(target) = query.get("target").cloned() else {
         return (axum::http::StatusCode::BAD_REQUEST, "target is required").into_response();
     };

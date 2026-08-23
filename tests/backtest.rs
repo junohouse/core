@@ -776,13 +776,23 @@ fn cross_room_evenings(store: &Store, hall: &Hall, other: u32, days: i64, hits: 
             store
                 .record_at(
                     evening + 20,
-                    &[state(other, "on", json!(true), Cause::Person(Surface::Voice))],
+                    &[state(
+                        other,
+                        "on",
+                        json!(true),
+                        Cause::Person(Surface::Voice),
+                    )],
                 )
                 .unwrap();
             store
                 .record_at(
                     evening + 3600,
-                    &[state(other, "on", json!(false), Cause::Person(Surface::Voice))],
+                    &[state(
+                        other,
+                        "on",
+                        json!(false),
+                        Cause::Person(Surface::Voice),
+                    )],
                 )
                 .unwrap();
         }

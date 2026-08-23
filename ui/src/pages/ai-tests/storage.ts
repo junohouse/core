@@ -18,15 +18,24 @@ export function restoreAiTestSuite(project: Project): AiTestScenario[] {
       && parsed.every((item) => item && typeof item === "object")) {
       const current = parsed.map(normalizeBenchmark);
       const seeded = new Map(seedScenarios(project).map((scenario) => [scenario.id, scenario]));
-      return current.map((scenario) => {
+      const refreshed = current.map((scenario) => {
         const replacement = seeded.get(scenario.id);
-        // Source-owned benchmark cases are versioned code, not browser preferences. Refresh an
-        // untouched seed when its oracle changes; an auditor/manual edit has a real timestamp
-        // and remains the user's draft or saved revision instead of being overwritten here.
-        return replacement && scenario.benchmark.saved_at === "seed"
+        // Source-owned cases are versioned code, not browser preferences. Refresh an untouched
+        // seed when its oracle changes; a human edit or approval has a real timestamp and remains
+        // the user's working revision instead of being overwritten here.
+        return replacement && scenario.benchmark.materialized_at === "seed"
+          && !scenario.benchmark.approved_at
           && replacement.benchmark.revision >= scenario.benchmark.revision
           ? replacement : scenario;
       });
+      // A source rewrite may add new built-ins as well as revise existing ones. Insert those
+      // before browser-authored cases so upgrading an older complete suite gains the new cases
+      // without moving or discarding personal work.
+      const present = new Set(refreshed.map((scenario) => scenario.id));
+      const additions = [...seeded.values()].filter((scenario) => !present.has(scenario.id));
+      const firstCustom = refreshed.findIndex((scenario) => scenario.custom === true);
+      return firstCustom < 0 ? [...refreshed, ...additions]
+        : [...refreshed.slice(0, firstCustom), ...additions, ...refreshed.slice(firstCustom)];
     }
     const reviewSuite = JSON.parse(localStorage.getItem(REVIEW_SUITE_KEY) ?? "null") as unknown;
     if (Array.isArray(reviewSuite) && reviewSuite.length > 0
@@ -53,8 +62,11 @@ export function restoreAiTestSuite(project: Project): AiTestScenario[] {
 function normalizeBenchmark(value: unknown): AiTestScenario {
   const legacy = value as AiTestScenario & { verdict?: string };
   const existing = legacy.benchmark;
-  const status = existing?.status === "saved" || existing?.status === "draft"
-    ? existing.status : legacy.id?.startsWith("seed-") ? "saved" : "draft";
+  const humanApproved = existing?.status === "saved" && existing.approved_by === "human"
+    && Boolean(existing.approved_at) && Boolean(existing.approved_run_at);
+  // Older clients marked generated/seeded cases saved before anyone ran or approved them. Those
+  // copies return to local draft state and cannot be uploaded by this client.
+  const status = humanApproved ? "saved" : "draft";
   const revision = Number.isInteger(existing?.revision) && existing.revision > 0
     ? existing.revision : 1;
   const { verdict: _verdict, ...scenario } = legacy;
@@ -67,7 +79,12 @@ function normalizeBenchmark(value: unknown): AiTestScenario {
       setup_mode: existing?.setup_mode === "auditor" || existing?.setup_mode === "manual"
         ? existing.setup_mode : legacy.setup?.length ? "manual" : "auditor",
       ...(existing?.materialized_at ? { materialized_at: existing.materialized_at } : {}),
-      ...(existing?.saved_at ? { saved_at: existing.saved_at } : {}),
+      ...(humanApproved && existing?.saved_at ? { saved_at: existing.saved_at } : {}),
+      ...(humanApproved ? {
+        approved_by: "human" as const,
+        approved_at: existing?.approved_at,
+        approved_run_at: existing?.approved_run_at,
+      } : {}),
     },
   };
 }

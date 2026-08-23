@@ -5,7 +5,7 @@ import { evaluateExpectations } from "./evaluate.ts";
 import { seedScenarios } from "./scenarios.ts";
 import { appendAiTestScenario, consumeImportedSelection, mergeSharedAiTestSuite, restoreAiTestSuite } from "./storage.ts";
 import { memoryApplicabilityLabel, memorySubjectLabel, readableMemoryValue } from "./memory-view.ts";
-import { expectedStatePreview, markBenchmarkDraft, saveBenchmark } from "./benchmark.ts";
+import { approveBenchmark, expectedStatePreview, markBenchmarkDraft } from "./benchmark.ts";
 import { routeStages, timingParts } from "./trace.ts";
 
 const pageSource = readFileSync(new URL("./AiTestsPage.tsx", import.meta.url), "utf8");
@@ -13,23 +13,61 @@ assert.doesNotMatch(pageSource, /autoRunStarted|Opening this workspace previews/
   "opening AI Tests must not start a scenario automatically");
 assert.match(pageSource, /onClick=\{\(\) => void runScenario\(selected\)\}/,
   "the visible Run button remains the explicit scenario trigger");
+assert.equal(pageSource.match(/saveAiBenchmarkCases/g)?.length, 1,
+  "the only database write is the explicit approval handler");
+assert.match(pageSource, /Approve & save/,
+  "a completed draft exposes an explicit human approval action");
+assert.match(pageSource, /Edit conditions[\s\S]*ExpectedConditionsEditor/,
+  "expected-result conditions can be edited manually from their own panel");
+assert.match(pageSource, /This stays in your browser as a draft[\s\S]*Add draft/i,
+  "materializing a new case creates a local draft instead of a database record");
+assert.doesNotMatch(pageSource, /Saved benchmark case|Candidate runs are scored separately|ai-test-benchmark-bar/,
+  "the old floating benchmark banner is absent");
+assert.match(pageSource, /selected\.result && <footer className="ai-test-run-actions"/,
+  "completed scenarios expose their management actions after the result");
+assert.match(pageSource, /> Add<\/button>[\s\S]*> Edit<\/button>[\s\S]*> Remove<\/button>/,
+  "the post-run actions include add, edit, and remove in order");
 
-const project = { house: { name: "Juno" }, rooms: [
-  "Foyer", "Office", "Bathroom", "Kitchen", "Bedroom", "Hallway", "Living Room",
-  "Guest Bedroom", "Deck", "Back Porch",
-].map((title, index) => ({ id: index + 1, title })), devices: [{
-  id: 41, name: "Reading Lamp", bindings: [{ id: 401, name: "Reading Lamp", kind: "light",
-    room: "Living Room" }],
-}] } as unknown as Project;
+const bound = (id: number, name: string, kind: string, room: string) =>
+  ({ id, name, kind, room });
+const project = { house: { name: "Robin Crib" }, rooms: [
+  { id: 5, title: "Living Room" }, { id: 14, title: "Kitchen" },
+  { id: 15, title: "Bedroom" }, { id: 16, title: "Bathroom" },
+], devices: [
+  { id: 3, name: "Floor Lamp", bindings: [bound(4, "Floor Lamp", "light", "Living Room")] },
+  { id: 6, name: "Left Lamp", bindings: [bound(7, "Left Lamp", "light", "Living Room")] },
+  { id: 8, name: "Right Lamp", bindings: [bound(9, "Right Lamp", "light", "Living Room")] },
+  { id: 10, name: "Couch lamps", bindings: [bound(11, "Couch lamps", "light", "Living Room")] },
+  { id: 17, name: "Kitchen Lights", bindings: [bound(18, "Kitchen Lights", "light", "Kitchen")] },
+  { id: 19, name: "Kitchen Speaker", bindings: [bound(20, "Kitchen Speaker", "media_player", "Kitchen")] },
+  { id: 27, name: "Living Room TV", bindings: [bound(28, "Living Room TV", "tv", "Living Room")] },
+  { id: 29, name: "Bedroom Lights", bindings: [bound(30, "Bedroom Lights", "light", "Bedroom")] },
+  { id: 35, name: "Bathroom Lights", bindings: [bound(36, "Bathroom Lights", "light", "Bathroom")] },
+  { id: 37, name: "Bathroom Speaker", bindings: [bound(38, "Bathroom Speaker", "media_player", "Bathroom")] },
+] } as unknown as Project;
 const suite = seedScenarios(project);
-assert.equal(suite.length, 20, "the built-in review suite always starts with 20 scenarios");
+assert.equal(suite.length, 24, "the built-in review suite always starts with 24 scenarios");
 assert.deepEqual(suite.map((scenario) => scenario.complexity), [
-  1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
-], "complexity rises evenly across the suite");
+  1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
+  5, 5, 5, 5, 5, 5, 5, 5,
+], "complexity rises from direct household language to vague butler-style cues");
 assert.deepEqual(suite.slice(0, 4).map((scenario) => scenario.title), [
-  "Give me some light", "We're done in the kitchen", "This is too harsh",
-  "Did we leave them on?",
+  "Give me some light", "We're done in the kitchen", "Lamp by the TV",
+  "Did I leave it on?",
 ], "the visible suite starts with realistic household conversations");
+assert.ok(suite.every((scenario) => !/\b(office|foyer|hallway|porch|guest bedroom)\b/i.test(
+  `${scenario.room} ${scenario.prompts.join(" ")} ${scenario.setup.map((item) => item.room).join(" ")}`)),
+"the built-in suite never invents rooms outside the current floor plan");
+assert.ok(suite.some((scenario) => scenario.prompts.some((prompt) => /speaker (?:beside|by) the sink/i.test(prompt)))
+  && suite.some((scenario) => scenario.prompts.some((prompt) => /watch TV/i.test(prompt)))
+  && suite.some((scenario) => scenario.prompts.some((prompt) => /when someone goes in/i.test(prompt))),
+"the suite covers the described speaker, TV, and occupancy sensor instead of only lights");
+assert.deepEqual(suite.slice(-4).map((scenario) => scenario.title),
+  ["The huzz are here", "Dinner guests", "Date night", "Up early"],
+  "the suite retains the selected deferred butler-style situations");
+assert.ok(suite.every((scenario) => scenario.prompts.every((prompt) =>
+  !/nothing else should|without changing|not the whole room|directly south|becomes occupied/i.test(prompt))),
+"hidden oracle constraints never leak into what the resident says");
 assert.ok(suite.every((scenario) => !/canonical|contract|projection|schema/i.test(
   `${scenario.title} ${scenario.prompts.join(" ")}`)),
 "implementation language never leaks into the user's side of a seeded conversation");
@@ -51,9 +89,9 @@ assert.ok(movieTime?.prompts[0] === "Movie time."
 assert.ok(!movieTime?.expected.some((condition) => condition.type === "tool_called"
   && condition.tool === "room_command"),
 "movie time scores the applied state and scene lifecycle instead of requiring one activation implementation");
-assert.ok(suite.every((scenario) => scenario.benchmark.status === "saved"
+assert.ok(suite.every((scenario) => scenario.benchmark.status === "draft"
   && scenario.benchmark.expected_result.trim()),
-"seeded request/result pairs are immediately part of the optimization benchmark");
+"seeded request/result pairs remain local drafts until a person runs and approves them");
 
 const snapshot = (bedroomLevel: number, guestLevel = 0): HouseSnapshot => ({
   testing_mode: true,
@@ -124,10 +162,18 @@ assert.equal(expectedPreview.after.rooms[0].devices[0].raw?.level, 44,
   "the expected preview materializes a qualitative condition without running the candidate AI");
 const editedBenchmark = markBenchmarkDraft(suite[0]);
 assert.equal(editedBenchmark.benchmark.status, "draft");
-assert.equal(editedBenchmark.benchmark.revision, 2,
-  "editing a saved case creates the next benchmark revision");
-assert.equal(saveBenchmark(editedBenchmark).benchmark.status, "saved",
-  "saving explicitly adds the materialized request/result revision to the benchmark");
+assert.equal(editedBenchmark.benchmark.revision, suite[0].benchmark.revision,
+  "editing an unapproved draft keeps its working revision");
+assert.throws(() => approveBenchmark(editedBenchmark), /Run this scenario/,
+  "an unrun draft cannot be approved for database storage");
+const approvedBenchmark = approveBenchmark({ ...editedBenchmark, result: {
+  ranAt: "2026-08-22T12:00:00.000Z", before: snapshot(0), after: snapshot(25),
+  exchanges: [], checks: [{ passed: true, label: "Expected", detail: "Matched" }],
+} });
+assert.equal(approvedBenchmark.benchmark.status, "saved");
+assert.equal(approvedBenchmark.benchmark.approved_by, "human");
+assert.equal(approvedBenchmark.benchmark.approved_run_at, "2026-08-22T12:00:00.000Z",
+  "database-ready cases record the exact run a human approved");
 assert.deepEqual(routeStages({ reply: "", room: "Bedroom", tool_calls: [], seconds: 1,
   route: "large", timing: { parse: .01, small: .2, large: .79, rounds: 2 } }),
 ["Deterministic parser", "Small model", "Whole-house model"],
@@ -235,8 +281,8 @@ browserStorage.set("juno.ai-test-suite.v5", JSON.stringify([
   { ...imported, benchmark: undefined, verdict: "pending" },
 ]));
 const migratedReviewWorkflow = restoreAiTestSuite(project);
-assert.equal(migratedReviewWorkflow[0].benchmark.status, "saved",
-  "seeded review cases migrate into the benchmark without approval state");
+assert.equal(migratedReviewWorkflow[0].benchmark.status, "draft",
+  "legacy seeded cases return to draft because they have no human-approved run");
 assert.equal(migratedReviewWorkflow[1].benchmark.status, "draft",
   "custom review cases migrate as drafts until their request/result pair is explicitly saved");
 browserStorage.clear();
@@ -247,13 +293,15 @@ const staleMovie = { ...suite.find((scenario) => scenario.id === "seed-15")!,
 browserStorage.set("juno.ai-test-suite.v6", JSON.stringify([suite[0], staleMovie, imported]));
 const refreshedSeed = restoreAiTestSuite(project);
 const refreshedMovie = refreshedSeed.find((scenario) => scenario.id === "seed-15");
-assert.equal(refreshedMovie?.benchmark.revision, 2,
+assert.equal(refreshedMovie?.benchmark.revision, 4,
   "an untouched built-in case receives its new benchmark revision from source");
 assert.ok(!refreshedMovie?.expected.some((condition) => condition.type === "tool_called"
   && condition.tool === "room_command"),
 "the corrected Movie oracle replaces its stale browser-owned seed");
 assert.equal(refreshedSeed.at(-1)?.id, imported.id,
   "refreshing source-owned cases preserves custom benchmark drafts");
+assert.ok(refreshedSeed.some((scenario) => scenario.id === "seed-24"),
+  "an existing browser suite gains built-ins added by a source rewrite");
 browserStorage.clear();
 appendAiTestScenario(project, imported);
 assert.equal(restoreAiTestSuite(project).at(-1)?.id, imported.id,
@@ -263,12 +311,15 @@ assert.equal(consumeImportedSelection("seed-1"), imported.id,
 assert.equal(consumeImportedSelection("seed-1"), "seed-1",
   "the one-shot imported selection is consumed after navigation");
 
+const approval = { status: "saved" as const, approved_by: "human" as const,
+  approved_at: "2026-08-22T12:01:00.000Z", approved_run_at: "2026-08-22T12:00:00.000Z",
+  saved_at: "2026-08-22T12:01:00.000Z" };
 const sharedRevision = { ...imported, title: "Teammate's revised case", custom: true,
-  benchmark: { ...imported.benchmark, status: "saved" as const, revision: 2 } };
+  benchmark: { ...imported.benchmark, ...approval, revision: 2 } };
 const sharedOnly = { ...imported, id: "shared-only", title: "Shared from another machine",
-  benchmark: { ...imported.benchmark, status: "saved" as const, revision: 1 } };
+  benchmark: { ...imported.benchmark, ...approval, revision: 1 } };
 const mergedShared = mergeSharedAiTestSuite([
-  { ...imported, benchmark: { ...imported.benchmark, status: "saved" as const, revision: 1 } },
+  { ...imported, benchmark: { ...imported.benchmark, ...approval, revision: 1 } },
 ], [sharedRevision, sharedOnly]);
 assert.equal(mergedShared[0].title, "Teammate's revised case",
   "the latest repository-imported saved revision replaces an older browser copy");
@@ -278,6 +329,11 @@ const localDraft = { ...sharedRevision, title: "Unsaved local work",
   benchmark: { ...sharedRevision.benchmark, status: "draft" as const, revision: 3 } };
 assert.equal(mergeSharedAiTestSuite([localDraft], [sharedRevision])[0].title,
   "Unsaved local work", "loading shared ground truth never discards a local draft");
+const legacyUnapprovedShared = { ...sharedOnly, id: "old-auto-save",
+  benchmark: { ...sharedOnly.benchmark, approved_by: undefined, approved_at: undefined,
+    approved_run_at: undefined } };
+assert.equal(mergeSharedAiTestSuite([], [legacyUnapprovedShared]).length, 0,
+  "legacy auto-saved cases without a human-approved run are not accepted as shared truth");
 
 assert.equal(readableMemoryValue({ level: 25, color: "warm", enabled: true }),
   "Level: 25 · Color: warm · Enabled: Yes",
@@ -286,7 +342,7 @@ assert.equal(memoryApplicabilityLabel({ tool: "room_command", command: "all_ligh
   field: "level", dayparts: ["night"], time_range: ["21:00", "05:00"] }),
 "Room command → All lights on → Level · Night · 21:00–05:00",
 "memory applicability explains the target and timing");
-assert.equal(memorySubjectLabel(project, { kind: "room", id: 5 }), "Room · Bedroom",
+assert.equal(memorySubjectLabel(project, { kind: "room", id: 15 }), "Room · Bedroom",
   "memory subjects resolve canonical ids to their current human title");
 
 console.log("AI test suite checks passed");

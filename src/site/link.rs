@@ -313,8 +313,16 @@ fn authorise(store: &Store, header: &Value) -> Result<ticket::Claims> {
 /// which is the safe direction — a new management route that was forgotten here is reachable by
 /// a resident, not by a stranger.
 fn scope_for(path: &str) -> &'static str {
-    const MANAGEMENT: [&str; 8] = [
-        "/people", "/consent", "/pair", "/drivers", "/import", "/export", "/site", "/link",
+    const MANAGEMENT: [&str; 9] = [
+        "/people",
+        "/access-codes",
+        "/consent",
+        "/pair",
+        "/drivers",
+        "/import",
+        "/export",
+        "/site",
+        "/link",
     ];
     if MANAGEMENT.iter().any(|p| path.starts_with(p)) {
         return "admin";
@@ -480,7 +488,9 @@ fn open(
 
     let base = crate::site::agents::find(crate::site::agents::Agent::Network)
         .ok_or_else(|| anyhow!("no network monitor was found on this network"))?;
-    let rest = base.trim_start_matches("http://").trim_start_matches("https://");
+    let rest = base
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
     let (host, port) = match rest.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse().unwrap_or(7440)),
         None => (rest.to_string(), 7440u16),
@@ -516,7 +526,12 @@ fn open(
         .map_err(|e| anyhow!("the network monitor refused a terminal: {e}"))?;
 
     let agent = Arc::new(Mutex::new(agent));
-    streams.lock().insert(id, Stream { agent: Arc::clone(&agent) });
+    streams.lock().insert(
+        id,
+        Stream {
+            agent: Arc::clone(&agent),
+        },
+    );
     write(socket, &json!({ "t": "opened", "id": id }), &[])?;
 
     let socket = Arc::clone(socket);
@@ -636,7 +651,10 @@ mod tests {
 
         // The three ways a hostile frame arrives.
         assert!(decode(&[]).is_none());
-        assert!(decode(&[0, 0, 0, 8, b'{']).is_none(), "header shorter than claimed");
+        assert!(
+            decode(&[0, 0, 0, 8, b'{']).is_none(),
+            "header shorter than claimed"
+        );
         assert!(
             decode(&[0xff, 0xff, 0xff, 0xff, b'{', b'}']).is_none(),
             "a four-gigabyte header claim must not index past the end"

@@ -165,10 +165,18 @@ pub fn check(manifest: &Manifest, proxies: &ProxyRegistry) -> Vec<Finding> {
             // tile looks right, and no button it ever sends can be routed. The same invisible
             // failure as a sensor arriving without a `kind`.
             "remote"
-                if !["has_transport", "has_dpad", "has_numeric", "has_channel", "has_volume",
-                     "has_dimming", "has_power", "has_menu"]
-                    .iter()
-                    .any(|f| flag(f)) =>
+                if ![
+                    "has_transport",
+                    "has_dpad",
+                    "has_numeric",
+                    "has_channel",
+                    "has_volume",
+                    "has_dimming",
+                    "has_power",
+                    "has_menu",
+                ]
+                .iter()
+                .any(|f| flag(f)) =>
             {
                 finding(
                     "declares no command groups, so every entry in the remote vocabulary is gated                      off and nothing it sends can be routed to a room",

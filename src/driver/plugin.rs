@@ -20,8 +20,7 @@
 
 use super::host::{
     Args, DriverModule, GroupRequest, GroupResponse, HostCall, Instance, Request, Response,
-    SceneRequest, SceneResponse,
-    SetupStep,
+    SceneRequest, SceneResponse, SetupStep,
 };
 use crate::driver::manifest::LocalId;
 use anyhow::{Context, Result, bail};

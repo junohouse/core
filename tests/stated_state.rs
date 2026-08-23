@@ -15,7 +15,8 @@ fn a_reported_power_is_not_overwritten_by_a_level() {
     let rt = &mut hall.rt;
 
     // Inferred, because nothing has said otherwise. This is the old behavior and it stays.
-    rt.command(lamp, "set_level", &args(&[("level", json!(47))])).unwrap();
+    rt.command(lamp, "set_level", &args(&[("level", json!(47))]))
+        .unwrap();
     assert_eq!(
         rt.state_of(lamp).and_then(|s| s.get("on").cloned()),
         Some(json!(true)),
@@ -23,15 +24,28 @@ fn a_reported_power_is_not_overwritten_by_a_level() {
     );
 
     // The driver states it. From here core takes its word for this key.
-    rt.report_as_device(lamp, "power_changed", &args(&[("on", json!(false))]),
-                        junod::runtime::Surface::Unknown).unwrap();
-    assert_eq!(rt.state_of(lamp).and_then(|s| s.get("on").cloned()), Some(json!(false)));
+    rt.report_as_device(
+        lamp,
+        "power_changed",
+        &args(&[("on", json!(false))]),
+        junod::runtime::Surface::Unknown,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.state_of(lamp).and_then(|s| s.get("on").cloned()),
+        Some(json!(false))
+    );
 
     // The bulb reports a *different* level it will return to — somebody dragged the slider in
     // the Hue app while the lamp was off. Before this, that inferred `on` back to true and the
     // light came on again on screen.
-    rt.report_as_device(lamp, "level_changed", &args(&[("level", json!(60))]),
-                        junod::runtime::Surface::Unknown).unwrap();
+    rt.report_as_device(
+        lamp,
+        "level_changed",
+        &args(&[("level", json!(60))]),
+        junod::runtime::Surface::Unknown,
+    )
+    .unwrap();
     assert_eq!(
         rt.state_of(lamp).and_then(|s| s.get("on").cloned()),
         Some(json!(false)),

@@ -3,17 +3,12 @@
 //! # What this is, and what it is not
 //!
 //! It is a **coordinator**, not a media server and not a player. It knows which rooms are playing
-//! what, it tells each room's outputs to fetch the same thing at the same moment, and it keeps
-//! that arrangement while somebody adds a room or takes one away. Every byte of audio goes from
-//! wherever it lives to the output that plays it, and never through here — the same rule that
-//! keeps a microphone's audio out of this process, for the same reason. A controller with a music
-//! stream running through it is a controller that stops answering doors while somebody listens to
-//! an album.
+//! what and maps those rooms onto project outputs. Music Assistant owns providers, queues and
+//! synchronized playback; endpoint renderers receive audio directly from it. Every byte of audio
+//! bypasses core — the same rule that keeps a microphone stream out of this process.
 //!
-//! It also does not own a library. What to play arrives as a URL and some metadata; where that
-//! came from — a media server, an internet radio station, a file on a NAS — is somebody else's
-//! question, and deliberately so. The engine that resolves "play the Beatles" into a URL is a
-//! separate thing that has not been written; this is what it will hand its answer to.
+//! It also does not own a library. Music Assistant resolves provider media; core only carries a
+//! URI plus optional display metadata across the service contract.
 //!
 //! # Why this is not `listen`
 //!
@@ -43,6 +38,7 @@ use crate::driver::Args;
 use crate::runtime::{Event, Runtime};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub type SessionId = u32;
 
@@ -84,6 +80,13 @@ pub struct Session {
     /// be told what it is joining rather than being started from the top.
     pub at_ms: i64,
     pub paused: bool,
+    /// The service that owns this queue. `None` is the legacy direct-URL path.
+    #[serde(skip)]
+    pub service: Option<BindingId>,
+    /// Private player ids by room. They address synchronized project outputs inside the service;
+    /// they are not project devices and never leave this coordination layer.
+    #[serde(skip)]
+    pub outputs: BTreeMap<RoomId, Vec<String>>,
 }
 
 /// What actually happened, because starting music in four rooms can half-work.
@@ -137,101 +140,67 @@ impl Runtime {
         self.media.values().find(|s| s.rooms.contains(&room))
     }
 
-    /// Tell every output which services to host, when that has changed.
+    /// Reconcile Music Assistant with the project's media outputs.
     ///
-    /// Reconciled rather than pushed at the moment somebody adds a service, and the difference is
-    /// what makes it work in a house rather than in a demonstration. The set an output should be
-    /// hosting is a function of three things that all move independently — which services the
-    /// project has, what that output says it can host, and what room it is in — and there is no
-    /// single event that means "one of those changed". A driver reporting its capabilities late,
-    /// a room being renamed, a screen coming back after a reboot: each of them would need its own
-    /// hook, and the one nobody wired is the one where a room silently stops appearing in the
-    /// Spotify picker.
+    /// Music Assistant owns providers, queues and playback, but it does not own Juno's project.
+    /// Every tick derives the complete desired route set from placed `media_output` bindings and
+    /// sends that set in both directions: each endpoint learns which Sendspin server/id to use,
+    /// and the service learns which private Sendspin ids correspond to allowed project outputs.
+    /// No Music Assistant player is imported as a Juno device.
     ///
-    /// So it is computed on the housekeeping tick and sent only when it differs from what this
-    /// output was last told. Idempotent, self-healing, and one call site instead of six.
-    ///
-    /// A whole list every time, never a delta — see `set_services`. After a controller restart
-    /// `last_services` is empty, so every output is told once and reaches the same state whatever
-    /// it was doing before.
+    /// Full desired state makes room moves, renames, disabled navigator media, reconnects and
+    /// controller replacement the same operation. `last_services` prevents the housekeeping tick
+    /// from turning that into network traffic when nothing changed.
     pub fn publish_services(&mut self) {
         self.drop_rooms_taken_over();
-        // What the house has. Read from the *properties* rather than the capability so that
-        // editing a service's protocol on its settings page takes effect: `apply_candidate_
-        // capabilities` runs at adoption and nothing rewrites it afterwards.
-        let mut wanted: Vec<String> = Vec::new();
-        let mut house_name = String::new();
-        for device in &self.project.devices {
-            if !self
-                .project
-                .bindings_of(device.id)
-                .any(|b| b.proxy_type == "media_service")
-            {
-                continue;
-            }
-            let properties = self.project.resolved_properties(device.id);
-            let protocol = crate::builtin_drivers::service::protocol_of(&properties);
-            if protocol.is_empty() || wanted.contains(&protocol) {
-                continue;
-            }
-            wanted.push(protocol);
-            // One name for the whole house is the unusual case — see the property's tooltip — and
-            // the first service that states one wins, because two disagreeing is not a question
-            // worth an answer.
-            if house_name.is_empty() {
-                house_name = properties
-                    .get("Name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-            }
-        }
+        let service = self.music_assistant_service();
+        let service_endpoint = service.and_then(|binding| self.music_assistant_endpoint(binding));
+        let routes = service_endpoint
+            .as_ref()
+            .map(|_| self.music_assistant_routes())
+            .unwrap_or_default();
+        let route_by_binding: BTreeMap<BindingId, &Value> = routes
+            .iter()
+            .filter_map(|route| Some((u32::try_from(route.get("binding")?.as_u64()?).ok()?, route)))
+            .collect();
 
-        let outputs: Vec<BindingId> = self
+        let output_bindings: Vec<BindingId> = self
             .project
             .bindings
             .iter()
-            .filter(|b| b.proxy_type == "media_output")
-            .map(|b| b.id)
+            .filter(|binding| binding.proxy_type == "media_output")
+            .map(|binding| binding.id)
             .collect();
-
-        for binding in outputs {
-            // What this box's software can host. Everything else is dropped here rather than at
-            // the far end, so an output is never told to run a daemon it has never heard of.
-            let can: Vec<String> = self
-                .contract_of(binding)
-                .and_then(|c| c.cap("services").as_str().map(str::to_string))
+        for binding in output_bindings {
+            let route = route_by_binding.get(&binding).copied();
+            let name = route
+                .and_then(|route| route.get("name"))
+                .and_then(Value::as_str)
                 .unwrap_or_default()
-                .split(',')
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let services: Vec<String> = wanted
-                .iter()
-                .filter(|protocol| can.contains(protocol))
-                .cloned()
-                .collect();
-
-            // The name somebody sees in the picker on their phone. The room's, because nobody
-            // choosing a speaker from a sofa knows which Pi is behind which television.
-            let name = if house_name.is_empty() {
-                self.project
-                    .room_of(binding)
-                    .and_then(|room| self.project.room(room))
-                    .map(|room| room.title.clone())
-                    .unwrap_or_default()
-            } else {
-                house_name.clone()
+                .to_string();
+            let configuration = match (&service_endpoint, route) {
+                (Some((address, port)), Some(route)) => json!({
+                    "music_assistant": {
+                        "server": format!("{address}:{port}"),
+                        "player_id": route.get("player_id").cloned().unwrap_or(Value::Null),
+                    }
+                })
+                .to_string(),
+                _ => String::new(),
             };
-
-            let now = (services.join(","), name.clone());
+            let services = if route.is_some() {
+                "music_assistant"
+            } else {
+                ""
+            };
+            let now = (services.to_string(), name.clone(), configuration.clone());
             if self.last_services.get(&binding) == Some(&now) {
                 continue;
             }
             let mut args = Args::new();
-            args.insert("services".into(), json!(now.0));
+            args.insert("services".into(), json!(services));
             args.insert("name".into(), json!(name));
+            args.insert("configuration".into(), json!(configuration));
             match self.command(binding, "set_services", &args) {
                 Ok(_) => {
                     self.last_services.insert(binding, now);
@@ -242,10 +211,112 @@ impl Runtime {
                 Err(e) => self.record_log(
                     self.project.binding(binding).map(|b| b.device),
                     "warn",
-                    format!("could not set services: {e}"),
+                    format!("could not configure media service: {e}"),
                 ),
             }
         }
+
+        if let Some(service) = service {
+            let serialized = Value::Array(routes).to_string();
+            let now = ("sync_outputs".into(), serialized.clone(), String::new());
+            if self.last_services.get(&service) != Some(&now) {
+                let mut args = Args::new();
+                args.insert("outputs".into(), json!(serialized));
+                match self.command(service, "sync_outputs", &args) {
+                    Ok(_) => {
+                        self.last_services.insert(service, now);
+                    }
+                    Err(error) => self.record_log(
+                        self.project.binding(service).map(|binding| binding.device),
+                        "warn",
+                        format!("could not synchronize Music Assistant outputs: {error}"),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn music_assistant_service(&self) -> Option<BindingId> {
+        self.project.devices.iter().find_map(|device| {
+            (device.driver_id == "music_assistant.server")
+                .then(|| {
+                    self.project
+                        .bindings_of(device.id)
+                        .find(|binding| binding.proxy_type == "media_service")
+                        .map(|binding| binding.id)
+                })
+                .flatten()
+        })
+    }
+
+    fn music_assistant_endpoint(&self, service: BindingId) -> Option<(String, u16)> {
+        let binding = self.project.binding(service)?;
+        let properties = self.project.resolved_properties(binding.device);
+        let address = properties
+            .get("Address")
+            .and_then(Value::as_str)
+            .and_then(media_service_host)?;
+        let port = properties
+            .get("Sendspin Port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(8927);
+        Some((address, port))
+    }
+
+    fn output_supports_service(&self, binding: BindingId, wanted: &str) -> bool {
+        let services = self
+            .contract_of(binding)
+            .and_then(|contract| contract.cap("services").as_str().map(str::to_string))
+            .unwrap_or_default();
+        // Packages written before the service capability existed were direct-URL outputs.
+        // Keep those working, but an explicit service list is authoritative.
+        if services.trim().is_empty() {
+            return wanted.eq_ignore_ascii_case("url");
+        }
+        services
+            .split(',')
+            .any(|service| service.trim().eq_ignore_ascii_case(wanted))
+    }
+
+    fn output_supports_music_assistant(&self, binding: BindingId) -> bool {
+        self.output_supports_service(binding, "music_assistant")
+    }
+
+    fn music_assistant_player_id(&self, binding: BindingId) -> Option<String> {
+        let binding = self.project.binding(binding)?;
+        Some(format!("juno-output-{}-{}", binding.device, binding.local))
+    }
+
+    fn music_assistant_routes(&self) -> Vec<Value> {
+        self.project
+            .bindings
+            .iter()
+            .filter(|binding| binding.proxy_type == "media_output")
+            .filter(|binding| {
+                self.contract_of(binding.id)
+                    .is_some_and(|contract| contract.cap("has_media").as_bool() == Some(true))
+            })
+            .filter(|binding| self.output_supports_music_assistant(binding.id))
+            .filter(|binding| {
+                self.state_of(binding.id)
+                    .and_then(|state| state.get("endpoint"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|endpoint| !endpoint.is_empty())
+            })
+            .filter_map(|binding| {
+                let room = self.project.room_of(binding.id)?;
+                let room_name = self.project.room(room)?.title.clone();
+                Some(json!({
+                    "player_id": self.music_assistant_player_id(binding.id)?,
+                    "binding": binding.id,
+                    "device": binding.device,
+                    "name": room_name,
+                    "room": room_name,
+                }))
+            })
+            .collect()
     }
 
     /// Drop a room from its session when somebody's phone has taken the speakers.
@@ -304,6 +375,16 @@ impl Runtime {
         }
 
         let mut out = Started::default();
+        let service = self.music_assistant_service();
+        if let Some(service) = service
+            && self
+                .state_of(service)
+                .and_then(|state| state.get("online"))
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
+            return Err("Music Assistant is configured but not connected".into());
+        }
         // Which rooms can actually do it. Worked out before anything is torn down, so a request
         // naming one good room and one empty one does not stop the good room's music to find out.
         let mut targets: Vec<(RoomId, Vec<BindingId>)> = Vec::new();
@@ -313,7 +394,18 @@ impl Runtime {
                 .room(*room)
                 .map(|r| r.title.clone())
                 .unwrap_or_else(|| format!("room {room}"));
-            match self.media_outputs_in(*room) {
+            let outputs: Vec<BindingId> = self
+                .media_outputs_in(*room)
+                .into_iter()
+                .filter(|binding| {
+                    if service.is_some() {
+                        self.output_supports_music_assistant(*binding)
+                    } else {
+                        self.output_supports_service(*binding, "url")
+                    }
+                })
+                .collect();
+            match outputs {
                 outputs if outputs.is_empty() => out
                     .problems
                     .push(format!("{name} has nowhere to play media")),
@@ -330,20 +422,48 @@ impl Runtime {
 
         let at_ms = now_ms() + LEAD_MS;
         self.next_media_session += 1;
+        let session_outputs: BTreeMap<RoomId, Vec<String>> = if service.is_some() {
+            targets
+                .iter()
+                .map(|(room, outputs)| {
+                    (
+                        *room,
+                        outputs
+                            .iter()
+                            .filter_map(|binding| self.music_assistant_player_id(*binding))
+                            .collect(),
+                    )
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let session = Session {
             id: self.next_media_session,
             source,
             rooms: targets.iter().map(|(room, _)| *room).collect(),
             at_ms,
             paused: false,
+            service,
+            outputs: session_outputs,
         };
 
-        let args = play_args(&session.source, at_ms);
-        for (room, outputs) in &targets {
-            for binding in outputs {
-                match self.command(*binding, "play", &args) {
-                    Ok(events) => out.events.extend(events),
-                    Err(e) => out.problems.push(format!("{room}: {e}")),
+        if let Some(service) = service {
+            let mut args = play_args(&session.source, at_ms);
+            let players: Vec<&String> = session.outputs.values().flatten().collect();
+            args.insert("outputs".into(), json!(json!(players).to_string()));
+            match self.command(service, "play", &args) {
+                Ok(events) => out.events.extend(events),
+                Err(error) => out.problems.push(error.to_string()),
+            }
+        } else {
+            let args = play_args(&session.source, at_ms);
+            for (room, outputs) in &targets {
+                for binding in outputs {
+                    match self.command(*binding, "play", &args) {
+                        Ok(events) => out.events.extend(events),
+                        Err(e) => out.problems.push(format!("{room}: {e}")),
+                    }
                 }
             }
         }
@@ -379,8 +499,20 @@ impl Runtime {
         }
         let source = existing.source.clone();
         let paused = existing.paused;
+        let service = existing.service;
+        let leader = existing.outputs.values().flatten().next().cloned();
 
-        let outputs = self.media_outputs_in(room);
+        let outputs: Vec<BindingId> = self
+            .media_outputs_in(room)
+            .into_iter()
+            .filter(|binding| {
+                if service.is_some() {
+                    self.output_supports_music_assistant(*binding)
+                } else {
+                    self.output_supports_service(*binding, "url")
+                }
+            })
+            .collect();
         if outputs.is_empty() {
             let name = self
                 .project
@@ -397,22 +529,39 @@ impl Runtime {
             rooms: vec![room],
             ..Default::default()
         };
-        let args = play_args(&source, now_ms() + LEAD_MS);
-        for binding in outputs {
-            match self.command(binding, "play", &args) {
+        let player_ids: Vec<String> = outputs
+            .iter()
+            .filter_map(|binding| self.music_assistant_player_id(*binding))
+            .collect();
+        if let Some(service) = service {
+            let Some(leader) = leader else {
+                return Err("Music Assistant session has no leader output".into());
+            };
+            let mut args = Args::new();
+            args.insert("leader".into(), json!(leader));
+            args.insert("outputs".into(), json!(json!(player_ids).to_string()));
+            match self.command(service, "join", &args) {
                 Ok(events) => out.events.extend(events),
-                Err(e) => out.problems.push(format!("{room}: {e}")),
+                Err(error) => out.problems.push(error.to_string()),
             }
-            // Joining something that is paused should not start it playing everywhere else's
-            // silence. Told to play and then to hold, because there is no "load without playing" —
-            // and there should not be one for the sake of this.
-            if paused {
-                let _ = self.command(binding, "pause", &Args::new());
+        } else {
+            let args = play_args(&source, now_ms() + LEAD_MS);
+            for binding in outputs {
+                match self.command(binding, "play", &args) {
+                    Ok(events) => out.events.extend(events),
+                    Err(e) => out.problems.push(format!("{room}: {e}")),
+                }
+                if paused {
+                    let _ = self.command(binding, "pause", &Args::new());
+                }
             }
         }
 
         if let Some(s) = self.media.get_mut(&session) {
             s.rooms.push(room);
+            if service.is_some() {
+                s.outputs.insert(room, player_ids);
+            }
         }
         self.bump_revision();
         Ok(out)
@@ -424,17 +573,43 @@ impl Runtime {
     /// waiting to be resumed — there is nowhere for it to be playing — and leaving one behind
     /// would give a house a list of things it is not doing.
     pub fn media_leave(&mut self, room: RoomId) -> Vec<Event> {
-        let Some(session) = self.media_session_of(room).map(|s| s.id) else {
+        let Some(existing) = self.media_session_of(room).cloned() else {
             return Vec::new();
         };
+        let session = existing.id;
         let mut events = Vec::new();
-        for binding in self.media_outputs_in(room) {
-            if let Ok(e) = self.command(binding, "stop", &Args::new()) {
-                events.extend(e);
+        if let Some(service) = existing.service {
+            let removed = existing.outputs.get(&room).cloned().unwrap_or_default();
+            let remaining: Vec<String> = existing
+                .outputs
+                .iter()
+                .filter(|(candidate, _)| **candidate != room)
+                .flat_map(|(_, outputs)| outputs.clone())
+                .collect();
+            if let Some(leader) = existing.outputs.values().flatten().next() {
+                let mut args = Args::new();
+                args.insert("leader".into(), json!(leader));
+                args.insert("remaining".into(), json!(json!(remaining).to_string()));
+                args.insert("removed".into(), json!(json!(removed).to_string()));
+                if let Ok(command_events) = self.command(service, "leave", &args) {
+                    events.extend(command_events);
+                }
+            }
+        } else {
+            let outputs: Vec<_> = self
+                .media_outputs_in(room)
+                .into_iter()
+                .filter(|binding| self.output_supports_service(*binding, "url"))
+                .collect();
+            for binding in outputs {
+                if let Ok(e) = self.command(binding, "stop", &Args::new()) {
+                    events.extend(e);
+                }
             }
         }
         if let Some(s) = self.media.get_mut(&session) {
             s.rooms.retain(|r| *r != room);
+            s.outputs.remove(&room);
             if s.rooms.is_empty() {
                 self.media.remove(&session);
             }
@@ -449,13 +624,34 @@ impl Runtime {
     /// while the doorbell goes should not leave the kitchen playing to nobody. A single room is
     /// removed with [`media_leave`](Self::media_leave), which is a different thing and reads like
     /// one at the call site.
-    pub fn media_transport(&mut self, session: SessionId, action: &str) -> Result<Vec<Event>, String> {
+    pub fn media_transport(
+        &mut self,
+        session: SessionId,
+        action: &str,
+    ) -> Result<Vec<Event>, String> {
         let Some(existing) = self.media.get(&session) else {
             return Err(format!("no session {session}"));
         };
         let rooms = existing.rooms.clone();
 
         if action == "stop" {
+            if let Some(service) = existing.service {
+                let leader = existing
+                    .outputs
+                    .values()
+                    .flatten()
+                    .next()
+                    .ok_or_else(|| "Music Assistant session has no leader output".to_string())?
+                    .clone();
+                let mut args = Args::new();
+                args.insert("leader".into(), json!(leader));
+                let events = self
+                    .command(service, "stop", &args)
+                    .map_err(|error| error.to_string())?;
+                self.media.remove(&session);
+                self.bump_revision();
+                return Ok(events);
+            }
             let mut events = Vec::new();
             for room in rooms {
                 events.extend(self.media_leave(room));
@@ -471,13 +667,31 @@ impl Runtime {
         let cmd = if paused { "pause" } else { "resume" };
 
         let mut events = Vec::new();
-        for room in rooms {
-            for binding in self.media_outputs_in(room) {
-                // An output that cannot pause is not a failure worth refusing the whole session
-                // over — `has_pause` is false on plenty of them and the contract gate says so.
-                // The rest of the house still does what was asked.
-                if let Ok(e) = self.command(binding, cmd, &Args::new()) {
-                    events.extend(e);
+        if let Some(service) = existing.service {
+            let leader = existing
+                .outputs
+                .values()
+                .flatten()
+                .next()
+                .ok_or_else(|| "Music Assistant session has no leader output".to_string())?
+                .clone();
+            let mut args = Args::new();
+            args.insert("leader".into(), json!(leader));
+            events.extend(
+                self.command(service, cmd, &args)
+                    .map_err(|error| error.to_string())?,
+            );
+        } else {
+            for room in rooms {
+                let outputs: Vec<_> = self
+                    .media_outputs_in(room)
+                    .into_iter()
+                    .filter(|binding| self.output_supports_service(*binding, "url"))
+                    .collect();
+                for binding in outputs {
+                    if let Ok(e) = self.command(binding, cmd, &Args::new()) {
+                        events.extend(e);
+                    }
                 }
             }
         }
@@ -503,6 +717,33 @@ fn play_args(source: &Source, at_ms: i64) -> Args {
         }
     }
     args
+}
+
+fn media_service_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let authority = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .or_else(|| raw.strip_prefix("ws://"))
+        .or_else(|| raw.strip_prefix("wss://"))
+        .unwrap_or(raw)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if authority.starts_with('[') {
+        return authority
+            .find(']')
+            .map(|end| authority[1..end].to_string())
+            .filter(|host| !host.is_empty());
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+        _ => authority,
+    };
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 /// Unix milliseconds. Its own function rather than [`super::automation::unix_now`] because a
@@ -553,5 +794,15 @@ mod tests {
         assert_eq!(args.get("title"), Some(&json!("Airbag")));
         assert!(!args.contains_key("artist"));
         assert!(!args.contains_key("artwork"));
+    }
+
+    #[test]
+    fn media_service_addresses_are_safe_for_sendspin() {
+        assert_eq!(
+            media_service_host("http://mass.local:8095/ui"),
+            Some("mass.local".into())
+        );
+        assert_eq!(media_service_host("192.0.2.20"), Some("192.0.2.20".into()));
+        assert_eq!(media_service_host(""), None);
     }
 }

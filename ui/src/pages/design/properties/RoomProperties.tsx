@@ -151,14 +151,11 @@ function SinkRow({ label, room, project, field, refresh }: {
   );
 }
 
-/** Which outputs in this room may carry a spoken reply, and whether one is worth waking it for.
+/** Which output in this room carries spoken replies, and whether one is worth waking it for.
  *
- *  Two settings that only make sense together, so they are drawn together. The tick is per output
- *  because a room can have more than one and they are not equally suitable — the Pi behind the
- *  television is right for an answer while somebody is watching; ceiling speakers a media server
- *  drives are somewhere nobody wants to be spoken to from. The switch below is per room, because
- *  the answer to "is a reply worth turning the television on for" really is per room: yes in a
- *  kitchen with a soundbar that is never off, no in every bedroom in the house.
+ *  A room-level picker, like its audio endpoint, because one reply coming out of two places is an
+ *  echo rather than redundancy. The navigator itself appears here; its companion media output
+ *  does not, so distributed audio can leave HDMI media disabled while replies stay on the TV.
  *
  *  Ducking is only offered where the output can actually mix. An output with one audio slot has
  *  to stop the music to be heard, and offering a choice it cannot honour would be a setting that
@@ -170,9 +167,31 @@ function VoiceRows({ room, project, refresh }: {
     .flatMap((d) => d.bindings.map((b) => ({ device: d, binding: b })))
     .filter(({ binding }) => room.bindings.includes(binding.id)
       && binding.capabilities?.has_voice === true);
+  const selected = outputs.find(({ binding }) => binding.voice_out != null);
 
-  async function tick(binding: number, value: "duck" | "pause" | "") {
-    const r = await api.setBindingVoice(binding, value === "" ? null : value);
+  function defaultMode(binding: typeof outputs[number]["binding"]): "duck" | "pause" {
+    return binding.capabilities?.has_mixing === true ? "duck" : "pause";
+  }
+
+  async function choose(value: string) {
+    const picked = outputs.find(({ binding }) => String(binding.id) === value);
+    const r = await api.setRoomVoice(
+      room.id,
+      room.voice_wake === true,
+      picked?.binding.id ?? null,
+      picked ? defaultMode(picked.binding) : null,
+    );
+    if (r.error) toast.error(r.error); else refresh();
+  }
+
+  async function mode(value: "duck" | "pause") {
+    if (!selected) return;
+    const r = await api.setRoomVoice(
+      room.id,
+      room.voice_wake === true,
+      selected.binding.id,
+      value,
+    );
     if (r.error) toast.error(r.error); else refresh();
   }
 
@@ -183,21 +202,39 @@ function VoiceRows({ room, project, refresh }: {
 
   return (
     <>
-      {outputs.map(({ device, binding }) => (
-        <tr key={binding.id}>
-          <td className="k">Voice out of {device.name}</td>
+      {outputs.length > 0 && (
+        <tr>
+          <td className="k">Voice output</td>
           <td className="v">
-            <select value={binding.voice_out ?? ""}
-                    onChange={(e) => void tick(binding.id, e.target.value as "duck" | "pause" | "")}>
-              <option value="">Not used for voice</option>
-              {binding.capabilities?.has_mixing === true && (
-                <option value="duck">Speak over the music</option>
-              )}
-              <option value="pause">Pause the music, then speak</option>
+            <select value={selected?.binding.id ?? ""}
+                    onChange={(e) => void choose(e.target.value)}>
+              <option value="">Speaker that heard it</option>
+              {outputs.map(({ device, binding }) => (
+                <option key={binding.id} value={binding.id}>
+                  {device.name}{binding.name === "Navigator" ? "" : ` — ${binding.name}`}
+                </option>
+              ))}
             </select>
           </td>
         </tr>
-      ))}
+      )}
+      {selected && (
+        <tr>
+          <td className="k">While media is playing</td>
+          <td className="v">
+            <select value={selected.binding.voice_out ?? defaultMode(selected.binding)}
+                    onChange={(e) => void mode(e.target.value as "duck" | "pause")}>
+              {selected.binding.capabilities?.has_mixing === true && (
+                <option value="duck">Duck it and speak over</option>
+              )}
+              {(selected.binding.capabilities?.has_pause === true
+                || selected.binding.capabilities?.has_mixing !== true) && (
+                <option value="pause">Pause it, then resume</option>
+              )}
+            </select>
+          </td>
+        </tr>
+      )}
       {outputs.length > 0 && (
         <tr>
           <td className="k">When the room is off</td>

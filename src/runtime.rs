@@ -272,10 +272,7 @@ pub enum Event {
     },
     /// A device removed itself because its hardware is gone. By the time this is read the
     /// device is already out of the project, so `device` is an id to report, not one to look up.
-    Gone {
-        device: DeviceId,
-        reason: String,
-    },
+    Gone { device: DeviceId, reason: String },
     /// An HTTP request a driver wants made. The I/O layer performs these; the routing logic
     /// does not change when it does.
     /// A picture to fetch and convert for a device that draws it — see `HostCall::Image`.
@@ -356,6 +353,7 @@ impl std::fmt::Display for DispatchError {
 impl std::error::Error for DispatchError {}
 
 /// A loaded driver plus the manifest it came from. Shared by every device using it.
+#[derive(Clone)]
 pub(crate) struct LoadedDriver {
     pub(crate) manifest: Manifest,
     module: Arc<dyn DriverModule>,
@@ -430,10 +428,7 @@ pub struct Runtime {
     /// What is playing where. Live state like `rooms` and deliberately not in the project: a
     /// controller that came back up and resumed four rooms of music nobody is in the house for
     /// would be worse than one that came back quiet.
-    pub(crate) media: BTreeMap<
-        crate::house::media::SessionId,
-        crate::house::media::Session,
-    >,
+    pub(crate) media: BTreeMap<crate::house::media::SessionId, crate::house::media::Session>,
     /// A counter, not a project id. Sessions are not things the house owns — they last as long as
     /// somebody is listening — so they have no business in the numbering an installer's wiring is
     /// remembered by.
@@ -442,7 +437,7 @@ pub struct Runtime {
     /// [`Runtime::publish_services`]. Live rather than saved: after a restart every output is
     /// told once and lands in the same place, which is cheaper than a stored belief that could
     /// be wrong.
-    pub(crate) last_services: BTreeMap<crate::house::project::BindingId, (String, String)>,
+    pub(crate) last_services: BTreeMap<crate::house::project::BindingId, (String, String, String)>,
     /// Private, and it has to stay that way: the compiled program below is derived from this,
     /// and the only thing keeping the two in step is that [`Runtime::rules_mut`] is the sole
     /// way in. Make this `pub(crate)` again and the next mutation site will be the one that
@@ -767,6 +762,45 @@ impl Runtime {
             simulation_instances: BTreeMap::new(),
             app_catalog: crate::house::apps::Catalog::bundled(),
         }
+    }
+
+    /// Fork the observable house into a request-scoped simulator.
+    ///
+    /// Driver modules and immutable contracts are cheap `Arc` clones. Mutable project, device,
+    /// room, media, rule and scheduler state is copied. Transport queues, adapter processes,
+    /// listeners and discovery state deliberately start empty, and Testing Mode is enabled only
+    /// on the fork so every command follows the contract simulator path. The live runtime is
+    /// never paused or mutated.
+    pub(crate) fn fork_for_test(&self) -> Self {
+        let mut fork = Runtime::new(self.proxies.clone());
+        fork.project = self.project.clone();
+        fork.stated = self.stated.clone();
+        fork.drivers = self.drivers.clone();
+        fork.instances = self.instances.clone();
+        fork.state = self.state.clone();
+        fork.rooms = self.rooms.clone();
+        fork.media = self.media.clone();
+        fork.next_media_session = self.next_media_session;
+        fork.last_services = self.last_services.clone();
+        fork.automations = self.automations.clone();
+        fork.program = self.program.clone();
+        fork.next_automation = self.next_automation;
+        fork.next_session = self.next_session;
+        fork.browse = self.browse.clone();
+        fork.revision = self.revision;
+        fork.timers = self.timers.clone();
+        fork.scheduled_actions = self.scheduled_actions.clone();
+        fork.next_scheduled_action = self.next_scheduled_action;
+        fork.last_person_command = self.last_person_command;
+        fork.presence = self.presence.clone();
+        fork.arrived = self.arrived;
+        fork.empty_since = self.empty_since;
+        fork.last_schedule_minute = self.last_schedule_minute;
+        fork.node_contracts = self.node_contracts.clone();
+        fork.group_contracts = self.group_contracts.clone();
+        fork.app_catalog = self.app_catalog.clone();
+        fork.set_testing_mode(true);
+        fork
     }
 
     /// Which apps are the same service across boxes, and how each platform launches one.
@@ -1323,7 +1357,10 @@ impl Runtime {
     /// Not persisted. A restart forgets, and the first report from the driver says it again —
     /// until then the fallback applies, which is the same answer core would have given anyway.
     fn mark_stated(&mut self, binding: BindingId, key: &str) {
-        self.stated.entry(binding).or_default().insert(key.to_string());
+        self.stated
+            .entry(binding)
+            .or_default()
+            .insert(key.to_string());
     }
 
     fn derive_state(&mut self, binding: BindingId, from: &str, events: &mut Vec<Event>) {
@@ -2180,12 +2217,24 @@ impl Runtime {
 
     /// Add a device running an already-loaded driver.
     pub fn add_device(&mut self, driver_id: &str, name: &str) -> Result<DeviceId, String> {
-        let manifest = &self
+        let loaded = self
             .drivers
             .get(driver_id)
-            .ok_or_else(|| format!("driver `{driver_id}` is not loaded"))?
-            .manifest;
-        let device = self.project.install(&manifest.clone(), Some(name));
+            .ok_or_else(|| format!("driver `{driver_id}` is not loaded"))?;
+        let manifest = loaded.manifest.clone();
+        // Installing an adapter package creates its parentless system device. Any later device
+        // added from that same manifest is a physical coordinator beneath the system. Adapter
+        // manifests cannot declare themselves as their own parent, so this relationship has to
+        // be made here rather than through `set_parent`.
+        let adapter_parent = (manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter)
+            .then(|| self.adapter_device(driver_id))
+            .flatten();
+        let device = self.project.install(&manifest, Some(name));
+        if let Some(parent) = adapter_parent
+            && let Some(record) = self.project.device_mut(device)
+        {
+            record.parent = Some(parent);
+        }
         self.instances.insert(device, Instance::new(device));
         Ok(device)
     }
@@ -2545,8 +2594,12 @@ impl Runtime {
             format!("{name} was removed"),
             match rules {
                 0 => format!("{reason}. It has been taken out of the house."),
-                1 => format!("{reason}. It has been taken out of the house, with 1 rule that used it."),
-                n => format!("{reason}. It has been taken out of the house, with {n} rules that used it."),
+                1 => format!(
+                    "{reason}. It has been taken out of the house, with 1 rule that used it."
+                ),
+                n => format!(
+                    "{reason}. It has been taken out of the house, with {n} rules that used it."
+                ),
             },
         );
     }
@@ -3771,7 +3824,11 @@ impl Runtime {
                 device,
                 proxy: member_binding.local,
                 instance,
-                state: self.state.get(&member_binding.id).cloned().unwrap_or_default(),
+                state: self
+                    .state
+                    .get(&member_binding.id)
+                    .cloned()
+                    .unwrap_or_default(),
             });
         }
         if members.is_empty() {
@@ -3925,7 +3982,10 @@ impl Runtime {
         controllers.dedup();
         let controller = match &scene.borrowed {
             Some(source) => {
-                if controllers.iter().any(|candidate| *candidate != source.controller) {
+                if controllers
+                    .iter()
+                    .any(|candidate| *candidate != source.controller)
+                {
                     return Ok(None);
                 }
                 source.controller
@@ -3966,7 +4026,10 @@ impl Runtime {
                 SceneAuthority::Juno => SceneOwnership::Juno,
                 SceneAuthority::Borrowed => SceneOwnership::Borrowed,
             },
-            resource: scene.borrowed.as_ref().map(|source| source.resource.clone()),
+            resource: scene
+                .borrowed
+                .as_ref()
+                .map(|source| source.resource.clone()),
             members,
             animation: crate::driver::SceneAnimation {
                 enabled: scene.animation.enabled,
@@ -4030,9 +4093,7 @@ impl Runtime {
                 .filter(|call| {
                     matches!(
                         call,
-                        HostCall::Notify { .. }
-                            | HostCall::SetState { .. }
-                            | HostCall::Log { .. }
+                        HostCall::Notify { .. } | HostCall::SetState { .. } | HostCall::Log { .. }
                     )
                 })
                 .collect();
@@ -4689,7 +4750,11 @@ impl Runtime {
                         .device(device)
                         .map(|d| d.name.clone())
                         .unwrap_or_else(|| node.clone());
-                    self.record_log(Some(device), "warn", format!("{name}: dropped a pushed report — {e}"));
+                    self.record_log(
+                        Some(device),
+                        "warn",
+                        format!("{name}: dropped a pushed report — {e}"),
+                    );
                 }
                 self.cause = before;
             }
@@ -5316,11 +5381,24 @@ impl Runtime {
                     events.push(Event::Gone { device, reason });
                     break;
                 }
-                HostCall::Image { url, tag, width, height, format } => {
+                HostCall::Image {
+                    url,
+                    tag,
+                    width,
+                    height,
+                    format,
+                } => {
                     // Queued exactly like an HTTP request, because that is what it starts as —
                     // a fetch, then a decode and a resize, all far too slow to do while the
                     // runtime lock is held. The answer comes back as an `image_response` event.
-                    let e = Event::Image { device, url, tag, width, height, format };
+                    let e = Event::Image {
+                        device,
+                        url,
+                        tag,
+                        width,
+                        height,
+                        format,
+                    };
                     self.outbox.push(e.clone());
                     events.push(e);
                 }

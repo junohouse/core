@@ -100,7 +100,10 @@ fn paired(rt: &mut Runtime, hub: u32, names: &str) {
 #[test]
 fn pairing_a_device_to_the_hub_asks_the_house_about_it() {
     let (mut rt, hub) = hub();
-    assert!(rt.notifications(false).is_empty(), "a quiet house says nothing");
+    assert!(
+        rt.notifications(false).is_empty(),
+        "a quiet house says nothing"
+    );
 
     paired(&mut rt, hub, "Porch");
 
@@ -142,7 +145,10 @@ fn dismissing_clears_it_and_lets_a_later_one_through() {
     let id = rt.notifications(false)[0].id;
 
     assert!(rt.dismiss_notification(Some(id)));
-    assert!(rt.notifications(false).is_empty(), "dismissed is not unread");
+    assert!(
+        rt.notifications(false).is_empty(),
+        "dismissed is not unread"
+    );
     assert_eq!(
         rt.notifications(true).len(),
         1,
@@ -218,7 +224,10 @@ fn a_hub_that_claims_to_be_gone_is_not_believed() {
     paired(&mut rt, hub, "gone");
 
     assert!(rt.project.device(hub).is_some(), "the hub stays");
-    assert!(rt.project.device(bulb).is_some(), "and so does what is behind it");
+    assert!(
+        rt.project.device(bulb).is_some(),
+        "and so does what is behind it"
+    );
     assert!(
         rt.notifications(false).is_empty(),
         "and nobody is told a device was removed, because none was"

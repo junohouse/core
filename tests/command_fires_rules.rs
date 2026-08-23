@@ -28,8 +28,10 @@ fn turning_a_lamp_on_by_hand_runs_the_rule_watching_it() {
     let lamp = hall.lamp;
     let rt = &mut hall.rt;
 
-    rt.command(lamp, "off", &Default::default()).expect("starts off");
-    rt.command(other, "off", &Default::default()).expect("starts off");
+    rt.command(lamp, "off", &Default::default())
+        .expect("starts off");
+    rt.command(other, "off", &Default::default())
+        .expect("starts off");
 
     let id = rt.add_automation(when_lamp_on(lamp, other)).expect("valid");
 

@@ -115,8 +115,8 @@ fn request(inst: &Instance, path: &str, body: Value) -> Option<HostCall> {
 }
 
 pub fn load(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
-    let manifest =
-        crate::driver::manifest::Manifest::parse(MANIFEST).map_err(|e| format!("{DRIVER_ID}: {e}"))?;
+    let manifest = crate::driver::manifest::Manifest::parse(MANIFEST)
+        .map_err(|e| format!("{DRIVER_ID}: {e}"))?;
     rt.load_driver_from(manifest, std::sync::Arc::new(Cec), "built-in", None)
         .map_err(|errs| format!("{DRIVER_ID}: {}", errs.join(", ")))?;
     Ok(())

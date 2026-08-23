@@ -176,12 +176,26 @@ fn start_simulator() -> (u16, u32) {
 
 /// A request, and the raw response. `(status, body)`.
 fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    request_with_headers(port, method, path, body, &[])
+}
+
+fn request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, String) {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     let payload = body.unwrap_or("");
+    let extra = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect::<String>();
     write!(
         sock,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+         {extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     )
     .expect("write");
@@ -196,6 +210,20 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, Str
         .unwrap_or(0);
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     (status, body.to_string())
+}
+
+fn tagged_json(port: u16, session: &str, method: &str, path: &str, body: Option<Value>) -> Value {
+    let payload = body.map(|value| value.to_string());
+    let (status, text) = request_with_headers(
+        port,
+        method,
+        path,
+        payload.as_deref(),
+        &[("X-Juno-Test-Session", session)],
+    );
+    assert_eq!(status, 200, "{method} {path} answered {status}: {text}");
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("{method} {path} sent non-JSON: {error}\n{text}"))
 }
 
 fn get_json(port: u16, path: &str) -> Value {
@@ -457,17 +485,28 @@ fn saved_benchmark_revisions_live_in_core_without_candidate_output() {
             "expected": [{"id": "expected-1", "type": "room_lights", "room": "Foyer", "state": "off"}],
             "benchmark": {
                 "status": "saved", "revision": revision,
-                "expected_result": expected_result, "setup_mode": "auditor"
+                "expected_result": expected_result, "setup_mode": "auditor",
+                "approved_by": "human",
+                "approved_at": "2026-08-22T12:01:00Z",
+                "approved_run_at": "2026-08-22T12:00:00Z"
             },
             "result": {"reply": "candidate output must not become ground truth"}
         })
     };
     assert_eq!(
-        post_json(first, "/ai-benchmarks", json!({ "cases": [case(1, "Foyer off")] }))["ok"],
+        post_json(
+            first,
+            "/ai-benchmarks",
+            json!({ "cases": [case(1, "Foyer off")] })
+        )["ok"],
         true
     );
     assert_eq!(
-        post_json(first, "/ai-benchmarks", json!({ "cases": [case(2, "Foyer off; Living Room unchanged")] }))["count"],
+        post_json(
+            first,
+            "/ai-benchmarks",
+            json!({ "cases": [case(2, "Foyer off; Living Room unchanged")] })
+        )["count"],
         2
     );
 
@@ -479,30 +518,145 @@ fn saved_benchmark_revisions_live_in_core_without_candidate_output() {
 
     let mut draft = case(3, "This must not be admitted");
     draft["benchmark"]["status"] = json!("draft");
-    assert!(post_json(restarted, "/ai-benchmarks", json!({ "cases": [draft] }))["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("draft")));
+    assert!(
+        post_json(restarted, "/ai-benchmarks", json!({ "cases": [draft] }))["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("draft"))
+    );
     assert_eq!(get_json(restarted, "/ai-benchmarks")["count"], 2);
 }
 
 #[test]
-fn browser_ai_test_project_knowledge_is_restored_after_its_oracle_reads_it() {
+fn editable_ai_system_configuration_is_active_and_durable() {
+    let store = Arc::new(Mutex::new(Store::memory().expect("AI configuration store")));
+    let first = start_with(Some(Arc::clone(&store)));
+    let defaults = get_json(first, "/ai-system?scope=room");
+    assert_eq!(defaults["scope"], "room");
+    assert_eq!(defaults["customized"], false);
+    assert!(
+        defaults["template"]
+            .as_str()
+            .is_some_and(|template| template.contains("{{runtime_context}}"))
+    );
+    assert_eq!(defaults["fields"].as_array().map(Vec::len), Some(9));
+
+    let mut tools = defaults["tools"].clone();
+    let tool_list = tools.as_array_mut().expect("editable tool list");
+    let disabled_name = tool_list[0]["name"].as_str().unwrap().to_string();
+    tool_list[0]["enabled"] = json!(false);
+    tool_list[1]["description"] = json!("A deliberately customized model-facing description.");
+    let template = "CUSTOM HOUSE MANAGER\n{{house_name}}\n{{runtime_context}}";
+    let saved = post_json(
+        first,
+        "/ai-system",
+        json!({ "scope": "room", "template": template, "tools": tools }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let active = get_json(first, "/ai-system?scope=room");
+    assert_eq!(active["customized"], true);
+    assert!(
+        active["active_prompt"]
+            .as_str()
+            .is_some_and(|prompt| prompt.starts_with("CUSTOM HOUSE MANAGER"))
+    );
+    assert!(
+        !get_json(first, "/tools")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == disabled_name)
+    );
+
+    let restarted = start_with(Some(Arc::clone(&store)));
+    let durable = get_json(restarted, "/ai-system?scope=room");
+    assert_eq!(durable["template"], template);
+    assert_eq!(
+        get_json(restarted, "/prompt?scope=room")["prompt"],
+        durable["active_prompt"]
+    );
+
+    let mut invalid_tools = durable["tools"].clone();
+    invalid_tools.as_array_mut().unwrap()[0]["parameters"]["type"] = json!("string");
+    let invalid = post_json(
+        restarted,
+        "/ai-system",
+        json!({ "scope": "room", "template": template, "tools": invalid_tools }),
+    );
+    assert!(
+        invalid["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("type") && error.contains("object"))
+    );
+    assert_eq!(
+        get_json(restarted, "/ai-system?scope=room")["template"],
+        template
+    );
+
+    assert_eq!(
+        post_json(
+            restarted,
+            "/ai-system",
+            json!({ "scope": "room", "template": "", "tools": [], "reset_all": true }),
+        )["ok"],
+        true
+    );
+    let reset = get_json(restarted, "/ai-system?scope=room");
+    assert_eq!(reset["customized"], false);
+    assert!(
+        reset["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["enabled"] == true && tool["customized"] == false)
+    );
+}
+
+#[test]
+fn tagged_ai_test_sessions_isolate_knowledge_and_run_concurrently() {
     let store = Arc::new(Mutex::new(Store::memory().unwrap()));
     let server = start_with(Some(Arc::clone(&store)));
+    let (preflight, _) = request_with_headers(
+        server,
+        "OPTIONS",
+        "/snapshot",
+        None,
+        &[
+            ("Origin", "http://localhost:7421"),
+            ("Access-Control-Request-Headers", "x-juno-test-session"),
+        ],
+    );
+    assert_eq!(
+        preflight, 204,
+        "tagged browser reads must pass CORS preflight"
+    );
     let original = get_json(server, "/house-settings");
     let original_memories = get_json(server, "/memories");
     let original_notes = get_json(server, "/notes");
 
-    assert_eq!(original["testing_mode"], false, "the test begins against a live house");
-    let begun = post_json(server, "/tests/project/begin", json!({}));
-    let token = begun["token"].as_str().expect("sandbox token");
-    assert_eq!(begun["testing_mode"], true, "the sandbox enters simulation itself");
-    assert_eq!(get_json(server, "/house-settings")["testing_mode"], true);
+    let first = post_json(server, "/tests/sessions", json!({}));
+    let second = post_json(server, "/tests/sessions", json!({}));
+    let a = first["session_id"].as_str().expect("first session id");
+    let b = second["session_id"].as_str().expect("second session id");
+    assert_ne!(a, b);
+    assert_eq!(first["testing_mode"], true);
+    assert_eq!(first["live_testing_mode"], false);
+    assert_eq!(get_json(server, "/house-settings")["testing_mode"], false);
+    assert_eq!(
+        tagged_json(server, a, "GET", "/house-settings", None)["testing_mode"],
+        true
+    );
+    assert_eq!(
+        tagged_json(server, b, "GET", "/house-settings", None)["testing_mode"],
+        true
+    );
 
-    let memory = post_json(
+    let memory = tagged_json(
         server,
+        a,
+        "POST",
         "/memory",
-        json!({
+        Some(json!({
             "scope": "household",
             "subject": { "kind": "house" },
             "kind": "fact",
@@ -510,40 +664,44 @@ fn browser_ai_test_project_knowledge_is_restored_after_its_oracle_reads_it() {
             "value": "temporary",
             "summary": "Temporary browser test knowledge",
             "applies_to": []
-        }),
+        })),
     );
     assert_eq!(memory["ok"], true, "{memory}");
-    let note = post_json(
+    let note = tagged_json(
         server,
+        a,
+        "POST",
         "/context/notes/propose",
-        json!({
+        Some(json!({
             "subject": "house",
             "note": "Temporary browser-test observation",
             "because": "sandbox cleanup test"
-        }),
+        })),
     );
     assert_eq!(note["ok"], true, "{note}");
-    let corrected = post_json(
+    let corrected = tagged_json(
         server,
+        a,
+        "POST",
         "/call",
-        json!({
+        Some(json!({
             "name": "correct_house",
             "arguments": { "description": "Temporary test description" }
-        }),
+        })),
     );
     assert_eq!(corrected["ok"], true, "{corrected}");
     assert_eq!(
-        get_json(server, "/memories")["count"],
+        tagged_json(server, a, "GET", "/memories", None)["count"],
         original_memories["count"].as_u64().unwrap() + 1
     );
     assert_eq!(
-        get_json(server, "/house-settings")["description"],
+        tagged_json(server, a, "GET", "/house-settings", None)["description"],
         "Temporary test description"
     );
-
-    let restored = post_json(server, "/tests/project/restore", json!({ "token": token }));
-    assert_eq!(restored["restored"], true, "{restored}");
-    assert_eq!(restored["testing_mode"], false, "the prior live state is restored");
+    assert_eq!(
+        tagged_json(server, b, "GET", "/memories", None)["count"],
+        original_memories["count"]
+    );
     assert_eq!(
         get_json(server, "/memories")["count"],
         original_memories["count"]
@@ -553,38 +711,27 @@ fn browser_ai_test_project_knowledge_is_restored_after_its_oracle_reads_it() {
         original["description"]
     );
     assert_eq!(
-        get_json(server, "/notes")["notes"].as_array().unwrap().len(),
+        get_json(server, "/notes")["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
         original_notes["notes"].as_array().unwrap().len()
     );
 
-    // A house whose installer deliberately left Testing Mode on stays there after an AI test.
+    let ended = tagged_json(server, a, "DELETE", "/tests/session", None);
+    assert_eq!(ended["ended"], true, "{ended}");
+    assert!(tagged_json(server, a, "GET", "/snapshot", None)["error"].is_string());
     assert_eq!(
-        post_json(server, "/testing-mode", json!({ "enabled": true }))["ok"],
+        tagged_json(server, b, "GET", "/snapshot", None)["testing_mode"],
         true
     );
-    let already_testing = post_json(server, "/tests/project/begin", json!({}));
-    let second_token = already_testing["token"].as_str().expect("second sandbox token");
-    let still_testing = post_json(
-        server,
-        "/tests/project/restore",
-        json!({ "token": second_token }),
-    );
-    assert_eq!(still_testing["testing_mode"], true);
     assert_eq!(
-        post_json(server, "/testing-mode", json!({ "enabled": false }))["ok"],
+        tagged_json(server, b, "DELETE", "/tests/session", None)["ended"],
         true
     );
 
-    // The restored copy, not the scenario's temporary facts, is what survives a restart.
-    let restarted = start_with(Some(store));
-    assert_eq!(
-        get_json(restarted, "/memories")["count"],
-        original_memories["count"]
-    );
-    assert_eq!(
-        get_json(restarted, "/house-settings")["description"],
-        original["description"]
-    );
+    // Dropping both in-memory databases leaves the persistent store byte-for-byte authoritative.
+    assert!(store.lock().load_project().unwrap().is_none());
 }
 
 #[test]
@@ -1476,7 +1623,6 @@ fn house_settings_are_shared_validated_and_persisted() {
             "timezone": "America/Los_Angeles",
             "latitude": 37.7749,
             "longitude": -122.4194,
-            "testing_mode": true,
         }),
     );
     assert_eq!(saved["ok"], true, "{saved}");
@@ -1484,7 +1630,7 @@ fn house_settings_are_shared_validated_and_persisted() {
     assert_eq!(saved["address"], "123 Main St, San Francisco, CA 94105");
     assert_eq!(saved["timezone"], "America/Los_Angeles");
     assert_eq!(saved["position"]["latitude"], 37.7749);
-    assert_eq!(saved["testing_mode"], true);
+    assert_eq!(saved["testing_mode"], false);
     assert!(saved["local_time"].is_string());
     assert!(saved["sunrise"].is_string());
 
@@ -1492,6 +1638,10 @@ fn house_settings_are_shared_validated_and_persisted() {
     let snapshot = get_json(port, "/snapshot");
     assert_eq!(project["house"]["name"], "Sanjeev House");
     assert_eq!(snapshot["house"]["name"], "Sanjeev House");
+
+    let global_testing = post_json(port, "/house-settings", json!({ "testing_mode": true }));
+    assert!(global_testing["error"].is_string(), "{global_testing}");
+    assert_eq!(get_json(port, "/house-settings")["testing_mode"], false);
 
     let rejected = post_json(
         port,
@@ -1799,12 +1949,14 @@ fn any_configured_device_can_be_copied_as_an_exact_persistent_simulation() {
 }
 
 #[test]
-fn testing_mode_simulates_real_bindings_then_restores_the_live_house() {
+fn tagged_test_controls_never_reach_live_or_other_sessions() {
     let (port, store, house) = start_house();
-    let entered = post_json(port, "/testing-mode", json!({ "enabled": true }));
-    assert_eq!(entered["testing_mode"], true, "{entered}");
+    let first = post_json(port, "/tests/sessions", json!({}));
+    let second = post_json(port, "/tests/sessions", json!({}));
+    let a = first["session_id"].as_str().unwrap();
+    let b = second["session_id"].as_str().unwrap();
 
-    let project = get_json(port, "/project");
+    let project = tagged_json(port, a, "GET", "/project", None);
     assert_eq!(project["testing_mode"], true);
     assert!(
         project["devices"]
@@ -1814,7 +1966,7 @@ fn testing_mode_simulates_real_bindings_then_restores_the_live_house() {
             .all(|device| device["simulated"] == true),
         "{project}"
     );
-    let snapshot = get_json(port, "/snapshot");
+    let snapshot = tagged_json(port, a, "GET", "/snapshot", None);
     assert_eq!(snapshot["testing_mode"], true);
     assert!(
         snapshot["rooms"][0]["devices"]
@@ -1824,27 +1976,46 @@ fn testing_mode_simulates_real_bindings_then_restores_the_live_house() {
             .all(|tile| tile["dummy"] == true)
     );
 
-    let report = post_json(
+    let report = tagged_json(
         port,
+        a,
+        "POST",
         "/dev/set",
-        json!({ "binding": house.sensor, "key": "detected", "value": true }),
+        Some(json!({ "binding": house.sensor, "key": "detected", "value": true })),
     );
     assert_eq!(report["ok"], true, "{report}");
-    let light = post_json(
+    let light = tagged_json(
         port,
+        a,
+        "POST",
         "/call",
-        json!({
+        Some(json!({
             "name": "device_command",
             "arguments": {
                 "device": "Hall Light",
                 "command": "set_level",
                 "args": { "level": 42 }
             }
-        }),
+        })),
     );
     assert!(light.get("error").is_none(), "{light}");
+    let other_light = tagged_json(
+        port,
+        b,
+        "POST",
+        "/call",
+        Some(json!({
+            "name": "device_command",
+            "arguments": {
+                "device": "Hall Light",
+                "command": "set_level",
+                "args": { "level": 67 }
+            }
+        })),
+    );
+    assert!(other_light.get("error").is_none(), "{other_light}");
 
-    let simulated = get_json(port, "/snapshot");
+    let simulated = tagged_json(port, a, "GET", "/snapshot", None);
     let tiles = simulated["rooms"][0]["devices"].as_array().unwrap();
     assert_eq!(
         tiles
@@ -1857,24 +2028,41 @@ fn testing_mode_simulates_real_bindings_then_restores_the_live_house() {
         tiles.iter().find(|tile| tile["id"] == house.lamp).unwrap()["raw"]["level"],
         42
     );
-
-    let left = post_json(port, "/testing-mode", json!({ "enabled": false }));
-    assert_eq!(left["testing_mode"], false, "{left}");
-    let restored = get_json(port, "/snapshot");
-    assert_eq!(restored["testing_mode"], false);
-    let tiles = restored["rooms"][0]["devices"].as_array().unwrap();
+    let other = tagged_json(port, b, "GET", "/snapshot", None);
+    let other_tiles = other["rooms"][0]["devices"].as_array().unwrap();
     assert_ne!(
-        tiles
+        other_tiles
             .iter()
             .find(|tile| tile["id"] == house.sensor)
             .unwrap()["raw"]["detected"],
         true
     );
+    assert_eq!(
+        other_tiles
+            .iter()
+            .find(|tile| tile["id"] == house.lamp)
+            .unwrap()["raw"]["level"],
+        67
+    );
+
+    let live = get_json(port, "/snapshot");
+    assert_eq!(live["testing_mode"], false);
+    let live_tiles = live["rooms"][0]["devices"].as_array().unwrap();
     assert_ne!(
-        tiles.iter().find(|tile| tile["id"] == house.lamp).unwrap()["raw"]["level"],
+        live_tiles
+            .iter()
+            .find(|tile| tile["id"] == house.lamp)
+            .unwrap()["raw"]["level"],
         42
     );
-    assert!(tiles.iter().all(|tile| tile["dummy"] == false));
+    assert_ne!(
+        live_tiles
+            .iter()
+            .find(|tile| tile["id"] == house.lamp)
+            .unwrap()["raw"]["level"],
+        67
+    );
+    assert!(live_tiles.iter().all(|tile| tile["dummy"] == false));
 
     let persisted = store.lock().load_state().unwrap();
     assert_ne!(
@@ -1883,6 +2071,15 @@ fn testing_mode_simulates_real_bindings_then_restores_the_live_house() {
             .and_then(|state| state.get("detected")),
         Some(&json!(true)),
         "test readings must never survive a restart"
+    );
+    assert!(post_json(port, "/testing-mode", json!({ "enabled": true }))["error"].is_string());
+    assert_eq!(
+        tagged_json(port, a, "DELETE", "/tests/session", None)["ended"],
+        true
+    );
+    assert_eq!(
+        tagged_json(port, b, "DELETE", "/tests/session", None)["ended"],
+        true
     );
 }
 

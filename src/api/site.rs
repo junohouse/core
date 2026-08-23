@@ -67,10 +67,12 @@ pub fn route(
     // than the house. Answered before the store check so a controller running the in-memory demo
     // still reports them, which is exactly when somebody is watching.
     if (method, path) == ("GET", "/system") {
-        return Some(match agents::ask(agents::Agent::System, "GET", "/stats", None) {
-            Ok(stats) => json!({ "stats": stats }),
-            Err(e) => json!({ "error": e }),
-        });
+        return Some(
+            match agents::ask(agents::Agent::System, "GET", "/stats", None) {
+                Ok(stats) => json!({ "stats": stats }),
+                Err(e) => json!({ "error": e }),
+            },
+        );
     }
     if (method, path) == ("GET", "/agents") {
         return Some(agents::present());
@@ -181,11 +183,12 @@ pub fn route(
             Err(e) => json!({ "error": e }),
         },
 
-        ("POST", "/session/begin") => match pair::challenge(&store, &identity, &field("fingerprint"))
-        {
-            Ok(challenge) => json!(challenge),
-            Err(e) => json!({ "error": e.to_string() }),
-        },
+        ("POST", "/session/begin") => {
+            match pair::challenge(&store, &identity, &field("fingerprint")) {
+                Ok(challenge) => json!(challenge),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
 
         ("POST", "/session/complete") => match serde_json::from_slice(body)
             .map_err(|e| e.to_string())
@@ -217,17 +220,23 @@ pub fn route(
             &store,
             &field("name"),
             &field("email"),
-            &if field("role").is_empty() { "resident".into() } else { field("role") },
+            &if field("role").is_empty() {
+                "resident".into()
+            } else {
+                field("role")
+            },
         ) {
             Ok(person) => json!({ "ok": true, "person": person }),
             Err(e) => json!({ "error": e.to_string() }),
         },
 
         ("POST", "/people/update") => match number("id") {
-            Some(id) => match people::update(&store, id, &field("name"), &field("email"), &field("role")) {
-                Ok(person) => json!({ "ok": true, "person": person }),
-                Err(e) => json!({ "error": e.to_string() }),
-            },
+            Some(id) => {
+                match people::update(&store, id, &field("name"), &field("email"), &field("role")) {
+                    Ok(person) => json!({ "ok": true, "person": person }),
+                    Err(e) => json!({ "error": e.to_string() }),
+                }
+            }
             None => json!({ "error": "id is required" }),
         },
 

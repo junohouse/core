@@ -616,7 +616,12 @@ fn a_borrowed_scene_cannot_be_edited_or_deleted() {
         "/scene/remove",
         Some(&json!({ "scene": id }).to_string()),
     );
-    assert!(removed["error"].as_str().unwrap().contains("cannot be deleted"));
+    assert!(
+        removed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be deleted")
+    );
 
     let scenes = saved_scenes(port);
     assert_eq!(scenes.len(), 1);

@@ -19,6 +19,8 @@
 //! ```text
 //!   GET  /health
 //!   GET  /house-settings       identity, clock, location and operating mode; POST updates it
+//!   GET  /access-codes         write-only household credentials, panel assignments and status
+//!   POST /access-codes         create; /assign, /rotate, /reconcile, /remove
 //!   POST /geocode/address      resolve one U.S. address through the Census Bureau
 //!   GET  /rooms                 every room, with aliases
 //!   GET  /room?name=...         the room digest — what the model reads
@@ -26,13 +28,15 @@
 //!   GET  /tools                 tool definitions, OpenAI function-calling shape
 //!   GET  /prompt?room=...       the system prompt for a room
 //!        &scope=house           the whole-house prompt, for the frontier tier
+//!   GET  /ai-system             editable prompt template, resolved fields and tool definitions
+//!   POST /ai-system             validate and atomically activate that model-facing configuration
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"...", "said":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
 //!   POST /conversation/context  durable, relevance-bounded prompt history and live references
 //!   POST /conversation/turn     append one exchange; /forget deliberately removes the thread
 //!   GET  /conversations         full retained transcripts for the management command tester
-//!   POST /tests/project/begin   snapshot knowledge and enter simulation for one browser AI test
-//!   POST /tests/project/restore restore that snapshot and the prior live/testing operating mode
+//!   POST /tests/sessions        fork one isolated in-memory test session
+//!   DELETE /tests/session       discard the session named by `X-Juno-Test-Session`
 //!   POST /mcp                   Model Context Protocol, via the `rmcp` SDK
 //!
 //!   -- what the house has worked out, and the gate in front of it --
@@ -465,25 +469,137 @@ pub(crate) struct App {
     /// Work too slow to answer inside a request — see [`job`].
     pub(crate) jobs: Arc<job::Jobs>,
     pub(crate) store: Option<Arc<Mutex<crate::house::store::Store>>>,
-    /// One browser AI scenario may temporarily edit canonical context and memory. Beginning the
-    /// sandbox enters whole-house simulation when necessary; restoring it returns both project
-    /// knowledge and the previous live/testing state, so a test never reaches physical I/O or
-    /// becomes household knowledge.
-    pub(crate) test_project: Arc<Mutex<Option<ProjectTestSandbox>>>,
+    /// Request-scoped simulated houses. Each carries its own runtime, transport and SQLite copy,
+    /// selected only by `X-Juno-Test-Session`; the untagged runtime keeps operating normally.
+    test_sessions: Arc<Mutex<std::collections::BTreeMap<String, TestSession>>>,
     /// Latest revision of the house. Runtime writes this at the same instant it commits a
     /// state change; every held SSE connection awaits it rather than probing the runtime.
     pub(crate) revisions: tokio::sync::watch::Sender<u64>,
 }
 
-#[derive(Clone)]
-pub(crate) struct ProjectTestSandbox {
-    token: String,
-    project: crate::house::project::Project,
-    note_ids: std::collections::BTreeSet<i64>,
-    was_testing: bool,
+struct TestSession {
+    rt: Arc<Mutex<Runtime>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    store: Arc<Mutex<crate::house::store::Store>>,
+    renders: Arc<Mutex<Renders>>,
+    created_at: i64,
+    last_used: std::time::Instant,
 }
 
-static NEXT_PROJECT_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[derive(Clone)]
+struct RequestTarget {
+    rt: Arc<Mutex<Runtime>>,
+    io: Arc<Mutex<crate::transport::Io>>,
+    store: Option<Arc<Mutex<crate::house::store::Store>>>,
+    renders: Arc<Mutex<Renders>>,
+}
+
+const TEST_SESSION_HEADER: &str = "x-juno-test-session";
+const TEST_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+impl App {
+    fn live_target(&self) -> RequestTarget {
+        RequestTarget {
+            rt: Arc::clone(&self.rt),
+            io: Arc::clone(&self.io),
+            store: self.store.clone(),
+            renders: Arc::clone(&self.renders),
+        }
+    }
+
+    fn target(&self, session: Option<&str>) -> Result<RequestTarget, String> {
+        let Some(id) = session.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(self.live_target());
+        };
+        let mut sessions = self.test_sessions.lock();
+        sessions.retain(|_, session| session.last_used.elapsed() < TEST_SESSION_TTL);
+        let session = sessions
+            .get_mut(id)
+            .ok_or_else(|| "that test session does not exist or has expired".to_string())?;
+        session.last_used = std::time::Instant::now();
+        Ok(RequestTarget {
+            rt: Arc::clone(&session.rt),
+            io: Arc::clone(&session.io),
+            store: Some(Arc::clone(&session.store)),
+            renders: Arc::clone(&session.renders),
+        })
+    }
+
+    fn begin_test_session(&self) -> Result<Value, String> {
+        // Release the house before copying SQLite. The two snapshots can be a few milliseconds
+        // apart, which is preferable to delaying a real wall press behind a large history copy;
+        // each source is internally consistent and the fork is isolated from this point on.
+        let (isolated_runtime, live_testing_mode) = {
+            let runtime = self.rt.lock();
+            (runtime.fork_for_test(), runtime.testing_mode())
+        };
+        let isolated_store = match self.store.as_ref() {
+            Some(persistent) => persistent
+                .lock()
+                .fork_for_test()
+                .map_err(|error| error.to_string())?,
+            None => crate::house::store::Store::memory().map_err(|error| error.to_string())?,
+        };
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let created_at = crate::house::automation::unix_now();
+        let session = TestSession {
+            rt: Arc::new(Mutex::new(isolated_runtime)),
+            io: Arc::new(Mutex::new(crate::transport::Io::new())),
+            store: Arc::new(Mutex::new(isolated_store)),
+            renders: Arc::new(Mutex::new(Renders::default())),
+            created_at,
+            last_used: std::time::Instant::now(),
+        };
+        let mut sessions = self.test_sessions.lock();
+        sessions.retain(|_, session| session.last_used.elapsed() < TEST_SESSION_TTL);
+        sessions.insert(id.clone(), session);
+        drop(sessions);
+        Ok(json!({
+            "ok": true,
+            "session_id": id,
+            "token": id,
+            "header": TEST_SESSION_HEADER,
+            "testing_mode": true,
+            "live_testing_mode": live_testing_mode,
+            "created_at": created_at,
+            "expires_in_seconds": TEST_SESSION_TTL.as_secs(),
+        }))
+    }
+
+    fn end_test_session(&self, id: &str) -> Value {
+        let live_testing_mode = self.rt.lock().testing_mode();
+        let removed = self.test_sessions.lock().remove(id.trim()).is_some();
+        json!({
+            "ok": removed,
+            "ended": removed,
+            "restored": removed,
+            "testing_mode": false,
+            "live_testing_mode": live_testing_mode,
+            "error": (!removed).then_some("that test session does not exist or has expired"),
+        })
+    }
+
+    fn test_session_status(&self, id: &str) -> Value {
+        let live_testing_mode = self.rt.lock().testing_mode();
+        let mut sessions = self.test_sessions.lock();
+        sessions.retain(|_, session| session.last_used.elapsed() < TEST_SESSION_TTL);
+        match sessions.get_mut(id.trim()) {
+            Some(session) => {
+                session.last_used = std::time::Instant::now();
+                json!({
+                    "ok": true,
+                    "session_id": id,
+                    "testing_mode": true,
+                    "live_testing_mode": live_testing_mode,
+                    "created_at": session.created_at,
+                    "expires_in_seconds": TEST_SESSION_TTL.as_secs(),
+                })
+            }
+            None => json!({ "error": "that test session does not exist or has expired" }),
+        }
+    }
+}
 
 async fn serve_async(
     rt: Arc<Mutex<Runtime>>,
@@ -511,9 +627,24 @@ async fn serve_async(
         renders: Arc::new(Mutex::new(Renders::default())),
         jobs: Arc::new(job::Jobs::default()),
         store: store.clone(),
-        test_project: Arc::new(Mutex::new(None)),
+        test_sessions: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         revisions,
     };
+
+    // A crashed browser or killed benchmark cannot leak its private runtime indefinitely. This
+    // registry is independent of the live house, so expiry only drops memory; no restore or
+    // physical reconnection is involved.
+    {
+        let sessions = Arc::clone(&app.test_sessions);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                sessions
+                    .lock()
+                    .retain(|_, session| session.last_used.elapsed() < TEST_SESSION_TTL);
+            }
+        });
+    }
 
     // Devices push as well as answer — a wall dimmer press, a receiver's front panel. Without
     // something reading the open sockets, the house only ever learns what it did itself.
@@ -545,8 +676,8 @@ async fn serve_async(
                 // default, but a controller that opted in has opted the survey in too — the
                 // alternative is a house whose background discovery quietly reads a different
                 // catalog from the one its installer chose.
-                let beta =
-                    crate::driver::catalog::Channel::configured() == crate::driver::catalog::Channel::Beta;
+                let beta = crate::driver::catalog::Channel::configured()
+                    == crate::driver::catalog::Channel::Beta;
                 start_scan_with(&rt, &survey, beta, true);
                 std::thread::sleep(crate::discovery::survey::EVERY);
             }
@@ -578,8 +709,16 @@ async fn serve_async(
         // Core relays it to `netmon` because a browser cannot set that agent's Authorization
         // header — see `terminal`.
         .route("/terminal", axum::routing::get(terminal::route))
-        .route("/project", axum::routing::get(project_route))
-        .route("/snapshot", axum::routing::get(snapshot_route))
+        // Tagged browser reads carry a custom header and therefore preflight. Their OPTIONS
+        // request must reach the same CORS responder as the catch-all routes.
+        .route(
+            "/project",
+            axum::routing::get(project_route).fallback(json_route),
+        )
+        .route(
+            "/snapshot",
+            axum::routing::get(snapshot_route).fallback(json_route),
+        )
         .nest_service(
             "/mcp",
             crate::api::mcp::service(Arc::clone(&rt), Arc::clone(&app.io), store.clone()),
@@ -609,7 +748,11 @@ async fn serve_async(
                         Ok(term) => term,
                         // No handler is worse than no shutdown, but not by much: fall back to
                         // waiting on Ctrl-C alone rather than refusing to serve.
-                        Err(_) => return { let _ = interrupt.await; },
+                        Err(_) => {
+                            return {
+                                let _ = interrupt.await;
+                            };
+                        }
                     };
                 tokio::select! {
                     _ = interrupt => {}
@@ -688,7 +831,7 @@ fn cors(mut response: axum::response::Response) -> axum::response::Response {
     );
     headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
-        axum::http::HeaderValue::from_static("content-type"),
+        axum::http::HeaderValue::from_static("content-type, x-juno-test-session"),
     );
     // A preflight is not free: without this a browser re-asks before every single call, which
     // on a screen polling a snapshot doubles the request count for nothing. A day is the
@@ -698,6 +841,21 @@ fn cors(mut response: axum::response::Response) -> axum::response::Response {
         axum::http::HeaderValue::from_static("86400"),
     );
     response
+}
+
+fn requested_test_session(headers: &axum::http::HeaderMap) -> Result<Option<String>, &'static str> {
+    headers
+        .get(TEST_SESSION_HEADER)
+        .map(|value| {
+            let value = value
+                .to_str()
+                .map_err(|_| "x-juno-test-session must contain a session id")?
+                .trim();
+            (!value.is_empty())
+                .then(|| value.to_string())
+                .ok_or("x-juno-test-session must contain a session id")
+        })
+        .transpose()
 }
 
 fn json_body(status: u16, body: String) -> axum::response::Response {
@@ -719,6 +877,10 @@ async fn json_route(
 ) -> axum::response::Response {
     let method = request.method().as_str().to_string();
     let uri = request.uri().clone();
+    let test_session = match requested_test_session(request.headers()) {
+        Ok(session) => session,
+        Err(error) => return json_body(400, json!({ "error": error }).to_string()),
+    };
 
     // A preflight, answered here rather than in `route`.
     //
@@ -757,19 +919,63 @@ async fn json_route(
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.into_owned())
         };
-        let was_testing = app.rt.lock().testing_mode();
+        // Session lifecycle always addresses the live registry. The session header selects a
+        // house only after these arms, so deleting a session never needs to lock the runtime it
+        // is in the process of dropping.
+        match (method.as_str(), path.as_str()) {
+            ("POST", "/tests/sessions") | ("POST", "/tests/project/begin") => {
+                return app
+                    .begin_test_session()
+                    .unwrap_or_else(|error| json!({ "error": error }));
+            }
+            ("GET", "/tests/session") => {
+                return test_session
+                    .as_deref()
+                    .map(|id| app.test_session_status(id))
+                    .unwrap_or_else(|| json!({ "error": "x-juno-test-session is required" }));
+            }
+            ("DELETE", "/tests/session") => {
+                return test_session
+                    .as_deref()
+                    .map(|id| app.end_test_session(id))
+                    .unwrap_or_else(|| json!({ "error": "x-juno-test-session is required" }));
+            }
+            // Compatibility cleanup for a runner interrupted during migration. New clients use
+            // DELETE plus the header; the old token is the same opaque session id.
+            ("POST", "/tests/project/restore") => {
+                let id = serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .or_else(|| test_session.clone());
+                return id
+                    .as_deref()
+                    .map(|id| app.end_test_session(id))
+                    .unwrap_or_else(|| json!({ "error": "test session id is required" }));
+            }
+            _ => {}
+        }
+
+        let target = match app.target(test_session.as_deref()) {
+            Ok(target) => target,
+            Err(error) => return json!({ "error": error }),
+        };
+        let was_testing = target.rt.lock().testing_mode();
         let answer = route(
-            &app.rt,
+            &target.rt,
             &app.survey,
             &app.jobs,
-            app.store.as_ref(),
-            &app.test_project,
+            target.store.as_ref(),
             &method,
             &path,
             &param,
             &body,
         );
-        let is_testing = app.rt.lock().testing_mode();
+        let is_testing = target.rt.lock().testing_mode();
         if was_testing != is_testing {
             // Drop every held TCP/WebSocket/SSE session immediately. Runtime has already
             // stopped adapters and cleared queued output. Replacing Io closes the remaining
@@ -777,7 +983,7 @@ async fn json_route(
             // driver's startup hook, and `settle` opens those streams on this fresh transport.
             // Detect the transition rather than one route name because House Settings can
             // change Testing Mode through `/house-settings` as well.
-            *app.io.lock() = crate::transport::Io::new();
+            *target.io.lock() = crate::transport::Io::new();
         }
         // Most POSTs mutate the house. These are query/operational-store POSTs: they use a body to
         // keep private text out of URLs or write their own SQLite document, and must not bump the
@@ -786,6 +992,7 @@ async fn json_route(
             path.as_str(),
             "/geocode/address"
                 | "/prompt"
+                | "/ai-system"
                 | "/memories/match"
                 | "/conversation/context"
                 | "/conversation/turn"
@@ -797,7 +1004,7 @@ async fn json_route(
                 | "/voice/state"
         );
         let changed = method != "GET" && !non_project_post;
-        settle(&app.rt, &app.io, app.store.as_ref(), changed);
+        settle(&target.rt, &target.io, target.store.as_ref(), changed);
         answer
     })
     .await;
@@ -807,17 +1014,33 @@ async fn json_route(
 
 async fn project_route(
     axum::extract::State(app): axum::extract::State<App>,
+    headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    let body =
-        in_the_house(move || rendered(&app.renders, &app.rt, Which::Project, project_json)).await;
+    let session = match requested_test_session(&headers) {
+        Ok(session) => session,
+        Err(error) => return json_body(400, json!({ "error": error }).to_string()),
+    };
+    let body = in_the_house(move || match app.target(session.as_deref()) {
+        Ok(target) => rendered(&target.renders, &target.rt, Which::Project, project_json),
+        Err(error) => json!({ "error": error }).to_string().into(),
+    })
+    .await;
     json_body(200, body.to_string())
 }
 
 async fn snapshot_route(
     axum::extract::State(app): axum::extract::State<App>,
+    headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    let body =
-        in_the_house(move || rendered(&app.renders, &app.rt, Which::Snapshot, snapshot)).await;
+    let session = match requested_test_session(&headers) {
+        Ok(session) => session,
+        Err(error) => return json_body(400, json!({ "error": error }).to_string()),
+    };
+    let body = in_the_house(move || match app.target(session.as_deref()) {
+        Ok(target) => rendered(&target.renders, &target.rt, Which::Snapshot, snapshot),
+        Err(error) => json!({ "error": error }).to_string().into(),
+    })
+    .await;
     json_body(200, body.to_string())
 }
 
@@ -1052,9 +1275,8 @@ fn housekeeping_loop(
             // A person-requested one-shot action has the same clock owner, but is durable and
             // deliberately not represented as a standing automation.
             let scheduled_changed = rt.tick_scheduled_actions();
-            // Which outputs should be offering Spotify and AirPlay. Reconciled here rather
-            // than pushed when a service is added, because the answer depends on three things
-            // that move independently and there is no one event that means "one of them did".
+            // Reconcile the project's media outputs into Music Assistant. Doing this here rather
+            // than only on project changes also repairs an endpoint that comes back online.
             rt.publish_services();
             // Adapters: start what the project asks for, and turn whatever their reader
             // threads parked into ordinary state. Reader threads never take this lock, so
@@ -1135,6 +1357,7 @@ struct Housekeeping {
     last_mine: Option<std::time::Instant>,
     last_apps: Option<std::time::Instant>,
     last_scratch: Option<std::time::Instant>,
+    last_access: Option<std::time::Instant>,
 }
 
 impl Housekeeping {
@@ -1185,6 +1408,61 @@ impl Housekeeping {
         });
     }
 
+    /// Expire temporary credentials and keep retrying removals that an offline panel refused.
+    ///
+    /// Rotations are confirmed from the People page: the newly generated value is shown exactly
+    /// once there, so background work cannot leave every person's app holding a code nobody can
+    /// retrieve. Temporary expiry is different — delaying removal extends access past policy.
+    fn expire_access(
+        &mut self,
+        rt: &Arc<Mutex<Runtime>>,
+        store: &Arc<Mutex<crate::house::store::Store>>,
+    ) {
+        if self
+            .last_access
+            .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(30))
+        {
+            return;
+        }
+        self.last_access = Some(std::time::Instant::now());
+        let wall = crate::house::automation::unix_now();
+        let codes = match store.lock().access_codes() {
+            Ok(codes) => codes,
+            Err(error) => {
+                eprintln!("access codes: could not read policies: {error:#}");
+                return;
+            }
+        };
+        for code in codes {
+            let expired =
+                code.kind == "temporary" && code.valid_until > 0 && code.valid_until <= wall;
+            let assignments = store
+                .lock()
+                .access_code_assignments_for(code.id)
+                .unwrap_or_default();
+            for assignment in assignments {
+                // Active assignments wait for their policy. Withdrawn assignments are retried
+                // here until their panel accepts the removal.
+                if assignment.desired && !expired {
+                    continue;
+                }
+                let panel_missing = !panel_exists(&rt.lock(), assignment.panel);
+                if assignment.status == "unsupported" || panel_missing {
+                    let _ = store
+                        .lock()
+                        .forget_access_code_assignment(code.id, assignment.panel);
+                    continue;
+                }
+                if assignment.desired {
+                    let _ = store
+                        .lock()
+                        .desire_access_code(code.id, assignment.panel, false);
+                }
+                let _ = reconcile_access_assignment(rt, store, code.id, assignment.panel, false);
+            }
+        }
+    }
+
     fn run(
         &mut self,
         rt: &Arc<Mutex<Runtime>>,
@@ -1198,6 +1476,8 @@ impl Housekeeping {
             rt.lock().take_journal();
             return;
         };
+
+        self.expire_access(rt, store);
 
         // History first, and every tick: this is the feed everything else here reads.
         let entries = {
@@ -1508,6 +1788,7 @@ async fn control_route(
 /// running instead of starting a rival conversation with the same bridge.
 fn setup_job(
     rt: &Arc<Mutex<Runtime>>,
+    survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     jobs: &Arc<job::Jobs>,
     driver_id: &str,
     session: Option<u32>,
@@ -1524,11 +1805,15 @@ fn setup_job(
         None => driver_id.to_string(),
     };
     let house = Arc::clone(rt);
+    let survey = Arc::clone(survey);
     let started = jobs.start(rt, "setup", &about, move |progress| {
         progress.note("talking to the device");
         let session = turn(&house, &|note| progress.note(note), &|| {
             progress.cancelled()
         })?;
+        if let crate::driver::host::SetupStep::Done { devices, .. } = &session.step {
+            survey.lock().learn_names(devices);
+        }
         serde_json::to_value(session).map_err(|e| e.to_string())
     });
     json!({ "ok": true, "job": started })
@@ -1569,6 +1854,20 @@ fn benchmark_case(value: &Value) -> Result<Value, String> {
     if benchmark.get("status").and_then(Value::as_str) != Some("saved") {
         return Err(format!("benchmark {id} is still a draft"));
     }
+    if benchmark.get("approved_by").and_then(Value::as_str) != Some("human")
+        || !benchmark
+            .get("approved_at")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        || !benchmark
+            .get("approved_run_at")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(format!(
+            "benchmark {id} needs explicit human approval of a completed run"
+        ));
+    }
     if !benchmark
         .get("revision")
         .and_then(Value::as_u64)
@@ -1595,6 +1894,330 @@ fn benchmark_case(value: &Value) -> Result<Value, String> {
     clean.remove("result");
     clean.remove("verdict");
     Ok(Value::Object(clean))
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::*;
+
+    fn case() -> Value {
+        json!({
+            "id": "human-review",
+            "prompts": ["Make it cozy."],
+            "expected": [{"id": "lights", "type": "room_lights", "room": "Living Room", "state": "on"}],
+            "benchmark": {
+                "status": "saved",
+                "revision": 1,
+                "expected_result": "The living room feels cozy.",
+                "setup_mode": "manual"
+            },
+            "result": {"ranAt": "candidate output is never benchmark truth"}
+        })
+    }
+
+    #[test]
+    fn durable_benchmarks_require_a_human_approved_run() {
+        let mut value = case();
+        assert!(
+            benchmark_case(&value)
+                .expect_err("an auto-saved case must be rejected")
+                .contains("human approval")
+        );
+
+        let benchmark = value["benchmark"]
+            .as_object_mut()
+            .expect("benchmark object");
+        benchmark.insert("approved_by".into(), json!("human"));
+        benchmark.insert("approved_at".into(), json!("2026-08-22T12:01:00Z"));
+        benchmark.insert("approved_run_at".into(), json!("2026-08-22T12:00:00Z"));
+        let accepted = benchmark_case(&value).expect("human-approved run is accepted");
+        assert!(
+            accepted.get("result").is_none(),
+            "candidate output is not persisted"
+        );
+    }
+}
+
+const AI_SYSTEM_CONFIG_KEY: &str = "ai_system_config_v1";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct StoredAiSystemConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    room_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    house_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<StoredAiToolOverride>,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoredAiToolOverride {
+    name: String,
+    enabled: bool,
+    description: String,
+    parameters: Value,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AiSystemSave {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    template: String,
+    #[serde(default)]
+    tools: Vec<StoredAiToolOverride>,
+    #[serde(default)]
+    reset_all: bool,
+}
+
+fn read_ai_system_config(
+    store: Option<&Arc<Mutex<crate::house::store::Store>>>,
+) -> Result<StoredAiSystemConfig, String> {
+    let Some(store) = store else {
+        return Ok(StoredAiSystemConfig::default());
+    };
+    let raw = store
+        .lock()
+        .meta(AI_SYSTEM_CONFIG_KEY)
+        .map_err(|error| format!("could not read AI configuration: {error}"))?;
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| format!("stored AI configuration is invalid: {error}"))
+        .map(|config| config.unwrap_or_default())
+}
+
+fn default_tool_documents() -> Vec<Value> {
+    ai::tools().as_array().cloned().unwrap_or_default()
+}
+
+fn tool_name(tool: &Value) -> &str {
+    tool.get("function")
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn effective_tools(config: &StoredAiSystemConfig) -> Value {
+    let overrides = config
+        .tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    Value::Array(
+        default_tool_documents()
+            .into_iter()
+            .filter_map(|mut tool| {
+                if let Some(configured) = overrides.get(tool_name(&tool)) {
+                    if !configured.enabled {
+                        return None;
+                    }
+                    if let Some(function) = tool.get_mut("function").and_then(Value::as_object_mut)
+                    {
+                        function.insert("description".into(), json!(&configured.description));
+                        function.insert("parameters".into(), configured.parameters.clone());
+                    }
+                }
+                Some(tool)
+            })
+            .collect(),
+    )
+}
+
+fn tool_editor_documents(config: &StoredAiSystemConfig) -> Vec<Value> {
+    let overrides = config
+        .tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    default_tool_documents()
+        .into_iter()
+        .map(|tool| {
+            let name = tool_name(&tool);
+            let function = tool.get("function").and_then(Value::as_object);
+            let default_description = function
+                .and_then(|value| value.get("description"))
+                .cloned()
+                .unwrap_or_else(|| json!(""));
+            let default_parameters = function
+                .and_then(|value| value.get("parameters"))
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object" }));
+            let configured = overrides.get(name).copied();
+            let enabled = configured.map(|value| value.enabled).unwrap_or(true);
+            let description = configured
+                .map(|value| json!(&value.description))
+                .unwrap_or_else(|| default_description.clone());
+            let parameters = configured
+                .map(|value| value.parameters.clone())
+                .unwrap_or_else(|| default_parameters.clone());
+            json!({
+                "name": name,
+                "mode": tool.get("x-juno-mode").and_then(Value::as_str).unwrap_or("write"),
+                "enabled": enabled,
+                "description": description,
+                "parameters": parameters,
+                "default_description": default_description,
+                "default_parameters": default_parameters,
+                "customized": !enabled || configured.is_some_and(|value| {
+                    json!(&value.description) != default_description || value.parameters != default_parameters
+                }),
+            })
+        })
+        .collect()
+}
+
+fn configured_prompt(
+    rt: &Runtime,
+    config: &StoredAiSystemConfig,
+    current_room: Option<crate::house::project::RoomId>,
+    daypart: Option<ai::Daypart>,
+    person: Option<&str>,
+    whole_house: bool,
+) -> Result<String, String> {
+    let default = ai::prompt_template(whole_house);
+    let template = if whole_house {
+        config.house_template.as_deref()
+    } else {
+        config.room_template.as_deref()
+    }
+    .unwrap_or(&default);
+    let fields = ai::prompt_template_fields(rt, current_room, daypart, person, whole_house);
+    ai::render_prompt_template(template, &fields)
+}
+
+fn ai_system_document(
+    rt: &Runtime,
+    config: &StoredAiSystemConfig,
+    current_room: Option<crate::house::project::RoomId>,
+    daypart: Option<ai::Daypart>,
+    person: Option<&str>,
+    whole_house: bool,
+) -> Value {
+    let default_template = ai::prompt_template(whole_house);
+    let template = if whole_house {
+        config.house_template.as_deref()
+    } else {
+        config.room_template.as_deref()
+    }
+    .unwrap_or(&default_template);
+    let fields = ai::prompt_template_fields(rt, current_room, daypart, person, whole_house);
+    match ai::render_prompt_template(template, &fields) {
+        Ok(active_prompt) => json!({
+            "scope": if whole_house { "house" } else { "room" },
+            "template": template,
+            "default_template": default_template,
+            "customized": template != default_template,
+            "active_prompt": active_prompt,
+            "fields": fields,
+            "tools": tool_editor_documents(config),
+            "updated_at": config.updated_at,
+        }),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
+fn validate_tool_parameters(name: &str, parameters: &Value) -> Result<(), String> {
+    let Some(schema) = parameters.as_object() else {
+        return Err(format!("tool `{name}` parameters must be a JSON object"));
+    };
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(format!(
+            "tool `{name}` parameter schema must declare `type` as `object`"
+        ));
+    }
+    if schema
+        .get("properties")
+        .is_some_and(|properties| !properties.is_object())
+    {
+        return Err(format!(
+            "tool `{name}` parameter schema `properties` must be an object"
+        ));
+    }
+    if schema.get("required").is_some_and(|required| {
+        !required
+            .as_array()
+            .is_some_and(|fields| fields.iter().all(Value::is_string))
+    }) {
+        return Err(format!(
+            "tool `{name}` parameter schema `required` must be an array of field names"
+        ));
+    }
+    Ok(())
+}
+
+fn normalized_ai_system_config(
+    rt: &Runtime,
+    mut current: StoredAiSystemConfig,
+    request: AiSystemSave,
+) -> Result<StoredAiSystemConfig, String> {
+    if request.reset_all {
+        return Ok(StoredAiSystemConfig {
+            updated_at: crate::house::automation::unix_now(),
+            ..Default::default()
+        });
+    }
+    let whole_house = match request.scope.as_str() {
+        "room" => false,
+        "house" => true,
+        _ => return Err("scope must be `room` or `house`".into()),
+    };
+    let fields = ai::prompt_template_fields(
+        rt,
+        rt.project.rooms.first().map(|room| room.id),
+        None,
+        None,
+        whole_house,
+    );
+    ai::render_prompt_template(&request.template, &fields)?;
+    let default_template = ai::prompt_template(whole_house);
+    let stored_template = (request.template != default_template).then_some(request.template);
+    if whole_house {
+        current.house_template = stored_template;
+    } else {
+        current.room_template = stored_template;
+    }
+
+    let defaults = default_tool_documents();
+    let default_names = defaults
+        .iter()
+        .map(tool_name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let incoming_names = request
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if incoming_names.len() != request.tools.len() || incoming_names != default_names {
+        return Err("tools must contain every built-in tool exactly once".into());
+    }
+    let mut overrides = Vec::new();
+    for tool in request.tools {
+        if tool.description.chars().count() > 8_000 {
+            return Err(format!("tool `{}` description is too long", tool.name));
+        }
+        validate_tool_parameters(&tool.name, &tool.parameters)?;
+        let default = defaults
+            .iter()
+            .find(|candidate| tool_name(candidate) == tool.name)
+            .expect("the name set was checked");
+        let function = default["function"]
+            .as_object()
+            .expect("Core tools have functions");
+        let default_description = function["description"].as_str().unwrap_or_default();
+        let default_parameters = &function["parameters"];
+        if !tool.enabled
+            || tool.description != default_description
+            || &tool.parameters != default_parameters
+        {
+            overrides.push(tool);
+        }
+    }
+    current.tools = overrides;
+    current.updated_at = crate::house::automation::unix_now();
+    Ok(current)
 }
 
 /// Rooms named by id or by what people call them, in one place.
@@ -1655,12 +2278,168 @@ fn voice_endpoint(rt: &Runtime, name: &str) -> Option<crate::house::project::Bin
         .map(|b| b.id)
 }
 
+/// Security controllers that can receive a household access credential.
+///
+/// The panel is the transport-owning parent of a dynamic partition, or the partition device
+/// itself for a one-piece driver. Detection stays on proxy semantics; Core never needs a list of
+/// alarm manufacturers. Programming is separately capability-checked through driver actions.
+fn access_code_panels(rt: &Runtime) -> Vec<Value> {
+    let mut ids = std::collections::BTreeSet::new();
+    // An offline panel may not have presented its partitions since this boot. Its manifest still
+    // proves what it is, so desired assignments do not depend on the alarm being online first.
+    for device in rt
+        .project
+        .devices
+        .iter()
+        .filter(|device| device.parent.is_none())
+    {
+        let carries_security = rt
+            .manifest_of(device.id)
+            .and_then(|manifest| manifest.children.as_ref())
+            .is_some_and(|children| {
+                children
+                    .proxies
+                    .iter()
+                    .any(|proxy| proxy == "security_partition")
+            });
+        if carries_security {
+            ids.insert(device.id);
+        }
+    }
+    for binding in rt
+        .project
+        .bindings
+        .iter()
+        .filter(|binding| binding.proxy_type == "security_partition")
+    {
+        let panel = rt
+            .project
+            .device(binding.device)
+            .and_then(|device| device.parent)
+            .unwrap_or(binding.device);
+        ids.insert(panel);
+    }
+
+    ids.into_iter()
+        .filter_map(|id| {
+            let device = rt.project.device(id)?;
+            let actions = rt.actions_for(id);
+            let can_set = actions.iter().any(|action| action.name == "set_access_code");
+            let can_remove = actions
+                .iter()
+                .any(|action| action.name == "remove_access_code");
+            Some(json!({
+                "id": id,
+                "name": device.name,
+                "driver_id": device.driver_id,
+                "can_program": can_set && can_remove,
+                "detail": if can_set && can_remove {
+                    "This driver accepts code provisioning requests."
+                } else {
+                    "This driver can use a code but does not expose panel user programming. The assignment stays in Juno until the driver gains that capability."
+                },
+            }))
+        })
+        .collect()
+}
+
+fn panel_exists(rt: &Runtime, panel: u32) -> bool {
+    access_code_panels(rt)
+        .iter()
+        .any(|candidate| candidate.get("id").and_then(Value::as_u64) == Some(panel as u64))
+}
+
+/// Project one desired credential assignment through the driver's optional programming door.
+///
+/// `Ok(true)` means a removal was dispatched and the desired-state row can go away. A set stays
+/// visible as `sent`: driver actions queue work on persistent transports but cannot claim the
+/// panel committed it until a future driver reports that fact back.
+fn dispatch_access_code(
+    rt: &mut Runtime,
+    material: &crate::house::store::AccessCodeMaterial,
+    panel: u32,
+    desired: bool,
+) -> Result<bool, String> {
+    let action = if desired {
+        "set_access_code"
+    } else {
+        "remove_access_code"
+    };
+    if !rt
+        .actions_for(panel)
+        .iter()
+        .any(|declared| declared.name == action)
+    {
+        return Err("unsupported: this panel driver does not expose user-code programming".into());
+    }
+
+    let mut args = crate::driver::Args::new();
+    args.insert("access_code_id".into(), json!(material.access.id));
+    args.insert("person_id".into(), json!(material.access.person));
+    args.insert("label".into(), json!(material.access.label));
+    // Sent only to the driver action. No response body, project document, or log receives it.
+    args.insert("code".into(), json!(material.code));
+    args.insert("kind".into(), json!(material.access.kind));
+    args.insert("valid_from".into(), json!(material.access.valid_from));
+    args.insert("valid_until".into(), json!(material.access.valid_until));
+    let mut events = Vec::new();
+    rt.action(panel, action, &args, &mut events)
+        .map_err(|error| error.to_string())?;
+    Ok(!desired)
+}
+
+fn reconcile_access_assignment(
+    rt: &Arc<Mutex<Runtime>>,
+    store: &Arc<Mutex<crate::house::store::Store>>,
+    code: i64,
+    panel: u32,
+    desired: bool,
+) -> Result<(), String> {
+    let material = store
+        .lock()
+        .access_code_material(code)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "no such access code".to_string())?;
+    let outcome = dispatch_access_code(&mut rt.lock(), &material, panel, desired);
+    let held = store.lock();
+    match outcome {
+        Ok(true) => {
+            held.forget_access_code_assignment(code, panel)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(false) => {
+            held.set_access_code_assignment_status(
+                code,
+                panel,
+                "sent",
+                "The driver accepted the provisioning request; panel confirmation is not available yet.",
+                true,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Err(detail) if detail.starts_with("unsupported:") => {
+            held.set_access_code_assignment_status(
+                code,
+                panel,
+                "unsupported",
+                detail.trim_start_matches("unsupported: "),
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Err(detail) => {
+            held.set_access_code_assignment_status(code, panel, "failed", &detail, false)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn route(
     rt: &Arc<Mutex<Runtime>>,
     survey: &Arc<Mutex<crate::discovery::survey::SurveyCache>>,
     jobs: &Arc<job::Jobs>,
     store: Option<&Arc<Mutex<crate::house::store::Store>>>,
-    test_project: &Arc<Mutex<Option<ProjectTestSandbox>>>,
     method: &str,
     path: &str,
     param: &dyn Fn(&str) -> Option<String>,
@@ -1675,6 +2454,211 @@ fn route(
 
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
+
+        ("GET", "/access-codes") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let stored = {
+                let held = store.lock();
+                (held.access_codes(), held.access_code_assignments())
+            };
+            match stored {
+                (Ok(codes), Ok(assignments)) => json!({
+                    "codes": codes,
+                    "assignments": assignments,
+                    "panels": access_code_panels(&rt.lock()),
+                    "kinds": crate::site::access::KINDS,
+                }),
+                (Err(error), _) | (_, Err(error)) => json!({ "error": error.to_string() }),
+            }
+        }
+
+        ("POST", "/access-codes") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(person) = request.get("person").and_then(Value::as_i64) else {
+                return json!({ "error": "person is required" });
+            };
+            let label = request
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("Access code");
+            let code = request.get("code").and_then(Value::as_str).unwrap_or("");
+            let digits = request.get("digits").and_then(Value::as_i64).unwrap_or(4);
+            let kind = request
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("permanent");
+            let valid_from = request
+                .get("valid_from")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let valid_until = request
+                .get("valid_until")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let rotation_days = request
+                .get("rotation_days")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            match crate::site::access::add(
+                &store.lock(),
+                person,
+                label,
+                code,
+                digits,
+                kind,
+                valid_from,
+                valid_until,
+                rotation_days,
+            ) {
+                Ok(created) => json!({
+                    "ok": true,
+                    "access_code": created.access,
+                    "generated_code": created.generated,
+                }),
+                Err(error) => json!({ "error": error.to_string() }),
+            }
+        }
+
+        ("POST", "/access-codes/rotate") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(code) = request.get("code").and_then(Value::as_i64) else {
+                return json!({ "error": "code is required" });
+            };
+            let created = match crate::site::access::rotate(&store.lock(), code) {
+                Ok(created) => created,
+                Err(error) => return json!({ "error": error.to_string() }),
+            };
+            let assignments = store
+                .lock()
+                .access_code_assignments_for(code)
+                .unwrap_or_default();
+            for assignment in assignments
+                .into_iter()
+                .filter(|assignment| assignment.desired)
+            {
+                let _ = reconcile_access_assignment(rt, store, code, assignment.panel, true);
+            }
+            json!({
+                "ok": true,
+                "access_code": created.access,
+                "generated_code": created.generated,
+            })
+        }
+
+        ("POST", "/access-codes/assign") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(code) = request.get("code").and_then(Value::as_i64) else {
+                return json!({ "error": "code is required" });
+            };
+            let access = store.lock().access_code(code).ok().flatten();
+            let Some(access) = access else {
+                return json!({ "error": "no such access code" });
+            };
+            let wanted: std::collections::BTreeSet<u32> = request
+                .get("panels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|panel| panel.as_u64().map(|id| id as u32))
+                .collect();
+            if !wanted.is_empty()
+                && access.kind == "temporary"
+                && access.valid_until <= crate::house::automation::unix_now()
+            {
+                return json!({ "error": "that temporary access code has expired" });
+            }
+            {
+                let held = rt.lock();
+                if let Some(missing) = wanted.iter().find(|panel| !panel_exists(&held, **panel)) {
+                    return json!({ "error": format!("device {missing} is not a security panel") });
+                }
+            }
+            let existing = store
+                .lock()
+                .access_code_assignments_for(code)
+                .unwrap_or_default();
+            let currently: std::collections::BTreeSet<u32> = existing
+                .iter()
+                .filter(|assignment| assignment.desired)
+                .map(|assignment| assignment.panel)
+                .collect();
+
+            for panel in wanted.difference(&currently).copied().collect::<Vec<_>>() {
+                if let Err(error) = store.lock().desire_access_code(code, panel, true) {
+                    return json!({ "error": error.to_string() });
+                }
+                let _ = reconcile_access_assignment(rt, store, code, panel, true);
+            }
+            for panel in currently.difference(&wanted).copied().collect::<Vec<_>>() {
+                let prior = existing.iter().find(|assignment| assignment.panel == panel);
+                // An unsupported assignment was never written to the panel, so withdrawing the
+                // desired state can forget it immediately. Anything dispatched is retained until
+                // its driver accepts the removal.
+                if prior.is_some_and(|assignment| assignment.status == "unsupported") {
+                    let _ = store.lock().forget_access_code_assignment(code, panel);
+                    continue;
+                }
+                if let Err(error) = store.lock().desire_access_code(code, panel, false) {
+                    return json!({ "error": error.to_string() });
+                }
+                let _ = reconcile_access_assignment(rt, store, code, panel, false);
+            }
+            json!({ "ok": true })
+        }
+
+        ("POST", "/access-codes/reconcile") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let assignments = match store.lock().access_code_assignments() {
+                Ok(assignments) => assignments,
+                Err(error) => return json!({ "error": error.to_string() }),
+            };
+            for assignment in &assignments {
+                let _ = reconcile_access_assignment(
+                    rt,
+                    store,
+                    assignment.code,
+                    assignment.panel,
+                    assignment.desired,
+                );
+            }
+            json!({ "ok": true, "checked": assignments.len() })
+        }
+
+        ("POST", "/access-codes/remove") => {
+            let Some(store) = store else {
+                return json!({ "error": "access codes need a persistent controller store" });
+            };
+            let Ok(request) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(code) = request.get("code").and_then(Value::as_i64) else {
+                return json!({ "error": "code is required" });
+            };
+            match store.lock().remove_access_code(code) {
+                Ok(true) => json!({ "ok": true }),
+                Ok(false) => json!({ "error": "no such access code" }),
+                Err(error) => json!({ "error": error.to_string() }),
+            }
+        }
 
         ("POST", "/geocode/address") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
@@ -1770,13 +2754,11 @@ fn route(
             if req.get("clear_position").and_then(Value::as_bool) == Some(true) {
                 position = None;
             }
-            let testing_mode = match req.get("testing_mode") {
-                None => None,
-                Some(value) => match value.as_bool() {
-                    Some(value) => Some(value),
-                    None => return json!({ "error": "testing_mode must be true or false" }),
-                },
-            };
+            if req.get("testing_mode").is_some() {
+                return json!({
+                    "error": "whole-house Testing Mode was replaced by isolated test sessions"
+                });
+            }
 
             // Last validation and first mutation. Everything above can refuse without leaving a
             // half-saved identity or position behind.
@@ -1790,111 +2772,13 @@ fn route(
             }
             rt.project.settings = settings;
             rt.project.position = position;
-            if let Some(enabled) = testing_mode {
-                if !enabled && test_project.lock().is_some() {
-                    return json!({
-                        "error": "an AI test is still inspecting isolated project knowledge"
-                    });
-                }
-                rt.set_testing_mode(enabled);
-            }
             house_settings_json(&rt)
         }
 
         ("POST", "/testing-mode") => {
-            let Ok(req) = serde_json::from_slice::<Value>(body) else {
-                return json!({ "error": "body must be JSON" });
-            };
-            let Some(enabled) = req.get("enabled").and_then(Value::as_bool) else {
-                return json!({ "error": "enabled must be true or false" });
-            };
-            if !enabled && test_project.lock().is_some() {
-                return json!({
-                    "error": "an AI test is still inspecting isolated project knowledge"
-                });
-            }
-            let mut rt = rt.lock();
-            rt.set_testing_mode(enabled);
-            json!({ "ok": true, "testing_mode": rt.testing_mode() })
-        }
-
-        ("POST", "/tests/project/begin") => {
-            // Inspect the operational note store before switching modes, so any read failure can
-            // refuse the run without leaving physical bridges disconnected.
-            let note_ids = match store {
-                Some(store) => match store.lock().notes(None) {
-                    Ok(notes) => notes.into_iter().map(|note| note.id).collect(),
-                    Err(error) => {
-                        return json!({ "error": format!("could not snapshot notes: {error}") });
-                    }
-                },
-                None => Default::default(),
-            };
-            // Runtime then sandbox is the same lock order used by the Testing Mode routes.
-            let mut rt = rt.lock();
-            let mut active = test_project.lock();
-            if active.is_some() {
-                return json!({ "error": "another AI test already owns the project sandbox" });
-            }
-            let was_testing = rt.testing_mode();
-            let project = rt.project.clone();
-            if !was_testing {
-                rt.set_testing_mode(true);
-            }
-            let sequence = NEXT_PROJECT_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let token = format!(
-                "ai-test-{}-{sequence}",
-                crate::house::automation::unix_now()
-            );
-            *active = Some(ProjectTestSandbox {
-                token: token.clone(),
-                project,
-                note_ids,
-                was_testing,
-            });
-            json!({ "ok": true, "token": token, "testing_mode": true })
-        }
-
-        ("POST", "/tests/project/restore") => {
-            let Ok(req) = serde_json::from_slice::<Value>(body) else {
-                return json!({ "error": "body must be JSON" });
-            };
-            let Some(token) = req.get("token").and_then(Value::as_str) else {
-                return json!({ "error": "sandbox token is required" });
-            };
-            let mut rt = rt.lock();
-            let sandbox = {
-                let mut active = test_project.lock();
-                match active.as_ref() {
-                    Some(sandbox) if sandbox.token == token => {}
-                    Some(_) => return json!({ "error": "that AI test does not own the sandbox" }),
-                    None => return json!({ "error": "there is no active AI test sandbox" }),
-                }
-                active.take().expect("checked above")
-            };
-            rt.project = sandbox.project;
-            if !sandbox.was_testing {
-                rt.set_testing_mode(false);
-            }
-            let testing_mode = rt.testing_mode();
-            drop(rt);
-            if let Some(store) = store {
-                let store = store.lock();
-                let notes = match store.notes(None) {
-                    Ok(notes) => notes,
-                    Err(error) => {
-                        return json!({ "error": format!("could not inspect test notes: {error}") });
-                    }
-                };
-                for note in notes {
-                    if !sandbox.note_ids.contains(&note.id)
-                        && let Err(error) = store.forget_note(note.id)
-                    {
-                        return json!({ "error": format!("could not remove test note {}: {error}", note.id) });
-                    }
-                }
-            }
-            json!({ "ok": true, "restored": true, "testing_mode": testing_mode })
+            json!({
+                "error": "whole-house Testing Mode was replaced by POST /tests/sessions and the x-juno-test-session header"
+            })
         }
 
         // A bounded, newest-first live diagnostic trail. It lives in Runtime so this works for
@@ -1934,7 +2818,7 @@ fn route(
             let Some(store) = store else {
                 return json!({ "error": "benchmark storage is unavailable" });
             };
-            match store.lock().meta("ai_benchmarks_v1") {
+            match store.lock().meta("ai_benchmarks_v2") {
                 Ok(value) => {
                     let cases: Vec<Value> = value
                         .as_deref()
@@ -1967,7 +2851,7 @@ fn route(
                 return json!({ "error": "benchmark storage is unavailable" });
             };
             let store = store.lock();
-            let mut saved: Vec<Value> = match store.meta("ai_benchmarks_v1") {
+            let mut saved: Vec<Value> = match store.meta("ai_benchmarks_v2") {
                 Ok(value) => value
                     .as_deref()
                     .and_then(|raw| serde_json::from_str(raw).ok())
@@ -2002,7 +2886,7 @@ fn route(
                 .map_err(|error| error.to_string())
                 .and_then(|encoded| {
                     store
-                        .set_meta("ai_benchmarks_v1", &encoded)
+                        .set_meta("ai_benchmarks_v2", &encoded)
                         .map_err(|e| e.to_string())
                 }) {
                 Ok(()) => json!({ "ok": true, "count": saved.len() }),
@@ -2208,7 +3092,51 @@ fn route(
             None => json!({ "error": "id is required" }),
         },
 
-        ("GET", "/tools") => ai::tools(),
+        ("GET", "/tools") => read_ai_system_config(store)
+            .map(|config| effective_tools(&config))
+            .unwrap_or_else(|_| ai::tools()),
+
+        ("GET", "/ai-system") => {
+            let config = match read_ai_system_config(store) {
+                Ok(config) => config,
+                Err(error) => return json!({ "error": error }),
+            };
+            let rt = rt.lock();
+            let room = param("room").and_then(|name| ai::resolve_room(&rt.project, &name).ok());
+            let daypart = param("daypart").as_deref().and_then(ai::Daypart::named);
+            let person = param("person");
+            let whole_house = param("scope").as_deref() == Some("house");
+            ai_system_document(&rt, &config, room, daypart, person.as_deref(), whole_house)
+        }
+
+        ("POST", "/ai-system") => {
+            let Ok(request) = serde_json::from_slice::<AiSystemSave>(body) else {
+                return json!({ "error": "body must be an AI system configuration" });
+            };
+            let Some(store) = store else {
+                return json!({ "error": "AI configuration storage is unavailable" });
+            };
+            let current = match read_ai_system_config(Some(store)) {
+                Ok(config) => config,
+                Err(error) => return json!({ "error": error }),
+            };
+            let next = match normalized_ai_system_config(&rt.lock(), current, request) {
+                Ok(config) => config,
+                Err(error) => return json!({ "error": error }),
+            };
+            let encoded = match serde_json::to_string(&next) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    return json!({ "error": format!("could not encode AI configuration: {error}") });
+                }
+            };
+            match store.lock().set_meta(AI_SYSTEM_CONFIG_KEY, &encoded) {
+                Ok(()) => json!({ "ok": true, "updated_at": next.updated_at }),
+                Err(error) => {
+                    json!({ "error": format!("could not save AI configuration: {error}") })
+                }
+            }
+        }
 
         ("GET", "/rooms") => {
             let mut rt = rt.lock();
@@ -2245,6 +3173,7 @@ fn route(
         }
 
         ("GET", "/prompt") => {
+            let config = read_ai_system_config(store).unwrap_or_default();
             let rt = rt.lock();
             let room = param("room").and_then(|r| ai::resolve_room(&rt.project, &r).ok());
             // `daypart` comes from the caller because the caller is the one with a real
@@ -2257,11 +3186,14 @@ fn route(
             // frontier tier's prompt — every room, the weather, the clock, and far fewer
             // instructions, because a request only reaches it when the small one could not.
             let whole_house = param("scope").as_deref() == Some("house");
-            let prompt = if whole_house {
-                ai::house_prompt(&rt, room, daypart)
-            } else {
-                ai::system_prompt(&rt, room, daypart)
-            };
+            let prompt = configured_prompt(&rt, &config, room, daypart, None, whole_house)
+                .unwrap_or_else(|_| {
+                    if whole_house {
+                        ai::house_prompt(&rt, room, daypart)
+                    } else {
+                        ai::system_prompt(&rt, room, daypart)
+                    }
+                });
             json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
         }
 
@@ -2269,6 +3201,7 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
+            let config = read_ai_system_config(store).unwrap_or_default();
             let rt = rt.lock();
             let room = req
                 .get("room")
@@ -2280,11 +3213,14 @@ fn route(
                 .and_then(ai::Daypart::named);
             let person = req.get("person").and_then(Value::as_str);
             let whole_house = req.get("scope").and_then(Value::as_str) == Some("house");
-            let prompt = if whole_house {
-                ai::house_prompt_for(&rt, room, daypart, person)
-            } else {
-                ai::system_prompt_for(&rt, room, daypart, person)
-            };
+            let prompt = configured_prompt(&rt, &config, room, daypart, person, whole_house)
+                .unwrap_or_else(|_| {
+                    if whole_house {
+                        ai::house_prompt_for(&rt, room, daypart, person)
+                    } else {
+                        ai::system_prompt_for(&rt, room, daypart, person)
+                    }
+                });
             json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
         }
 
@@ -3562,19 +4498,21 @@ fn route(
                 .map(|r| r.id);
 
             // A mesh node.
-            if let Some(node) = found.get("node").and_then(Value::as_str).filter(|n| !n.is_empty())
+            if let Some(node) = found
+                .get("node")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
             {
                 let driver = found
                     .get("installed")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let offered = rt
-                    .pending_nodes()
-                    .get(&driver)
-                    .and_then(|list| {
-                        list.iter().find(|(c, n)| *c == reporter && n.node == node).cloned()
-                    });
+                let offered = rt.pending_nodes().get(&driver).and_then(|list| {
+                    list.iter()
+                        .find(|(c, n)| *c == reporter && n.node == node)
+                        .cloned()
+                });
                 let Some((coord, node)) = offered else {
                     return json!({ "error": format!("`{key}` is no longer offered") });
                 };
@@ -4081,8 +5019,12 @@ fn route(
             // a speaker terminal is a mistake the drawing should refuse, not one the room
             // discovers on the evening it is used.
             let end = |device: u32, id: u32| {
-                rt.manifest_of(device)
-                    .and_then(|_| rt.connections_of(device).iter().find(|c| c.id == id).cloned())
+                rt.manifest_of(device).and_then(|_| {
+                    rt.connections_of(device)
+                        .iter()
+                        .find(|c| c.id == id)
+                        .cloned()
+                })
             };
             let (Some(from), Some(to)) = (
                 end(from_device, from_connection),
@@ -4717,9 +5659,7 @@ fn route(
                     }
                 }
                 Some("create") => crate::driver::GroupOperation::Create,
-                Some("synchronize") | Some("sync") => {
-                    crate::driver::GroupOperation::Synchronize
-                }
+                Some("synchronize") | Some("sync") => crate::driver::GroupOperation::Synchronize,
                 Some("detach") => crate::driver::GroupOperation::Detach,
                 _ => {
                     return json!({
@@ -4859,7 +5799,9 @@ fn route(
             let add = match req.get("action").and_then(Value::as_str).unwrap_or("add") {
                 "add" => true,
                 "remove" => false,
-                other => return json!({ "error": format!("action is add or remove, not `{other}`") }),
+                other => {
+                    return json!({ "error": format!("action is add or remove, not `{other}`") });
+                }
             };
 
             let mut rt = rt.lock();
@@ -5357,11 +6299,16 @@ fn route(
             let session = match req.get("session").and_then(Value::as_u64) {
                 Some(s) => s as u32,
                 None => {
-                    let rooms = match resolve_rooms(&rt, req.get("rooms").or_else(|| req.get("room"))) {
-                        Ok(rooms) => rooms,
-                        Err(e) => return json!({ "error": e }),
-                    };
-                    match rooms.first().and_then(|r| rt.media_session_of(*r)).map(|s| s.id) {
+                    let rooms =
+                        match resolve_rooms(&rt, req.get("rooms").or_else(|| req.get("room"))) {
+                            Ok(rooms) => rooms,
+                            Err(e) => return json!({ "error": e }),
+                        };
+                    match rooms
+                        .first()
+                        .and_then(|r| rt.media_session_of(*r))
+                        .map(|s| s.id)
+                    {
                         Some(s) => s,
                         None => return json!({ "error": "nothing is playing there" }),
                     }
@@ -5416,7 +6363,10 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let name = req.get("device").and_then(Value::as_str).unwrap_or_default();
+            let name = req
+                .get("device")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let state = req.get("state").and_then(Value::as_str).unwrap_or_default();
             let mut rt = rt.lock();
             let Some(binding) = voice_endpoint(&rt, name) else {
@@ -5424,10 +6374,29 @@ fn route(
             };
             let mut args = crate::driver::Args::new();
             args.insert("state".into(), json!(state));
+            // The same event carries the words a room display needs. Optional so old switches
+            // remain valid; empty is meaningful and clears the previous turn when a new wake
+            // starts. Bounded at the controller edge so one faulty switch cannot turn every
+            // snapshot into an unbounded transcript transport.
+            for key in ["transcript", "reply"] {
+                if let Some(value) = req.get(key).and_then(Value::as_str) {
+                    args.insert(
+                        key.into(),
+                        json!(value.chars().take(4096).collect::<String>()),
+                    );
+                }
+            }
             // `woke` as well as `activity_changed` on the way in, so a rule written against
             // "somebody spoke to the kitchen speaker" fires from the same report. The contract
             // has always had `woke`; nothing has ever been able to send it.
-            if state == "listening" {
+            // Only the initial listening edge carries a wakeword. Follow-up listening and
+            // barge-in are still the same conversation and must not fire a second `woke`.
+            if state == "listening"
+                && req
+                    .get("wakeword")
+                    .and_then(Value::as_str)
+                    .is_some_and(|word| !word.is_empty())
+            {
                 let mut woke = crate::driver::Args::new();
                 woke.insert(
                     "model".into(),
@@ -5441,12 +6410,9 @@ fn route(
             }
         }
 
-        // The tick that says a place sound comes out of may also carry voice, and what it does
-        // to the music when it has to. Null unticks it.
-        //
-        // Per binding rather than per room: a room can have more than one output and they are
-        // not equally suitable to be spoken to from. Which of the ticked ones a given turn uses
-        // is decided at the moment somebody speaks.
+        // Compatibility write for older configurators. Voice is now a room-level selection; when
+        // this ticks one binding it clears the others in the same room under the same runtime lock.
+        // Null still unticks only the named binding.
         ("POST", "/binding/voice") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -5474,6 +6440,19 @@ fn route(
                     "error": "that binding is not an output that can play voice",
                 });
             }
+            if over_media.is_some()
+                && let Some(room_bindings) = rt
+                    .project
+                    .room_of(id)
+                    .and_then(|room| rt.project.room(room))
+                    .map(|room| room.bindings.clone())
+            {
+                for binding in &mut rt.project.bindings {
+                    if room_bindings.contains(&binding.id) {
+                        binding.voice_out = None;
+                    }
+                }
+            }
             let Some(binding) = rt.project.bindings.iter_mut().find(|b| b.id == id) else {
                 return json!({ "error": format!("no binding {id}") });
             };
@@ -5481,8 +6460,10 @@ fn route(
             json!({ "ok": true, "over_media": over_media })
         }
 
-        // Whether a reply is worth waking this room's audio for. Off by default — see
-        // `Room::voice_wake`, and the bedroom at one in the morning it exists for.
+        // Which voice endpoint this room uses, what it does to media, and whether a reply is worth
+        // waking the room for. One room-level write so changing the dropdown cannot briefly leave
+        // two outputs selected between separate requests. `wake` remains independently optional
+        // for compatibility with the original room switch.
         ("POST", "/room/voice") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
@@ -5490,15 +6471,90 @@ fn route(
             let Some(id) = req.get("room").and_then(Value::as_u64).map(|r| r as u32) else {
                 return json!({ "error": "room is required" });
             };
-            let Some(wake) = req.get("wake").and_then(Value::as_bool) else {
-                return json!({ "error": "wake must be true or false" });
+            let wake = match req.get("wake") {
+                None => None,
+                Some(value) => match value.as_bool() {
+                    Some(wake) => Some(wake),
+                    None => return json!({ "error": "wake must be true or false" }),
+                },
+            };
+            let output = match req.get("output") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(value) => match value.as_u64() {
+                    Some(binding) => Some(Some(binding as u32)),
+                    None => return json!({ "error": "output must be a binding id or null" }),
+                },
+            };
+            let over_media = match req.get("over_media") {
+                None | Some(Value::Null) => None,
+                Some(value) => match serde_json::from_value::<OverMedia>(value.clone()) {
+                    Ok(mode) => Some(mode),
+                    Err(_) => {
+                        return json!({ "error": "over_media must be `duck` or `pause`" });
+                    }
+                },
+            };
+            if wake.is_none() && output.is_none() {
+                return json!({ "error": "wake or output is required" });
             };
             let mut rt = rt.lock();
-            let Some(room) = rt.project.rooms.iter_mut().find(|r| r.id == id) else {
+            let Some(bindings) = rt.project.room(id).map(|room| room.bindings.clone()) else {
                 return json!({ "error": format!("no room {id}") });
             };
-            room.voice_wake = wake;
-            json!({ "ok": true, "wake": wake })
+            if let Some(Some(binding)) = output {
+                if !bindings.contains(&binding) {
+                    return json!({ "error": "that voice output is not in this room" });
+                }
+                if !rt
+                    .contract_of(binding)
+                    .is_some_and(|contract| contract.cap("has_voice").as_bool() == Some(true))
+                {
+                    return json!({ "error": "that binding cannot play voice" });
+                }
+            }
+            if let Some(wake) = wake
+                && let Some(room) = rt.project.rooms.iter_mut().find(|room| room.id == id)
+            {
+                room.voice_wake = wake;
+            }
+            if let Some(selected) = output {
+                for binding in &mut rt.project.bindings {
+                    if bindings.contains(&binding.id) {
+                        binding.voice_out = None;
+                    }
+                }
+                if let Some(selected) = selected {
+                    let can_mix = rt
+                        .contract_of(selected)
+                        .is_some_and(|contract| contract.cap("has_mixing").as_bool() == Some(true));
+                    let mode = over_media.unwrap_or(if can_mix {
+                        OverMedia::Duck
+                    } else {
+                        OverMedia::Pause
+                    });
+                    if let Some(binding) = rt
+                        .project
+                        .bindings
+                        .iter_mut()
+                        .find(|binding| binding.id == selected)
+                    {
+                        binding.voice_out = Some(mode);
+                    }
+                }
+            }
+            let room = rt.project.room(id).expect("the room was checked above");
+            let selected = bindings.iter().find_map(|binding| {
+                rt.project
+                    .binding(*binding)
+                    .and_then(|binding| binding.voice_out.map(|mode| (binding.id, mode)))
+            });
+            json!({
+                "ok": true,
+                "wake": room.voice_wake,
+                "output": selected.map(|(binding, _)| binding),
+                "over_media": selected.map(|(_, mode)| mode),
+            })
         }
 
         ("POST", "/room/remove") => {
@@ -5645,10 +6701,12 @@ fn route(
             }
             let animation = req.animation.clone();
             let id = match req.id {
-                Some(id) => match rt
-                    .project
-                    .update_scene(id, &req.title, req.rooms.clone(), req.steps.clone())
-                {
+                Some(id) => match rt.project.update_scene(
+                    id,
+                    &req.title,
+                    req.rooms.clone(),
+                    req.steps.clone(),
+                ) {
                     Ok(id) => id,
                     Err(error) => return json!({ "error": error }),
                 },
@@ -5877,12 +6935,8 @@ fn route(
             // until it has been. Answering when it is *ready for a person* rather than when
             // it is finished is the whole design; see `api::job`.
             let wanted = driver_id.clone();
-            setup_job(rt, jobs, &driver_id, None, move |rt, say, stop| {
-                let seeded = if seed.is_null() {
-                    crate::discovery::start_seed(&rt.lock(), &wanted)
-                } else {
-                    seed
-                };
+            setup_job(rt, survey, jobs, &driver_id, None, move |rt, say, stop| {
+                let seeded = crate::discovery::start_seed_with(&rt.lock(), &wanted, seed);
                 crate::discovery::begin(rt, &wanted, seeded, say, stop)
             })
         }
@@ -5906,9 +6960,14 @@ fn route(
             // got to, so this is the next turn of it, run the same way.
             let session: crate::discovery::Session = session;
             let about = session.driver_id.clone();
-            setup_job(rt, jobs, &about, Some(session.id), move |rt, say, stop| {
-                crate::discovery::resume(rt, session, &input, say, stop)
-            })
+            setup_job(
+                rt,
+                survey,
+                jobs,
+                &about,
+                Some(session.id),
+                move |rt, say, stop| crate::discovery::resume(rt, session, &input, say, stop),
+            )
         }
 
         // Adopt what a finished flow confirmed.
@@ -6002,9 +7061,20 @@ fn route(
             let (kept, unkept) = rt.import_scenes(&scenes, &became);
             problems.extend(unkept);
 
+            // Some bridges are invisible and the things behind them are what discovery found.
+            // Adopting the bridge is therefore only step one: the same setup conversation must
+            // immediately browse it so the person can choose those devices by their authenticated
+            // names. Opt-in through `discovery.adopt_as`; an ordinary Hue-style bridge whose own
+            // setup already returned its bulbs is finished here as before.
+            let browse = fresh_bridge.filter(|device| {
+                rt.manifest_of(*device)
+                    .is_some_and(|manifest| manifest.discovery.adopt_as.is_some())
+            });
+
             json!({
                 "ok": problems.is_empty(),
                 "added": added,
+                "browse": browse,
                 // Rules brought over from the far side, all of them switched off. Named back so
                 // the wizard can say how many are waiting rather than leaving somebody to find
                 // them on the automations page by accident.
@@ -6544,7 +7614,10 @@ async fn artwork_route(
             .and_then(|name| app.rt.lock().app_catalog().icon(name).map(str::to_string));
         let (url, published) = match published {
             Some(url) => (url, true),
-            None => (binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?, false),
+            None => (
+                binding.and_then(|b| artwork_url(&app.rt.lock(), b, index))?,
+                false,
+            ),
         };
         if let Some((mime, bytes)) = artwork_cached(&url) {
             return Some(Ok((200, mime, bytes)));

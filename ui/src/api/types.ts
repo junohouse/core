@@ -18,6 +18,47 @@ export type Person = {
   remote_at: number;
 };
 
+/** A write-only household credential. The digits are deliberately absent from every read. */
+export type AccessCode = {
+  id: number;
+  person: number;
+  label: string;
+  kind: "permanent" | "temporary" | "rotating";
+  digits: 4 | 6;
+  valid_from: number;
+  valid_until: number;
+  rotation_days: number;
+  rotate_at: number;
+  created: number;
+  updated: number;
+};
+
+export type AccessCodeAssignment = {
+  code: number;
+  panel: number;
+  desired: boolean;
+  status: "pending" | "sent" | "unsupported" | "failed" | string;
+  detail: string;
+  applied_at: number;
+  updated: number;
+};
+
+export type AccessCodePanel = {
+  id: number;
+  name: string;
+  driver_id: string;
+  can_program: boolean;
+  detail: string;
+};
+
+export type AccessCodes = {
+  codes: AccessCode[];
+  assignments: AccessCodeAssignment[];
+  panels: AccessCodePanel[];
+  kinds: AccessCode["kind"][];
+  error?: string;
+};
+
 /** The AI service state needed by the configurator's People page. */
 export type ReSpeaker = {
   device: string;
@@ -51,6 +92,14 @@ export type AiHealth = {
   speaker_detail: string;
   voices: string[];
   respeakers: ReSpeaker[];
+};
+
+/** Reasoning-service status. Credential presence is visible; the credential never is. */
+export type ReasoningHealth = {
+  ok: boolean;
+  service: string;
+  model_route: string;
+  api_key_configured: boolean;
 };
 
 /** One argument, already narrowed to what this device accepts: a bulb's real kelvin range,
@@ -129,7 +178,7 @@ export type Device = {
   driver_id: string;
   /** Persistent simulation (compatibility field name); no hardware is contacted. */
   dummy: boolean;
-  /** This device is currently handled by the simulator, persistently or in Testing Mode. */
+  /** This device is handled by a persistent simulator or a tagged test-session simulator. */
   simulated: boolean;
   /** Real driver whose contract shapes this persistent simulation. */
   simulated_from: string | null;
@@ -351,6 +400,36 @@ export type AiToolCall = {
   name: string;
   arguments: Record<string, unknown>;
   result: Record<string, unknown>;
+};
+
+export type AiSystemField = {
+  name: string;
+  description: string;
+  source: string;
+  value: string;
+};
+
+export type AiSystemTool = {
+  name: string;
+  mode: "read" | "write";
+  enabled: boolean;
+  description: string;
+  parameters: Record<string, unknown>;
+  default_description: string;
+  default_parameters: Record<string, unknown>;
+  customized: boolean;
+};
+
+export type AiSystemDocument = {
+  scope: "room" | "house";
+  template: string;
+  default_template: string;
+  customized: boolean;
+  active_prompt: string;
+  fields: AiSystemField[];
+  tools: AiSystemTool[];
+  updated_at: number;
+  error?: string;
 };
 
 export type AiTurn = {

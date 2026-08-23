@@ -190,7 +190,9 @@ fn rack_of(streamers: u32) -> House {
     let matrix = rt.add_device("test.matrix", "Rack Matrix").unwrap();
     let mut players = Vec::new();
     for i in 1..=streamers {
-        let d = rt.add_device("test.player", &format!("Apple TV {i}")).unwrap();
+        let d = rt
+            .add_device("test.player", &format!("Apple TV {i}"))
+            .unwrap();
         rt.project.link_signal(SignalLink {
             from_device: d,
             from_connection: 1,
@@ -402,10 +404,9 @@ fn the_last_player_is_taken_but_not_quietly() {
     let args = Args::from([("app".to_string(), json!("Netflix"))]);
 
     h.rt.room_command(h.snug, "launch_app", &args).unwrap();
-    let out = h
-        .rt
-        .room_command(h.den, "launch_app", &args)
-        .expect("the Den still gets it");
+    let out =
+        h.rt.room_command(h.den, "launch_app", &args)
+            .expect("the Den still gets it");
 
     assert!(
         out.problems.iter().any(|p| p.contains("in use")),
@@ -958,7 +959,10 @@ fn a_shelf_edit_can_be_house_wide_and_then_local() {
     let changed = h.rt.shelve("netflix", &rooms, true);
     assert_eq!(changed, ["Den", "Kitchen"]);
     assert_eq!(h.rt.shelved_apps(h.den), Some(vec!["Netflix".to_string()]));
-    assert_eq!(h.rt.shelved_apps(kitchen), Some(vec!["Netflix".to_string()]));
+    assert_eq!(
+        h.rt.shelved_apps(kitchen),
+        Some(vec!["Netflix".to_string()])
+    );
 
     // Twice is not two entries, and the catalog's spelling is what lands on the shelf.
     h.rt.shelve("NETFLIX", &rooms, true);
@@ -1084,15 +1088,24 @@ primary = true
     }
 
     let den = rt.project.add_room("den", "Den");
-    let screen = rt.add_device("juno.ui.navigator", "Navigator 45AA").unwrap();
+    let screen = rt
+        .add_device("juno.ui.navigator", "Navigator 45AA")
+        .unwrap();
     let screen_binding = rt.project.binding_of(screen, 1).unwrap();
     rt.project.assign(den, screen_binding);
 
     // The link is made for the screen rather than added by hand — there is nothing to discover,
     // because a screen plugged into a television has one by construction.
-    let link_device = rt.ensure_cec_link(screen).expect("a screen with a CEC line gets a link");
-    let link = rt.cec_link_of(screen).expect("and it hangs under that screen");
-    assert_eq!(rt.project.device(link_device).and_then(|d| d.parent), Some(screen));
+    let link_device = rt
+        .ensure_cec_link(screen)
+        .expect("a screen with a CEC line gets a link");
+    let link = rt
+        .cec_link_of(screen)
+        .expect("and it hangs under that screen");
+    assert_eq!(
+        rt.project.device(link_device).and_then(|d| d.parent),
+        Some(screen)
+    );
     assert!(rt.ensure_cec_link(screen).is_none(), "and only once");
 
     // A screen nobody has wired reaches nothing, whatever is in the room with it. Said out loud

@@ -371,7 +371,10 @@ fn room_scene_activation_accepts_the_scene_noun_returned_by_scene_tools() {
         &ai::Ctx::room_only(Some(room)),
     );
     assert_eq!(activated["ok"], true, "{activated}");
-    assert_eq!(rt.state_of(light).and_then(|state| state.get("level")), Some(&Value::from(12)));
+    assert_eq!(
+        rt.state_of(light).and_then(|state| state.get("level")),
+        Some(&Value::from(12))
+    );
 }
 
 /// Descriptions and schemas are prompt content on every single turn, so their shape is a
@@ -905,6 +908,62 @@ fn both_tiers_are_told_the_same_thing_about_telling_the_truth() {
     // And the same about how to speak, since both are read aloud through the same speaker.
     assert!(local.contains("Everything you say is read aloud"));
     assert!(upstairs.contains("Everything you say is read aloud"));
+}
+
+#[test]
+fn both_tiers_treat_a_leading_juno_transcription_as_the_wake_word() {
+    let rt = house();
+    let local = junod::api::ai::system_prompt(&rt, None, None);
+    let upstairs = junod::api::ai::house_prompt(&rt, None, None);
+    for prompt in [&local, &upstairs] {
+        assert!(
+            prompt.contains("leading address is only the wake word"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Juna, Juneau, Junneau, or \"you know\""),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("the same words later still matter"),
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn editable_default_templates_render_exactly_the_built_in_prompts() {
+    let rt = house();
+    let room = rt.project.rooms.first().map(|room| room.id);
+
+    let local_fields = ai::prompt_template_fields(&rt, room, None, Some("Sam"), false);
+    let local = ai::render_prompt_template(&ai::prompt_template(false), &local_fields)
+        .expect("the default room template renders");
+    assert_eq!(local, ai::system_prompt_for(&rt, room, None, Some("Sam")));
+
+    let house_fields = ai::prompt_template_fields(&rt, room, None, Some("Sam"), true);
+    let whole_house = ai::render_prompt_template(&ai::prompt_template(true), &house_fields)
+        .expect("the default whole-house template renders");
+    assert_eq!(
+        whole_house,
+        ai::house_prompt_for(&rt, room, None, Some("Sam"))
+    );
+}
+
+#[test]
+fn editable_prompt_templates_reject_unknown_or_unclosed_fields() {
+    let rt = house();
+    let fields = ai::prompt_template_fields(&rt, None, None, None, false);
+    assert!(
+        ai::render_prompt_template("Hello {{missing}}", &fields)
+            .expect_err("unknown fields must fail")
+            .contains("missing")
+    );
+    assert!(
+        ai::render_prompt_template("Hello {{runtime_context", &fields)
+            .expect_err("unclosed fields must fail")
+            .contains("unclosed")
+    );
 }
 
 #[test]
@@ -1491,8 +1550,10 @@ fn microphone_identity_is_part_of_both_model_views() {
     let house = ai::house_prompt_for(&rt, None, None, Some("Sam"));
     assert!(local.contains("microphone recognized the speaker as Sam"));
     assert!(house.contains("microphone recognized the speaker as Sam"));
-    assert!(ai::system_prompt_for(&rt, None, None, None)
-        .contains("microphone did not recognize the speaker"));
+    assert!(
+        ai::system_prompt_for(&rt, None, None, None)
+            .contains("microphone did not recognize the speaker")
+    );
 }
 
 #[test]

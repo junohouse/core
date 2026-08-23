@@ -98,14 +98,23 @@ pub struct VoiceEndpoint;
 pub fn load(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
     let manifest = crate::driver::manifest::Manifest::parse(MANIFEST)
         .map_err(|e| format!("{DRIVER_ID}: {e}"))?;
-    rt.load_driver_from(manifest, std::sync::Arc::new(VoiceEndpoint), "built-in", None)
-        .map_err(|errs| format!("{DRIVER_ID}: {}", errs.join(", ")))?;
+    rt.load_driver_from(
+        manifest,
+        std::sync::Arc::new(VoiceEndpoint),
+        "built-in",
+        None,
+    )
+    .map_err(|errs| format!("{DRIVER_ID}: {}", errs.join(", ")))?;
     Ok(())
 }
 
 impl DriverModule for VoiceEndpoint {
     fn discover(&self, _driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
-        match state.get("phase").and_then(Value::as_str).unwrap_or("start") {
+        match state
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("start")
+        {
             "start" => offer_speakers(state),
             // An address is in hand, from the list or typed. Ask the speaker to describe itself
             // rather than trusting the advert: mDNS caches, and a record can outlive the device
@@ -156,7 +165,10 @@ impl DriverModule for VoiceEndpoint {
             // Core owns which wake word a speaker listens for, so that a house with four of them
             // does not need four visits to a web page to change it.
             "set_wake_word" => {
-                let model = args.get("model").and_then(Value::as_str).unwrap_or_default();
+                let model = args
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let body = json!({ "model": model }).to_string();
                 vec![HostCall::Http(
                     HttpRequest::new("POST", format!("http://{address}/api/config")).json(body),
@@ -170,7 +182,10 @@ impl DriverModule for VoiceEndpoint {
             // device then tries to resolve a hostname with a colon in it — which fails at the next
             // reconnect rather than now, so it looks like a network fault an hour later.
             "set_route" => {
-                let route = args.get("route").and_then(Value::as_str).unwrap_or_default();
+                let route = args
+                    .get("route")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let (host, port) = match route.rsplit_once(':') {
                     Some((h, p)) => (h, p.parse::<u16>().ok()),
                     None => (route, None),
@@ -203,7 +218,8 @@ impl DriverModule for VoiceEndpoint {
                     return vec![HostCall::Log {
                         level: "warn".into(),
                         msg: "set this speaker's `Listen API` property to the voice switch's \
-                              control address before listening in".into(),
+                              control address before listening in"
+                            .into(),
                     }];
                 };
                 let minutes = if cmd == "listen" {
@@ -321,7 +337,11 @@ fn offer_speakers(state: &Value) -> (SetupStep, Value) {
                     dev,
                     address.clone(),
                     if xvf.is_empty() { "—".into() } else { xvf },
-                    if ww.is_empty() { "none".into() } else { ww.clone() },
+                    if ww.is_empty() {
+                        "none".into()
+                    } else {
+                        ww.clone()
+                    },
                 ],
                 // Said before adoption, not after: an unreachable address and a speaker with no
                 // wake word loaded are both things worth knowing up front.
@@ -472,15 +492,23 @@ mod tests {
             args.insert("route".into(), json!(route));
             let calls = module.on_command(&mut inst, 1, "set_route", &args);
             match calls.into_iter().next() {
-                Some(HostCall::Http(r)) => serde_json::from_str(&r.body.unwrap_or_default()).unwrap(),
+                Some(HostCall::Http(r)) => {
+                    serde_json::from_str(&r.body.unwrap_or_default()).unwrap()
+                }
                 other => panic!("expected an HTTP call, got {other:?}"),
             }
         };
 
         // The device stores `server` as a bare host, so a colon in it is a hostname it can never
         // resolve — and it fails at the next reconnect, not when it is set.
-        assert_eq!(body("192.168.1.150:9010"), json!({ "server": "192.168.1.150", "port": 9010 }));
-        assert_eq!(body("juno-switch.local"), json!({ "server": "juno-switch.local" }));
+        assert_eq!(
+            body("192.168.1.150:9010"),
+            json!({ "server": "192.168.1.150", "port": 9010 })
+        );
+        assert_eq!(
+            body("juno-switch.local"),
+            json!({ "server": "juno-switch.local" })
+        );
         // Unrouting leaves it to find core over mDNS again.
         assert_eq!(body(""), json!({ "server": "" }));
     }
