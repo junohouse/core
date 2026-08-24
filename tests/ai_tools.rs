@@ -456,6 +456,72 @@ fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
 }
 
 #[test]
+fn explicit_rooms_widen_an_existing_scene_and_capture_each_live_room() {
+    let mut rt = house();
+    rt.add_device("test.lamp", "Kitchen Light")
+        .expect("a second lamp");
+    let living = rt.project.add_room("living", "Living Room");
+    let kitchen = rt.project.add_room("kitchen", "Kitchen");
+    let living_light = rt.project.bindings.iter()
+        .find(|binding| binding.name == "Hall Light").unwrap().id;
+    let kitchen_light = rt.project.bindings.iter()
+        .find(|binding| binding.name == "Kitchen Light").unwrap().id;
+    rt.project.assign(living, living_light);
+    rt.project.assign(kitchen, kitchen_light);
+
+    let created = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({
+                "name": "Movie", "room": "Living Room",
+                "lights": [{ "device": "Hall Light", "level": 50 }],
+            }),
+        },
+        &ai::Ctx::room_only(Some(living)),
+    );
+    assert_eq!(created["ok"], true, "{created}");
+
+    for (room, command, args) in [
+        ("Living Room", "all_lights_on", serde_json::json!({ "level": 24 })),
+        ("Kitchen", "all_lights_on", serde_json::json!({ "level": 50 })),
+        ("Kitchen", "all_lights_off", serde_json::json!({})),
+    ] {
+        let changed = ai::execute(
+            &mut rt,
+            &ai::ToolCall {
+                name: "room_command".into(),
+                arguments: serde_json::json!({
+                    "room": room, "command": command, "args": args,
+                }),
+            },
+            &ai::Ctx::room_only(Some(living)),
+        );
+        assert_eq!(changed["ok"], true, "{changed}");
+    }
+
+    let saved = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({
+                "scene": "Movie", "rooms": ["Living Room", "Kitchen"],
+            }),
+        },
+        &ai::Ctx::room_only(Some(living)),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let scene = rt.project.scene_named(Some(living), "Movie")
+        .and_then(|id| rt.project.scene(id)).expect("the widened scene");
+    assert_eq!(scene.rooms.len(), 2);
+    assert!(scene.rooms.contains(&living));
+    assert!(scene.rooms.contains(&kitchen));
+    assert!(scene.steps.iter().any(|step| step.binding == living_light));
+    assert!(scene.steps.iter().any(|step| step.binding == kitchen_light));
+}
+
+#[test]
 fn ai_adjusting_a_borrowed_scene_builds_a_local_override() {
     use junod::house::scene::{BorrowedScene, SceneAuthority};
 
