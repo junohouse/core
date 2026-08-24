@@ -22,9 +22,16 @@
 //! anything that talks to somebody else's hardware over somebody else's protocol — which is why
 //! Hue, Roku and the rest are packages, and why this list should stay short.
 //!
-//! They are otherwise ordinary. `runtime = "builtin"` in the manifest, the same `DriverModule`
-//! trait a plugin implements, the same contract validation, and the same discovery: a manifest
-//! here declaring `mdns` is scanned for exactly as a package's would be.
+//! They are otherwise ordinary, and laid out to say so. One directory per driver, holding a
+//! `manifest.toml` and the code behind it — the same shape a driver repo has, and the same file
+//! `junod validate` takes from one. The manifests used to be raw strings in the middle of the
+//! Rust, which made core's own drivers the only ones in Juno whose contract could not be read,
+//! diffed or validated without compiling something. They are still compiled in, by `include_str!`
+//! rather than by being typed into the source.
+//!
+//! Everything else is a package's too: `runtime = "builtin"` in the manifest, the same
+//! `DriverModule` trait a plugin implements, the same contract validation, and the same
+//! discovery — a manifest here declaring `mdns` is scanned for exactly as a package's would be.
 
 pub mod group;
 pub mod navigator;
