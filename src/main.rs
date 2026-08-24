@@ -502,6 +502,8 @@ fn main() -> Result<()> {
                         // Built by hand rather than by CI, which is the one place that knows
                         // the commit. Unanswerable is the honest answer — see `Release::commit`.
                         commit: String::new(),
+                        // Hand-built artifacts have no release changelog to publish either.
+                        notes: String::new(),
                     }],
                 })
                 .collect();
