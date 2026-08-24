@@ -179,21 +179,29 @@ fn declared_port(rt: &Runtime, device: DeviceId) -> Option<u16> {
         .or_else(|| transport_for(rt, device).and_then(|t| t.port))
 }
 
-/// The transport this device is reached over: its own, or the bridge's it hangs behind.
+/// The connection this device is reached over: its own, or the bridge's it hangs behind.
 ///
-/// Cloned rather than borrowed because the two arms come from different manifests and a
-/// borrow would have to outlive whichever one it picked.
+/// Only a dialled one — a patched connection is an emitter or a relay somebody wired, and
+/// there is no socket to open for it. Cloned rather than borrowed because the two arms come
+/// from different manifests and a borrow would have to outlive whichever one it picked.
 fn transport_for(
     rt: &Runtime,
     device: DeviceId,
-) -> Option<driver_sdk::manifest::TransportDecl> {
-    if let Some(own) = rt.manifest_of(device).and_then(|m| m.transport.first()) {
+) -> Option<driver_sdk::manifest::ControlDecl> {
+    if let Some(own) = rt.manifest_of(device).and_then(dialled) {
         return Some(own.clone());
     }
     let parent = rt.project.device(device)?.parent?;
-    rt.manifest_of(parent)
-        .and_then(|m| m.transport.first())
-        .cloned()
+    rt.manifest_of(parent).and_then(dialled).cloned()
+}
+
+/// The connection core opens for this driver.
+///
+/// One, because a driver declaring two dialled connections is refused at validation — see
+/// `Manifest::validate`. Which of several a *device* is set up on is a different question and
+/// belongs on the device, not here.
+fn dialled(m: &driver_sdk::manifest::Manifest) -> Option<&driver_sdk::manifest::ControlDecl> {
+    m.control.iter().find(|c| c.kind.is_dialled())
 }
 
 /// Turn a device-relative request into an absolute one, or leave it alone.
@@ -230,7 +238,7 @@ fn base_for(
     let transport = transport_for(rt, device);
     let transport = transport.as_ref();
     let (scheme, fallback) = match transport {
-        Some(t) if t.kind == "hap" => ("hap", 80),
+        Some(t) if t.kind == driver_sdk::manifest::ControlKind::Hap => ("hap", 80),
         Some(t) if t.tls => ("https", 443),
         _ => ("http", 80),
     };
@@ -324,7 +332,7 @@ impl Io {
             .instance(device)
             .ok_or_else(|| "device has no instance".to_string())?;
         let host = address_of(rt, device).ok_or("no address set on this device")?;
-        let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
+        let transport = rt.manifest_of(device).and_then(dialled);
         // Telnet, because this path is the line-oriented one and a device that declared no port
         // is a device somebody expects to talk to over one. The HTTP path defaults differently —
         // see `base_for`.

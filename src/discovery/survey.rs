@@ -728,7 +728,7 @@ impl Runtime {
             // An installed driver that is not in the index — a sideload, or a build newer than
             // the catalog — still gets its query sent.
             want_udp(&m.discovery.udp);
-            for t in &m.transport {
+            for t in &m.control {
                 let (Some(port), Some(probe)) = (t.port, t.probe.as_ref()) else {
                     continue;
                 };

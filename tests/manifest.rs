@@ -32,9 +32,11 @@ fn a_real_manifest_validates() {
     assert!(m.validate(&registry()).is_empty());
     assert_eq!(m.primary_proxy(), Some(1));
     assert_eq!(m.control.len(), 1);
-    assert_eq!(m.control[0].kind.provider_proxy(), "relay");
+    assert_eq!(m.control[0].kind.provider_proxy(), Some("relay"));
 }
 
+/// The patched kinds each name a proxy something in the house has to implement, and a kind
+/// naming one that does not ship is a driver nobody can ever wire.
 #[test]
 fn control_kinds_map_to_provider_proxies_that_exist() {
     let reg = registry();
@@ -44,11 +46,23 @@ fn control_kinds_map_to_provider_proxies_that_exist() {
         ControlKind::IrOut,
         ControlKind::Serial,
     ] {
+        let want = kind.provider_proxy().expect("a patched kind names a provider");
         assert!(
-            reg.get(kind.provider_proxy()).is_some(),
-            "{kind:?} maps to `{}`, which is not a shipped proxy",
-            kind.provider_proxy()
+            reg.get(want).is_some(),
+            "{kind:?} maps to `{want}`, which is not a shipped proxy"
         );
+    }
+
+    // The dialled kinds name none: core opens them itself, and offering an installer a list of
+    // ports to patch a socket to is offering a choice with no right answer in it.
+    for kind in [
+        ControlKind::Network,
+        ControlKind::Tcp,
+        ControlKind::Mqtt,
+        ControlKind::Hap,
+        ControlKind::Zigbee,
+    ] {
+        assert_eq!(kind.provider_proxy(), None, "{kind:?} is not patched");
     }
 }
 

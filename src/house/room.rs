@@ -886,7 +886,7 @@ impl Runtime {
             return None;
         }
         self.manifest_of(television)
-            .is_some_and(|m| !m.transport.is_empty())
+            .is_some_and(|m| m.control.iter().any(|c| c.kind.is_dialled()))
             .then(|| self.project.device(television).map(|d| d.name.clone()))
             .flatten()
     }

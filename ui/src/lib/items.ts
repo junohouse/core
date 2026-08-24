@@ -124,7 +124,7 @@ export function driversOf(p: Product): CatalogDriver[] {
   return [p.lead, ...p.variants, ...p.children];
 }
 
-/** Whether two drivers are reached differently.
+/** Whether two drivers are connected differently.
  *
  *  The one test behind both halves of what a variant means. An Apple TV is a Companion socket
  *  or an IR emitter: only somebody standing in the room knows which, so both are offered and
@@ -132,32 +132,34 @@ export function driversOf(p: Product): CatalogDriver[] {
  *  whether the box has a screen, which its own setup flow reads off the device — so there is
  *  nothing to offer and nothing to ask.
  *
- *  Read off what each driver declares (its controls, else its transports; see
- *  `Manifest::reach`) rather than off anything anybody had to remember to write down.
+ *  Read off the `[[control]]` kinds each driver declares, which is the one place a manifest
+ *  says how its hardware is reached.
  */
-export function reachedDifferently(a: { reach?: string[] }, b: { reach?: string[] }): boolean {
-  return (a.reach ?? []).join("+") !== (b.reach ?? []).join("+");
+export function connectedDifferently(a?: string[], b?: string[]): boolean {
+  return (a ?? []).join("+") !== (b ?? []).join("+");
 }
 
-/** The words for how something is reached, when they are worth reading.
+/** The words for how something is connected, when they are worth reading.
  *
- *  A driver's `reach` is spelled the way its manifest is — `ir_out`, `network`, `mqtt` — which
- *  is right in a contract and wrong in front of somebody choosing between two of them. Only
- *  the ones that read badly are here; an acronym is already what a person would say.
+ *  A connection's kind is spelled the way the manifest is — `ir_out`, `network`, `mqtt` —
+ *  which is right in a contract and wrong in front of somebody choosing between two of them.
+ *  Only the kinds that read badly are here; an acronym is already what a person would say.
  */
 const OVER: Record<string, string> = {
   network: "the network",
   ir_out: "an IR emitter",
   relay: "a relay",
   contact: "a contact closure",
+  serial: "a serial port",
   serial_port: "a serial port",
+  zigbee: "the mesh",
 };
 
 /** `Over the network`, `Over an IR emitter`. Empty when the driver declares nothing — a child
  *  of a bridge is reached through whatever its parent holds, which is not this row's business. */
-export function overWhat(reach?: string[]): string {
-  if (!reach?.length) return "";
-  return `Over ${reach.map((r) => OVER[r] ?? r.toUpperCase()).join(" and ")}`;
+export function overWhat(kinds?: string[]): string {
+  if (!kinds?.length) return "";
+  return `Over ${kinds.map((k) => OVER[k] ?? k.toUpperCase()).join(" and ")}`;
 }
 
 /** The other ways into the same hardware.
@@ -167,7 +169,7 @@ export function overWhat(reach?: string[]): string {
  *  the first. It appears as a second *shelf* instead — see `Product.kinds`.
  */
 export function waysIn(p: Product): CatalogDriver[] {
-  return p.variants.filter((v) => reachedDifferently(v, p.lead));
+  return p.variants.filter((v) => connectedDifferently(v.connections, p.lead.connections));
 }
 
 /** The families of shelves, in the order an installer works down them.

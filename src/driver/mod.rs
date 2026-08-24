@@ -38,6 +38,28 @@ pub use host::{
     SceneAction, SceneAnimation, SceneEffect, SceneMember, SceneOperation, SceneOwnership,
     ScenePaletteColor, SceneRecall, SceneRequest, SceneResponse,
 };
-pub use package::{Available, Package};
+pub use package::{Available, Connection, Package};
+
+/// A driver with no code behind it.
+///
+/// For a package whose behaviour is entirely a data table somebody else reads — a Zigbee
+/// device, whose frames a coordinator decodes before core ever sees them. It answers a command
+/// by saying so rather than by silence: a remote accepts none, and a consumer that sent one is
+/// treating an input as the thing it was pointed at, which is worth seeing.
+pub struct Inert;
+
+impl driver_sdk::DriverModule for Inert {
+    fn on_command(
+        &self,
+        _inst: &mut driver_sdk::Instance,
+        _proxy: driver_sdk::LocalId,
+        cmd: &str,
+        _args: &driver_sdk::Args,
+    ) -> Vec<driver_sdk::HostCall> {
+        vec![driver_sdk::HostCall::warn(format!(
+            "this driver is a decode table and runs no code; got `{cmd}`"
+        ))]
+    }
+}
 pub use plugin::Plugin;
 pub use wasm::WasmDriver;

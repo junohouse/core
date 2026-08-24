@@ -4492,7 +4492,9 @@ fn route(
                         "product": d.product, "kind": d.kind,
                         "group": group_of(d.kind.as_deref()),
                         "title": title_of(d.kind.as_deref()),
-                        "variant_of": d.variant_of, "reach": d.reach,
+                        "variant_of": d.variant_of,
+                        "connections": d.connections.iter()
+                            .map(|c| c.kind.clone()).collect::<Vec<_>>(),
                         // So the browser can keep core's own drivers out of a list of things
                         // to buy without keeping a list of their ids.
                         "runtime": d.runtime,
@@ -4530,7 +4532,7 @@ fn route(
                         "product": e.product,
                         "kind": kind, "group": group_of(kind.as_deref()),
                         "title": title_of(kind.as_deref()),
-                        "variant_of": e.variant_of, "reach": e.reach,
+                        "variant_of": e.variant_of, "connections": e.connections,
                         "runtime": e.runtime,
                     }));
                 }
@@ -4953,7 +4955,7 @@ fn route(
                         .project
                         .bindings
                         .iter()
-                        .filter(|b| b.proxy_type == want && b.device != device)
+                        .filter(|b| want.is_some_and(|w| b.proxy_type == w) && b.device != device)
                         .map(|b| {
                             json!({
                                 "binding": b.id,
@@ -5066,12 +5068,15 @@ fn route(
                     }
                     Some(json!({
                         "device": d.id,
-                        "control": m.control.iter().map(|c| json!({
+                        // Only what somebody has to wire. A dialled connection is core's own
+                        // socket and has no port on a rack to be patched to, so putting it on
+                        // this canvas would draw a plug with nowhere to go.
+                        "control": m.control.iter().filter_map(|c| Some(json!({
                             "id": c.id,
-                            "kind": c.kind.provider_proxy(),
+                            "kind": c.kind.provider_proxy()?,
                             "name": c.name,
                             "required": c.required,
-                        })).collect::<Vec<_>>(),
+                        }))).collect::<Vec<_>>(),
                         "signal": signal.iter().map(|c| json!({
                             "id": c.id,
                             "dir": if c.dir == driver_sdk::manifest::Direction::Provider {

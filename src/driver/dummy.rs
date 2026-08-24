@@ -191,7 +191,6 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
         }],
         control: Vec::new(),
         connection: Vec::new(),
-        transport: Vec::new(),
         property: Vec::new(),
         discovery: Default::default(),
         action: Vec::new(),

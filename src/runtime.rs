@@ -1599,6 +1599,12 @@ impl Runtime {
                     crate::driver::WasmDriver::from_bytes(&payload, &payload_name, &dir)?
                         .for_driver(&this),
                 ),
+                // Nothing to run, and that is the whole shape of it. A mesh device's frames
+                // arrive already decoded — the coordinator hands core a cluster and a payload,
+                // and the package's `zigbee/<id>.json` says what that means — so there is no
+                // module to call and no socket to open. The driver exists to carry a contract
+                // and a table, which is what a `remote` on a radio actually is.
+                Runtime::Zigbee => Arc::new(crate::driver::Inert),
                 // Every driver in an adapter package addresses the same process; which one a
                 // frame is for is carried by `coord`, not by having a module each.
                 Runtime::Adapter => Arc::new(crate::driver::RemoteModule::new(
@@ -2138,7 +2144,17 @@ impl Runtime {
                 // existed still lands in a group instead of nowhere.
                 kind: d.manifest.kind().map(str::to_string),
                 variant_of: d.manifest.driver.variant_of.clone(),
-                reach: d.manifest.reach(),
+                connections: d
+                    .manifest
+                    .control
+                    .iter()
+                    .map(|c| crate::driver::Connection {
+                        id: c.id,
+                        kind: format!("{:?}", c.kind).to_lowercase(),
+                        name: c.name.clone(),
+                        patched: c.kind.is_patched(),
+                    })
+                    .collect(),
                 devices: self
                     .project
                     .devices

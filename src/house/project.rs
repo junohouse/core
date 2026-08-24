@@ -452,6 +452,11 @@ pub enum WiringError {
         device: DeviceId,
         control: LocalId,
     },
+    /// Core opens this connection itself. There is no port on a rack to patch it to.
+    NotPatchable {
+        device: DeviceId,
+        control: LocalId,
+    },
 }
 
 impl std::fmt::Display for WiringError {
@@ -466,6 +471,13 @@ impl std::fmt::Display for WiringError {
                 write!(
                     f,
                     "needs a `{expected}` provider, but that binding is a `{found}`"
+                )
+            }
+            WiringError::NotPatchable { device, control } => {
+                write!(
+                    f,
+                    "device {device} connection {control} is one the controller opens itself — \
+                     there is nothing to wire it to"
                 )
             }
             WiringError::AlreadyLinked { device, control } => {
@@ -658,7 +670,12 @@ impl Project {
             .ok_or(WiringError::NoSuchControl { device, control })?;
         let target = self.binding(to).ok_or(WiringError::NoSuchBinding(to))?;
 
-        let expected = decl.kind.provider_proxy();
+        // A dialled connection has no provider at all — nothing in the house can satisfy it,
+        // so wiring one is refused here rather than half-succeeding against a binding that
+        // happens to have the right name.
+        let Some(expected) = decl.kind.provider_proxy() else {
+            return Err(WiringError::NotPatchable { device, control });
+        };
         if target.proxy_type != expected {
             return Err(WiringError::WrongProviderType {
                 expected,
@@ -837,8 +854,12 @@ impl Project {
     }
 
     pub fn providers_of_kind(&self, kind: ControlKind) -> impl Iterator<Item = &Binding> {
+        // A dialled connection has no provider to be patched to, so nothing can satisfy it and
+        // the list is empty rather than everything.
         let want = kind.provider_proxy();
-        self.bindings.iter().filter(move |b| b.proxy_type == want)
+        self.bindings
+            .iter()
+            .filter(move |b| want.is_some_and(|w| b.proxy_type == w))
     }
 
     /// What a device's signal connections actually are: what its driver reported, or its

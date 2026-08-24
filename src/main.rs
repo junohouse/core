@@ -475,7 +475,11 @@ fn main() -> Result<()> {
                     // of `proxies`, which gets every hub wrong.
                     kind: m.kind().map(str::to_string),
                     variant_of: m.driver.variant_of.clone(),
-                    reach: m.reach(),
+                    connections: m
+                        .control
+                        .iter()
+                        .map(|c| format!("{:?}", c.kind).to_lowercase())
+                        .collect(),
                     repo: repo.clone(),
                     source,
                     proxies: m.proxy.iter().map(|p| p.ty.clone()).collect(),
@@ -487,6 +491,7 @@ fn main() -> Result<()> {
                         sddp: m.discovery.sddp.clone(),
                         mac_oui: m.discovery.mac_oui.clone(),
                         udp: m.discovery.udp.clone(),
+                        zigbee: m.discovery.zigbee.clone(),
                         adopt_as: m.discovery.adopt_as.clone(),
                     },
                     versions: vec![junod::driver::catalog::Release {
@@ -502,6 +507,9 @@ fn main() -> Result<()> {
                         // Built by hand rather than by CI, which is the one place that knows
                         // the commit. Unanswerable is the honest answer — see `Release::commit`.
                         commit: String::new(),
+                        // The same, for what changed: `junodrv entry` reads that out of a
+                        // CHANGELOG it is pointed at, and nothing points this path at one.
+                        notes: String::new(),
                     }],
                 })
                 .collect();

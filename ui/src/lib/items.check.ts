@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { driversOf, overWhat, products, shelves, waysIn } from "./items.ts";
+import { connectedDifferently, driversOf, overWhat, products, shelves, waysIn }
+  from "./items.ts";
 import type { CatalogDriver } from "../api/types.ts";
 
 function d(o: Partial<CatalogDriver> & { driver_id: string; name: string }): CatalogDriver {
@@ -18,19 +19,19 @@ const SENSOR = { kind: "sensor", title: "Sensor", group: "environment" };
 // two ways, a Roku that is a streamer or a television, a lone set, and one of core's own.
 const catalog = [
   d({ driver_id: "signify.hue.bridge", name: "Philips Hue Bridge", proxies: ["bridge"],
-      product: "Philips Hue", ...LIGHT, devices: 1, reach: ["network"] }),
+      product: "Philips Hue", ...LIGHT, devices: 1, connections: ["network"] }),
   d({ driver_id: "signify.hue.light", name: "Philips Hue Light", parent: "signify.hue.bridge",
       proxies: ["light"], ...LIGHT, devices: 9 }),
   d({ driver_id: "signify.hue.motion", name: "Philips Hue Motion Sensor",
       parent: "signify.hue.bridge", proxies: ["sensor"], ...SENSOR }),
   d({ driver_id: "apple.tv", name: "Apple TV", proxies: ["media_player"], ...PLAYER,
-      reach: ["network"] }),
+      connections: ["network"] }),
   d({ driver_id: "apple.tv.ir", name: "Apple TV (IR)", variant_of: "apple.tv",
-      proxies: ["media_player"], ...PLAYER, reach: ["ir_out"] }),
+      proxies: ["media_player"], ...PLAYER, connections: ["ir_out"] }),
   d({ driver_id: "roku.player", name: "Roku", proxies: ["media_player"], ...PLAYER,
-      reach: ["network"] }),
+      connections: ["network"] }),
   d({ driver_id: "roku.tv", name: "Roku TV", variant_of: "roku.player",
-      proxies: ["tv", "media_player"], ...TV, reach: ["network"] }),
+      proxies: ["tv", "media_player"], ...TV, connections: ["network"] }),
   d({ driver_id: "vizio.tv", name: "VIZIO TV", proxies: ["tv", "media_player"], ...TV,
       where: "remote" }),
   d({ driver_id: "juno.group.light", name: "Light Group", proxies: ["light"], ...LIGHT,
@@ -71,7 +72,7 @@ assert.equal(all.find((p) => p.name === "Light Group")!.internal, true);
 
 assert.deepEqual(driversOf(apple).map((x) => x.driver_id), ["apple.tv", "apple.tv.ir"]);
 
-// Having a variant is not what makes it another way in — being reached differently is.
+// Having a variant is not what makes it another way in — being connected differently is.
 assert.deepEqual(waysIn(apple).map((x) => x.driver_id), ["apple.tv.ir"]);
 assert.deepEqual(waysIn(roku), [], "a Roku settles itself; offering a choice would be theatre");
 assert.deepEqual(waysIn(hue), []);
@@ -108,8 +109,16 @@ assert.ok(cyclic.length >= 1);
 // The words the choice dialog puts under each answer. A contract's spelling is not one.
 assert.equal(overWhat(["network"]), "Over the network");
 assert.equal(overWhat(["ir_out"]), "Over an IR emitter");
+assert.equal(overWhat(["zigbee"]), "Over the mesh");
 assert.equal(overWhat(["mqtt"]), "Over MQTT");
 assert.equal(overWhat([]), "");
 assert.equal(overWhat(undefined), "");
+
+// A panel reached over TCP or over MQTT is two ways in; one declared connection either side
+// that happens to be the same is not.
+assert.equal(connectedDifferently(["tcp"], ["mqtt"]), true);
+assert.equal(connectedDifferently(["network"], ["network"]), false);
+assert.equal(connectedDifferently(undefined, undefined), false,
+             "two drivers that declare nothing are not two ways in");
 
 console.log("items.check ok");

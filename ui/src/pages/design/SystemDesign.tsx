@@ -12,7 +12,7 @@ import { toggleIn } from "../../lib/ui";
 import { useDialog, Tip } from "../../components/Dialogs";
 import { ContextMenu, useContextMenu, type MenuItem } from "../../components/ContextMenu";
 import { ItemsBrowser } from "./ItemsBrowser";
-import { overWhat, reachedDifferently } from "../../lib/items";
+import { connectedDifferently, overWhat } from "../../lib/items";
 import { SetupWizard } from "./SetupWizard";
 import { SystemTree } from "./SystemTree";
 import { visibleDevices } from "./tree";
@@ -111,6 +111,9 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
       ? roomOf(project, selectedDevice) ?? null
       : null;
 
+  /** Every way into a driver's hardware, by kind. What tells one variant from another. */
+  const kinds = (d: Driver) => d.connections?.map((c) => c.kind);
+
   async function addTo(rawDriverId: string, room: Room | null) {
     setErr(null);
     // A radio device dragged out of Discovery's "Paired" group. It is already joined to a
@@ -187,7 +190,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     // them, and asking would be offering to disbelieve what was just found. Not asked either
     // when a variant's own row was the thing dragged — that row *is* the answer.
     const ways = installed.filter((d) =>
-      d.variant_of === driver!.driver_id && reachedDifferently(d, driver!));
+      d.variant_of === driver!.driver_id && connectedDifferently(kinds(d), kinds(driver!)));
     if (ways.length > 0 && !found) {
       const chosen = await dialog.choose({
         title: `How is ${driver.product ?? driver.name} connected?`,
@@ -198,7 +201,11 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         options: [driver, ...ways].map((d) => ({
           id: d.driver_id,
           label: d.name,
-          detail: overWhat(d.reach) || d.driver_id,
+          // Its own name for the connection when it has one — `Companion link` beats
+          // `Over the network`, because the driver author knew what to call it.
+          detail: (d.connections?.length === 1 && d.connections[0].name)
+            || overWhat(kinds(d))
+            || d.driver_id,
         })),
       });
       if (!chosen) return;

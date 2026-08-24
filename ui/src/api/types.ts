@@ -696,10 +696,10 @@ export type Driver = {
   /** Another way into the same hardware — see `CatalogDriver.variant_of`. Read when adding:
    *  a product with more than one way in may be a question, not a default. */
   variant_of?: string;
-  /** How this driver reaches its hardware: the control kinds it declares, else its transports.
-   *  What decides whether adding a product with variants is a question at all — variants
-   *  reached the same way differ in what the device *is*, which its own setup flow settles. */
-  reach?: string[];
+  /** Every way into this driver's hardware, in the order its manifest declares them. More
+   *  than one is a device somebody has to choose a connection for. `patched` means an
+   *  installer wires it to a port on another device; the rest core opens itself. */
+  connections?: { id: number; kind: string; name: string; patched: boolean }[];
   devices: number;
   readme: string | null;
   /** The driver repository's commit this build came from, when it is known. Empty for a
@@ -1020,9 +1020,9 @@ export type CatalogDriver = {
   /** Another way into the same hardware: this driver reaches what `variant_of` reaches, over
    *  a different wire. One product, not two rows. */
   variant_of?: string;
-  /** How it reaches its hardware: the control kinds it declares, else its transports. What
-   *  tells one variant from another — see `reachedDifferently`. */
-  reach?: string[];
+  /** The connections this driver declares, by kind — `["mqtt"]`, `["ir_out"]`,
+   *  `["tcp", "mqtt"]`. What tells one variant from another; see `connectedDifferently`. */
+  connections?: string[];
   /** How core runs it. `builtin` is core's own — a light group, the voice endpoint — which
    *  is not something anybody adds to a house from a catalog. */
   runtime?: string;
