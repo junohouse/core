@@ -7,7 +7,6 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::Args;
-use junod::house::store::Store;
 use junod::runtime::Runtime;
 use serde_json::Value;
 
@@ -322,123 +321,102 @@ fn updating_an_adapter_replaces_the_process() {
     );
 }
 
-/// A radio that stood in for its adapter is put back under one, and takes nothing with it.
+/// The first radio a house adopts does not become the adapter it should hang under.
 ///
-/// The shape a controller commissioned before adapters had a device of their own: the first
-/// access point adopted is parentless, so it *is* the adapter as far as `coordinators()` is
-/// concerned — which means it is not a coordinator, is never opened, and the second access
-/// point hangs off it in the tree as though one radio were behind the other. A house with two
-/// Zigbee radios runs one, and the only visible symptom is a device tree that looks odd.
+/// `adapter_device` is "the one device of this driver with no parent", so the order of the two
+/// steps in `adopt_candidate` is load-bearing: add the radio first and then ask for the adapter,
+/// and the answer is the radio that was just added — `under == device`, the parenting is skipped,
+/// and it holds that position for good. Being the adapter is not decoration. `coordinators()` is
+/// "the devices *under* the adapter's device", so a radio standing there is not a coordinator: it
+/// is never opened, never talks to its access point, and reads in the tree as a bridge with the
+/// second radio hanging off it. A house with two Zigbee radios runs one, and nothing says so.
 ///
-/// Repaired when the project is read back rather than by asking somebody to rebuild it: the
-/// state is not recoverable from the configurator, because nothing there can move a device to a
-/// parent that does not exist yet.
+/// Found on a live controller with exactly that shape, three days after the second access point
+/// was adopted.
 #[test]
-fn a_radio_that_stood_in_for_its_adapter_is_put_back_under_one() {
-    let tmp = std::env::temp_dir().join(format!("juno-adapter-settle-{}", std::process::id()));
+fn the_first_radio_adopted_does_not_become_the_adapter() {
+    let tmp = std::env::temp_dir().join(format!("juno-adapter-adopt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let (mut rt, first) = setup(&tmp);
 
-    // A node behind the first radio, so the repair has something it must not touch.
-    assert!(
-        settle(&mut rt, |rt| rt
-            .pending_nodes()
-            .get("test.fixture")
-            .is_some_and(|n| !n.is_empty())),
-        "the adapter should have offered its nodes"
-    );
-    let offered = rt.pending_nodes()["test.fixture"][0].1.clone();
-    let hall = rt.project.rooms[0].id;
-    let node = rt
-        .adopt_node("test.fixture", first, &offered, hall)
-        .expect("adopts");
+    let src = tmp.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("manifest.toml"), MANIFEST).unwrap();
+    std::fs::write(src.join("adapter.py"), FIXTURE).unwrap();
+    let built = junod::driver::Package::build(&src, &tmp.join("out")).expect("packages");
 
-    // Now break it exactly the way history did: no adapter device, the first radio standing in
-    // its place, and a second radio adopted under the first.
-    let adapter = rt.adapter_device("test.fixture").expect("there is one to remove");
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.set_plugin_dir(tmp.join("plugins"));
+    rt.install_package(&built, "test").expect("installs");
+    rt.project.add_room("hall", "Hall");
+
+    // The state a commissioned controller comes up in: `install_dir` runs before `restore`, so
+    // the device the install made went into a project that was then replaced. Nothing of this
+    // driver's is in the house at all when the first radio arrives.
+    let adapter = rt.adapter_device("test.fixture").expect("install makes one");
     rt.project.devices.retain(|d| d.id != adapter);
     rt.project.bindings.retain(|b| b.device != adapter);
-    rt.project
-        .devices
-        .iter_mut()
-        .find(|d| d.id == first)
-        .unwrap()
-        .parent = None;
-    let second = rt.add_device("test.fixture", "Second radio").expect("adds");
-    rt.project
-        .devices
-        .iter_mut()
-        .find(|d| d.id == second)
-        .unwrap()
-        .parent = Some(first);
-    rt.set_property(second, "Coordinator address", Value::from("127.0.0.1:2"));
+    assert_eq!(rt.adapter_device("test.fixture"), None, "no adapter device to start from");
 
-    let store = Store::memory().unwrap();
-    rt.save(&store).unwrap();
+    let radio = |address: &str, label: &str| driver_sdk::Candidate {
+        label: label.into(),
+        driver_id: "test.fixture".into(),
+        properties: [("Coordinator address".to_string(), serde_json::json!(address))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
 
-    // A fresh controller, as a restart is.
-    let mut after = Runtime::new(ProxyRegistry::bundled().unwrap());
-    after.set_plugin_dir(tmp.join("plugins"));
-    let built = tmp.join("out").join("test.fixture-1.0.0.junodrv");
-    after.install_package(&built, "test").expect("installs");
-    after.restore(&store).expect("restores");
+    let first = rt
+        .adopt_under(&radio("127.0.0.1:1", "First AP"), "test.fixture", None, None, None)
+        .expect("adopts")
+        .device;
+    let second = rt
+        .adopt_under(&radio("127.0.0.1:2", "Second AP"), "test.fixture", None, None, None)
+        .expect("adopts")
+        .device;
 
-    let parent = |rt: &Runtime, id: u32| rt.project.device(id).and_then(|d| d.parent);
-
-    let own = after
+    let own = rt
         .adapter_device("test.fixture")
-        .expect("the adapter gets a device of its own");
+        .expect("adopting a radio makes the adapter a device of its own");
     assert!(
         own != first && own != second,
-        "a radio must not go on standing in for the adapter"
+        "a radio must not stand in for the adapter it belongs to"
     );
-    assert_eq!(parent(&after, first), Some(own), "the first radio hangs under the adapter");
-    assert_eq!(parent(&after, second), Some(own), "and so does the second");
+    let parent = |rt: &Runtime, id: u32| rt.project.device(id).and_then(|d| d.parent);
+    assert_eq!(parent(&rt, first), Some(own), "the first radio hangs under the adapter");
+    assert_eq!(parent(&rt, second), Some(own), "and so does the second");
 
-    // The point of it: both are coordinators now, so both are opened. Before the repair the
-    // first was not one at all — the supervisor never sent it an `open` and its access point
-    // heard nothing from this controller. The fixture answers an `open` with its inventory, so
-    // an offer carrying a coordinator's id is that coordinator having been opened.
+    // The point of it: both are coordinators, so both are opened. The fixture answers an `open`
+    // with its inventory, so an offer carrying a coordinator's id is that coordinator having been
+    // opened — and before this the first radio was not one at all.
     let opened = |rt: &Runtime, coord: u32| {
         rt.pending_nodes()
             .get("test.fixture")
             .is_some_and(|offers| offers.iter().any(|(c, _)| *c == coord))
     };
     assert!(
-        settle(&mut after, |rt| opened(rt, first) && opened(rt, second)),
-        "both radios should have been opened, not just the one that already had a parent"
+        settle(&mut rt, |rt| opened(rt, first) && opened(rt, second)),
+        "both radios should have been opened"
     );
 
-    // The adapter's own device says what it is for. It is a bridge like its radios are, and the
-    // one thing true of it rather than of any radio is whether the process is up — which is
-    // exactly what a bridge's contract already has room for. Before this it carried an empty
-    // state object for ever, so the device that exists to hold process health was the one device
-    // that had never reported anything.
-    let own_binding = after
+    // And the adapter's own device says what it is for. It is a bridge like its radios are, and
+    // the one thing true of it rather than of any radio is whether the process is up — which is
+    // exactly what a bridge's contract already has room for.
+    let own_binding = rt
         .project
         .bindings_of(own)
         .find(|b| b.proxy_type == "bridge")
         .map(|b| b.id)
         .expect("the adapter presents a bridge");
     assert!(
-        settle(&mut after, |rt| rt
-            .state_of(own_binding)
-            .and_then(|s| s.get("online"))
+        settle(&mut rt, |rt| rt.state_of(own_binding).and_then(|s| s.get("online"))
             == Some(&Value::Bool(true))),
         "the adapter's own device should say its process is running"
     );
     assert_eq!(
-        after.state_of(own_binding).and_then(|s| s.get("count")),
+        rt.state_of(own_binding).and_then(|s| s.get("count")),
         Some(&Value::from(2u64)),
         "and how many radios are under it"
-    );
-
-    // And the node behind it stayed where it was. A mesh device is not a radio, and flattening
-    // one into the adapter would take every light in the house out of its coordinator.
-    assert_eq!(
-        parent(&after, node),
-        Some(first),
-        "a node behind a radio must not be moved"
     );
 }
