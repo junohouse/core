@@ -29,13 +29,21 @@ const DARK: maplibregl.StyleSpecification = {
   layers: [{ id: "carto", type: "raster", source: "carto" }],
 };
 
-export default function LocationMap({ latitude, longitude }: {
+export default function LocationMap({ latitude, longitude, onMove }: {
   latitude: number; longitude: number;
+  /** Dropped where the pin was let go of. Saved by the panel, the same way a typed
+   *  coordinate is — the map has no opinion about what happens next. */
+  onMove: (latitude: number, longitude: number) => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const map = useRef<maplibregl.Map | null>(null);
   const marker = useRef<maplibregl.Marker | null>(null);
   const [offline, setOffline] = useState(false);
+  // The handler is a fresh closure on every render of a panel that re-renders on each
+  // keystroke; the marker is built once. A ref keeps the listener pointing at the current
+  // `onMove` without tearing the marker down and losing a drag in progress.
+  const moved = useRef(onMove);
+  moved.current = onMove;
 
   // Built once: a map rebuilt on every render loses the pan and zoom, and the panel re-renders
   // on every keystroke in the rows above it.
@@ -72,7 +80,18 @@ export default function LocationMap({ latitude, longitude }: {
     if (!live) return;
     const at: [number, number] = [longitude, latitude];
     if (marker.current) marker.current.setLngLat(at);
-    else marker.current = new maplibregl.Marker({ color: "#6ea8ff" }).setLngLat(at).addTo(live);
+    else {
+      const pin = new maplibregl.Marker({ color: "#6ea8ff", draggable: true })
+        .setLngLat(at)
+        .addTo(live);
+      // On drop, not on every frame of the drag: `/house-settings` writes the whole document,
+      // and a hundred of those on the way across a street is a hundred project events.
+      pin.on("dragend", () => {
+        const to = pin.getLngLat();
+        moved.current(to.lat, to.lng);
+      });
+      marker.current = pin;
+    }
     live.easeTo({ center: at, duration: 500 });
   }, [latitude, longitude]);
 

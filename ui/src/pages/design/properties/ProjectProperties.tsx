@@ -170,7 +170,7 @@ export function ProjectProperties({ project, refresh, tab: opened, onTab }: {
       {tab === "location" && <div className="panel-body">
         <p className="hint">
           Coordinates stay on the controller and are what sunrise and sunset triggers are
-          calculated from.
+          calculated from.{position && " Drag the pin to move the house."}
         </p>
         <table className="pg">
           <thead><tr><th>Property</th><th>Value</th></tr></thead>
@@ -189,7 +189,15 @@ export function ProjectProperties({ project, refresh, tab: opened, onTab }: {
         </div>
 
         {position && <Suspense fallback={<div className="location-map" />}>
-          <LocationMap latitude={position.latitude} longitude={position.longitude} />
+          <LocationMap latitude={position.latitude} longitude={position.longitude}
+                       onMove={(latitude, longitude) => void save({
+                         // The address the pin was dropped away from is no longer this house's
+                         // address, and a stale one is worse than none: the next Find address
+                         // would move the pin straight back. `locate` clears it for the same
+                         // reason.
+                         address: "",
+                         latitude: latitude.toFixed(6), longitude: longitude.toFixed(6),
+                       })} />
         </Suspense>}
 
         {matches.length > 0 && <>
