@@ -2038,6 +2038,7 @@ fn configured_prompt(
     current_room: Option<crate::house::project::RoomId>,
     daypart: Option<ai::Daypart>,
     person: Option<&str>,
+    said: Option<&str>,
     whole_house: bool,
 ) -> Result<String, String> {
     let default = ai::prompt_template(whole_house);
@@ -2047,7 +2048,9 @@ fn configured_prompt(
         config.room_template.as_deref()
     }
     .unwrap_or(&default);
-    let fields = ai::prompt_template_fields(rt, current_room, daypart, person, whole_house);
+    let fields = ai::prompt_template_fields_for(
+        rt, current_room, daypart, person, said, whole_house,
+    );
     ai::render_prompt_template(template, &fields)
 }
 
@@ -3106,6 +3109,7 @@ fn route(
                     json!({
                         "id": memory.id, "key": memory.key, "summary": memory.summary,
                         "scope": memory.scope, "subject": memory.subject,
+                        "value": memory.value, "applies_to": memory.applies_to,
                         "updated_at": memory.updated_at,
                     })
                 })
@@ -3179,7 +3183,9 @@ fn route(
                 &mut rt,
                 &ai::ToolCall {
                     name: "list_rooms".into(),
-                    arguments: json!({}),
+                    // The AI tool is intentionally compact. This private directory is the richer
+                    // contract feed used by deterministic parsing in the AI service.
+                    arguments: json!({ "detail": true }),
                 },
                 &ai::Ctx::room_only(None),
             )
@@ -3221,7 +3227,7 @@ fn route(
             // frontier tier's prompt — every room, the weather, the clock, and far fewer
             // instructions, because a request only reaches it when the small one could not.
             let whole_house = param("scope").as_deref() == Some("house");
-            let prompt = configured_prompt(&rt, &config, room, daypart, None, whole_house)
+            let prompt = configured_prompt(&rt, &config, room, daypart, None, None, whole_house)
                 .unwrap_or_else(|_| {
                     if whole_house {
                         ai::house_prompt(&rt, room, daypart)
@@ -3247,13 +3253,14 @@ fn route(
                 .and_then(Value::as_str)
                 .and_then(ai::Daypart::named);
             let person = req.get("person").and_then(Value::as_str);
+            let said = req.get("said").and_then(Value::as_str);
             let whole_house = req.get("scope").and_then(Value::as_str) == Some("house");
-            let prompt = configured_prompt(&rt, &config, room, daypart, person, whole_house)
+            let prompt = configured_prompt(&rt, &config, room, daypart, person, said, whole_house)
                 .unwrap_or_else(|_| {
                     if whole_house {
-                        ai::house_prompt_for(&rt, room, daypart, person)
+                        ai::house_prompt_for_query(&rt, room, daypart, person, said)
                     } else {
-                        ai::system_prompt_for(&rt, room, daypart, person)
+                        ai::system_prompt_for_query(&rt, room, daypart, person, said)
                     }
                 });
             json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })

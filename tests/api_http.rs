@@ -282,6 +282,8 @@ fn durable_memory_is_managed_matched_prompted_and_forgotten_over_http() {
         }),
     );
     assert_eq!(matched["matched"], true, "{matched}");
+    assert_eq!(matched["memories"][0]["value"], 20);
+    assert_eq!(matched["memories"][0]["applies_to"][0]["dayparts"][0], "night");
     let daytime = post_json(
         port,
         "/memories/match",

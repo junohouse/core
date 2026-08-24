@@ -763,20 +763,28 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
     match kind {
         "light" | "switch" => match get("on").and_then(Value::as_bool) {
             Some(false) => parts.push("off".into()),
-            _ => match get("brightness").and_then(Value::as_f64) {
-                // Hue's SSE reports hundredths of a percent. Preserve that precision in its
-                // live summary instead of hiding a real change behind a whole-percent display.
-                Some(brightness) => parts.push(format!("on {brightness:.2}%")),
-                None => match get("level").and_then(Value::as_u64) {
-                    Some(0) => parts.push("off".into()),
-                    Some(l) => parts.push(format!("on {l}%")),
-                    None => match get("on").and_then(Value::as_bool) {
+            _ => {
+                let level = get("level").and_then(Value::as_u64);
+                let brightness = get("brightness").and_then(Value::as_f64);
+                match (level, brightness) {
+                    // A provider report updates both fields together. Keep Hue's exact value
+                    // when its rounded canonical level agrees. During an isolated test or while
+                    // a real command is awaiting provider acknowledgement, `level` changes
+                    // first; displaying the stale provider value made the model see 100% while
+                    // the benchmark and command state correctly read 25%.
+                    (Some(level), Some(brightness)) if brightness.round() as u64 == level => {
+                        parts.push(format!("on {brightness:.2}%"));
+                    }
+                    (Some(0), _) => parts.push("off".into()),
+                    (Some(level), _) => parts.push(format!("on {level}%")),
+                    (None, Some(brightness)) => parts.push(format!("on {brightness:.2}%")),
+                    (None, None) => match get("on").and_then(Value::as_bool) {
                         Some(true) => parts.push("on".into()),
                         Some(false) => parts.push("off".into()),
                         None => {}
                     },
-                },
-            },
+                }
+            }
         },
         "thermostat" => {
             // Read back in whatever the thermostat itself displays. Celsius is the contract on
@@ -853,6 +861,36 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
     } else {
         parts.join(" ")
     }
+}
+
+fn model_events(events: &impl serde::Serialize) -> Value {
+    fn redact(value: &mut Value) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(redact),
+            Value::Object(object) => {
+                if let Some(Value::Array(headers)) = object.get_mut("headers") {
+                    for header in headers {
+                        let Value::Array(pair) = header else { continue };
+                        let sensitive = pair.first().and_then(Value::as_str).is_some_and(|name| {
+                            let name = name.to_ascii_lowercase();
+                            name.contains("authorization") || name.contains("cookie")
+                                || name.contains("token") || name.contains("secret")
+                                || name.contains("api-key") || name.contains("application-key")
+                        });
+                        if sensitive && pair.len() > 1 {
+                            pair[1] = Value::String("[redacted]".into());
+                        }
+                    }
+                }
+                object.values_mut().for_each(redact);
+            }
+            _ => {}
+        }
+    }
+
+    let mut value = serde_json::to_value(events).unwrap_or_else(|_| json!([]));
+    redact(&mut value);
+    value
 }
 
 /// What is between two rooms, in a word the model already has.
@@ -1601,15 +1639,16 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "room_command",
         description: "Act on a whole room at once, without needing to know what is in it. \
-                      watch/listen select a source and route it (turning on and switching \
-                      whatever is in the way); off tears the room down; all_lights_on takes \
-                      an optional level and is how you light a room; all_lights_off; \
+                      Lighting always uses all_lights_on (optional args.level) or \
+                      all_lights_off, never off or individual device calls. off tears down \
+                      everything in the room, including media. watch/listen select a source; \
                       activate_scene takes args.name; set_volume, volume_up, volume_down, set_mute.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "room": { "type": "string" },
                 "room_id": { "type": "integer", "description": "Stable room id for trusted UI clients. When present it takes precedence over room." },
-                "command": { "type": "string" },
+                "command": { "type": "string", "enum": crate::runtime::Runtime::COMMANDS.iter()
+                    .map(|(name, _, _)| *name).collect::<Vec<_>>() },
                 "args": { "type": "object", "description": "e.g. {\"source\": \"Roku\"} for watch, {\"level\": 30} for set_volume or all_lights_on" } },
               "required": ["room", "command"] })
         },
@@ -1688,8 +1727,12 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_scenes",
-        description: "List Core scenes with their rooms, exact light commands, world-model preview, and the Hue/Lutron/other controller targets they could later be published to.",
-        schema: || json!({ "type": "object", "properties": {} }),
+        description: "List compact scene summaries for the current room. To inspect exact light commands, world-model preview, or controller targets, request one scene by name/id with detail true.",
+        schema: || json!({ "type": "object", "properties": {
+            "room": { "type": "string", "description": "Room to list; defaults to the current room" },
+            "scene": { "type": "string", "description": "One exact scene name/id to inspect" },
+            "detail": { "type": "boolean", "description": "Include full steps, preview and deployment for the one requested scene" }
+        } }),
         run: list_scenes,
     },
     Tool {
@@ -1878,18 +1921,19 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "upsert_memory",
-        description: "Remember one short, durable, standalone fact or preference when no canonical house, room, device, scene, or automation field represents it. It must remain meaningful outside this conversation and source room. Never store a command, correction utterance, pronoun/context follow-up, transcript, exact action sequence, or tool-call plan. Reuse the same semantic key to replace an earlier value. Household is the default; personal requires a recognized speaker. Successful writes are silent.",
+        description: "Remember one short, durable, standalone fact or preference when no canonical house, room, device, scene, or automation field represents it. It must remain meaningful outside this conversation and source room. Scope and subject are independent: a personal preference about a room or device keeps that room/device subject, not a person subject. 'We all', 'everyone', and 'our' are household; 'I', 'my', and 'the way I like it' are personal. A contrast such as 'my partner likes it brighter, but I like this' makes only the recognized speaker's preference writable; do not store the absent person's preference or turn it into a household rule. Never store a command, correction utterance, pronoun/context follow-up, transcript, exact action sequence, or tool-call plan. Reuse the same semantic key to replace an earlier value. Personal requires a recognized speaker. Successful writes are silent.",
         schema: || {
             json!({ "type": "object", "properties": {
+            "id": { "type": "integer", "description": "Existing [memory:id] from ACTIVE MEMORY to update in place. Use it when revising a preference already shown there." },
             "scope": { "type": "string", "enum": ["household", "personal"] },
             "subject_kind": { "type": "string", "enum": ["house", "room", "device", "scene", "person"] },
-            "subject": { "type": "string", "description": "Canonical object name/id. Omit for house or the recognized person." },
+            "subject": { "type": "string", "description": "Narrowest canonical object name/id. Omit for house or a fact about the recognized person; personal scope alone does not make the person the subject. 'We use Floor Lamp, not the whole room' has subject Floor Lamp and subject_kind device." },
             "kind": { "type": "string", "enum": ["fact", "preference"] },
             "key": { "type": "string", "description": "Stable semantic key such as lighting.night_level" },
             "value": { "description": "Compact semantic data only, such as 20, warm, or {\"level\":20}; never calls, actions, commands, or transcript." },
-            "summary": { "type": "string", "maxLength": 240, "description": "One short standalone description of the lasting fact or preference, not a command mapping." },
+            "summary": { "type": "string", "maxLength": 240, "description": "One short standalone description of the lasting fact or preference, including stated clock wording such as after 9; not a command mapping." },
             "source": { "type": "string", "enum": ["explicit", "inferred"] },
-            "applies_to": { "type": "array", "items": { "type": "object", "properties": {
+            "applies_to": { "type": "array", "description": "Required applicability list. Use [] when the memory always applies, dayparts for broad wording such as night, and time_range only for an exact stated clock window.", "items": { "type": "object", "properties": {
                 "tool": { "type": "string" }, "command": { "type": "string" },
                 "field": { "type": "string" },
                 "dayparts": { "type": "array", "items": { "type": "string", "enum": ["morning", "day", "evening", "night"] } },
@@ -1897,7 +1941,7 @@ pub const TOOLS: &[Tool] = &[
                   "items": { "type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$" },
                   "description": "Optional local [start,end) window. It may wrap midnight; after 9 PM through early morning is [\"21:00\",\"05:00\"]." }
             } } }
-        }, "required": ["kind", "key", "value", "summary"] })
+        }, "required": ["kind", "key", "value", "summary", "applies_to"] })
         },
         run: upsert_memory,
     },
@@ -2164,46 +2208,51 @@ fn nested_args(a: &Value) -> Args {
         .unwrap_or_default()
 }
 
-fn list_rooms(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
-    json!({
-        "rooms": rt.project.rooms.iter().map(|r| json!({
-            "room": r.title,
-            "aliases": r.aliases,
-            "devices": r.bindings.len(),
-            // A small, read-only directory for deterministic voice parsing.  ``devices``
-            // remains the count that existing callers render; names are a separate field so
-            // a first-tier parser can refuse an unknown individual device instead of sending a
-            // partially valid compound to Core.
-            "device_names": r.bindings.iter().filter_map(|id| {
-                rt.project.binding(*id).map(|binding| binding.name.clone())
-            }).collect::<Vec<_>>(),
-            // The companion data is deliberately structured rather than asking the first tier
-            // to assume every named device is a light.  A known front-door lock, for example,
-            // must not accept a made-up `off` command beside an otherwise valid compound.
-            "device_directory": r.bindings.iter().filter_map(|id| {
-                let binding = rt.project.binding(*id)?;
-                let device = rt.project.device(binding.device)?;
-                let commands = rt.contract_of(*id)
-                    .map(|contract| contract.commands.clone())
-                    .unwrap_or_default();
-                let members = rt.member_bindings_of(*id);
-                let member_names = members.iter().filter_map(|member| {
-                    rt.project.binding(*member).map(|binding| binding.name.clone())
-                }).collect::<Vec<_>>();
-                Some(json!({
-                    "id": binding.id,
-                    "name": binding.name,
-                    "kind": binding.proxy_type,
-                    "aliases": device.context.aliases,
-                    "commands": commands,
-                    "is_group": rt.is_group(binding.device),
-                    "group": rt.group_binding_of(*id),
-                    "members": members,
-                    "member_names": member_names,
-                }))
-            }).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>()
-    })
+fn list_rooms(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
+    let detailed = a.get("detail").and_then(Value::as_bool) == Some(true);
+    let rooms = rt
+        .project
+        .rooms
+        .iter()
+        .map(|room| {
+            let mut result = json!({
+                "room": room.title,
+                "aliases": room.aliases,
+                "devices": room.bindings.len(),
+            });
+            if detailed {
+                // The private /rooms directory feeds deterministic parsing. Keep its contracts,
+                // but do not make a model asking for twelve room names ingest every device schema.
+                result["device_names"] = json!(room.bindings.iter().filter_map(|id| {
+                    rt.project.binding(*id).map(|binding| binding.name.clone())
+                }).collect::<Vec<_>>());
+                result["device_directory"] = json!(room.bindings.iter().filter_map(|id| {
+                    let binding = rt.project.binding(*id)?;
+                    let device = rt.project.device(binding.device)?;
+                    let commands = rt.contract_of(*id)
+                        .map(|contract| contract.commands.clone())
+                        .unwrap_or_default();
+                    let members = rt.member_bindings_of(*id);
+                    let member_names = members.iter().filter_map(|member| {
+                        rt.project.binding(*member).map(|binding| binding.name.clone())
+                    }).collect::<Vec<_>>();
+                    Some(json!({
+                        "id": binding.id,
+                        "name": binding.name,
+                        "kind": binding.proxy_type,
+                        "aliases": device.context.aliases,
+                        "commands": commands,
+                        "is_group": rt.is_group(binding.device),
+                        "group": rt.group_binding_of(*id),
+                        "members": members,
+                        "member_names": member_names,
+                    }))
+                }).collect::<Vec<_>>());
+            }
+            result
+        })
+        .collect::<Vec<_>>();
+    json!({ "rooms": rooms })
 }
 
 fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
@@ -2500,13 +2549,15 @@ fn device_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
                 .collect();
             if !refused.is_empty() {
                 json!({ "error": refused.join("; ") })
+            } else if outcome.steps.is_empty() && !outcome.problems.is_empty() {
+                json!({ "error": outcome.problems.join("; "), "problems": outcome.problems })
             } else {
                 json!({
                     "ok": true,
                     "device": rt.project.binding(binding).map(|b| b.name.clone()),
                     "state": state_summary(rt, binding),
                     "did": outcome.steps,
-                    "events": outcome.events,
+                    "events": model_events(&outcome.events),
                     "problems": outcome.problems,
                     "fired": outcome.fired,
                 })
@@ -2637,6 +2688,12 @@ fn resolve_scene(rt: &Runtime, query: &str, room: Option<RoomId>) -> Result<u32,
     {
         return Ok(id);
     }
+    // Use the same exact-name precedence as room activation. Imported providers commonly expose
+    // duplicate titles; returning an ambiguity here after activate_scene just chose one makes an
+    // otherwise valid edit impossible.
+    if let Some(id) = rt.project.scene_named(room, query) {
+        return Ok(id);
+    }
     let candidates = rt
         .project
         .scenes
@@ -2729,11 +2786,55 @@ fn scene_result(rt: &Runtime, scene: &crate::house::scene::Scene) -> Value {
     })
 }
 
-fn list_scenes(rt: &mut Runtime, _a: &Value, _cx: &Ctx) -> Value {
+fn list_scenes(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let requested_scene = str_arg(a, "scene");
+    let scene_id = match requested_scene.as_deref() {
+        Some(query) => match resolve_scene(rt, query, cx.room) {
+            Ok(id) => Some(id),
+            Err(error) => return json!({ "error": error.to_string() }),
+        },
+        None => None,
+    };
+    let room = match str_arg(a, "room") {
+        Some(name) => match resolve_room(&rt.project, &name) {
+            Ok(id) => Some(id),
+            Err(error) => return json!({ "error": error.to_string() }),
+        },
+        None => cx.room,
+    };
+    let detailed = a.get("detail").and_then(Value::as_bool) == Some(true);
+    if detailed && scene_id.is_none() {
+        return json!({ "error": "detail requires one scene name or id" });
+    }
+    let scenes = rt
+        .project
+        .scenes
+        .iter()
+        .filter(|scene| scene_id.is_some_and(|id| scene.id == id)
+            || (scene_id.is_none() && room.is_none_or(|id| {
+                scene.rooms.is_empty() || scene.rooms.contains(&id)
+            })))
+        .map(|scene| {
+            if detailed {
+                scene_result(rt, scene)
+            } else {
+                json!({
+                    "id": scene.id,
+                    "name": scene.title,
+                    "rooms": scene.rooms.iter().filter_map(|id| {
+                        rt.project.room(*id).map(|room| room.title.clone())
+                    }).collect::<Vec<_>>(),
+                    "steps": scene.steps.len(),
+                    "authority": scene.authority,
+                    "stored_on": if scene.borrowed.is_some() { "provider" } else { "core" },
+                })
+            }
+        })
+        .collect::<Vec<_>>();
     json!({
         "ok": true,
         "reading": true,
-        "scenes": rt.project.scenes.iter().map(|scene| scene_result(rt, scene)).collect::<Vec<_>>(),
+        "scenes": scenes,
         "storage": "core",
         "bridge_writes": false,
     })
@@ -2760,8 +2861,14 @@ fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     // The terse voice form remains capture: "save this as Relax" does not need the assistant
     // to enumerate fixtures it can already read. An explicit edit, or a lights array, is a
     // composition and never changes a physical light while it is being designed.
-    if existing.is_none() && a.get("lights").is_none() {
-        let rooms = requested_rooms.unwrap_or_else(|| cx.room.into_iter().collect());
+    if a.get("lights").is_none()
+        && existing.as_ref().is_none_or(|scene| scene.title == name)
+    {
+        // The tool contract says an omitted lights array captures live state. For an existing
+        // scene preserve its established cross-room scope: a caller's `room` is often where the
+        // voice came from, not a request to discard the rest of the reusable scene.
+        let rooms = existing.as_ref().map(|scene| scene.rooms.clone())
+            .unwrap_or_else(|| requested_rooms.unwrap_or_else(|| cx.room.into_iter().collect()));
         return match rt.capture_scene(&rooms, &name) {
             Ok(id) => {
                 let scene = rt.project.scene(id).expect("a captured scene exists");
@@ -2940,17 +3047,25 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     let issued = Issued::new(
         Command::Room {
             room,
-            command,
+            command: command.clone(),
             args: call_args,
         },
         Cause::Person(cx.surface),
         rt.now(),
     );
     match issued.apply(rt) {
+        Ok(outcome) if outcome.steps.is_empty() => json!({
+            "error": if outcome.problems.is_empty() {
+                format!("no device in that room accepted `{command}`")
+            } else {
+                outcome.problems.join("; ")
+            },
+            "problems": outcome.problems,
+        }),
         Ok(outcome) => json!({
             "ok": true,
             "did": outcome.steps,
-            "events": outcome.events,
+            "events": model_events(&outcome.events),
             "problems": outcome.problems,
             "fired": outcome.fired,
             "volume": outcome.volume,
@@ -3002,7 +3117,7 @@ fn house_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             Ok(outcome) => completed.push(json!({
                 "room": title,
                 "did": outcome.steps,
-                "events": outcome.events,
+                "events": model_events(&outcome.events),
                 "problems": outcome.problems,
                 "fired": outcome.fired,
             })),
@@ -3054,7 +3169,7 @@ fn house_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             Ok(outcome) => unassigned_completed.push(json!({
                 "device": name,
                 "did": device_command,
-                "events": outcome.events,
+                "events": model_events(&outcome.events),
             })),
             Err(error) => errors.push(format!("{name}: {error}")),
         }
@@ -3751,10 +3866,47 @@ fn memory_subject(
     rt: &Runtime,
     a: &Value,
     cx: &Ctx,
+    personal: bool,
 ) -> Result<crate::house::working_memory::MemorySubject, String> {
     use crate::house::working_memory::MemorySubject;
-    let kind = str_arg(a, "subject_kind").unwrap_or_else(|| "house".into());
     let subject = str_arg(a, "subject");
+    let kind = if let Some(kind) = str_arg(a, "subject_kind") {
+        kind
+    } else if let Some(name) = subject.as_deref() {
+        // `subject` already carries the canonical identity. Requiring a small model to repeat
+        // its type is redundant and, when omitted, used to silently retarget an explicit
+        // Bedroom preference to the whole house. Infer only exact known objects, with room
+        // taking precedence over a room-named media endpoint.
+        if name.eq_ignore_ascii_case("house")
+            || name.eq_ignore_ascii_case(&rt.project.settings.name)
+        {
+            "house".into()
+        } else if resolve_room(&rt.project, name).is_ok() {
+            "room".into()
+        } else if resolve_device_exactly(rt, name).is_ok() {
+            "device".into()
+        } else if resolve_scene(rt, name, cx.room).is_ok() {
+            "scene".into()
+        } else {
+            return Err("subject is not an exact room, device, or scene; include subject_kind"
+                .into());
+        }
+    } else if cx.room.is_some_and(|room| {
+        let Some(room) = rt.project.room(room) else { return false };
+        let text = format!(" {} ", norm(&format!(
+            "{} {}",
+            str_arg(a, "key").unwrap_or_default(),
+            str_arg(a, "summary").unwrap_or_default(),
+        )));
+        let title = norm(&room.title);
+        !title.is_empty() && text.contains(&format!(" {title} "))
+    }) {
+        "room".into()
+    } else if personal {
+        "person".into()
+    } else {
+        "house".into()
+    };
     match kind.as_str() {
         "house" => Ok(MemorySubject::House),
         "room" => {
@@ -3793,6 +3945,90 @@ fn memory_subject(
     }
 }
 
+fn canonical_memory_key(key: &str) -> Vec<String> {
+    let mut words = key
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty() && *word != "level")
+        .map(|word| match word.to_ascii_lowercase().as_str() {
+            "nighttime" => "night".to_string(),
+            "light" | "lights" => "lighting".to_string(),
+            "feeling" | "feels" => "feel".to_string(),
+            word => word.to_string(),
+        })
+        .collect::<Vec<_>>();
+    words.sort();
+    words.dedup();
+    words
+}
+
+fn canonical_memory_key_for_subject(
+    rt: &Runtime,
+    key: &str,
+    subject: &crate::house::working_memory::MemorySubject,
+) -> Vec<String> {
+    use crate::house::working_memory::MemorySubject;
+    let mut words = canonical_memory_key(key);
+    let subject_words = match subject {
+        MemorySubject::House => norm(&rt.project.settings.name),
+        MemorySubject::Room(id) => rt.project.room(*id).map(|room| norm(&room.title)).unwrap_or_default(),
+        MemorySubject::Device(id) => rt.project.device(*id).map(|device| norm(&device.name)).unwrap_or_default(),
+        MemorySubject::Scene(id) => rt.project.scene(*id).map(|scene| norm(&scene.title)).unwrap_or_default(),
+        MemorySubject::Person(person) => norm(person),
+    };
+    for word in subject_words.split_whitespace() {
+        words.retain(|candidate| candidate != word);
+    }
+    words
+}
+
+fn broad_dayparts_from_evidence(cx: &Ctx) -> Vec<String> {
+    use crate::house::working_memory::EvidenceRole;
+    let Some(said) = cx.evidence.as_ref().and_then(|evidence| {
+        evidence.messages.iter().rev()
+            .find(|message| message.role == EvidenceRole::User)
+            .map(|message| message.content.as_str())
+    }) else {
+        return Vec::new();
+    };
+    let said = said
+        .to_lowercase()
+        .chars()
+        .map(|character| if character.is_alphanumeric() { character } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let said = format!(" {said} ");
+    [
+        ("morning", [" morning ", " at dawn "].as_slice()),
+        ("day", [" daytime ", " during the day "].as_slice()),
+        ("evening", [" evening ", " at dusk "].as_slice()),
+        ("night", [" night ", " nighttime "].as_slice()),
+    ]
+    .into_iter()
+    .filter(|(_, cues)| cues.iter().any(|cue| said.contains(cue)))
+    .map(|(daypart, _)| daypart.to_string())
+    .collect()
+}
+
+fn evidence_states_a_clock(cx: &Ctx) -> bool {
+    use crate::house::working_memory::EvidenceRole;
+    let Some(said) = cx.evidence.as_ref().and_then(|evidence| {
+        evidence.messages.iter().rev()
+            .find(|message| message.role == EvidenceRole::User)
+            .map(|message| message.content.to_ascii_lowercase())
+    }) else {
+        return false;
+    };
+    let has_number = said.chars().any(|character| character.is_ascii_digit())
+        || ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+            "ten", "eleven", "twelve"]
+            .iter()
+            .any(|number| said.split(|character: char| !character.is_ascii_alphabetic())
+                .any(|word| word == *number));
+    has_number || said.contains("noon") || said.contains("midnight")
+}
+
 fn upsert_memory(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     use crate::house::working_memory::{MemoryKind, MemoryScope, MemorySource, MemoryWrite};
     let scope = match str_arg(a, "scope").as_deref().unwrap_or("household") {
@@ -3810,11 +4046,11 @@ fn upsert_memory(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         "inferred" => MemorySource::Inferred,
         _ => return json!({ "error": "source must be explicit or inferred" }),
     };
-    let subject = match memory_subject(rt, a, cx) {
+    let subject = match memory_subject(rt, a, cx, scope == MemoryScope::Person) {
         Ok(subject) => subject,
         Err(error) => return json!({ "error": error }),
     };
-    let applies_to = match a.get("applies_to") {
+    let mut applies_to = match a.get("applies_to") {
         None => Vec::new(),
         Some(value) => match serde_json::from_value(value.clone()) {
             Ok(value) => value,
@@ -3823,15 +4059,60 @@ fn upsert_memory(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             }
         },
     };
+    let dayparts = broad_dayparts_from_evidence(cx);
+    if !dayparts.is_empty() && !evidence_states_a_clock(cx) {
+        if applies_to.is_empty() {
+            applies_to.push(crate::house::working_memory::MemoryApplicability {
+                tool: String::new(),
+                command: None,
+                field: None,
+                dayparts,
+                time_range: Vec::new(),
+            });
+        } else {
+            for applicability in &mut applies_to {
+                applicability.time_range.clear();
+                applicability.dayparts.extend(dayparts.iter().cloned());
+                applicability.dayparts.sort();
+                applicability.dayparts.dedup();
+            }
+        }
+    }
+    for applicability in &mut applies_to {
+        if !applicability.tool.is_empty()
+            && !TOOLS.iter().any(|tool| tool.name == applicability.tool)
+        {
+            applicability.tool.clear();
+        }
+    }
+    let key = str_arg(a, "key").unwrap_or_default();
+    let person = (scope == MemoryScope::Person)
+        .then(|| cx.person.clone())
+        .flatten();
+    let id = a
+        .get("id")
+        .and_then(Value::as_u64)
+        .map(|id| id as u32)
+        .or_else(|| {
+            let canonical = canonical_memory_key_for_subject(rt, &key, &subject);
+            (!canonical.is_empty()).then(|| {
+                rt.project.memories.iter().find(|memory| {
+                    memory.scope == scope
+                        && memory.person == person
+                        && memory.subject == subject
+                        && memory.kind == kind
+                        && canonical_memory_key_for_subject(rt, &memory.key, &memory.subject)
+                            == canonical
+                }).map(|memory| memory.id)
+            }).flatten()
+        });
     let write = MemoryWrite {
-        id: a.get("id").and_then(Value::as_u64).map(|id| id as u32),
+        id,
         scope,
-        person: (scope == MemoryScope::Person)
-            .then(|| cx.person.clone())
-            .flatten(),
+        person,
         subject,
         kind,
-        key: str_arg(a, "key").unwrap_or_default(),
+        key,
         value: a.get("value").cloned().unwrap_or(Value::Null),
         summary: str_arg(a, "summary").unwrap_or_default(),
         applies_to,
@@ -4184,13 +4465,11 @@ const SPEAKING: &str = "SPEAKING\n\
          temperatures only when they were asked for or you changed them.\n\
          \n";
 
-/// Everything the local model is told to do, and the shape of answer expected of it.
+/// Legacy local handbook retained during the compact-prompt migration for reviewable history.
 ///
-/// Long, prescriptive, and full of worked examples on purpose: every paragraph is a mistake a small
-/// model actually made — lighting the room being left instead of the room being entered, turning off
-/// a television nobody mentioned, narrating a call it never made. The frontier tier deliberately
-/// does not get this. Told the same things it becomes *less* useful, because a list of examples
-/// reads as the boundary of what it is allowed to consider.
+/// This is deliberately not composed into either model prompt. Once the measured replacement has
+/// shipped through a release checkpoint, this historical text can be deleted outright.
+#[allow(dead_code)] // No model receives this legacy body; kept briefly for an auditable migration.
 const LOCAL_BODY: &str = "ACTING\n\
          Lights, blinds, media, temperature, scenes: just do it. Do not ask permission and do \
          not announce what you are about to do.\n\
@@ -4321,9 +4600,54 @@ const LOCAL_BODY: &str = "ACTING\n\
          asking for the lights wants the lights.\n\
          \n";
 
+/// The ordinary local turn needs a decision boundary, not a handbook. Tool schemas carry their
+/// own input contract; repeating those contracts and dozens of worked examples here consumed most
+/// of a 16K context before the person spoke. Keep this small enough for a 4B model to attend to the
+/// live room and relevant tools, and add a rule only after a measured failure demonstrates it.
+const LOCAL_COMPACT_BODY: &str = "OPERATING RULES\n\
+         Use the available tools to satisfy the latest request. A sentence is not an action: call \
+         a tool for every change, and never claim success unless its result says it happened. Put \
+         independent calls for a compound request in one response.\n\
+         Use exact names from live context or read tools. 'Here' means the current room; a state \
+         question is read-only. If a named room or device does not exist, ask one short correction \
+         instead of inventing it. Ask only when the target is genuinely ambiguous.\n\
+         Complete every explicit step. 'For now, then' is a one-time scheduled action. When \
+         A room's lights always use room_command all_lights_on or all_lights_off, never off or \
+         individual device calls. When somebody is heading to another room, make the destination \
+         usable and turn off only the room they are leaving when they ask for that. 'Heading to \
+         X; turn off the lights behind me' means all_lights_on for X and all_lights_off for the \
+         current room, in the same response.\n\
+         Store an explicit lasting fact or preference with memory tools. Existing state plus 'I \
+         love how this feels', 'usually', or 'we all like this' means learn the state, not change \
+         it. Copy the exact level or value from LIVE state into memory; never estimate a new one. \
+         When a later request asks for 'the way I like it', apply the matching ACTIVE MEMORY \
+         value exactly; do not substitute a similarly named scene unless that memory names it. \
+         Scope and subject are independent: a personal room preference has personal scope and a \
+         room subject. 'We all', 'everyone', and 'our' mean household scope; 'I', 'my', and 'the \
+         way I like it' mean personal scope. A contrast about an absent partner only establishes \
+         that the recognized speaker's preference is personal; do not store the absent person's \
+         preference or make it household memory. Attach knowledge to the narrowest house, room, device, scene, or person, and \
+         update a stable semantic key rather than duplicating it. When a preference names one \
+         device as the thing people use, that device is the subject, not the room containing it. \
+         If ACTIVE MEMORY already covers the preference being revised, pass its memory id to \
+         upsert_memory so the same record is updated even if its wording changes. Keep stated clock wording in the \
+         standalone summary and put it in applies_to too. Use a daypart for broad wording such \
+         as 'at night'; use time_range only for stated clock wording, for example after 9 begins \
+         at 21:00. An explicit retraction or request not to remember must \
+         call forget_memory with the active memory id.\n\
+         A corrected canonical name or alias uses a correction tool, not memory. A lasting \
+         schedule stated as a household fact is memory; only a request that the house perform a \
+         recurring or event-based action is an automation. A named reusable state is a scene. A \
+         one-time future change is a scheduled action. For an activity phrase such as 'Movie \
+         time', list scenes; activate a match, or save a sensible scene for that activity and then \
+         activate it. Later activity adjustments save and reactivate that same scene instead of \
+         improvising unrelated individual device changes or memory.\n\
+         For a successful visual change, silence is valid when the caller requests minimal output.\n\
+         \n";
+
 /// What the frontier tier is told instead.
 ///
-/// Shorter than [`LOCAL_BODY`] on purpose. It says what the situation is — this request was already
+/// It says what the situation is — this request was already
 /// too hard for the assistant downstairs — states the handful of things that are genuinely not
 /// negotiable, points at the surfaces it has that the local model does not, and stops. Everything
 /// the local prompt spends paragraphs on (which room to light, what "a bit" means, that food is in
@@ -4557,13 +4881,17 @@ pub struct PromptTemplateField {
 fn prompt_prefix(whole_house: bool) -> String {
     let mut prompt = String::from(PREAMBLE);
     prompt.push_str(SPEAKING);
-    prompt.push_str(if whole_house { HOUSE_BODY } else { LOCAL_BODY });
-    prompt.push_str(IMPLICIT_ENVIRONMENT_GUIDANCE);
-    prompt.push_str(GOAL_ORIENTED_GUIDANCE);
-    prompt.push_str(SPATIAL_GUIDANCE);
-    prompt.push_str(AUTOMATION_GUARDRAIL);
-    prompt.push_str(SCENE_GUIDANCE);
-    prompt.push_str(MEMORY_GUIDANCE);
+    if whole_house {
+        prompt.push_str(HOUSE_BODY);
+        prompt.push_str(IMPLICIT_ENVIRONMENT_GUIDANCE);
+        prompt.push_str(GOAL_ORIENTED_GUIDANCE);
+        prompt.push_str(SPATIAL_GUIDANCE);
+        prompt.push_str(AUTOMATION_GUARDRAIL);
+        prompt.push_str(SCENE_GUIDANCE);
+        prompt.push_str(MEMORY_GUIDANCE);
+    } else {
+        prompt.push_str(LOCAL_COMPACT_BODY);
+    }
     prompt.push_str(TRUTH);
     prompt
 }
@@ -4583,11 +4911,22 @@ pub fn prompt_template_fields(
     person: Option<&str>,
     whole_house: bool,
 ) -> Vec<PromptTemplateField> {
+    prompt_template_fields_for(rt, current_room, daypart, person, None, whole_house)
+}
+
+pub fn prompt_template_fields_for(
+    rt: &Runtime,
+    current_room: Option<RoomId>,
+    daypart: Option<Daypart>,
+    person: Option<&str>,
+    said: Option<&str>,
+    whole_house: bool,
+) -> Vec<PromptTemplateField> {
     let prefix = prompt_prefix(whole_house);
     let default_prompt = if whole_house {
-        house_prompt_for(rt, current_room, daypart, person)
+        house_prompt_for_query(rt, current_room, daypart, person, said)
     } else {
-        system_prompt_for(rt, current_room, daypart, person)
+        system_prompt_for_query(rt, current_room, daypart, person, said)
     };
     let runtime_context = default_prompt
         .strip_prefix(&prefix)
@@ -4611,7 +4950,7 @@ pub fn prompt_template_fields(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("Unrecognized speaker")
         .to_string();
-    let memory = memory_digest(rt, current_room, person, whole_house);
+    let memory = memory_digest(rt, current_room, person, said, whole_house);
     vec![
         PromptTemplateField {
             name: "runtime_context",
@@ -4700,10 +5039,18 @@ fn memory_digest(
     rt: &Runtime,
     current_room: Option<RoomId>,
     person: Option<&str>,
+    said: Option<&str>,
     whole_house: bool,
 ) -> String {
     use crate::house::working_memory::MemorySubject;
     let mut lines = Vec::new();
+    let utterance = format!(" {} ", norm(said.unwrap_or_default()).trim());
+    let mentioned = |names: &[String]| {
+        names.iter().any(|name| {
+            let name = norm(name);
+            !name.is_empty() && utterance.contains(&format!(" {name} "))
+        })
+    };
     for memory in rt.project.active_memories(person) {
         // Old project files may still contain executable intent records until restore migration
         // saves the cleaned project. They are never household knowledge or prompt context.
@@ -4713,15 +5060,24 @@ fn memory_digest(
         let relevant = whole_house
             || match &memory.subject {
                 MemorySubject::House | MemorySubject::Person(_) => true,
-                MemorySubject::Room(id) => Some(*id) == current_room,
+                MemorySubject::Room(id) => Some(*id) == current_room
+                    || rt.project.room(*id).is_some_and(|room| {
+                        mentioned(&[vec![room.title.clone()], room.aliases.clone()].concat())
+                    }),
                 MemorySubject::Device(id) => current_room.is_some_and(|room| {
                     rt.project.bindings.iter().any(|binding| {
                         binding.device == *id && rt.project.room_of(binding.id) == Some(room)
                     })
+                }) || rt.project.device(*id).is_some_and(|device| {
+                    mentioned(&[
+                        vec![device.name.clone()],
+                        device.context.aliases.clone(),
+                    ].concat())
                 }),
                 MemorySubject::Scene(id) => rt.project.scene(*id).is_some_and(|scene| {
                     scene.rooms.is_empty()
                         || current_room.is_some_and(|room| scene.rooms.contains(&room))
+                        || mentioned(std::slice::from_ref(&scene.title))
                 }),
             };
         if !relevant {
@@ -4773,10 +5129,11 @@ fn memory_digest(
             })
             .collect::<Vec<_>>()
             .join(",");
+        let value = serde_json::to_string(&memory.value).unwrap_or_else(|_| "null".into());
         let suffix = if applies.is_empty() {
-            String::new()
+            format!("; value={value}")
         } else {
-            format!("; applies {applies}")
+            format!("; value={value}; applies {applies}")
         };
         lines.push(format!(
             "[memory:{} {} {} {}] {}{}",
@@ -4807,6 +5164,16 @@ pub fn system_prompt_for(
     current_room: Option<RoomId>,
     daypart: Option<Daypart>,
     person: Option<&str>,
+) -> String {
+    system_prompt_for_query(rt, current_room, daypart, person, None)
+}
+
+pub fn system_prompt_for_query(
+    rt: &Runtime,
+    current_room: Option<RoomId>,
+    daypart: Option<Daypart>,
+    person: Option<&str>,
+    said: Option<&str>,
 ) -> String {
     let mut p = prompt_prefix(false);
     // Volatile from here down, so everything above stays byte-identical between turns and
@@ -4842,7 +5209,7 @@ pub fn system_prompt_for(
     } else {
         p.push_str("\nThe microphone did not recognize the speaker.");
     }
-    p.push_str(&memory_digest(rt, current_room, person, false));
+    p.push_str(&memory_digest(rt, current_room, person, said, false));
     p
 }
 
@@ -4878,6 +5245,16 @@ pub fn house_prompt_for(
     current_room: Option<RoomId>,
     daypart: Option<Daypart>,
     person: Option<&str>,
+) -> String {
+    house_prompt_for_query(rt, current_room, daypart, person, None)
+}
+
+pub fn house_prompt_for_query(
+    rt: &Runtime,
+    current_room: Option<RoomId>,
+    daypart: Option<Daypart>,
+    person: Option<&str>,
+    said: Option<&str>,
 ) -> String {
     let mut p = prompt_prefix(true);
 
@@ -4967,7 +5344,7 @@ pub fn house_prompt_for(
             homeless.join(", ")
         );
     }
-    p.push_str(&memory_digest(rt, current_room, person, true));
+    p.push_str(&memory_digest(rt, current_room, person, said, true));
     p
 }
 
@@ -5369,5 +5746,21 @@ mod resolve_tests {
     fn two_words_that_only_look_alike_stay_different_words() {
         assert_eq!(score("Kitchen Sensor", "kitten censor"), 0);
         assert_eq!(score("Porch Lamp", "porch lock"), 20 + 1);
+    }
+
+    #[test]
+    fn model_event_receipts_redact_provider_credentials() {
+        let events = json!([{"Http": {"request": {"headers": [
+            ["content-type", "application/json"],
+            ["hue-application-key", "private-value"],
+            ["authorization", "Bearer private-value"]
+        ]}}}]);
+
+        let safe = model_events(&events);
+
+        assert_eq!(safe[0]["Http"]["request"]["headers"][0][1], "application/json");
+        assert_eq!(safe[0]["Http"]["request"]["headers"][1][1], "[redacted]");
+        assert_eq!(safe[0]["Http"]["request"]["headers"][2][1], "[redacted]");
+        assert!(!safe.to_string().contains("private-value"));
     }
 }

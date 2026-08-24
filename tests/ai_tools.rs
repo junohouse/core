@@ -82,6 +82,73 @@ fn every_advertised_tool_declares_its_harness_mode_from_core() {
 }
 
 #[test]
+fn the_model_room_listing_does_not_repeat_every_device_contract() {
+    let mut rt = house();
+    let room = rt.project.add_room("hall", "Hall");
+    let binding = rt.project.bindings[0].id;
+    rt.project.assign(room, binding);
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall { name: "list_rooms".into(), arguments: serde_json::json!({}) },
+        &ai::Ctx::room_only(None),
+    );
+    let listed = &out["rooms"][0];
+
+    assert_eq!(listed["room"], "Hall", "{out}");
+    assert_eq!(listed["devices"], 1, "{out}");
+    assert!(listed.get("device_names").is_none(), "model listing leaked its parser directory: {out}");
+    assert!(listed.get("device_directory").is_none(), "model listing leaked full contracts: {out}");
+}
+
+#[test]
+fn scene_listing_is_room_scoped_and_full_preview_is_explicit() {
+    let mut rt = house();
+    let room = rt.project.add_room("hall", "Hall");
+    let binding = rt.project.bindings[0].id;
+    rt.project.assign(room, binding);
+    let cx = ai::Ctx::room_only(Some(room));
+    let on = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "room_command".into(),
+            arguments: serde_json::json!({
+                "room_id": room, "command": "all_lights_on", "args": { "level": 35 },
+            }),
+        },
+        &cx,
+    );
+    assert_eq!(on["ok"], true, "{on}");
+    let saved = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({ "name": "Evening" }),
+        },
+        &cx,
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let listed = ai::execute(
+        &mut rt,
+        &ai::ToolCall { name: "list_scenes".into(), arguments: serde_json::json!({}) },
+        &cx,
+    );
+    assert_eq!(listed["scenes"].as_array().map(Vec::len), Some(1), "{listed}");
+    assert!(listed["scenes"][0].get("preview").is_none(), "summary leaked a full preview: {listed}");
+
+    let detailed = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "list_scenes".into(),
+            arguments: serde_json::json!({ "scene": "Evening", "detail": true }),
+        },
+        &cx,
+    );
+    assert!(detailed["scenes"][0].get("preview").is_some(), "explicit detail lost its preview: {detailed}");
+}
+
+#[test]
 fn an_unknown_tool_is_refused_not_ignored() {
     let mut rt = runtime();
     let call = ai::ToolCall {
@@ -123,6 +190,27 @@ fn trusted_room_controls_use_stable_id_after_the_display_name_changes() {
         rt.state_of(binding).and_then(|state| state.get("on")),
         Some(&Value::Bool(false))
     );
+}
+
+#[test]
+fn a_room_command_that_did_nothing_is_not_reported_as_success() {
+    let mut rt = runtime();
+    let room = rt.project.add_room("empty", "Empty Room");
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "room_command".into(),
+            arguments: serde_json::json!({
+                "room_id": room,
+                "command": "all_lights_on",
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert!(ai::failed(&out), "zero actions must not produce a green receipt: {out}");
+    assert!(out.get("error").is_some(), "the model needs a reason it can act on: {out}");
 }
 
 #[test]
@@ -301,13 +389,15 @@ fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
         .find(|binding| binding.name == "Hall Light")
         .map(|binding| binding.id)
         .unwrap();
+    let room = rt.project.add_room("hall", "Hall");
+    rt.project.assign(room, light);
     let before = rt.state_of(light).cloned();
     let created = ai::execute(
         &mut rt,
         &ai::ToolCall {
             name: "save_scene".into(),
             arguments: serde_json::json!({
-                "name": "Evening", "rooms": [],
+                "name": "Evening", "room": "Hall",
                 "lights": [{ "device": "Hall Light", "level": 35 }],
             }),
         },
@@ -338,6 +428,31 @@ fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
     assert_eq!(rt.project.scenes[0].id, id);
     assert_eq!(rt.project.scenes[0].title, "Late Evening");
     assert_eq!(rt.project.scenes[0].steps[0].args["level"], 18);
+
+    let changed = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "device_command".into(),
+            arguments: serde_json::json!({
+                "device": "Hall Light", "command": "set_level", "args": {"level": 7}
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(changed["ok"], true, "{changed}");
+    let captured = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({"scene": id.to_string()}),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert_eq!(captured["ok"], true, "{captured}");
+    assert_eq!(rt.project.scenes.len(), 1);
+    assert_eq!(rt.project.scenes[0].id, id);
+    assert!(rt.project.scenes[0].steps.iter().any(|step|
+        step.binding == light && step.command == "set_level" && step.args["level"] == 7));
 }
 
 #[test]
@@ -409,6 +524,47 @@ fn every_tool_is_described_and_schemad() {
             }
         }
     }
+}
+
+#[test]
+fn room_command_schema_lists_every_runtime_command() {
+    let listed = ai::tools();
+    let commands = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "room_command")
+        .unwrap()["function"]["parameters"]["properties"]["command"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let runtime = Runtime::COMMANDS
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect::<Vec<_>>();
+
+    assert_eq!(commands, runtime);
+}
+
+#[test]
+fn upsert_memory_schema_exposes_the_supported_identity_update() {
+    let listed = ai::tools();
+    let memory = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "upsert_memory")
+        .unwrap();
+
+    assert_eq!(
+        memory["function"]["parameters"]["properties"]["id"]["type"],
+        "integer"
+    );
+    assert!(memory["function"]["parameters"]["required"]
+        .as_array()
+        .is_some_and(|required| required.iter().any(|field| field == "applies_to")));
 }
 
 /// MCP and OpenAI are two renderings of one registry. If they ever stop agreeing, a client
@@ -940,6 +1096,8 @@ fn editable_default_templates_render_exactly_the_built_in_prompts() {
     let local = ai::render_prompt_template(&ai::prompt_template(false), &local_fields)
         .expect("the default room template renders");
     assert_eq!(local, ai::system_prompt_for(&rt, room, None, Some("Sam")));
+    assert!(local.contains("apply the matching ACTIVE MEMORY"));
+    assert!(local.contains("do not store the absent person's preference"));
 
     let house_fields = ai::prompt_template_fields(&rt, room, None, Some("Sam"), true);
     let whole_house = ai::render_prompt_template(&ai::prompt_template(true), &house_fields)
@@ -967,36 +1125,34 @@ fn editable_prompt_templates_reject_unknown_or_unclosed_fields() {
 }
 
 #[test]
-fn both_tiers_infer_only_low_risk_comfort_from_environmental_cues() {
+fn the_house_tier_infers_low_risk_comfort_from_environmental_cues() {
     let rt = house();
     let local = junod::api::ai::system_prompt(&rt, None, None);
     let upstairs = junod::api::ai::house_prompt(&rt, None, None);
-    for prompt in [&local, &upstairs] {
-        assert!(prompt.contains("IMPLIED ENVIRONMENTAL INTENT"), "{prompt}");
-        assert!(prompt.contains("good morning"), "{prompt}");
-        assert!(prompt.contains("LIVE device and sensor states"), "{prompt}");
-        assert!(prompt.contains("Never infer an unlock"), "{prompt}");
-        assert!(
-            prompt.contains("Do not touch another room from a social cue"),
-            "{prompt}"
-        );
-    }
+    assert!(!local.contains("IMPLIED ENVIRONMENTAL INTENT"), "{local}");
+    assert!(upstairs.contains("IMPLIED ENVIRONMENTAL INTENT"), "{upstairs}");
+    assert!(upstairs.contains("good morning"), "{upstairs}");
+    assert!(upstairs.contains("LIVE device and sensor states"), "{upstairs}");
+    assert!(upstairs.contains("Never infer an unlock"), "{upstairs}");
+    assert!(
+        upstairs.contains("Do not touch another room from a social cue"),
+        "{upstairs}"
+    );
 }
 
 #[test]
-fn both_tiers_reason_from_immediate_goals_without_requiring_device_words() {
+fn the_house_tier_has_detailed_goal_reasoning_and_the_local_tier_stays_compact() {
     let rt = house();
     let local = junod::api::ai::system_prompt(&rt, None, None);
     let upstairs = junod::api::ai::house_prompt(&rt, None, None);
-    for prompt in [&local, &upstairs] {
-        assert!(prompt.contains("GOAL-ORIENTED ACTIVITY"), "{prompt}");
-        assert!(prompt.contains("I gotta pee"), "{prompt}");
-        assert!(prompt.contains("practical end goal"), "{prompt}");
-        assert!(prompt.contains("necessary transit rooms"), "{prompt}");
-        assert!(prompt.contains("schedule_actions once"), "{prompt}");
-        assert!(prompt.contains("Keep the destination lit"), "{prompt}");
-        assert!(prompt.contains("distinct from a social cue"), "{prompt}");
-    }
+    assert!(local.len() < 6_000, "local prompt grew to {} chars", local.len());
+    assert!(local.contains("make the destination usable"), "{local}");
+    assert!(local.contains("one-time scheduled action"), "{local}");
+    assert!(!local.contains("GOAL-ORIENTED ACTIVITY"), "{local}");
+    assert!(upstairs.contains("GOAL-ORIENTED ACTIVITY"), "{upstairs}");
+    assert!(upstairs.contains("I gotta pee"), "{upstairs}");
+    assert!(upstairs.contains("necessary transit rooms"), "{upstairs}");
+    assert!(upstairs.contains("schedule_actions once"), "{upstairs}");
 }
 
 #[test]
@@ -1518,7 +1674,7 @@ fn active_memory_enters_the_prompt_but_audit_conversation_does_not() {
                 kind: MemoryKind::Preference,
                 key: "lighting.night_level".into(),
                 value: serde_json::json!(20),
-                summary: "Use 20 percent lighting at night".into(),
+                summary: "Use soft lighting at night".into(),
                 applies_to: vec![],
                 source: MemorySource::Explicit,
             },
@@ -1538,9 +1694,200 @@ fn active_memory_enters_the_prompt_but_audit_conversation_does_not() {
         .unwrap();
 
     let prompt = ai::house_prompt_for(&rt, None, None, None);
-    assert!(prompt.contains("Use 20 percent lighting at night"));
+    assert!(prompt.contains("Use soft lighting at night"));
+    assert!(prompt.contains("value=20"));
     assert!(prompt.contains("memory:"));
     assert!(!prompt.contains("private audit sentence"));
+}
+
+#[test]
+fn memory_subject_kind_is_inferred_from_an_exact_subject_name() {
+    use junod::house::working_memory::MemorySubject;
+    let store = junod::house::store::Store::memory().expect("a store");
+    let mut rt = runtime();
+    let bedroom = rt.project.add_room("bedroom", "Bedroom");
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "upsert_memory".into(),
+            arguments: serde_json::json!({
+                "kind": "preference",
+                "key": "lighting.night_level",
+                "value": 15,
+                "summary": "Bedroom is 15 percent after nine",
+                "scope": "personal",
+                "subject": "Bedroom"
+            }),
+        },
+        &ai::Ctx {
+            room: Some(bedroom),
+            surface: junod::runtime::Surface::Ui,
+            store: Some(&store),
+            person: Some("Sam".into()),
+            evidence: None,
+        },
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(rt.project.memories[0].subject, MemorySubject::Room(bedroom));
+}
+
+#[test]
+fn broad_daypart_words_fill_empty_memory_applicability_without_inventing_a_clock() {
+    use junod::house::working_memory::{EvidenceMessage, EvidenceRole, MemoryEvidence};
+    let store = junod::house::store::Store::memory().expect("a store");
+    let mut rt = runtime();
+    let living = rt.project.add_room("living_room", "Living Room");
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "upsert_memory".into(),
+            arguments: serde_json::json!({
+                "kind": "preference", "key": "reading.lighting", "value": 25,
+                "summary": "Soft light works for reading", "scope": "personal",
+                "subject": "Living Room", "applies_to": [{
+                    "tool": "living_room", "time_range": ["21:00", "05:00"]
+                }]
+            }),
+        },
+        &ai::Ctx {
+            room: Some(living),
+            surface: junod::runtime::Surface::Voice,
+            store: Some(&store),
+            person: Some("Sam".into()),
+            evidence: Some(MemoryEvidence {
+                at: 1, surface: "voice".into(), person: Some("Sam".into()),
+                room: Some("living_room".into()), session_id: Some("test".into()),
+                messages: vec![EvidenceMessage { role: EvidenceRole::User,
+                    content: "I love reading like this late at night—soft, but clear".into() }],
+            }),
+        },
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(rt.project.memories[0].applies_to[0].dayparts, ["night"]);
+    assert!(rt.project.memories[0].applies_to[0].time_range.is_empty());
+    assert!(rt.project.memories[0].applies_to[0].tool.is_empty());
+}
+
+#[test]
+fn stated_clock_wording_preserves_exact_memory_applicability() {
+    use junod::house::working_memory::{EvidenceMessage, EvidenceRole, MemoryEvidence};
+    let store = junod::house::store::Store::memory().expect("a store");
+    let mut rt = runtime();
+    let bedroom = rt.project.add_room("bedroom", "Bedroom");
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "upsert_memory".into(),
+            arguments: serde_json::json!({
+                "kind": "preference", "key": "winding_down.lighting", "value": 15,
+                "summary": "Soft light works after nine", "scope": "personal",
+                "subject": "Bedroom", "applies_to": [{
+                    "time_range": ["21:00", "05:00"]
+                }]
+            }),
+        },
+        &ai::Ctx {
+            room: Some(bedroom), surface: junod::runtime::Surface::Voice,
+            store: Some(&store), person: Some("Sam".into()),
+            evidence: Some(MemoryEvidence {
+                at: 1, surface: "voice".into(), person: Some("Sam".into()),
+                room: Some("bedroom".into()), session_id: Some("test".into()),
+                messages: vec![EvidenceMessage { role: EvidenceRole::User,
+                    content: "I like this when winding down after nine".into() }],
+            }),
+        },
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(rt.project.memories[0].applies_to[0].time_range, ["21:00", "05:00"]);
+}
+
+#[test]
+fn reordered_equivalent_memory_keys_update_one_record() {
+    let store = junod::house::store::Store::memory().expect("a store");
+    let mut rt = runtime();
+    let living = rt.project.add_room("living_room", "Living Room");
+    let cx = ai::Ctx {
+        room: Some(living),
+        surface: junod::runtime::Surface::Ui,
+        store: Some(&store),
+        person: Some("Sam".into()),
+        evidence: None,
+    };
+    let remember = |rt: &mut Runtime, key: &str, value: u8| {
+        ai::execute(
+            rt,
+            &ai::ToolCall {
+                name: "upsert_memory".into(),
+                arguments: serde_json::json!({
+                    "kind": "preference", "key": key, "value": value,
+                    "summary": format!("Living Room is {value}% at night"),
+                    "scope": "household", "subject": "Living Room"
+                }),
+            },
+            &cx,
+        )
+    };
+
+    assert_eq!(remember(&mut rt, "living_room.night_lighting", 30)["ok"], true);
+    assert_eq!(remember(&mut rt, "lighting.nighttime.living_room", 10)["ok"], true);
+    let omitted_subject = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "upsert_memory".into(),
+            arguments: serde_json::json!({
+                "kind": "preference", "key": "lighting.night_level", "value": 7,
+                "summary": "Living Room lights are 7% at night", "scope": "household",
+                "applies_to": [{"dayparts": ["night"]}]
+            }),
+        },
+        &cx,
+    );
+    assert_eq!(omitted_subject["ok"], true, "{omitted_subject}");
+
+    assert_eq!(rt.project.memories.len(), 1);
+    assert_eq!(rt.project.memories[0].value, serde_json::json!(7));
+    assert_eq!(rt.project.memories[0].key, "lighting.night_level");
+}
+
+#[test]
+fn a_named_room_in_the_utterance_selects_its_memory_without_copying_the_utterance() {
+    use junod::house::working_memory::*;
+    let mut rt = runtime();
+    let living = rt.project.add_room("living", "Living Room");
+    let bedroom = rt.project.add_room("bedroom", "Bedroom");
+    rt.project
+        .upsert_memory(
+            MemoryWrite {
+                id: None,
+                scope: MemoryScope::Household,
+                person: None,
+                subject: MemorySubject::Room(bedroom),
+                kind: MemoryKind::Preference,
+                key: "lighting.night_level".into(),
+                value: serde_json::json!(20),
+                summary: "Bedroom night lighting is 20 percent".into(),
+                applies_to: vec![],
+                source: MemorySource::Explicit,
+            },
+            None,
+            1,
+        )
+        .unwrap();
+
+    let ordinary = ai::system_prompt_for(&rt, Some(living), None, None);
+    assert!(!ordinary.contains("Bedroom night lighting"), "{ordinary}");
+    let selected = ai::system_prompt_for_query(
+        &rt,
+        Some(living),
+        None,
+        None,
+        Some("How do we like the Bedroom at night?"),
+    );
+    assert!(selected.contains("Bedroom night lighting is 20 percent"), "{selected}");
+    assert!(!selected.contains("How do we like"), "the utterance itself leaked into the prompt");
 }
 
 #[test]

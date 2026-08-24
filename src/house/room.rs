@@ -1495,9 +1495,10 @@ impl Runtime {
         // Borrowed scenes always recall their untouched provider resource. Juno scenes opt into
         // the same one-request path when native animation/effects are enabled. Core never tries
         // to reproduce a dynamic palette with repeated REST commands.
-        if document.authority == crate::house::scene::SceneAuthority::Borrowed
+        if (document.authority == crate::house::scene::SceneAuthority::Borrowed
             || document.animation.enabled
-            || mode == SceneRecall::Dynamic
+            || mode == SceneRecall::Dynamic)
+            && !self.testing_mode()
         {
             match self.scene_native(scene, SceneOperation::Recall { mode }) {
                 Ok((response, events))
@@ -1525,6 +1526,11 @@ impl Runtime {
             }
             return outcome;
         }
+
+        // Isolated test sessions must never emit a provider request. Borrowed scenes carry the
+        // exact device steps used by preview/deployment, so applying those steps to dummy state
+        // is both safe and faithful. An empty borrowed scene produces an empty outcome, which the
+        // AI surface reports as a failure rather than a green receipt for no state change.
 
         for step in document.steps {
             let Some(name) = self.project.binding(step.binding).map(|b| b.name.clone()) else {

@@ -131,6 +131,13 @@ enum Cmd {
         /// saved, and `--data` is how you keep more than one of these.
         #[arg(long)]
         demo: bool,
+        /// Load the saved house and driver contracts without starting physical adapters.
+        ///
+        /// Intended for isolated test-session hosts built from a copied project. Requests tagged
+        /// with `x-juno-test-session` still run through Core's contract simulator, while the
+        /// untagged copied runtime remains a static snapshot and never connects to hardware.
+        #[arg(long)]
+        offline: bool,
         /// Do not start the configurator alongside the controller.
         ///
         /// For a controller that is not being configured from this machine — an appliance, or
@@ -501,6 +508,7 @@ fn main() -> Result<()> {
             data,
             drivers,
             demo,
+            offline,
             no_ui,
             channel,
         } => {
@@ -596,7 +604,7 @@ fn main() -> Result<()> {
             }
 
             let devices = rt.project.devices.len();
-            if devices > 0 {
+            if devices > 0 && !offline {
                 // Ask everything where it stands rather than trusting saved state: the house
                 // kept running while the controller was down.
                 let _ = rt.bind_all();
