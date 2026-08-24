@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Info, Plus } from "lucide-react";
+import { Cpu, Info, Plus } from "lucide-react";
 import { api, type CatalogDriver, type Driver, type Project, type Sighting } from "../../api";
 import { activate, toggleIn } from "../../lib/ui";
 import { Tip, useDialog } from "../../components/Dialogs";
@@ -127,7 +127,7 @@ function matches(d: CatalogDriver, on: Set<Filter>): boolean {
 }
 
 export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd, onAdoptFound,
-                               onPlus, showDiscovery }: {
+                               onPlus, showDiscovery, onManageDrivers }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
   refresh: () => void;
@@ -137,6 +137,8 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   /** Adopt a find a driver reported rather than one heard on the network — passed straight
    *  through to the discovery list, which is where such a row appears. */
   onAdoptFound?: (s: Sighting) => void;
+  /** Select the project and open its Drivers tab. */
+  onManageDrivers: () => void;
   /** Add a driver straight from its row — the same thing the panel's Add button does. */
   onPlus: (driverId: string) => void;
   /** Bumped when somebody pressed Show on a notification about something on the network. */
@@ -243,7 +245,14 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
     <>
       <Tabs className="panel-tabs" value={tab} onChange={setTab}
             tabs={[{ id: "items" as const, label: "Items" },
-                   { id: "discovery" as const, label: "Discovery" }]} />
+                   { id: "discovery" as const, label: "Discovery" }]}>
+        {/* This list is what a house *could* have; what it already has, and which build, is
+            the Project's Drivers tab. Same subject from the other end, two panels away, and
+            with no link nothing here said the other existed. */}
+        <button className="panel-tabs-link" onClick={onManageDrivers}>
+          <Cpu size={12} /> Manage drivers
+        </button>
+      </Tabs>
 
       {tab === "discovery" ? (
         <DiscoveryPanel

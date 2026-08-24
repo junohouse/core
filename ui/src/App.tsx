@@ -22,7 +22,6 @@ import logo from "./juno-logo.svg";
 // is the component. Same shape as `RuleEditor`'s editor and the floorplan's importer, which
 // were split first and for the same reason.
 const SystemDesign = lazy(() => import("./pages/design/SystemDesign").then((m) => ({ default: m.SystemDesign })));
-const DriversPage = lazy(() => import("./pages/drivers/DriversPage").then((m) => ({ default: m.DriversPage })));
 const AutomationsPage = lazy(() => import("./pages/automations/AutomationsPage").then((m) => ({ default: m.AutomationsPage })));
 const LogsPage = lazy(() => import("./pages/logs/LogsPage").then((m) => ({ default: m.LogsPage })));
 const WorldModelPage = lazy(() => import("./pages/world/WorldModelPage").then((m) => ({ default: m.WorldModelPage })));
@@ -38,7 +37,7 @@ import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simul
 // House Settings is not here: a house's name, position, clock and backup are properties of the
 // project, and they live on the Project selection in System Design — see `ProjectProperties`.
 type View = "design" | "world" | "scenes" | "automations" | "ai" | "people" | "network"
-  | "drivers" | "logs";
+  | "logs";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
@@ -51,9 +50,6 @@ const VIEWS: { id: View; label: string }[] = [
   // calling them devices next to a System Design tab full of actual devices is how somebody
   // looks for their dimmer in here.
   { id: "network", label: "Network" },
-  // What the controller has, and which build — see `DriversPage`. Next to Network because both
-  // are about the machinery rather than about the house.
-  { id: "drivers", label: "Drivers" },
   { id: "logs", label: "Logs" },
 ];
 
@@ -172,8 +168,6 @@ export default function App() {
             ? <PeoplePage />
             : view === "network"
             ? <NetworkPage />
-            : view === "drivers"
-            ? <DriversPage />
             : <LogsPage project={project} />}
         </Suspense>
       </div>

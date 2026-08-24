@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { api, type AddressMatch, type HouseSettings, type Project } from "../../../api";
 import { useDialog } from "../../../components/Dialogs";
 import { Tabs, titled } from "../../../components/Tabs";
+import { DriversPage } from "../../drivers/DriversPage";
 import { Row } from "./PropertyRow";
 
 type Draft = {
@@ -14,8 +15,8 @@ type Draft = {
   longitude: string;
 };
 
-const TABS = ["properties", "location", "clock", "backup"] as const;
-type Tab = typeof TABS[number];
+const TABS = ["properties", "location", "clock", "drivers", "backup"] as const;
+export type ProjectTab = typeof TABS[number];
 
 /** The project itself: what it is called, where it is, what time it is there, and the file that
  *  carries all of it away.
@@ -29,8 +30,16 @@ type Tab = typeof TABS[number];
  *
  *  Core is still the source of truth: this and WebUI both write `/house-settings`, and the
  *  project event stream refreshes the other one immediately. */
-export function ProjectProperties({ project, refresh }: { project: Project; refresh: () => void }) {
-  const [tab, setTab] = useState<Tab>("properties");
+export function ProjectProperties({ project, refresh, tab: opened, onTab }: {
+  project: Project; refresh: () => void;
+  /** Which tab to show. Handed down so Items' "Manage drivers" can open this pane *on* the
+   *  drivers tab — selecting the project and landing on Properties would leave somebody
+   *  hunting for the thing the link promised. */
+  tab: ProjectTab;
+  onTab: (tab: ProjectTab) => void;
+}) {
+  const tab = opened;
+  const setTab = onTab;
   const [details, setDetails] = useState(project.house);
   const [draft, setDraft] = useState<Draft>(() => fromSettings(project.house));
   const [busy, setBusy] = useState(false);
@@ -219,6 +228,8 @@ export function ProjectProperties({ project, refresh }: { project: Project; refr
             Running on the controller's own default until a timezone is set here.
           </p>}
       </div>}
+
+      {tab === "drivers" && <DriversPage />}
 
       {tab === "backup" && <div className="panel-body">
         <table className="pg">

@@ -18,6 +18,11 @@ import { goingWith, inUse, list } from "../../lib/drivers";
  *  Current is judged by commit and not by version. Nothing here is released and every driver
  *  tracks `main`, so `version` reads `1.0.0` on every build a house could be running — see
  *  `Release::commit`.
+ *
+ *  A tab on the Project rather than a page of its own: what a controller has installed is a
+ *  property of the project the same way its name and its backup are, and the list of what
+ *  could be added — Items, two panels to the right — is the same subject from the other end.
+ *  Items links straight here.
  */
 export function DriversPage() {
   const [drivers, setDrivers] = useState<Driver[] | null>(null);
@@ -144,17 +149,16 @@ export function DriversPage() {
     }
   }
 
-  if (err) return <div className="pane"><h1>Drivers</h1><p className="err">{err}</p></div>;
-  if (!drivers) return <div className="pane"><p className="empty">Loading…</p></div>;
+  if (err) return <div className="panel-body"><p className="err" style={{ padding: 14 }}>{err}</p></div>;
+  if (!drivers) return <div className="panel-body"><p className="empty">Loading…</p></div>;
 
   const groups = byVendor(drivers, (d) => d.driver_id, (d) => [d.name]);
   const staleDrivers = drivers.filter(isStale);
   const stale = staleDrivers.length;
 
   return (
-    <div className="pane">
-      <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
-        <h1>Drivers</h1>
+    <>
+      <div className="toolbar">
         {/* Only when there is something to update. A permanently disabled button on a page
             where everything is current reads as a feature that is broken. */}
         {staleDrivers.length > 0 && (
@@ -174,7 +178,8 @@ export function DriversPage() {
                  if (f) void upload(f);
                }} />
       </div>
-      <p className="lede">
+      <div className="panel-body">
+      <p className="hint">
         What this controller has, and which build. {drivers.length} installed
         {stale > 0 && <> · <b>{stale} with an update</b></>}. Drop a <code>.junodrv</code> anywhere,
         or use Upload.
@@ -225,7 +230,8 @@ export function DriversPage() {
           ))}
         </div>
       ))}
-    </div>
+      </div>
+    </>
   );
 }
 

@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { Cpu, Download, Link2, PanelsTopLeft, Pencil, Plus, Trash2 } from "lucide-react";
+import { Cpu, Download, Link2, PanelLeftOpen, PanelRightClose, PanelRightOpen,
+         PanelsTopLeft, Pencil, Plus, Trash2 } from "lucide-react";
+// Dragging a divider, remembering where it was left, and collapsing a pane to nothing and back
+// are three things every editor grows and nobody should write twice. This owns all three; the
+// look below is still ours — see `.composer` in `design.css`.
+import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { toast } from "sonner";
 import { api, type Device, type Driver, type Project, type Room } from "../../api";
 import { roomOf } from "../../lib/project";
@@ -12,7 +17,7 @@ import { SystemTree } from "./SystemTree";
 import { visibleDevices } from "./tree";
 import { DeviceProperties } from "./properties/DeviceProperties";
 import { NewRoom } from "./properties/NewRoom";
-import { ProjectProperties } from "./properties/ProjectProperties";
+import { ProjectProperties, type ProjectTab } from "./properties/ProjectProperties";
 import { RoomProperties } from "./properties/RoomProperties";
 
 /** What the properties pane is showing. */
@@ -45,6 +50,16 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
 }) {
   const dialog = useDialog();
   const [sel, setSel] = useState<Sel>({ kind: "project" });
+  // Which tab the Project pane is on. Up here rather than inside that component because Items'
+  // "Manage drivers" opens it — see `onManageDrivers` below.
+  const [projectTab, setProjectTab] = useState<ProjectTab>("properties");
+  const tree = usePanelRef();
+  const items = usePanelRef();
+  const [treeShut, setTreeShut] = useState(false);
+  const [itemsShut, setItemsShut] = useState(false);
+  // Where the dividers were left, per browser. An installer sets these once for the screen
+  // they work on and should not set them again every morning.
+  const layout = useDefaultLayout({ id: "composer", storage: localStorage });
 
   // Whatever is selected can be deleted out from under this — from the context menu, from a
   // bulk remove, or by another tab. Reading it back with a `!` was a lie that blanked the
@@ -554,8 +569,19 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
   }
 
   return (
-    <div className="composer">
-      <SystemTree project={project} sel={sel} marked={marked} expanded={expanded}
+    <Group className="composer" orientation="horizontal" {...layout}>
+      {/* Collapsed to a rail rather than to nothing. A pane that vanishes needs a button
+          somewhere to bring it back, and the only place always on screen is the middle one —
+          where it sat on top of the breadcrumb. A rail is its own way back. */}
+      <Panel id="tree" className="composer-pane" collapsible collapsedSize={27}
+             defaultSize={288} minSize={190} maxSize={480} panelRef={tree}
+             onResize={(size) => setTreeShut(size.inPixels < 40)}>
+      {treeShut
+        ? <button className="composer-rail" title="Show the system tree"
+                  onClick={() => tree.current?.expand()}>
+            <PanelLeftOpen size={13} /><span>System</span>
+          </button>
+        : <SystemTree project={project} sel={sel} marked={marked} expanded={expanded}
                   open={open} openBridges={openBridges}
                   onSelect={setSel} onPick={pickDevice}
                   onExpand={(id) => setExpanded(toggleIn(expanded, id))}
@@ -564,9 +590,13 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                   onMenu={menu.show}
                   onDropDevices={moveDevices} onDropDriver={addTo}
                   onMoveDevices={placeDevices} onMoveRoom={placeRoom}
-                  onDeleteMarked={removeMarked} onAddRoom={() => setNewRoom(true)} />
+                  onDeleteMarked={removeMarked} onAddRoom={() => setNewRoom(true)}
+                  onHide={() => tree.current?.collapse()} />}
+      </Panel>
+      <Separator className="composer-grip" />
 
       {/* ---- properties ------------------------------------------------------------ */}
+      <Panel id="properties" className="composer-pane" minSize={320}>
       <div className="panel">
         {err && <p className="err" style={{ padding: "10px 14px 0" }}>{err}</p>}
         {sel.kind === "room" && selectedRoom
@@ -584,14 +614,37 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                                 onGone={() => setSel({ kind: "project" })}
                                 onOpenDevice={(id) => setSel({ kind: "device", id })}
                                 onRemove={() => removeDevice(selectedDevice)} />
-            : <ProjectProperties project={project} refresh={refresh} />}
+            : <ProjectProperties project={project} refresh={refresh}
+                                 tab={projectTab} onTab={setProjectTab} />}
       </div>
+      </Panel>
+      <Separator className="composer-grip" />
 
       {/* ---- items ----------------------------------------------------------------- */}
-      <div className="panel items">
-        <div className="panel-head"><span className="panel-title">Items</span></div>
+      <Panel id="items" className="composer-pane items" collapsible collapsedSize={27}
+             defaultSize={288} minSize={210} maxSize={520} panelRef={items}
+             onResize={(size) => setItemsShut(size.inPixels < 40)}>
+      {itemsShut
+        ? <button className="composer-rail" title="Show items"
+                  onClick={() => items.current?.expand()}>
+            <PanelRightOpen size={13} /><span>Items</span>
+          </button>
+        : <div className="panel items">
+        <div className="panel-head"><span className="panel-title">Items</span>
+          <span style={{ marginLeft: "auto" }} />
+          <Tip text="Hide items">
+            <button className="icon-btn" aria-label="Hide items"
+                    onClick={() => items.current?.collapse()}>
+              <PanelRightClose size={15} strokeWidth={2} />
+            </button>
+          </Tip>
+        </div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
                       refresh={refresh} onMenu={menu.show} showDiscovery={showDiscovery}
+                      onManageDrivers={() => {
+                        setSel({ kind: "project" });
+                        setProjectTab("drivers");
+                      }}
                       onPlus={(driverId) => addTo(driverId, selectedRoom)}
                       onAdd={async (driverId, foundAt) => {
                         // Read again when it is not in the copy this render is holding: a
@@ -648,7 +701,8 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
             </span>
           </Tip>
         </div>
-      </div>
+      </div>}
+      </Panel>
 
       {menu.open && (
         <ContextMenu x={menu.open.x} y={menu.open.y} items={menuItems()}
@@ -696,6 +750,6 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
           </div>
         </div>
       )}
-    </div>
+    </Group>
   );
 }

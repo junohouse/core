@@ -3,10 +3,29 @@
    catalog of things you can add on the right. Dark rather than Windows gray, because the
    rest of Juno is, but the density and the information architecture are the point. */
 
-.composer { display:grid; grid-template-columns:288px 1fr 288px; height:100%;
-            min-height:0; overflow:hidden; }
-@media (max-width:1100px) { .composer { grid-template-columns:250px 1fr; }
-                            .composer .items { display:none; } }
+/* Three panes with draggable dividers. `react-resizable-panels` owns the dragging, the
+   collapse and the remembered widths — see `SystemDesign` — so this is only what they look
+   like. Widths are pixels rather than fractions: a tree is legible at 240px on any screen,
+   and a percentage makes it 500px on a wide one and unusable on a laptop. */
+.composer { display:flex; height:100%; min-height:0; overflow:hidden; }
+.composer-pane { min-width:0; min-height:0; overflow:hidden; }
+/* The divider. Four pixels wide with a wider invisible reach, because a one-pixel target is
+   the difference between a rule you can drag and a rule you keep missing. */
+.composer-grip { position:relative; flex:none; width:1px; background:var(--line);
+                 cursor:col-resize; }
+.composer-grip::after { content:""; position:absolute; top:0; left:-4px; width:9px;
+                        height:100%; }
+.composer-grip:hover,.composer-grip[data-active] { background:var(--accent); }
+/* What a collapsed pane leaves behind: a full-height strip with its name down it, which is
+   both the label and the way back. */
+.composer-rail { display:flex; align-items:center; gap:9px; width:100%; height:100%;
+                 padding:11px 0; border:0; border-right:1px solid var(--line);
+                 flex-direction:column; background:var(--bar); color:var(--dim); font:inherit;
+                 cursor:pointer; }
+.composer-rail:hover { color:var(--text); background:#ffffff08; }
+.composer-rail span { font-size:10px; text-transform:uppercase; letter-spacing:.1em;
+                      writing-mode:vertical-rl; }
+@media (max-width:1100px) { .composer .items { display:none; } }
 
 .panel { display:flex; flex-direction:column; min-height:0; overflow:hidden;
          border-right:1px solid var(--line); }
@@ -83,6 +102,11 @@
                       color:var(--dim); font:inherit; font-size:12px; padding:7px 12px 5px;
                       cursor:pointer; }
 .detail-tabs button.on { color:var(--text); border-bottom-color:var(--accent); }
+/* A link on a tab strip rather than a tab: it leaves this panel instead of switching it. */
+.panel-tabs-link { display:inline-flex; align-items:center; gap:5px; margin-left:auto;
+                   padding:0 11px; border:0; background:transparent; color:var(--dim);
+                   font:inherit; font-size:10.5px; cursor:pointer; }
+.panel-tabs-link:hover { color:var(--accent); }
 
 /* A device that was put in without being set up. Loud enough to answer, quiet enough to
    ignore while three more are being added. */

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { House, Plus, Router, TriangleAlert, Wand2 } from "lucide-react";
+import { House, PanelLeftClose, Plus, Router, TriangleAlert, Wand2 } from "lucide-react";
 import type { Device, Project, Room } from "../../api";
 import {
   DEVICE_DRAG, ROOM_DRAG, dragPayload, draggedDevices, draggedRoom, roomPayload,
@@ -60,7 +60,7 @@ const carrying = (e: React.DragEvent) =>
 export function SystemTree({
   project, sel, marked, expanded, open, openBridges,
   onSelect, onPick, onExpand, onToggleRoom, onToggleBridges, onMenu,
-  onDropDevices, onDropDriver, onMoveDevices, onMoveRoom, onDeleteMarked, onAddRoom,
+  onDropDevices, onDropDriver, onMoveDevices, onMoveRoom, onDeleteMarked, onAddRoom, onHide,
 }: {
   project: Project;
   sel: Sel;
@@ -83,6 +83,8 @@ export function SystemTree({
   onMoveDevices: (ids: number[], target: number, edge: "before" | "after") => void;
   onMoveRoom: (room: number, target: number, edge: "before" | "after") => void;
   onDeleteMarked: () => void;
+  /** Collapse this pane. The composer owns the panel; this is only the button. */
+  onHide: () => void;
   onAddRoom: () => void;
 }) {
   // A room id, or the project itself. Dropping onto the project rather than into a room is
@@ -131,6 +133,11 @@ export function SystemTree({
       <Tip text="Add room">
         <button className="icon-btn" aria-label="Add room" onClick={onAddRoom}>
           <Plus size={15} strokeWidth={2} />
+        </button>
+      </Tip>
+      <Tip text="Hide the tree">
+        <button className="icon-btn" aria-label="Hide the system tree" onClick={onHide}>
+          <PanelLeftClose size={15} strokeWidth={2} />
         </button>
       </Tip>
     </div>
