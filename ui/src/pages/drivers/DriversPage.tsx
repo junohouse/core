@@ -70,7 +70,12 @@ export function DriversPage() {
 
   const load = useCallback(async () => {
     try {
-      setDrivers((await api.installedDrivers()).drivers ?? []);
+      // Built-ins are not on this page. They ship inside the controller and arrive when it
+      // does — there is no package behind them, nothing in the registry to compare against and
+      // no version of one that is not the version of core already running. A page about what
+      // this controller has fetched should not list the things it could never fetch.
+      const got = (await api.installedDrivers()).drivers ?? [];
+      setDrivers(got.filter((d) => !isBuiltIn(d)));
       setErr(null);
     } catch (e) {
       setErr(String(e));
@@ -153,7 +158,11 @@ export function DriversPage() {
   if (!drivers) return <div className="panel-body"><p className="empty">Loading…</p></div>;
 
   const groups = byVendor(drivers, (d) => d.driver_id, (d) => [d.name]);
-  const staleDrivers = drivers.filter(isStale);
+  // One per package: eleven stale Hue drivers are one download, and installing it eleven times
+  // in a row replaces the same loaded package eleven times to reach the state the first one
+  // already reached.
+  const staleDrivers = drivers.filter(isStale).filter((d, i, all) =>
+    !d.package || all.findIndex((x) => x.package === d.package) === i);
   const stale = staleDrivers.length;
 
   return (
@@ -206,12 +215,23 @@ export function DriversPage() {
                 <span className="sub drv-build">{build(d)}</span>
               </div>
               <div className="drv-acts">
-                <button className={"act" + (isStale(d) ? " primary" : "")}
-                        disabled={!!busy}
-                        onClick={() => void update(d)}>
-                  <Download size={13} strokeWidth={2} />
-                  {isStale(d) ? "Update" : "Refetch"}
-                </button>
+                {/* One fetch per *package*, on the row that speaks for it. The Hue package is a
+                    bridge, five kinds of bulb, three controls and a sensor — one file, one
+                    version, one download — and a Refetch button on each of the eleven offered
+                    eleven ways to do the same thing and implied they could drift apart. A driver
+                    with no package behind it is its own, which is right for a sideload. */}
+                {speaksFor(d, g.entries) && (
+                  <button className={"act" + (isStale(d) ? " primary" : "")}
+                          disabled={!!busy}
+                          title={siblings(d, g.entries) > 1
+                            ? `${siblings(d, g.entries)} drivers, one package`
+                            : undefined}
+                          onClick={() => void update(d)}>
+                    <Download size={13} strokeWidth={2} />
+                    {isStale(d) ? "Update" : "Refetch"}
+                    {siblings(d, g.entries) > 1 && ` (${siblings(d, g.entries)})`}
+                  </button>
+                )}
                 {/* Refused by core while anything still uses it, which is the right way round —
                     a project full of devices whose driver has gone is not recoverable from
                     here. Disabled rather than hidden, so the count explains why. Counted over
@@ -241,7 +261,31 @@ export function DriversPage() {
  *  by hand: any of those leaves one side empty, and "unknown" is not "stale" — badging those as
  *  out of date would be telling somebody to fix something nobody can see. */
 function isStale(d: Driver): boolean {
+  if (isBuiltIn(d)) return false;
   return !!d.commit && !!d.latest_commit && d.commit !== d.latest_commit;
+}
+
+/** Whether this row carries the fetch action for the package it came out of.
+ *
+ *  A package is installed and removed whole — see `Available.package` — so fetching it from any
+ *  one of its drivers fetches all of them. The first row of a package is the one that says so.
+ *  A driver with no package speaks for itself, which is what a sideload is. */
+function speaksFor(d: Driver, group: Driver[]): boolean {
+  if (!d.package) return true;
+  return group.find((x) => x.package === d.package)?.driver_id === d.driver_id;
+}
+
+/** How many drivers in this group came out of the same package, this one included. */
+function siblings(d: Driver, group: Driver[]): number {
+  return d.package ? group.filter((x) => x.package === d.package).length : 1;
+}
+
+/** Shipped inside the controller rather than fetched.
+ *
+ *  A built-in has no package behind it and no registry entry to compare against, so it is never
+ *  stale and there is nothing to refetch: it changes when core does. */
+function isBuiltIn(d: Driver): boolean {
+  return d.origin === "built-in";
 }
 
 /** The build, short enough to read and long enough to tell two apart. */
