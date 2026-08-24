@@ -896,6 +896,10 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // Whether each device answered at all, which is a different question from what it
         // said. An HTTP error counts as reached: a television replying 403 is plugged in.
         let mut reached: Vec<(DeviceId, bool)> = Vec::new();
+        // Every request's outcome, health-bearing or not. Reachability is one question — is this
+        // device there — and pacing is another: a request that keeps failing should stop being
+        // made every few seconds whether or not its failure condemns anything.
+        let mut answered: Vec<(DeviceId, bool)> = Vec::new();
         for (device, tag, result) in convert_all(&images) {
             let mut args = Args::new();
             args.insert("tag".into(), json!(tag));
@@ -942,6 +946,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     args.insert("url".into(), json!(url));
                     args.insert("method".into(), json!(method));
                     replies.push((device, "http_response", args));
+                    answered.push((device, true));
                     if health {
                         reached.push((device, true));
                     }
@@ -955,6 +960,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     // Unless the request was never about the device. A screen's audio player is
                     // a second daemon on the same box, and with it stopped the only request core
                     // made failed — which reported a working screen as one it could not reach.
+                    answered.push((device, false));
                     if health {
                         reached.push((device, false));
                     }
@@ -994,13 +1000,20 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // Reachability first, and under its own lock, because it has to be recorded even when
         // nothing came back — a round where every request failed has no replies at all, and
         // that is precisely the round that means a device has gone.
-        if !reached.is_empty() {
+        if !reached.is_empty() || !answered.is_empty() {
             let mut rt = rt.lock();
-            for (device, answered) in reached {
-                if answered {
+            for (device, ok) in reached {
+                if ok {
                     rt.note_reachable(device);
                 } else {
                     rt.note_unreachable(device, "no answer");
+                }
+            }
+            for (device, ok) in answered {
+                if ok {
+                    rt.note_request_answered(device);
+                } else {
+                    rt.note_request_failed(device);
                 }
             }
         }

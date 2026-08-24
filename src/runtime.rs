@@ -363,6 +363,11 @@ pub(crate) struct LoadedDriver {
 const RETRY_BIND: std::time::Duration = std::time::Duration::from_secs(5);
 const RETRY_BIND_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The longest a poll is allowed to back off to. Five minutes, for the same reason a bind retry
+/// stops there: something unplugged should not be asked all afternoon, and something plugged back
+/// in should not wait an hour to be noticed.
+const POLL_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub struct Runtime {
     pub proxies: ProxyRegistry,
     pub project: Project,
@@ -469,6 +474,13 @@ pub struct Runtime {
     /// in here when a request to it fails at the transport — refused, timed out, no route —
     /// and leaves the moment anything from it arrives.
     unreachable_since: BTreeMap<DeviceId, std::time::Instant>,
+    /// Consecutive polls of a device that came back with nothing.
+    ///
+    /// Only the poll's own pacing, which is why it is not `unreachable_since`: a request may fail
+    /// without the device being gone — a screen's audio player is a second daemon on the same box
+    /// — and that request should still stop being made every ten seconds. Cleared by anything
+    /// answering.
+    poll_misses: BTreeMap<DeviceId, u32>,
     /// Devices whose last `on_bind` failed, and when to ask them again.
     ///
     /// Startup asks every device where it stands rather than trusting saved state, because the
@@ -729,6 +741,7 @@ impl Runtime {
             next_poll: BTreeMap::new(),
             rebind_at: BTreeMap::new(),
             unreachable_since: BTreeMap::new(),
+            poll_misses: BTreeMap::new(),
             last_schedule_minute: None,
             journal: VecDeque::new(),
             notifications: VecDeque::new(),
@@ -2831,6 +2844,17 @@ impl Runtime {
     ///
     /// Recorded once. A bridge that has been off for a week must not write a line a second
     /// into the log, and "since when" is the useful half of this anyway.
+    /// A request to this device came back with nothing. Paces the poll and nothing else.
+    pub fn note_request_failed(&mut self, device: DeviceId) {
+        *self.poll_misses.entry(device).or_insert(0) += 1;
+    }
+
+    /// Something answered. Whatever it was, the device is talking, so the poll goes back to the
+    /// interval its driver asked for.
+    pub fn note_request_answered(&mut self, device: DeviceId) {
+        self.poll_misses.remove(&device);
+    }
+
     pub fn note_unreachable(&mut self, device: DeviceId, why: &str) {
         if !self.unreachable_since.contains_key(&device) {
             self.unreachable_since
@@ -2941,8 +2965,17 @@ impl Runtime {
         }
 
         for (device, seconds) in due {
-            self.next_poll
-                .insert(device, now + std::time::Duration::from_secs(seconds));
+            // Doubling per consecutive failure, up to five minutes, and back to the declared
+            // interval the moment anything answers.
+            //
+            // A poll had no backoff at all: a screen whose audio player is stopped refused the
+            // same request every ten seconds, forever, and wrote a line about it every time. The
+            // controller survives that; the log does not, and neither does anybody reading it.
+            let missed = self.poll_misses.get(&device).copied().unwrap_or(0);
+            let wait = std::time::Duration::from_secs(seconds)
+                .saturating_mul(2u32.saturating_pow(missed.min(6)))
+                .min(POLL_MAX);
+            self.next_poll.insert(device, now + wait);
             // A poll asks a device where it stands. Anything it reports is the house's own
             // news, however it was changed — usually by a person at the wall, which is
             // precisely what a habit is made of.
