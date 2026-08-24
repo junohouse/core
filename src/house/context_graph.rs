@@ -608,6 +608,24 @@ impl ContextGraph {
             }
         }
 
+        // Standing behavior is canonical house state just like a scene. Project it into the
+        // same graph so test/evaluation clients and reasoning surfaces do not have to infer a
+        // successfully created rule from a transient tool receipt. Rules belong to the house;
+        // their serialized trigger/actions retain exact room and binding identities.
+        for automation in rt.automations() {
+            let id = format!("automation:{}", automation.id);
+            builder.node(id.clone(), "automation");
+            builder.attr(&id, "name", automation.name.clone());
+            builder.attr(&id, "enabled", automation.enabled);
+            builder.attr(&id, "created_by", automation.created_by.clone());
+            builder.attr(&id, "runs", automation.runs);
+            builder.attr(&id, "last_run", value_object(&automation.last_run));
+            builder.attr(&id, "trigger", value_object(&automation.triggers));
+            builder.attr(&id, "condition", value_object(&automation.conditions));
+            builder.attr(&id, "action", value_object(&automation.actions));
+            builder.edge("house", Relation::Contains, id);
+        }
+
         // Approved notes only. Pending and rejected prose lives in the review table, not here.
         for note in &rt.project.context_notes {
             if !builder.nodes.contains_key(&note.subject) {
@@ -896,6 +914,47 @@ mod tests {
         let digest = room_sightline_digest_from(&rt, &graph, kitchen).unwrap();
         assert!(digest.contains("Dining Pendant"), "{digest}");
         assert!(digest.contains("on 65%"), "{digest}");
+    }
+
+    #[test]
+    fn graph_projects_active_automations_as_canonical_house_state() {
+        use crate::house::automation::{Action, Automation, Trigger};
+        let (mut rt, kitchen, _) = open_plan();
+        let automation = rt
+            .add_automation(Automation {
+                id: 0,
+                name: "Gentle morning".into(),
+                enabled: true,
+                triggers: vec![Trigger::Time {
+                    at: "07:00".into(),
+                    days: vec![],
+                }],
+                conditions: vec![],
+                actions: vec![Action::Room {
+                    room: kitchen,
+                    command: "all_lights_on".into(),
+                    args: Default::default(),
+                }],
+                created_by: "ai".into(),
+                runs: 0,
+                last_run: None,
+            })
+            .unwrap();
+
+        let graph = ContextGraph::current(&rt, None);
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == format!("automation:{automation}"))
+            .expect("automation is projected");
+        assert_eq!(node.kind, "automation");
+        assert_eq!(node.attributes["name"], "Gentle morning");
+        assert_eq!(node.attributes["enabled"], true);
+        assert!(graph.edges.iter().any(|edge| {
+            edge.from == "house"
+                && edge.relation == Relation::Contains
+                && edge.to == node.id
+        }));
     }
 
     #[test]

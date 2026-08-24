@@ -634,10 +634,16 @@ impl Virtual {
                 } else {
                     transport
                 };
+                let volume = Self::num(inst, proxy, "volume", 20.0).round() as u64;
                 calls.push(HostCall::notify(
                     proxy,
                     "transport_changed",
                     pair("state", transport),
+                ));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "volume_changed",
+                    pair("level", json!(volume)),
                 ));
                 calls.push(HostCall::Notify {
                     proxy,

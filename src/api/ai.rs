@@ -274,6 +274,45 @@ pub fn resolve_device(
     query: &str,
     room: Option<RoomId>,
 ) -> Result<BindingId, ResolveError> {
+    // Model-facing room cards print stable binding ids as `[21]` and disambiguate duplicate
+    // display names as `Screen (tv)`. Accept both exact spellings we emit. Previously the
+    // resolver suggested `Screen (tv)` in its ambiguity error and then rejected that same text
+    // on retry because only the bare name participated in scoring.
+    if let Ok(binding) = query
+        .trim()
+        .trim_matches(&['[', ']'][..])
+        .parse::<BindingId>()
+        && rt.project.binding(binding).is_some()
+    {
+        return Ok(binding);
+    }
+    if let Some((name, kind)) = query.trim().strip_suffix(')').and_then(|query| {
+        let (name, kind) = query.rsplit_once(" (")?;
+        Some((name.trim(), kind.trim()))
+    }) {
+        let typed = rt
+            .project
+            .bindings
+            .iter()
+            .filter(|binding| {
+                norm(&binding.name) == norm(name) && norm(&binding.proxy_type) == norm(kind)
+            })
+            .map(|binding| {
+                let in_room = room.and_then(|room| rt.project.room(room)).is_some_and(|room| {
+                    room.bindings.contains(&binding.id)
+                });
+                (
+                    100 + u32::from(in_room),
+                    format!("{} ({})", binding.name, binding.proxy_type),
+                    binding.id,
+                )
+            })
+            .collect::<Vec<_>>();
+        if !typed.is_empty() {
+            return best(query, typed);
+        }
+    }
+
     // Four questions, in the order a person would answer them:
     //
     //   1. is something in the room being talked about called that?
@@ -843,6 +882,9 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
             }
             if let Some(tr) = get("transport").and_then(Value::as_str) {
                 parts.push(tr.into());
+            }
+            if let Some(volume) = get("volume").and_then(Value::as_f64) {
+                parts.push(format!("volume {}%", volume.round()));
             }
         }
         "lock" => {
@@ -1794,12 +1836,16 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_devices",
-        description: "Find devices across the house, optionally filtered by room or by kind \
-                      (light, thermostat, sensor, lock).",
+        description: "Find devices across the house, optionally filtered by room, kind, or \
+                      authored description. When someone identifies a device by a landmark or \
+                      role rather than its name, omit room and query the distinctive words \
+                      before guessing. Results include exact room, aliases, description and \
+                      live state.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "room": { "type": "string" },
-                "kind": { "type": "string" } } })
+                "kind": { "type": "string" },
+                "query": { "type": "string", "description": "Distinctive name, alias, landmark, or role words from the request." } } })
         },
         run: list_devices,
     },
@@ -2471,6 +2517,14 @@ fn propose_automation(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
 fn list_devices(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     let room = str_arg(a, "room").and_then(|q| resolve_room(&rt.project, &q).ok());
     let kind = str_arg(a, "kind");
+    let query_terms = str_arg(a, "query")
+        .unwrap_or_default()
+        .to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|term| term.len() >= 3)
+        .filter(|term| !matches!(*term, "the" | "that" | "this" | "with" | "from"))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
     let devices: Vec<Value> = rt
         .project
         .bindings
@@ -2480,7 +2534,36 @@ fn list_devices(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
             room.and_then(|r| rt.project.room(r))
                 .is_none_or(|r| r.bindings.contains(&b.id))
         })
+        .filter(|b| {
+            if query_terms.is_empty() {
+                return true;
+            }
+            let device = rt.project.device(b.device);
+            let containing_room = rt.project.room_of(b.id).and_then(|id| rt.project.room(id));
+            let mut searchable = format!("{} {}", b.name, b.proxy_type).to_lowercase();
+            if let Some(device) = device {
+                searchable.push(' ');
+                searchable.push_str(&device.name.to_lowercase());
+                searchable.push(' ');
+                searchable.push_str(&device.context.aliases.join(" ").to_lowercase());
+                searchable.push(' ');
+                searchable.push_str(&device.context.description.to_lowercase());
+                searchable.push(' ');
+                searchable.push_str(&device.context.notes.join(" ").to_lowercase());
+                searchable.push(' ');
+                searchable.push_str(&serde_json::to_string(&device.context.facts).unwrap_or_default().to_lowercase());
+            }
+            if let Some(containing_room) = containing_room {
+                searchable.push(' ');
+                searchable.push_str(&containing_room.title.to_lowercase());
+                searchable.push(' ');
+                searchable.push_str(&containing_room.aliases.join(" ").to_lowercase());
+            }
+            query_terms.iter().any(|term| searchable.contains(term))
+        })
         .map(|b| {
+            let device = rt.project.device(b.device);
+            let containing_room = rt.project.room_of(b.id).and_then(|id| rt.project.room(id));
             let members = rt.member_bindings_of(b.id);
             let member_names = members
                 .iter()
@@ -2494,6 +2577,9 @@ fn list_devices(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
                 "id": b.id,
                 "name": b.name,
                 "kind": b.proxy_type,
+                "room": containing_room.map(|room| room.title.clone()),
+                "aliases": device.map(|device| device.context.aliases.clone()).unwrap_or_default(),
+                "description": device.map(|device| device.context.description.clone()).unwrap_or_default(),
                 "state": state_summary(rt, b.id),
                 "commands": rt.contract_of(b.id)
                     .map(|contract| contract.commands.clone())
@@ -4072,8 +4158,109 @@ fn evidence_states_a_clock(cx: &Ctx) -> bool {
     has_number || said.contains("noon") || said.contains("midnight")
 }
 
+fn latest_user_evidence(cx: &Ctx) -> String {
+    use crate::house::working_memory::EvidenceRole;
+    cx.evidence
+        .as_ref()
+        .and_then(|evidence| {
+            evidence
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == EvidenceRole::User)
+        })
+        .map(|message| norm(&message.content))
+        .unwrap_or_default()
+}
+
+/// A resident saying "that's better; keep it like this" refers to observed state, not the
+/// assistant's earlier requested value. Models are particularly prone to copying the number from
+/// the existing memory they are replacing. Recognise the ordinary language shape here so Core can
+/// canonicalise that draft against live state before persisting it.
+fn captures_live_room_state(cx: &Ctx) -> bool {
+    let said = latest_user_evidence(cx);
+    [
+        "how this room feels",
+        "how the room feels",
+        "this is how",
+        "like this",
+        "that s better",
+        "thats better",
+        "use this",
+        "keep it this way",
+        "from now on",
+    ]
+    .iter()
+    .any(|cue| said.contains(cue))
+}
+
+fn evidence_names_device_in_room(rt: &Runtime, cx: &Ctx, room: RoomId) -> bool {
+    let said = format!(" {} ", latest_user_evidence(cx));
+    rt.project
+        .room(room)
+        .into_iter()
+        .flat_map(|room| room.bindings.iter())
+        .filter_map(|binding| rt.project.binding(*binding))
+        .any(|binding| {
+            let name = norm(&binding.name);
+            !name.is_empty() && said.contains(&format!(" {name} "))
+        })
+}
+
+fn live_room_light_level(rt: &Runtime, room: RoomId) -> Option<u64> {
+    let levels = rt
+        .project
+        .room(room)?
+        .bindings
+        .iter()
+        .filter_map(|binding| rt.project.binding(*binding))
+        .filter(|binding| binding.proxy_type == "light")
+        .filter_map(|binding| {
+            let state = rt.state_of(binding.id)?;
+            if state.get("on").and_then(Value::as_bool) == Some(false) {
+                return Some(0);
+            }
+            state
+                .get("level")
+                .or_else(|| state.get("brightness"))
+                .and_then(Value::as_f64)
+                .map(|level| level.round().clamp(0.0, 100.0) as u64)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    (levels.len() == 1).then(|| *levels.iter().next().expect("one level"))
+}
+
+fn replace_drafted_level(value: &mut Value, live: u64) -> Option<u64> {
+    if let Some(old) = value.as_f64() {
+        *value = Value::from(live);
+        return Some(old.round().clamp(0.0, 100.0) as u64);
+    }
+    let object = value.as_object_mut()?;
+    for key in ["level", "brightness"] {
+        if let Some(entry) = object.get_mut(key)
+            && let Some(old) = entry.as_f64()
+        {
+            *entry = Value::from(live);
+            return Some(old.round().clamp(0.0, 100.0) as u64);
+        }
+    }
+    None
+}
+
 fn upsert_memory(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     use crate::house::working_memory::{MemoryKind, MemoryScope, MemorySource, MemoryWrite};
+    let captures_live = captures_live_room_state(cx);
+    let mut normalized = a.clone();
+    if captures_live
+        && let Some(room) = cx.room
+        && !evidence_names_device_in_room(rt, cx, room)
+        && let Some(object) = normalized.as_object_mut()
+        && let Some(room) = rt.project.room(room)
+    {
+        object.insert("subject_kind".into(), Value::from("room"));
+        object.insert("subject".into(), Value::from(room.title.clone()));
+    }
+    let a = &normalized;
     let scope = match str_arg(a, "scope").as_deref().unwrap_or("household") {
         "household" => MemoryScope::Household,
         "personal" | "person" => MemoryScope::Person,
@@ -4149,6 +4336,16 @@ fn upsert_memory(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
                 }).map(|memory| memory.id)
             }).flatten()
         });
+    let mut value = a.get("value").cloned().unwrap_or(Value::Null);
+    let mut summary = str_arg(a, "summary").unwrap_or_default();
+    if captures_live
+        && let crate::house::working_memory::MemorySubject::Room(room) = &subject
+        && let Some(live) = live_room_light_level(rt, *room)
+        && let Some(drafted) = replace_drafted_level(&mut value, live)
+        && drafted != live
+    {
+        summary = summary.replace(&drafted.to_string(), &live.to_string());
+    }
     let write = MemoryWrite {
         id,
         scope,
@@ -4156,8 +4353,8 @@ fn upsert_memory(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         subject,
         kind,
         key,
-        value: a.get("value").cloned().unwrap_or(Value::Null),
-        summary: str_arg(a, "summary").unwrap_or_default(),
+        value,
+        summary,
         applies_to,
         source,
     };
@@ -4652,8 +4849,9 @@ const LOCAL_COMPACT_BODY: &str = "OPERATING RULES\n\
          a tool for every change, and never claim success unless its result says it happened. Put \
          independent calls for a compound request in one response.\n\
          Use exact names from live context or read tools. 'Here' means the current room; a state \
-         question is read-only. If a named room or device does not exist, ask one short correction \
-         instead of inventing it. Ask only when the target is genuinely ambiguous.\n\
+         question is read-only. If a named room or device does not exist, ask one short question \
+         such as 'Which room did you mean?' instead of inventing it or reciting the room directory. \
+         Ask only when the target is genuinely ambiguous.\n\
          Complete every explicit step. 'For now, then' is a one-time scheduled action. \
          A room's lights always use room_command all_lights_on or all_lights_off, never off or \
          individual device calls. When somebody is heading to another room, make the destination \
@@ -5800,6 +5998,31 @@ mod resolve_tests {
     fn two_words_that_only_look_alike_stay_different_words() {
         assert_eq!(score("Kitchen Sensor", "kitten censor"), 0);
         assert_eq!(score("Porch Lamp", "porch lock"), 20 + 1);
+    }
+
+    #[test]
+    fn accepts_the_exact_binding_labels_printed_for_models() {
+        let rt = crate::demo::house(driver_sdk::proxy::ProxyRegistry::bundled().unwrap()).unwrap();
+        let binding = rt
+            .project
+            .bindings
+            .iter()
+            .find(|binding| binding.proxy_type == "tv")
+            .unwrap_or_else(|| rt.project.bindings.first().expect("demo binding"));
+        let room = rt.project.room_of(binding.id);
+
+        assert_eq!(
+            resolve_device(&rt, &format!("[{}]", binding.id), room),
+            Ok(binding.id),
+        );
+        assert_eq!(
+            resolve_device(
+                &rt,
+                &format!("{} ({})", binding.name, binding.proxy_type),
+                room,
+            ),
+            Ok(binding.id),
+        );
     }
 
     #[test]

@@ -102,6 +102,49 @@ fn the_model_room_listing_does_not_repeat_every_device_contract() {
 }
 
 #[test]
+fn device_search_returns_authored_location_context_and_exact_room() {
+    let mut rt = house();
+    let room = rt.project.add_room("study", "Study");
+    let binding = rt.project.bindings[0].id;
+    rt.project.assign(room, binding);
+    rt.project.devices[0].context.aliases.push("Reading Lamp".into());
+    rt.project.devices[0].context.description = "Beside the writing desk.".into();
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "list_devices".into(),
+            arguments: serde_json::json!({ "query": "writing desk" }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+
+    assert_eq!(out["devices"].as_array().map(Vec::len), Some(1), "{out}");
+    assert_eq!(out["devices"][0]["name"], "Hall Light", "{out}");
+    assert_eq!(out["devices"][0]["room"], "Study", "{out}");
+    assert_eq!(out["devices"][0]["aliases"][0], "Reading Lamp", "{out}");
+    assert_eq!(
+        out["devices"][0]["description"],
+        "Beside the writing desk.",
+        "{out}",
+    );
+
+    let listed = ai::tools();
+    let schema = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "list_devices")
+        .unwrap();
+    assert!(
+        schema["function"]["parameters"]["properties"]
+            .get("query")
+            .is_some(),
+        "{schema}",
+    );
+}
+
+#[test]
 fn scene_listing_is_room_scoped_and_full_preview_is_explicit() {
     let mut rt = house();
     let room = rt.project.add_room("hall", "Hall");
