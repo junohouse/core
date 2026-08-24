@@ -1737,7 +1737,9 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "save_scene",
-        description: "Create or edit a Core scene. With no lights, captures current room state. \
+        description: "Create or edit a Core scene. With no lights, captures current room state, \
+                      or every explicitly listed room. On an edit, explicit rooms replace the \
+                      scene's cross-room scope; omit rooms to preserve its existing scope. \
                       With lights, set exact levels from 0 to 100 without changing the house. \
                       Give scene when editing so renames preserve the same scene id. Editing a \
                       borrowed provider scene safely creates a Core-owned local override.",
@@ -1746,7 +1748,7 @@ pub const TOOLS: &[Tool] = &[
                 "scene": { "type": "string", "description": "Existing scene name or id to edit" },
                 "name": { "type": "string", "description": "New scene name, or a rename when scene is present" },
                 "room": { "type": "string", "description": "One room. Omit for the one being spoken in; say 'house' for the whole house." },
-                "rooms": { "type": "array", "items": { "type": "string" }, "description": "Rooms a cross-room scene covers" },
+                "rooms": { "type": "array", "items": { "type": "string" }, "description": "Explicit cross-room scope. On edit, replaces the old scope; with no lights, captures all listed rooms." },
                 "lights": { "type": "array", "description": "Exact light arrangement. Omit to capture live state. In an edit, only listed lights change.",
                   "items": { "type": "object", "properties": {
                     "device": { "type": "string", "description": "Light name or binding id" },
@@ -2866,10 +2868,15 @@ fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         && existing.as_ref().is_none_or(|scene| scene.title == name)
     {
         // The tool contract says an omitted lights array captures live state. For an existing
-        // scene preserve its established cross-room scope: a caller's `room` is often where the
-        // voice came from, not a request to discard the rest of the reusable scene.
-        let rooms = existing.as_ref().map(|scene| scene.rooms.clone())
-            .unwrap_or_else(|| requested_rooms.unwrap_or_else(|| cx.room.into_iter().collect()));
+        // scene preserve its established cross-room scope unless the caller explicitly supplied
+        // `rooms`. A singular `room` is often just where the voice came from, while `rooms` is a
+        // deliberate scope edit such as adding a kitchen to a living-room movie scene.
+        let rooms = if a.get("rooms").is_some() {
+            requested_rooms.unwrap_or_default()
+        } else {
+            existing.as_ref().map(|scene| scene.rooms.clone())
+                .unwrap_or_else(|| requested_rooms.unwrap_or_else(|| cx.room.into_iter().collect()))
+        };
         return match rt.capture_scene(&rooms, &name) {
             Ok(id) => {
                 let scene = rt.project.scene(id).expect("a captured scene exists");
