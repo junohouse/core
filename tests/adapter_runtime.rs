@@ -7,6 +7,7 @@
 
 use driver_sdk::proxy::ProxyRegistry;
 use junod::driver::Args;
+use junod::house::store::Store;
 use junod::runtime::Runtime;
 use serde_json::Value;
 
@@ -318,5 +319,102 @@ fn updating_an_adapter_replaces_the_process() {
     assert!(
         settle(&mut rt, |rt| rt.adapter_detail(coord).is_some()),
         "the coordinator should be open again and publishing"
+    );
+}
+
+/// A radio that stood in for its adapter is put back under one, and takes nothing with it.
+///
+/// The shape a controller commissioned before adapters had a device of their own: the first
+/// access point adopted is parentless, so it *is* the adapter as far as `coordinators()` is
+/// concerned — which means it is not a coordinator, is never opened, and the second access
+/// point hangs off it in the tree as though one radio were behind the other. A house with two
+/// Zigbee radios runs one, and the only visible symptom is a device tree that looks odd.
+///
+/// Repaired when the project is read back rather than by asking somebody to rebuild it: the
+/// state is not recoverable from the configurator, because nothing there can move a device to a
+/// parent that does not exist yet.
+#[test]
+fn a_radio_that_stood_in_for_its_adapter_is_put_back_under_one() {
+    let tmp = std::env::temp_dir().join(format!("juno-adapter-settle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (mut rt, first) = setup(&tmp);
+
+    // A node behind the first radio, so the repair has something it must not touch.
+    assert!(
+        settle(&mut rt, |rt| rt
+            .pending_nodes()
+            .get("test.fixture")
+            .is_some_and(|n| !n.is_empty())),
+        "the adapter should have offered its nodes"
+    );
+    let offered = rt.pending_nodes()["test.fixture"][0].1.clone();
+    let hall = rt.project.rooms[0].id;
+    let node = rt
+        .adopt_node("test.fixture", first, &offered, hall)
+        .expect("adopts");
+
+    // Now break it exactly the way history did: no adapter device, the first radio standing in
+    // its place, and a second radio adopted under the first.
+    let adapter = rt.adapter_device("test.fixture").expect("there is one to remove");
+    rt.project.devices.retain(|d| d.id != adapter);
+    rt.project.bindings.retain(|b| b.device != adapter);
+    rt.project
+        .devices
+        .iter_mut()
+        .find(|d| d.id == first)
+        .unwrap()
+        .parent = None;
+    let second = rt.add_device("test.fixture", "Second radio").expect("adds");
+    rt.project
+        .devices
+        .iter_mut()
+        .find(|d| d.id == second)
+        .unwrap()
+        .parent = Some(first);
+    rt.set_property(second, "Coordinator address", Value::from("127.0.0.1:2"));
+
+    let store = Store::memory().unwrap();
+    rt.save(&store).unwrap();
+
+    // A fresh controller, as a restart is.
+    let mut after = Runtime::new(ProxyRegistry::bundled().unwrap());
+    after.set_plugin_dir(tmp.join("plugins"));
+    let built = tmp.join("out").join("test.fixture-1.0.0.junodrv");
+    after.install_package(&built, "test").expect("installs");
+    after.restore(&store).expect("restores");
+
+    let parent = |rt: &Runtime, id: u32| rt.project.device(id).and_then(|d| d.parent);
+
+    let own = after
+        .adapter_device("test.fixture")
+        .expect("the adapter gets a device of its own");
+    assert!(
+        own != first && own != second,
+        "a radio must not go on standing in for the adapter"
+    );
+    assert_eq!(parent(&after, first), Some(own), "the first radio hangs under the adapter");
+    assert_eq!(parent(&after, second), Some(own), "and so does the second");
+
+    // The point of it: both are coordinators now, so both are opened. Before the repair the
+    // first was not one at all — the supervisor never sent it an `open` and its access point
+    // heard nothing from this controller. The fixture answers an `open` with its inventory, so
+    // an offer carrying a coordinator's id is that coordinator having been opened.
+    let opened = |rt: &Runtime, coord: u32| {
+        rt.pending_nodes()
+            .get("test.fixture")
+            .is_some_and(|offers| offers.iter().any(|(c, _)| *c == coord))
+    };
+    assert!(
+        settle(&mut after, |rt| opened(rt, first) && opened(rt, second)),
+        "both radios should have been opened, not just the one that already had a parent"
+    );
+
+    // And the node behind it stayed where it was. A mesh device is not a radio, and flattening
+    // one into the adapter would take every light in the house out of its coordinator.
+    assert_eq!(
+        parent(&after, node),
+        Some(first),
+        "a node behind a radio must not be moved"
     );
 }

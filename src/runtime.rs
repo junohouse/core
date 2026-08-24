@@ -4477,7 +4477,7 @@ impl Runtime {
     ///
     /// On install rather than on first adopt: the reason this device exists is to be the place an
     /// adapter is configured, and configuring it is something somebody does *before* there is a
-    /// radio to adopt — a coordinator address has to be typed in somewhere.
+    /// radio to adopt.
     pub fn ensure_adapter_device(&mut self, driver_id: &str) -> Result<DeviceId, String> {
         if let Some(existing) = self.adapter_device(driver_id) {
             return Ok(existing);
@@ -4488,6 +4488,107 @@ impl Runtime {
             .map(|l| l.manifest.driver.name.clone())
             .unwrap_or_else(|| driver_id.to_string());
         self.add_device(driver_id, &name)
+    }
+
+    /// Every adapter has one device, and every radio hangs under it.
+    ///
+    /// Run after a project is read back, because the invariant cannot be established at install
+    /// time: `install_dir` runs before `restore`, so the device `install_package` makes goes into
+    /// an empty project that `replace_project` then throws away. On a controller that has never
+    /// been commissioned nothing notices; on one that has, the adapter has no device by the time
+    /// anybody adopts a radio — and `adopt_candidate` then finds the radio it has just added
+    /// sitting parentless, takes *it* for the adapter's own device, and leaves it there.
+    ///
+    /// What that costs is not cosmetic. `coordinators()` is "the devices whose parent is the
+    /// adapter's device", so a radio holding that position is not a coordinator: it is never
+    /// opened, never talks to its access point, and reads in the tree as a bridge with the
+    /// second access point hanging off it. A house with two Zigbee radios runs one, and nothing
+    /// says so.
+    ///
+    /// A radio is told from a mesh node by [`Self::NODE_PROPERTY`] — a node has one, a radio
+    /// does not — so this never reaches past the radios into the devices behind them. And the
+    /// adapter's own device is the radio-shaped device with no address, because an address is
+    /// the one thing a radio must have and the one thing that does nothing here.
+    pub(crate) fn settle_adapter_devices(&mut self) -> Vec<String> {
+        use crate::driver::manifest::Runtime as RuntimeKind;
+        let mut problems = Vec::new();
+
+        let adapters: Vec<String> = self
+            .drivers
+            .values()
+            .filter(|d| d.manifest.driver.runtime == RuntimeKind::Adapter)
+            .map(|d| d.manifest.driver.id.clone())
+            .collect();
+
+        for driver_id in adapters {
+            let radios: Vec<DeviceId> = self
+                .project
+                .devices
+                .iter()
+                .filter(|d| {
+                    d.driver_id == driver_id
+                        && d.simulation.is_none()
+                        && !d.properties.contains_key(Self::NODE_PROPERTY)
+                })
+                .map(|d| d.id)
+                .collect();
+
+            let own = radios
+                .iter()
+                .copied()
+                .find(|id| self.address_of(*id).is_none_or(|a| a.trim().is_empty()));
+
+            let own = match own {
+                Some(id) => id,
+                // Every one of them is a radio, or there are none at all. Either way the adapter
+                // needs a device of its own before anything can hang under it.
+                //
+                // Added directly rather than through `ensure_adapter_device`, which answers with
+                // the first parentless device and would hand back the very radio being repaired.
+                None => {
+                    let name = self
+                        .drivers
+                        .get(&driver_id)
+                        .map(|l| l.manifest.driver.name.clone())
+                        .unwrap_or_else(|| driver_id.clone());
+                    let id = match self.add_device(&driver_id, &name) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            problems.push(format!("{driver_id}: {e}"));
+                            continue;
+                        }
+                    };
+                    // And stood at the top. `add_device` hangs a new device of an adapter's
+                    // driver under whatever is currently answering as the adapter — which here
+                    // is the radio this is being made to replace, and taking that parent would
+                    // close the loop into a cycle with nothing parentless in it at all.
+                    if let Some(record) = self.project.device_mut(id) {
+                        record.parent = None;
+                    }
+                    id
+                }
+            };
+
+            let mut moved = 0;
+            for id in radios {
+                if id == own {
+                    continue;
+                }
+                if let Some(record) = self.project.device_mut(id)
+                    && record.parent != Some(own)
+                {
+                    record.parent = Some(own);
+                    moved += 1;
+                }
+            }
+            if moved > 0 {
+                problems.push(format!(
+                    "moved {moved} {driver_id} radio{} under the adapter they belong to",
+                    if moved == 1 { "" } else { "s" }
+                ));
+            }
+        }
+        problems
     }
 
     /// Adopt an offered node, with control over whether its suggested room may create one.

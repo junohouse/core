@@ -1076,17 +1076,28 @@ impl Runtime {
         }
 
         let name = call_it.unwrap_or(&candidate.label).to_string();
-        let device = self.add_device(driver_id, &name)?;
 
         // A radio adopted for an adapter hangs under the adapter's own device rather than
         // standing at the top of the tree. Two access points are then visibly two radios of one
         // system, which is what they are — and the adapter keeps the one place its configuration
         // and its process health belong. See `Runtime::adapter_device`.
-        if self
+        //
+        // Resolved *before* the radio is added, and that ordering is the whole of it. The
+        // adapter's device is "the one with no parent", so asking for it after adding a
+        // parentless radio answers with the radio — `under == device`, no parenting, and that
+        // radio is the adapter's device for ever. It is then never opened, because a
+        // coordinator is something that hangs *under* the adapter. The first access point in
+        // the house silently did nothing.
+        let under = self
             .drivers
             .get(driver_id)
             .is_some_and(|l| l.manifest.driver.runtime == crate::driver::manifest::Runtime::Adapter)
-            && let Ok(under) = self.ensure_adapter_device(driver_id)
+            .then(|| self.ensure_adapter_device(driver_id).ok())
+            .flatten();
+
+        let device = self.add_device(driver_id, &name)?;
+
+        if let Some(under) = under
             && under != device
             && let Some(record) = self.project.device_mut(device)
         {

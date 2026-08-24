@@ -2607,6 +2607,10 @@ impl Runtime {
         self.next_scheduled_action = 0;
         self.project = project;
 
+        // Before the instances, because it may add one: an adapter with no device of its own.
+        // See `settle_adapter_devices` for why that state exists at all and what it costs.
+        problems.extend(self.settle_adapter_devices());
+
         // Instances are created from the restored project, not from `add_device`.
         for device in self
             .project
