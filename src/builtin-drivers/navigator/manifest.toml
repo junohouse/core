@@ -22,13 +22,15 @@ capabilities = { has_cec = true, has_control = true, is_video_source = true, is_
 # to a different contract. Voice remains on the navigator above: a distributed-audio room can
 # exclude this media output while leaving replies on the television enabled.
 #
-# `has_mixing` is true because the sound card is arranged as two streams — see `pi-osd-os`'s
-# `asound.conf`, where a `dmix` gives the music player and the voice player one HDMI output each.
-# `has_pause` is true because the endpoint can suspend the Sendspin renderer around a short voice
-# reply without touching the independent voice PCM stream.
+# `has_mixing` is true because the endpoint mixes music and voice itself, in one pass — see
+# `junohouse/media-endpoint`. It is not an arrangement of the sound card any more: the box has one
+# ALSA device and the two streams meet inside the process that owns it.
+# `has_pause` is true because a spoken reply can take the music down to nothing and give it back
+# where it was, which is what an installer means by it here. The queue itself belongs to Music
+# Assistant, and core pauses that through the service rather than through this output.
 #
-# Music Assistant owns providers, library and queues. This endpoint only runs Sendspin and accepts
-# the private player id Core derived from this existing media_output binding.
+# Music Assistant owns providers, library and queues. This endpoint accepts the private player id
+# core derived from this existing media_output binding, and nothing else.
 [[proxy]]
 id = 2
 type = "media_output"
@@ -57,8 +59,10 @@ dir = "provider"
 class = "HDMI"
 name = "HDMI Out"
 
-[[transport]]
+[[control]]
+id = 1
 kind = "network"
+name = "Screen"
 port = 8080
 keepalive = false
 tls = false
