@@ -4758,6 +4758,8 @@ impl Runtime {
             }
         }
 
+        self.report_adapter_health(&coordinators, &mut events);
+
         let drained: Vec<(String, crate::driver::Up)> = self.inbox.lock().drain(..).collect();
         for (driver, frame) in drained {
             self.apply_up(&driver, frame, &mut events);
@@ -4765,6 +4767,90 @@ impl Runtime {
 
         self.adapters.flush();
         events
+    }
+
+    /// Say whether each adapter's process is up, on the adapter's own device.
+    ///
+    /// The adapter device is a `bridge` — that is what the manifests declare and what the tree
+    /// draws — and a bridge has `online` and `count` in its contract. Nothing was writing either
+    /// of them: `Up::Status` reports a *radio*, so a coordinator's binding carried
+    /// `online: true` while the adapter above it carried an empty state object for ever. The one
+    /// device whose whole reason to exist is "where the process health lives" therefore read as
+    /// never having reported, and no rule could act on a protocol stack dying.
+    ///
+    /// Only on change, and that is why the binding is read back rather than a counter kept: this
+    /// runs on every tick, and a notification per tick would fill the journal and the event
+    /// stream with an answer that has not moved.
+    fn report_adapter_health(
+        &mut self,
+        coordinators: &[(String, DeviceId)],
+        events: &mut Vec<Event>,
+    ) {
+        use crate::driver::manifest::Runtime as RuntimeKind;
+
+        let alive: std::collections::BTreeSet<String> = self
+            .adapters
+            .health()
+            .into_iter()
+            .filter(|(_, running, _, _)| *running)
+            .map(|(id, ..)| id)
+            .collect();
+
+        let drivers: Vec<String> = self
+            .drivers
+            .values()
+            .filter(|d| d.manifest.driver.runtime == RuntimeKind::Adapter)
+            .map(|d| d.manifest.driver.id.clone())
+            .collect();
+
+        for driver_id in drivers {
+            let Some(device) = self.adapter_device(&driver_id) else {
+                continue;
+            };
+            // An adapter whose manifest presents something other than a bridge has nowhere to be
+            // told this, and it is not this function's business to insist that it should.
+            let Some((binding, local)) = self
+                .project
+                .bindings_of(device)
+                .find(|b| b.proxy_type == "bridge")
+                .map(|b| (b.id, b.local))
+            else {
+                continue;
+            };
+
+            let online = alive.contains(&driver_id);
+            let count = coordinators.iter().filter(|(id, _)| *id == driver_id).count() as u64;
+            let state = self.state_of(binding);
+            let said_online = state.and_then(|s| s.get("online")).and_then(Value::as_bool);
+            let said_count = state.and_then(|s| s.get("count")).and_then(Value::as_u64);
+
+            let mut calls = Vec::new();
+            if said_online != Some(online) {
+                let mut args = Args::new();
+                args.insert("online".into(), Value::Bool(online));
+                calls.push(HostCall::Notify {
+                    proxy: local,
+                    name: "online_changed".into(),
+                    args,
+                });
+            }
+            if said_count != Some(count) {
+                let mut args = Args::new();
+                args.insert("count".into(), Value::from(count));
+                calls.push(HostCall::Notify {
+                    proxy: local,
+                    name: "child_count_changed".into(),
+                    args,
+                });
+            }
+            if calls.is_empty() {
+                continue;
+            }
+            let before = self.cause;
+            self.cause = Cause::Device;
+            let _ = self.process(device, calls, 0, events);
+            self.cause = before;
+        }
     }
 
     /// Where a coordinator lives. The first string property whose name ends in `address`.

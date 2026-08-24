@@ -410,6 +410,30 @@ fn a_radio_that_stood_in_for_its_adapter_is_put_back_under_one() {
         "both radios should have been opened, not just the one that already had a parent"
     );
 
+    // The adapter's own device says what it is for. It is a bridge like its radios are, and the
+    // one thing true of it rather than of any radio is whether the process is up — which is
+    // exactly what a bridge's contract already has room for. Before this it carried an empty
+    // state object for ever, so the device that exists to hold process health was the one device
+    // that had never reported anything.
+    let own_binding = after
+        .project
+        .bindings_of(own)
+        .find(|b| b.proxy_type == "bridge")
+        .map(|b| b.id)
+        .expect("the adapter presents a bridge");
+    assert!(
+        settle(&mut after, |rt| rt
+            .state_of(own_binding)
+            .and_then(|s| s.get("online"))
+            == Some(&Value::Bool(true))),
+        "the adapter's own device should say its process is running"
+    );
+    assert_eq!(
+        after.state_of(own_binding).and_then(|s| s.get("count")),
+        Some(&Value::from(2u64)),
+        "and how many radios are under it"
+    );
+
     // And the node behind it stayed where it was. A mesh device is not a radio, and flattening
     // one into the adapter would take every light in the house out of its coordinator.
     assert_eq!(
