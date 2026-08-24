@@ -105,6 +105,28 @@ impl Virtual {
     }
 
     fn light(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        if cmd == "set_color" {
+            let hue = args.get("hue").cloned().unwrap_or(json!(0.0));
+            let sat = args.get("sat").cloned().unwrap_or(json!(0.0));
+            Self::put(inst, proxy, "hue", hue.clone());
+            Self::put(inst, proxy, "sat", sat.clone());
+            return vec![HostCall::Notify {
+                proxy,
+                name: "color_changed".into(),
+                args: [("hue".to_string(), hue), ("sat".to_string(), sat)]
+                    .into_iter()
+                    .collect(),
+            }];
+        }
+        if cmd == "set_cct" {
+            let kelvin = args.get("kelvin").cloned().unwrap_or(json!(2700));
+            Self::put(inst, proxy, "kelvin", kelvin.clone());
+            return vec![HostCall::notify(
+                proxy,
+                "cct_changed",
+                pair("kelvin", kelvin),
+            )];
+        }
         let now = Self::num(inst, proxy, "level", 0.0);
         // A dimmer that comes back on at full when it was at 20 is a dimmer nobody trusts.
         let last = Self::num(inst, proxy, "last", 100.0);
@@ -243,6 +265,36 @@ impl Virtual {
                     proxy,
                     "transport_changed",
                     pair("state", json!(state)),
+                )]
+            }
+            "set_volume" | "volume_up" | "volume_down" => {
+                let was = Self::num(inst, proxy, "volume", 20.0);
+                let level = match cmd {
+                    "set_volume" => args.get("level").and_then(Value::as_f64).unwrap_or(was),
+                    "volume_up" => was + 5.0,
+                    _ => was - 5.0,
+                }
+                .clamp(0.0, 100.0)
+                .round() as u64;
+                Self::put(inst, proxy, "volume", json!(level));
+                vec![HostCall::notify(
+                    proxy,
+                    "volume_changed",
+                    pair("level", json!(level)),
+                )]
+            }
+            "set_mute" | "mute_toggle" => {
+                let was = Self::flag(inst, proxy, "mute");
+                let mute = if cmd == "mute_toggle" {
+                    !was
+                } else {
+                    args.get("mute").and_then(Value::as_bool).unwrap_or(was)
+                };
+                Self::put(inst, proxy, "mute", json!(mute));
+                vec![HostCall::notify(
+                    proxy,
+                    "mute_changed",
+                    pair("mute", json!(mute)),
                 )]
             }
             "launch_app" => {
@@ -1008,7 +1060,26 @@ runtime = "builtin"
 id = 1
 type = "light"
 primary = true
-capabilities = { dimmer = true }
+capabilities = { dimmer = true, supports_color = true, supports_cct = true, cct_min = 2000, cct_max = 6500 }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.speaker",
+        proxies: &[(1, "media_player")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.speaker"
+name = "Speaker (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "media_player"
+primary = true
+capabilities = { has_transport = true, has_discrete_volume = true, has_up_down_volume = true, has_mute = true }
 "#,
     },
     Kind {
@@ -1151,6 +1222,9 @@ capabilities = { key_count = 4, key_labels = "On,Brighter,Dimmer,Off", has_hold 
 /// house — the light that has not been delivered yet, so the rest of the install can be
 /// wired, drawn and demonstrated around it.
 pub fn load(rt: &mut Runtime) -> Result<(), String> {
+    if !rt.driver_loaded(crate::group::DRIVER_ID) {
+        crate::group::load(rt)?;
+    }
     for kind in KINDS {
         let manifest = crate::driver::manifest::Manifest::parse(kind.manifest)
             .map_err(|e| format!("{}: {e}", kind.id))?;
@@ -1188,19 +1262,56 @@ pub fn seed(rt: &mut Runtime) -> Result<(), String> {
     let hall = room(rt, "hall", "Hall", &["hallway", "entry"]);
 
     add(rt, living, "juno.virtual.light", "Ceiling Light")?;
-    add(rt, living, "juno.virtual.light", "Floor Lamp")?;
+    let floor_lamp = add(rt, living, "juno.virtual.light", "Floor Lamp")?;
+    let left_lamp = add(rt, living, "juno.virtual.light", "Left Lamp")?;
+    let right_lamp = add(rt, living, "juno.virtual.light", "Right Lamp")?;
+    if let Some(device) = rt.project.device_mut(floor_lamp) {
+        device.context.description =
+            "Next to the television, in the corner away from the window.".into();
+    }
+    if let Some(device) = rt.project.device_mut(left_lamp) {
+        device.context.description = "The couch lamp by the window.".into();
+    }
+    if let Some(device) = rt.project.device_mut(right_lamp) {
+        device.context.description = "The other couch lamp, on the kitchen side.".into();
+    }
+    let couch_lamps = rt.add_device(crate::group::DRIVER_ID, "Couch Lamps")?;
+    rt.set_group(left_lamp, Some(couch_lamps))?;
+    rt.set_group(right_lamp, Some(couch_lamps))?;
+    for binding in rt
+        .project
+        .bindings_of(couch_lamps)
+        .map(|binding| binding.id)
+        .collect::<Vec<_>>()
+    {
+        rt.project.assign(living, binding);
+    }
+    rt.recompute_group_contract(couch_lamps);
+    add(rt, living, "juno.virtual.speaker", "Living Room Speaker")?;
     add(rt, living, "juno.virtual.motion", "Motion")?;
     let tv = add(rt, living, "juno.virtual.tv", "Television")?;
 
-    add(rt, kitchen, "juno.virtual.light", "Ceiling Light")?;
+    add(rt, kitchen, "juno.virtual.light", "Kitchen Lights")?;
+    add(rt, kitchen, "juno.virtual.speaker", "Kitchen Speaker")?;
     add(rt, kitchen, "juno.virtual.switch", "Extractor Fan")?;
     add(rt, kitchen, "juno.virtual.temperature", "Temperature")?;
 
-    add(rt, bedroom, "juno.virtual.light", "Ceiling Light")?;
+    add(rt, bedroom, "juno.virtual.light", "Bedroom Lights")?;
     add(rt, bedroom, "juno.virtual.light", "Bedside Lamp")?;
+    add(rt, bedroom, "juno.virtual.speaker", "Bedroom Speaker")?;
     add(rt, bedroom, "juno.virtual.thermostat", "Thermostat")?;
 
-    add(rt, bathroom, "juno.virtual.light", "Ceiling Light")?;
+    add(rt, bathroom, "juno.virtual.light", "Bathroom Lights")?;
+    let bathroom_speaker = add(rt, bathroom, "juno.virtual.speaker", "Bathroom Speaker")?;
+    if let Some(device) = rt.project.device_mut(bathroom_speaker) {
+        device.context.description = "Beside the sink.".into();
+    }
+    add(
+        rt,
+        bathroom,
+        "juno.virtual.motion",
+        "Bathroom Occupancy Sensor",
+    )?;
 
     add(rt, hall, "juno.virtual.light", "Ceiling Light")?;
     add(rt, hall, "juno.virtual.motion", "Front Door")?;
@@ -1313,6 +1424,64 @@ mod tests {
         // it wrong is the sort of thing a demo teaches people to expect.
         rt.command(binding, "on", &Args::new()).unwrap();
         assert_eq!(rt.state_of(binding).unwrap()["level"], json!(30));
+    }
+
+    #[test]
+    fn the_benchmark_house_exposes_color_lights_spatial_context_and_speakers() {
+        let mut rt = demo();
+        let names = rt
+            .project
+            .devices
+            .iter()
+            .map(|device| device.name.as_str())
+            .collect::<Vec<_>>();
+        for name in [
+            "Left Lamp",
+            "Right Lamp",
+            "Couch Lamps",
+            "Living Room Speaker",
+            "Kitchen Speaker",
+            "Bedroom Speaker",
+            "Bathroom Speaker",
+        ] {
+            assert!(names.contains(&name), "missing {name}");
+        }
+
+        let floor = rt
+            .project
+            .devices
+            .iter()
+            .find(|device| device.name == "Floor Lamp")
+            .unwrap();
+        assert!(floor.context.description.contains("television"));
+
+        let left = rt
+            .project
+            .devices
+            .iter()
+            .find(|device| device.name == "Left Lamp")
+            .unwrap()
+            .id;
+        let light = rt.project.binding_of(left, 1).unwrap();
+        assert!(rt.contract_of(light).unwrap().supports("set_color"));
+        rt.command(
+            light,
+            "set_color",
+            &args(&[("hue", json!(280.0)), ("sat", json!(60.0))]),
+        )
+        .unwrap();
+        assert_eq!(rt.state_of(light).unwrap()["hue"], json!(280.0));
+
+        let speaker = rt
+            .project
+            .devices
+            .iter()
+            .find(|device| device.name == "Bathroom Speaker")
+            .unwrap()
+            .id;
+        let player = rt.project.binding_of(speaker, 1).unwrap();
+        rt.command(player, "volume_down", &Args::new()).unwrap();
+        assert_eq!(rt.state_of(player).unwrap()["volume"], json!(15));
     }
 
     #[test]
