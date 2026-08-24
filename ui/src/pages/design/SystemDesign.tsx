@@ -75,6 +75,10 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     useState<{
       driver: Driver; room: string; browse?: number; applyTo?: number; roomFixed?: boolean;
       foundAt?: string;
+      /** Which of the driver's connections was chosen, when it offers more than one. Carried
+       *  to adoption rather than into the flow: the driver's setup does not need to know, and
+       *  the device it produces does. */
+      connection?: number;
     } | null>(null);
   const [pickedDriver, setPicked] = useState<string | null>(null);
 
@@ -252,6 +256,31 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
       refresh();
       return;
     }
+    // Which way in, when the driver offers more than one. A Qolsys panel answers a security
+    // protocol on one port and an automation protocol on another, and which of them a
+    // particular panel offers is how a dealer configured it — nothing here can tell, and
+    // guessing dials the wrong port for ever.
+    //
+    // Asked before the flow opens, like the variant question above it and for the same reason:
+    // the answer decides which socket the setup talks over, so it cannot come afterwards.
+    let connection: number | undefined;
+    const declared = driver.connections ?? [];
+    if (declared.length > 1) {
+      const chosen = await dialog.choose({
+        title: `How is ${driver.product ?? driver.name} connected?`,
+        description: "This changes the setup that follows, and which port the controller opens.",
+        options: declared.map((c) => ({
+          id: String(c.id),
+          label: c.name,
+          detail: c.patched
+            ? "Wired to a port on another device"
+            : overWhat([c.kind]) || c.kind,
+        })),
+      });
+      if (!chosen) return;
+      connection = Number(chosen);
+    }
+
     // Dropped onto a room, or added to the selected one. Either way the room is settled and
     // the wizard should not ask for it again on the last screen. With no room, the wizard's
     // last screen asks — and "Assign later" is one of the answers.
@@ -260,6 +289,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
       room: room?.title ?? "",
       roomFixed: !!room,
       foundAt: found?.[1],
+      connection,
     });
   }
 
@@ -798,6 +828,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                            driver={wizard.driver} room={wizard.room} project={project}
                            roomFixed={wizard.roomFixed} browseDevice={wizard.browse}
                            applyTo={wizard.applyTo} foundAt={wizard.foundAt}
+                           connection={wizard.connection}
                            onDone={(browse) => {
                              refresh();
                              if (browse === undefined) setWizard(null);

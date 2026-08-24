@@ -558,7 +558,8 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
                       roomCommands={roomCommands} busy={busy}
                       onClose={() => setPicking(null)}
                       onJoin={async (other) => { await join(picking, other); }}
-                      onCut={async (other) => { await join(picking, other, true); }} />
+                      onCut={async (other) => { await join(picking, other, true); }}
+                      onChanged={() => { setPicking(null); void load(); }} />
       )}
     </div>
   );

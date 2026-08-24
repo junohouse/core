@@ -9,7 +9,7 @@ import { api, type Candidate, type Driver, type PickRow, type Project,
 // Knows nothing about Hue, Lutron, or anything else — it renders steps and sends the answers
 // back. A driver that wants a link button pressed says so; this just draws it.
 export function SetupWizard({ driver, room: presetRoom, roomFixed, project, browseDevice, foundAt,
-                              applyTo, onDone, onCancel }: {
+                              applyTo, connection, onDone, onCancel }: {
   driver: Driver; room: string; project: Project;
   /** The room was chosen deliberately — dropped onto it, or added to the selected one — so
    *  asking again at the end is a question that has already been answered. Browsing a bridge
@@ -20,6 +20,9 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
   browseDevice?: number;
   /** Where the device is, when this was opened from Discovery — see `api.setupStart`. */
   foundAt?: string;
+  /** Which of the driver's connections the installer chose, when it offers more than one.
+   *  Recorded on whatever is adopted; nothing in the flow itself reads it. */
+  connection?: number;
   /** Finish onto a device that is already in the project rather than adding one.
    *
    *  Pairing later has to fill *that* device in. Adopting would leave the first one sitting
@@ -50,7 +53,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
     try {
       const r = browseDevice !== undefined
         ? await api.setupBrowse(browseDevice)
-        : await api.setupStart(driverId, foundAt);
+        : await api.setupStart(driverId, foundAt, connection);
       if (r.error) setErr(r.error); else setSession(r.session ?? null);
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
@@ -160,7 +163,7 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
       // "" is a decision, not a missing answer: adopt them unplaced and file them later.
       const r = await api.setupAdopt(
         session.driver_id, session.step.devices, room, undefined,
-        session.step.rules, session.step.scenes,
+        session.step.rules, session.step.scenes, connection,
       );
       if (r.error) setErr(r.error);
       else if (quietly && !r.problems?.length) {

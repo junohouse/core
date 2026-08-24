@@ -4813,6 +4813,48 @@ fn route(
             })
         }
 
+        // Say what a combo port is: one jack, and which of the contracts its driver offers it
+        // is presenting. See `Runtime::set_binding_type`.
+        ("POST", "/device/binding/type") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(binding) = req.get("binding").and_then(Value::as_u64).map(|b| b as u32)
+            else {
+                return json!({ "error": "binding is required" });
+            };
+            let Some(want) = req.get("proxy_type").and_then(Value::as_str) else {
+                return json!({ "error": "proxy_type is required" });
+            };
+            match rt.lock().set_binding_type(binding, want) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
+        // Change which way in a device is reached over.
+        //
+        // Its own door rather than a property, because it is not one: a property is an answer
+        // the driver asked for, and this is which of the driver's own declarations applies to
+        // this unit. Changing it changes which socket core opens the moment it is saved.
+        ("POST", "/device/connection") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64).map(|d| d as u32) else {
+                return json!({ "error": "device is required" });
+            };
+            let Some(control) = req.get("connection").and_then(Value::as_u64) else {
+                return json!({ "error": "connection is required" });
+            };
+            let mut rt = rt.lock();
+            // No explicit save: every non-GET route settles and persists — see `settle`.
+            match rt.set_connection(device, control as crate::driver::manifest::LocalId) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
         // Hold a driver at the version it is on, or let it follow the catalog again.
         //
         // What a rollback leaves behind. Without it, going back to the build that worked lasts
@@ -7172,12 +7214,22 @@ fn route(
                 (driver.to_string(), found)
             };
 
+            // Which way in was chosen, for a driver that offers more than one. It reaches the
+            // flow rather than only the device, because for some drivers it *is* the flow: a
+            // Qolsys panel over the security protocol wants a token off a settings page, and
+            // the same panel over the automation protocol wants a certificate exchange. A
+            // driver that offers one connection never sees this and never asks.
+            let chose = req.get("connection").and_then(Value::as_u64);
+
             // A pairing is a conversation with hardware — "press the link button", then poll
             // until it has been. Answering when it is *ready for a person* rather than when
             // it is finished is the whole design; see `api::job`.
             let wanted = driver_id.clone();
             setup_job(rt, survey, jobs, &driver_id, None, move |rt, say, stop| {
-                let seeded = crate::discovery::start_seed_with(&rt.lock(), &wanted, seed);
+                let mut seeded = crate::discovery::start_seed_with(&rt.lock(), &wanted, seed);
+                if let (Some(c), Some(obj)) = (chose, seeded.as_object_mut()) {
+                    obj.insert("connection".into(), json!(c));
+                }
                 crate::discovery::begin(rt, &wanted, seeded, say, stop)
             })
         }
@@ -7242,6 +7294,14 @@ fn route(
             // configurator says so when adding to an existing one.
             let parent = req.get("parent").and_then(Value::as_u64).map(|p| p as u32);
 
+            // Which of the driver's connections these were set up on, when it offers more than
+            // one. Asked before the flow opens rather than during it, because the answer is
+            // what decides which flow runs — see the configurator's `addTo`.
+            let connection = req
+                .get("connection")
+                .and_then(Value::as_u64)
+                .map(|c| c as crate::driver::manifest::LocalId);
+
             let rules: Vec<crate::driver::host::ImportedRule> = req
                 .get("rules")
                 .and_then(|r| serde_json::from_value(r.clone()).ok())
@@ -7260,6 +7320,14 @@ fn route(
                 let under = parent.or(fresh_bridge);
                 match rt.adopt_under(candidate, driver, room, None, under) {
                     Ok(a) => {
+                        // Said out loud rather than swallowed: a device recorded against the
+                        // wrong connection dials the wrong port for ever, and silence here
+                        // would leave it looking like hardware that stopped answering.
+                        if let Some(c) = connection
+                            && let Err(e) = rt.set_connection(a.device, c)
+                        {
+                            problems.push(format!("{}: {e}", a.name));
+                        }
                         if rt
                             .manifest_of(a.device)
                             .is_some_and(|m| m.needs_parent().is_none())
@@ -8760,6 +8828,28 @@ fn project_json(rt: &Runtime) -> Value {
                         "id": b.id,
                         "name": b.name,
                         "kind": b.proxy_type,
+                        // What else this same jack can be, when it is a combo port. Empty for
+                        // everything that is only one thing, which is nearly everything — so
+                        // the control that switches it appears only where there is a switch to
+                        // make. Read off the driver rather than the binding, because the set
+                        // is the hardware's and the current answer is this port's.
+                        // Each with the contract's own title, because `ir_out` title-cased in
+                        // a browser is `Ir out` and the contract already says `IR Output`.
+                        "alternates": rt.manifest_of(d.id)
+                            .and_then(|m| m.proxy.iter().find(|p| p.id == b.local))
+                            .map(|p| {
+                                let mut all = vec![p.ty.clone()];
+                                all.extend(p.alternates.iter().cloned());
+                                all
+                            })
+                            .filter(|all| all.len() > 1)
+                            .map(|all| all.into_iter().map(|ty| {
+                                let title = rt.proxies.get(&ty)
+                                    .map(|p| p.title.clone())
+                                    .unwrap_or_else(|| ty.clone());
+                                json!({ "type": ty, "title": title })
+                            }).collect::<Vec<_>>())
+                            .unwrap_or_default(),
                         "state": ai::state_summary(rt, b.id),
                         // The summary is prose for a person to read; the controls need the
                         // numbers behind it, so a slider opens where the load actually sits
@@ -8867,6 +8957,17 @@ fn project_json(rt: &Runtime) -> Value {
                 // unplugged at the wall reported "off" for the same reason one that is simply
                 // switched off does, and nothing anywhere said which.
                 "reachable": rt.reachable(d.id),
+                // Which way in this unit uses, and every way its driver offers. Both, because
+                // the pane has to show the choice as a choice: a panel on the security
+                // protocol and one on the automation protocol are the same driver, and only
+                // this says which of them is in front of you.
+                "connection": rt.connection_of(d.id).map(|c| c.id),
+                "connections": rt.manifest_of(d.id).map(|m| m.control.iter().map(|c| json!({
+                    "id": c.id,
+                    "kind": c.kind.as_str(),
+                    "name": c.name,
+                    "patched": c.kind.is_patched(),
+                })).collect::<Vec<_>>()).unwrap_or_default(),
                 "parent": d.parent,
                 "children": rt.project.children_of(d.id).map(|c| c.id).collect::<Vec<_>>(),
                 // Group membership is a second, independent tree: `parent` is how a device is

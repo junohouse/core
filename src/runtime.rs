@@ -1703,6 +1703,91 @@ impl Runtime {
             .unwrap_or_default()
     }
 
+    /// Make a combo port present a different contract.
+    ///
+    /// One physical jack, two things it can be — an IR emitter or a serial lead, decided by
+    /// what somebody plugged into it. The driver declares the closed set; this picks from it.
+    ///
+    /// Refused while the port is wired, rather than cutting the cable on the installer's
+    /// behalf. Both are destructive and only one is visible: a link silently dropped is a room
+    /// whose television stops responding for no reason anybody can see, while a refusal that
+    /// names what to unplug is a sentence somebody can act on.
+    pub fn set_binding_type(&mut self, binding: BindingId, want: &str) -> Result<(), String> {
+        let Some(b) = self.project.binding(binding) else {
+            return Err(format!("no binding {binding}"));
+        };
+        let (device, local, was) = (b.device, b.local, b.proxy_type.clone());
+        if was == want {
+            return Ok(());
+        }
+        let allowed = self
+            .manifest_of(device)
+            .is_some_and(|m| m.binding_may_be(local, want));
+        if !allowed {
+            return Err(format!(
+                "this port cannot be a `{want}` — its driver offers only what it declared"
+            ));
+        }
+        if let Some((d, c)) = self.project.followers(binding).first().copied() {
+            let name = self
+                .project
+                .device(d)
+                .map(|x| x.name.clone())
+                .unwrap_or_else(|| format!("device {d}"));
+            let what = self
+                .manifest_of(d)
+                .and_then(|m| m.control(c))
+                .map(|decl| decl.name.clone())
+                .unwrap_or_else(|| format!("connection {c}"));
+            return Err(format!(
+                "unplug {name}'s {what} from this port first — changing what it is would leave \
+                 that cable pointing at a contract it cannot speak"
+            ));
+        }
+        if let Some(b) = self.project.binding_mut(binding) {
+            b.proxy_type = want.to_string();
+        }
+        Ok(())
+    }
+
+    /// Which of a driver's connections this device is reached over.
+    ///
+    /// The device's own answer when it has one, and otherwise the only connection there is.
+    /// That fallback is exact rather than a guess: a driver declaring one connection has
+    /// nothing to choose between, and one declaring several is asked about when it is added —
+    /// see `Device::connection`. A driver declaring none has nothing to return.
+    pub fn connection_of(
+        &self,
+        device: DeviceId,
+    ) -> Option<&crate::driver::manifest::ControlDecl> {
+        let manifest = self.manifest_of(device)?;
+        match self.project.device(device).and_then(|d| d.connection) {
+            Some(id) => manifest.control.iter().find(|c| c.id == id),
+            None => match manifest.control.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            },
+        }
+    }
+
+    /// Record which connection a device is reached over.
+    ///
+    /// Refused rather than stored blindly: an id the driver does not declare would leave the
+    /// device pointing at nothing, and `connection_of` would fall through to a `None` that
+    /// reads identically to "never asked" — a device that quietly stops dialling anything.
+    pub fn set_connection(&mut self, device: DeviceId, control: LocalId) -> Result<(), String> {
+        let ok = self
+            .manifest_of(device)
+            .is_some_and(|m| m.control.iter().any(|c| c.id == control));
+        if !ok {
+            return Err(format!("device {device} has no connection {control}"));
+        }
+        if let Some(d) = self.project.device_mut(device) {
+            d.connection = Some(control);
+        }
+        Ok(())
+    }
+
     pub fn driver_dir(&self) -> std::path::PathBuf {
         self.driver_dir.clone()
     }

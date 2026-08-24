@@ -711,8 +711,11 @@ export const api = {
   /** `address` is set when the flow was started from a row in Discovery: the controller
    *  seeds the session with what it already found there, so the flow does not open by
    *  searching the network for the device that is on screen. */
-  setupStart: (driver_id: string, address?: string) =>
-    setupJob("/setup/start", { driver_id, address }),
+  /** `connection` is which of the driver's ways in was chosen, for one that offers more than
+   *  one. It reaches the flow rather than only the device it produces, because for some drivers
+   *  it decides what the flow asks for. */
+  setupStart: (driver_id: string, address?: string, connection?: number) =>
+    setupJob("/setup/start", { driver_id, address, connection }),
 
   /** Browse what is behind a bridge that is already set up — no pairing needed. */
   setupBrowse: (device: number) => setupJob("/setup/start", { device }),
@@ -730,6 +733,8 @@ export const api = {
     parent?: number,
     rules?: unknown[],
     scenes?: unknown[],
+    /** Which of the driver's connections these were set up on, when it offers more than one. */
+    connection?: number,
   ) =>
     post<{
       ok?: boolean;
@@ -739,7 +744,7 @@ export const api = {
       scenes?: string[];
       problems?: string[];
       error?: string;
-    }>("/setup/adopt", { driver_id, devices, room, parent, rules, scenes }),
+    }>("/setup/adopt", { driver_id, devices, room, parent, rules, scenes, connection }),
 
   /** Make a group out of devices that are already there. */
   addGroup: (name: string, members: number[]) =>
@@ -759,6 +764,16 @@ export const api = {
     mode: "existing" | "create" | "synchronize" | "detach",
     resource?: string,
   ) => post<NativeGroupResponse>("/group/native", { group, mode, resource }),
+
+  /** Which of its driver's connections this device is reached over. Changing it changes which
+   *  socket the controller opens, the moment it is saved. */
+  setDeviceConnection: (device: number, connection: number) =>
+    post<{ ok?: boolean; error?: string }>("/device/connection", { device, connection }),
+
+  /** What a combo port is: one jack, and which of the contracts its driver offers. Refused
+   *  while something is wired to it — the error names what to unplug. */
+  setBindingType: (binding: number, proxy_type: string) =>
+    post<{ ok?: boolean; error?: string }>("/device/binding/type", { binding, proxy_type }),
 
   setDeviceRoom: (device: number, room: string) =>
     post<{ ok?: boolean; error?: string }>("/device/room", { device, room }),

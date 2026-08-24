@@ -1,4 +1,6 @@
-import type { Command, Project } from "../../../api";
+import { toast } from "sonner";
+import { api, type Command, type Project } from "../../../api";
+import { Picker } from "../../../components/fields";
 import {
   DRIVABLE, commandsFor, keyList, sameTarget, summarize, type Link,
 } from "../../../lib/links";
@@ -14,7 +16,7 @@ import {
  *  makes it an answer to "what can this reach" as well as a way to connect without a pointer.
  */
 export function SocketPicker({ socket, project, wiring, links, roomCommands, busy,
-                               onJoin, onCut, onClose }: {
+                               onJoin, onCut, onChanged, onClose }: {
   socket: Socket;
   project: Project;
   roomCommands: Command[];
@@ -23,10 +25,18 @@ export function SocketPicker({ socket, project, wiring, links, roomCommands, bus
   busy: boolean;
   onJoin: (other: Socket) => void;
   onCut: (other: Socket) => void;
+  /** Something about the port itself changed, rather than what it is joined to. */
+  onChanged: () => void;
   onClose: () => void;
 }) {
   const name = (d: number) =>
     project.devices.find((x) => x.id === d)?.name ?? `device ${d}`;
+
+  // Every contract this jack could present. Only a control port has any, and only a combo one
+  // has more than its own.
+  const alternates = (socket.kind === "port"
+    && project.devices.find((d) => d.id === socket.device)
+      ?.bindings.find((b) => b.id === socket.id)?.alternates) || [];
   // A device with one binding usually names it the same thing, and repeating it on both sides
   // of the separator reads as a bug. A room has no device to qualify it with at all.
   const end = (s: Socket) =>
@@ -181,6 +191,30 @@ export function SocketPicker({ socket, project, wiring, links, roomCommands, bus
       </div>
 
       <div className="wirepanel-body">
+        {/* What this port *is*, before what it is joined to.
+            A 3.5 mm jack is an emitter or a serial lead depending on what somebody plugged
+            into it, and this is where they are already clicking when they are thinking about
+            that jack. Only drawn for a port that has a choice, which is nearly none of them.
+            Refused while something is wired to it — the error names what to unplug, because a
+            cable dropped on the installer's behalf is a room that stops working silently. */}
+        {alternates.length > 1 && (
+          <>
+            <div className="section" style={{ padding: "0 0 4px" }}>This port is</div>
+            <div className="wire-opt">
+              <Picker value={socket.cls}
+                      options={alternates.map((a) => ({
+                        id: a.type,
+                        label: a.title,
+                      }))}
+                      disabled={busy}
+                      onChange={async (want) => {
+                        const r = await api.setBindingType(socket.id, want);
+                        if (r.error) toast.error(r.error); else onChanged();
+                      }} />
+            </div>
+          </>
+        )}
+
         {joined.length > 0 && (
           <>
             <div className="section" style={{ padding: "0 0 4px" }}>Connected to</div>

@@ -143,6 +143,14 @@ export type Binding = {
   id: number;
   name: string;
   kind: string;
+  /** Every contract this one jack can present, `kind` included — for a combo port that is an
+   *  IR emitter or a serial lead depending on what somebody plugged into it. Empty for a port
+   *  that is only ever one thing, which is nearly all of them, so the control that switches it
+   *  appears only where there is a switch to make.
+   *
+   *  Titled by the proxy contract rather than by the browser: `ir_out` title-cased here reads
+   *  `Ir out`, and the contract already says `IR Output`. */
+  alternates?: { type: string; title: string }[];
   /** Prose for a person: `on 70%`. */
   state: string;
   /** The values behind that prose, so a control can start where the device is. */
@@ -211,6 +219,13 @@ export type Device = {
    *  properties nobody has filled in. Empty means finished; anything here is a device that
    *  was added without being set up. */
   missing: string[];
+  /** Which of the driver's connections this unit is reached over, when the driver offers more
+   *  than one and somebody has said. */
+  connection?: number | null;
+  /** Every way in the driver declares. More than one means the device was set up on one of
+   *  them, and changing it changes which socket the controller opens. `patched` is a
+   *  connection an installer wires to a port on another device rather than one core dials. */
+  connections?: { id: number; kind: string; name: string; patched: boolean }[];
   parent: number | null;
   children: number[];
   /** The group this device is controlled as part of. Independent of `parent`, which is the

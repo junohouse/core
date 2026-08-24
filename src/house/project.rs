@@ -70,6 +70,20 @@ pub struct Device {
     pub found_as: Option<String>,
     #[serde(default)]
     pub properties: BTreeMap<String, Value>,
+    /// Which of the driver's declared connections this unit is reached over.
+    ///
+    /// A driver may offer more than one — a Qolsys panel answers a security protocol on one
+    /// port and an automation protocol on another, and which of them a particular panel offers
+    /// depends on how the dealer configured it, not on what the hardware is. So it is a fact
+    /// about this device, chosen when it was added, and not about the driver.
+    ///
+    /// `None` means it was never asked, which is every device of every single-connection
+    /// driver and every device added before this existed. Read through
+    /// `Runtime::connection_of`, which falls back to the one connection there is — a fallback
+    /// that is exact whenever there is nothing to choose between, and that is the only case it
+    /// ever has to cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<LocalId>,
     /// The bridge this device lives behind, if any. Its properties are inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<DeviceId>,
@@ -532,6 +546,7 @@ impl Project {
         let device_name = name.unwrap_or(&manifest.driver.name).to_string();
 
         self.devices.push(Device {
+            connection: None,
             id: device,
             driver_id: manifest.driver.id.clone(),
             name: device_name.clone(),
@@ -586,6 +601,7 @@ impl Project {
     ) -> (DeviceId, BindingId) {
         let device = self.next();
         self.devices.push(Device {
+            connection: None,
             id: device,
             driver_id: driver_id.to_string(),
             name: name.to_string(),
@@ -625,6 +641,7 @@ impl Project {
             .map(|(local, _, _, contract)| (*local, contract.clone()))
             .collect();
         self.devices.push(Device {
+            connection: None,
             id: device,
             driver_id: source_driver.to_string(),
             name: name.to_string(),
@@ -779,6 +796,12 @@ impl Project {
 
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {
         self.bindings.iter().find(|b| b.id == id)
+    }
+
+    /// The same, to change. Only two things ever do: which contract a combo port presents, and
+    /// whether replies may come out of it.
+    pub fn binding_mut(&mut self, id: BindingId) -> Option<&mut Binding> {
+        self.bindings.iter_mut().find(|b| b.id == id)
     }
 
     /// Whether this binding is a logical control surface rather than a physical fixture.

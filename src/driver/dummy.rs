@@ -183,6 +183,9 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
             log_level: None,
         },
         proxy: vec![ProxyDecl {
+            // A simulator is one contract standing in for a device; there is no jack to
+            // repurpose and nothing physical to have plugged something else into.
+            alternates: Vec::new(),
             id: 1,
             ty: proxy.to_string(),
             name: None,

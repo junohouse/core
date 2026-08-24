@@ -183,26 +183,22 @@ fn declared_port(rt: &Runtime, device: DeviceId) -> Option<u16> {
 ///
 /// Only a dialled one — a patched connection is an emitter or a relay somebody wired, and
 /// there is no socket to open for it. Cloned rather than borrowed because the two arms come
-/// from different manifests and a borrow would have to outlive whichever one it picked.
+/// from different devices and a borrow would have to outlive whichever one it picked.
 fn transport_for(
     rt: &Runtime,
     device: DeviceId,
 ) -> Option<driver_sdk::manifest::ControlDecl> {
-    if let Some(own) = rt.manifest_of(device).and_then(dialled) {
+    // This unit's own answer, not its driver's first: a panel set up on the security protocol
+    // and one set up on the automation protocol run the same driver and dial different ports.
+    if let Some(own) = rt.connection_of(device).filter(|c| c.kind.is_dialled()) {
         return Some(own.clone());
     }
     let parent = rt.project.device(device)?.parent?;
-    rt.manifest_of(parent).and_then(dialled).cloned()
+    rt.connection_of(parent)
+        .filter(|c| c.kind.is_dialled())
+        .cloned()
 }
 
-/// The connection core opens for this driver.
-///
-/// One, because a driver declaring two dialled connections is refused at validation — see
-/// `Manifest::validate`. Which of several a *device* is set up on is a different question and
-/// belongs on the device, not here.
-fn dialled(m: &driver_sdk::manifest::Manifest) -> Option<&driver_sdk::manifest::ControlDecl> {
-    m.control.iter().find(|c| c.kind.is_dialled())
-}
 
 /// Turn a device-relative request into an absolute one, or leave it alone.
 ///
@@ -332,7 +328,7 @@ impl Io {
             .instance(device)
             .ok_or_else(|| "device has no instance".to_string())?;
         let host = address_of(rt, device).ok_or("no address set on this device")?;
-        let transport = rt.manifest_of(device).and_then(dialled);
+        let transport = rt.connection_of(device).filter(|c| c.kind.is_dialled());
         // Telnet, because this path is the line-oriented one and a device that declared no port
         // is a device somebody expects to talk to over one. The HTTP path defaults differently —
         // see `base_for`.

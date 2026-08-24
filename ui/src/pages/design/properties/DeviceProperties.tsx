@@ -6,7 +6,9 @@ import {
 } from "../../../api";
 import { DRIVABLE, canSource } from "../../../lib/links";
 import { coerce } from "../../../lib/project";
+import { Picker } from "../../../components/fields";
 import { classIcon } from "../../../components/icons";
+import { overWhat } from "../../../lib/items";
 import { Markdown } from "../../../components/Markdown";
 import { Tabs, titled } from "../../../components/Tabs";
 import { Actions } from "../Actions";
@@ -239,6 +241,48 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 {device.simulated_from &&
                   <Row label="Copied from driver" value={device.simulated_from} readOnly />}
                 <Row label="Provides" value={driver?.proxies.join(", ") ?? "—"} readOnly />
+                {/* Which way in this unit uses. Only when the driver offers a choice: a
+                    television reached one way has nothing to answer, and a row saying so is a
+                    row that reads like a setting. A panel that speaks a security protocol on
+                    one port and an automation protocol on another is the case — same driver,
+                    same product, and only this says which one is in front of you. */}
+                {(device.connections?.length ?? 0) > 1 && (
+                  <tr>
+                    <td className="k">Connection</td>
+                    <td className="v">
+                      <Picker value={device.connection ?? undefined}
+                              options={device.connections!.map((c) => ({
+                                id: c.id,
+                                label: c.name,
+                                hint: c.patched ? "wired to a port" : overWhat([c.kind]),
+                              }))}
+                              placeholder="not set"
+                              onChange={async (id) => {
+                                const r = await api.setDeviceConnection(device.id, id);
+                                if (r.error) toast.error(r.error); else refresh();
+                              }} />
+                    </td>
+                  </tr>
+                )}
+                {/* A combo jack: one socket, two contracts, decided by what was plugged into
+                    it. Refused while something is wired to it, and the refusal names what to
+                    unplug — see `Runtime::set_binding_type`. */}
+                {device.bindings.filter((b) => (b.alternates?.length ?? 0) > 1).map((b) => (
+                  <tr key={`alt-${b.id}`}>
+                    <td className="k">{b.name}</td>
+                    <td className="v">
+                      <Picker value={b.kind}
+                              options={b.alternates!.map((a) => ({
+                                id: a.type,
+                                label: a.title,
+                              }))}
+                              onChange={async (want) => {
+                                const r = await api.setBindingType(b.id, want);
+                                if (r.error) toast.error(r.error); else refresh();
+                              }} />
+                    </td>
+                  </tr>
+                ))}
                 {bridge && <Row label="Behind" value={bridge.name} readOnly />}
                 {device.children.length > 0 &&
                   <Row label="Devices behind it" value={String(device.children.length)} readOnly />}
