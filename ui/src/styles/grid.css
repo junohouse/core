@@ -14,7 +14,6 @@
 .grid-formula { display:flex; min-height:46px; max-height:168px; flex:none; gap:10px;
                 padding:7px 12px; overflow:auto; border-bottom:1px solid var(--line);
                 background:var(--bar); }
-.grid-formula-none { color:var(--dim); font-size:11px; align-self:center; }
 .grid-formula-key { flex:none; max-width:280px; color:var(--dim); font-size:10px;
                     line-height:1.5; overflow-wrap:anywhere; }
 .grid-formula pre { margin:0; min-width:0; flex:1; color:#dce2ed;

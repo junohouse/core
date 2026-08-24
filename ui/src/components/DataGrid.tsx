@@ -118,9 +118,9 @@ export function DataGrid<T extends RowData>({
   const width = table.getTotalSize();
 
   return <div className="grid">
-    {detail && <div className="grid-formula">
-      {selected ? detail(selected.original) : <span className="grid-formula-none">Select a row</span>}
-    </div>}
+    {/* Only once there is something to put in it. An empty formula bar saying "select a row"
+        is a line of chrome explaining a thing the sheet underneath already makes obvious. */}
+    {detail && selected && <div className="grid-formula">{detail(selected.original)}</div>}
 
     <div className="grid-scroll" ref={scroller} tabIndex={0} role="grid"
          onKeyDown={(event) => {

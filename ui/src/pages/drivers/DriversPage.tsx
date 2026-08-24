@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Driver } from "../../api";
+import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
 import { useDialog } from "../../components/Dialogs";
-import { byVendor, withoutPrefix } from "../../lib/vendors";
+import { withoutPrefix } from "../../lib/vendors";
 import { classIcon } from "../../components/icons";
-import { goingWith, inUse, list } from "../../lib/drivers";
+import { goingWith, list } from "../../lib/drivers";
 
 /** What is installed, and whether it is current.
  *
@@ -70,7 +71,12 @@ export function DriversPage() {
 
   const load = useCallback(async () => {
     try {
-      setDrivers((await api.installedDrivers()).drivers ?? []);
+      // Built-ins are not on this page. They ship inside the controller and arrive when it
+      // does — there is no package behind them, nothing in the registry to compare against and
+      // no version of one that is not the version of core already running. A page about what
+      // this controller has fetched should not list the things it could never fetch.
+      const got = (await api.installedDrivers()).drivers ?? [];
+      setDrivers(got.filter((d) => !isBuiltIn(d)));
       setErr(null);
     } catch (e) {
       setErr(String(e));
@@ -152,25 +158,28 @@ export function DriversPage() {
   if (err) return <div className="panel-body"><p className="err" style={{ padding: 14 }}>{err}</p></div>;
   if (!drivers) return <div className="panel-body"><p className="empty">Loading…</p></div>;
 
-  const groups = byVendor(drivers, (d) => d.driver_id, (d) => [d.name]);
-  const staleDrivers = drivers.filter(isStale);
-  const stale = staleDrivers.length;
+  const rows = packages(drivers);
+  const staleRows = rows.filter((row) => row.stale);
 
   return (
     <>
       <div className="toolbar">
         {/* Only when there is something to update. A permanently disabled button on a page
             where everything is current reads as a feature that is broken. */}
-        {staleDrivers.length > 0 && (
+        {staleRows.length > 0 && (
           <button className="act primary" disabled={!!busy}
-                  onClick={() => void updateAll(staleDrivers)}>
-            <Download size={13} strokeWidth={2} /> Update all ({staleDrivers.length})
+                  onClick={() => void updateAll(staleRows.map((row) => row.lead))}>
+            <Download size={13} strokeWidth={2} /> Update all ({staleRows.length})
           </button>
         )}
         <button className="act" disabled={busy === "upload"}
                 onClick={() => fileRef.current?.click()}>
-          <Upload size={13} strokeWidth={2} /> Upload driver…
+          <Upload size={13} strokeWidth={2} /> Upload…
         </button>
+        <span className="sub" style={{ marginLeft: "auto" }}>
+          {rows.length} package{rows.length === 1 ? "" : "s"} · {drivers.length} drivers
+          {staleRows.length > 0 && <> · <b>{staleRows.length} to update</b></>}
+        </span>
         <input ref={fileRef} type="file" accept=".junodrv" style={{ display: "none" }}
                onChange={(e) => {
                  const f = e.target.files?.[0];
@@ -178,61 +187,141 @@ export function DriversPage() {
                  if (f) void upload(f);
                }} />
       </div>
-      <div className="panel-body">
-      <p className="hint">
-        What this controller has, and which build. {drivers.length} installed
-        {stale > 0 && <> · <b>{stale} with an update</b></>}. Drop a <code>.junodrv</code> anywhere,
-        or use Upload.
-      </p>
 
-      {groups.map((g) => (
-        <div className="card" key={g.vendor}>
-          <h3>{g.label}</h3>
-          {g.entries.map((d) => (
-            <div className="drv" key={d.driver_id}>
-              <span className="drv-ic">{classIcon(d.proxies[0] ?? "")}</span>
-              <div className="drv-main">
-                <b>{g.entries.length > 1 ? withoutPrefix(d.name, g.label) : d.name}</b>
-                <span className="sub">{d.driver_id}</span>
-              </div>
-              <div className="drv-meta">
-                <span className="tag">{d.origin}</span>
-                {d.devices > 0 && <span className="tag accent">{d.devices} in use</span>}
-                {!!d.findings?.length && (
-                  <span className="tag warn" title={d.findings[0].says}>
-                    <TriangleAlert size={10} strokeWidth={2.2} /> {d.findings.length}
-                  </span>
-                )}
-                <span className="sub drv-build">{build(d)}</span>
-              </div>
-              <div className="drv-acts">
-                <button className={"act" + (isStale(d) ? " primary" : "")}
-                        disabled={!!busy}
-                        onClick={() => void update(d)}>
-                  <Download size={13} strokeWidth={2} />
-                  {isStale(d) ? "Update" : "Refetch"}
-                </button>
-                {/* Refused by core while anything still uses it, which is the right way round —
-                    a project full of devices whose driver has gone is not recoverable from
-                    here. Disabled rather than hidden, so the count explains why. Counted over
-                    everything that would go with it: removing a bridge takes the lights behind
-                    it, so a light still in the project refuses the bridge. */}
-                <button className="act danger"
-                        disabled={busy === d.driver_id || inUse(d, drivers) > 0}
-                        title={inUse(d, drivers) > 0
-                          ? `${inUse(d, drivers)} device(s) still use this package`
-                          : "Remove"}
-                        onClick={() => void remove(d)}>
-                  <Trash2 size={13} strokeWidth={2} />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      ))}
-      </div>
+      <DataGrid rows={rows} columns={columns(busy, update, remove)} rowHeight={25}
+        getRowId={(row) => row.key}
+        empty="No drivers installed. Drop a .junodrv anywhere, or use Upload."
+        rowClass={(row) => row.stale ? "drv-stale" : undefined}
+        detail={(row) => <>
+          <span className="grid-formula-key">{row.name} · {row.origin}
+            {row.key.endsWith(".junodrv") && <><br />{row.key}</>}</span>
+          <div className="drv-detail">
+            {row.drivers.map((d) => <span key={d.driver_id}>
+              <i>{classIcon(d.proxies[0] ?? "")}</i>
+              <b>{withoutPrefix(d.name, row.name)}</b>
+              <code>{d.driver_id}</code>
+              {d.devices > 0 && <em>{d.devices} in use</em>}
+              {d.findings?.map((f, i) => <u key={i} title={f.fix}>
+                <TriangleAlert size={10} strokeWidth={2.2} /> {f.says}
+              </u>)}
+            </span>)}
+          </div>
+        </>} />
     </>
   );
+}
+
+/** One row per `.junodrv`, not per driver.
+ *
+ *  A package is a product line — the Hue one is a bridge, five kinds of bulb, three controls
+ *  and a sensor — and it is installed, updated and removed whole. Eleven rows with eleven
+ *  Refetch buttons offered eleven ways to do one thing and implied they could drift apart.
+ *  What is inside a package is a question, and the answer is in the bar above the sheet when
+ *  a row is selected rather than in eleven rows nobody was reading.
+ *
+ *  A driver with no package behind it is its own row, which is what a sideload is. */
+function packages(drivers: Driver[]): Pkg[] {
+  const out = new Map<string, Pkg>();
+  for (const d of drivers) {
+    const key = d.package || d.driver_id;
+    const row = out.get(key);
+    if (row) {
+      row.drivers.push(d);
+      row.devices += d.devices;
+      row.findings += d.findings?.length ?? 0;
+      row.stale ||= isStale(d);
+    } else {
+      out.set(key, {
+        key,
+        // The manufacturer where the package declares one, else the driver's own name: a
+        // sideload has no product line to be part of.
+        name: d.manufacturer || d.name,
+        origin: d.origin,
+        build: build(d),
+        devices: d.devices,
+        findings: d.findings?.length ?? 0,
+        stale: isStale(d),
+        lead: d,
+        drivers: [d],
+      });
+    }
+  }
+  return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+type Pkg = {
+  key: string;
+  name: string;
+  origin: string;
+  build: string;
+  devices: number;
+  findings: number;
+  stale: boolean;
+  /** The driver the fetch is addressed to. Fetching any one of a package's drivers fetches
+   *  the package, so this is simply the first one seen. */
+  lead: Driver;
+  drivers: Driver[];
+};
+
+const column = gridColumns<Pkg>();
+
+function columns(busy: string | null, update: (d: Driver) => void, remove: (d: Driver) => void)
+: GridColumns<Pkg> {
+  return [
+    column.accessor("name", {
+      header: "Package", size: 194,
+      // Where it came from, marked only when it is not the ordinary answer. Everything on this
+      // page was fetched from the catalog except a sideload, and a column reading "package" on
+      // every row but one is a column that hides the one.
+      cell: (info) => <span className="drv-name">
+        {info.getValue()}
+        {info.row.original.origin !== "package" &&
+          <em title={`Origin: ${info.row.original.origin}`}>{info.row.original.origin}</em>}
+      </span>,
+    }),
+    column.accessor((row) => row.drivers.length, {
+      id: "drivers", header: "Drivers", size: 64,
+      cell: (info) => <span className="drv-n">{info.getValue()}</span>,
+    }),
+    column.accessor("devices", {
+      id: "devices", header: "In use", size: 64,
+      cell: (info) => info.getValue() > 0
+        ? <span className="drv-n on">{info.getValue()}</span>
+        : <span className="drv-n dim">—</span>,
+    }),
+    column.accessor("build", { header: "Build", size: 140 }),
+    column.accessor("findings", {
+      header: "Lint", size: 52,
+      cell: (info) => info.getValue() > 0
+        ? <span className="drv-n warn"><TriangleAlert size={10} strokeWidth={2.2} />
+            {info.getValue()}</span>
+        : <span className="drv-n dim">—</span>,
+    }),
+    column.display({
+      id: "actions", header: "", size: 124,
+      cell: (info) => {
+        const row = info.row.original;
+        return <span className="drv-acts">
+          <button className={"act" + (row.stale ? " primary" : "")} disabled={!!busy}
+                  title={row.drivers.length > 1
+                    ? `${row.drivers.length} drivers, one package` : undefined}
+                  onClick={(event) => { event.stopPropagation(); update(row.lead); }}>
+            <Download size={11} strokeWidth={2} />{row.stale ? "Update" : "Refetch"}
+          </button>
+          {/* Refused by core while anything still uses it, which is the right way round — a
+              project full of devices whose driver has gone is not recoverable from here.
+              Disabled rather than hidden, so the count explains why. */}
+          <button className="act icon danger" disabled={!!busy || row.devices > 0}
+                  title={row.devices > 0
+                    ? `${row.devices} device(s) still use this package`
+                    : "Remove"}
+                  onClick={(event) => { event.stopPropagation(); remove(row.lead); }}>
+            <Trash2 size={11} strokeWidth={2} />
+          </button>
+        </span>;
+      },
+    }),
+  ];
 }
 
 /** Whether the catalog is offering a different build from the one installed.
@@ -241,7 +330,16 @@ export function DriversPage() {
  *  by hand: any of those leaves one side empty, and "unknown" is not "stale" — badging those as
  *  out of date would be telling somebody to fix something nobody can see. */
 function isStale(d: Driver): boolean {
+  if (isBuiltIn(d)) return false;
   return !!d.commit && !!d.latest_commit && d.commit !== d.latest_commit;
+}
+
+/** Shipped inside the controller rather than fetched.
+ *
+ *  A built-in has no package behind it and no registry entry to compare against, so it is never
+ *  stale and there is nothing to refetch: it changes when core does. */
+function isBuiltIn(d: Driver): boolean {
+  return d.origin === "built-in";
 }
 
 /** The build, short enough to read and long enough to tell two apart. */

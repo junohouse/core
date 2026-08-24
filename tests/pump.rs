@@ -299,3 +299,50 @@ fn a_driver_that_never_stops_is_cut_off_out_loud() {
         "this test is only meaningful if there was in fact work left over"
     );
 }
+
+/// A backlog is not a looping driver, and must not be reported as one.
+///
+/// `outbox_len() > 0` after `MAX_ROUNDS` is true for two quite different reasons: a driver
+/// answering its own replies for ever, and an outbox that simply held more independent work
+/// than four rounds could drain. The warning used to assert the first about both — driving one
+/// binding with a few hundred rapid commands produced a screenful of lines blaming a driver
+/// that had done nothing but answer once and stop.
+///
+/// The distinguishing fact is whether the *last* round's replies queued anything. Here they
+/// cannot: `most: 0` means this driver follows up exactly never, so everything still queued at
+/// the end was queued before the pump ever ran.
+#[test]
+fn a_backlog_is_reported_as_load_rather_than_as_a_looping_driver() {
+    let (port, _seen) = counting_server();
+
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(
+        Manifest::parse(CHAINER).unwrap(),
+        Arc::new(Chainer {
+            port,
+            // Never follows up. Whatever is left over is the queue, not the driver.
+            most: 0,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        }),
+    )
+    .unwrap();
+    let device = rt.add_device("test.chainer", "Chainer").unwrap();
+    let binding = rt.project.binding_of(device, 1).unwrap();
+    // More commands than there are rounds to drain them, each queuing one request.
+    for _ in 0..(MAX_ROUNDS_FOR_TEST + 3) {
+        rt.command(binding, "on", &Args::new()).expect("dispatched");
+    }
+
+    let rt = Mutex::new(rt);
+    let io = Mutex::new(junod::transport::Io::new());
+    let problems = junod::transport::pump(&rt, &io);
+
+    assert!(
+        !problems.iter().any(|p| p.contains("answering its own replies")),
+        "a plain backlog was blamed on the driver: {problems:?}"
+    );
+}
+
+/// `MAX_ROUNDS` is private to the transport. Four here is the same four, and a change to one
+/// without the other only makes this test queue more work than it needs to.
+const MAX_ROUNDS_FOR_TEST: usize = 4;

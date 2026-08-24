@@ -782,6 +782,13 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
     let mut problems = Vec::new();
 
     let mut rounds = 0;
+    // Whether the *last* round's replies queued more work. That is the whole difference between
+    // a driver chaining — which is what the warning at the bottom accuses it of — and an outbox
+    // that simply had more independent work in it than four rounds could drain. Both leave the
+    // outbox non-empty, and for a long time the message asserted the first about both: driving
+    // one binding with a few hundred rapid commands produced a screen of warnings blaming a
+    // driver that was doing nothing wrong.
+    let mut chained = 0usize;
     for _ in 0..MAX_ROUNDS {
         // -- take -------------------------------------------------------------------------
         let pending = {
@@ -792,6 +799,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
             break;
         }
         rounds += 1;
+        chained = 0;
 
         let mut requests: Vec<(DeviceId, &crate::driver::host::HttpRequest)> = Vec::new();
         let mut writes: Vec<(DeviceId, &[u8])> = Vec::new();
@@ -1007,6 +1015,10 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
 
         if !replies.is_empty() {
             let mut rt = rt.lock();
+            // Measured across this one lock acquisition, so nothing a rule or an API request
+            // queued from another thread can be counted as the driver's doing: whatever the
+            // outbox grows by between these two reads was queued by applying these replies.
+            let before = rt.outbox_len();
             let at = rt.now();
             for (device, note, args) in replies {
                 // Through `Issued` for the same reason a keypad press is: this is the data
@@ -1027,17 +1039,29 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     }
                 }
             }
+            chained = rt.outbox_len().saturating_sub(before);
         }
     }
 
     // Anything still queued when the rounds run out is work that will not be done: a request
     // never sent, a device never told. Silence here reads as a device that ignored a command.
+    //
+    // Which of the two it is decides what somebody should go and look at, so it decides the
+    // sentence. A chaining driver is a bug in that driver; a backlog is this house being busier
+    // than one pass, which is a fact about load and not something to go fixing.
     let left = rt.lock().outbox_len();
     if left > 0 && rounds == MAX_ROUNDS {
-        problems.push(format!(
-            "gave up after {rounds} rounds with {left} request(s) unsent — a driver is \
-             answering its own replies without finishing"
-        ));
+        problems.push(if chained > 0 {
+            format!(
+                "gave up after {rounds} rounds with {left} request(s) unsent — a driver is \
+                 answering its own replies without finishing"
+            )
+        } else {
+            format!(
+                "{left} request(s) still queued after {rounds} rounds — more arrived than one \
+                 pass could drain. Load, not a driver looping; the next pass takes them."
+            )
+        });
     }
 
     problems

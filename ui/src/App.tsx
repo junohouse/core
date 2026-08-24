@@ -70,10 +70,6 @@ export default function App() {
   // The controller stopped answering *after* this page loaded — the case `Unreachable` below
   // never saw, because it only ever drew when the very first read failed.
   const down = useControllerDown();
-  const [ignoreDown, setIgnoreDown] = useState(false);
-  // Dismissing is for this outage only. When the stream comes back the card is armed again, so
-  // "I know, I am restarting it" does not turn into silence the next time it matters.
-  useEffect(() => { if (!down) setIgnoreDown(false); }, [down]);
 
   const refresh = useCallback(async () => {
     try {
@@ -180,11 +176,11 @@ export default function App() {
         <LatestEvent project={project} />
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
-      {down && !ignoreDown && <Unreachable overlay retry={refresh}
-        title="Lost the controller"
-        lede="This page is still showing what the house looked like when the connection dropped. Nothing on it is live."
-        says="The house event stream stopped answering."
-        onDismiss={() => setIgnoreDown(true)} />}
+      {/* Not dismissable. Every panel behind this is frozen on its last read and every control
+          on them is a press that goes nowhere, so letting somebody wave it away would leave
+          them working against a page that only looks like the house. It goes when the
+          controller answers. */}
+      {down && <Unreachable overlay retry={refresh} title="Lost the controller" />}
       <PackageDropZone refresh={refresh} />
       {/* Dark to match the configurator; rich colors so a failure reads as one at a glance. */}
       <Toaster theme="dark" richColors position="bottom-right" closeButton />
@@ -204,19 +200,15 @@ export default function App() {
  *  until somebody thought to reload the page. Now the page that says it cannot reach the
  *  controller is the page that notices when it can.
  */
-function Unreachable({ says, retry, overlay = false, title = "No controller behind this page",
-                      lede = "The configurator is running — it is what drew this. What it forwards to did not answer.",
-                      onDismiss }: {
-  says: string;
+function Unreachable({ says, retry, overlay = false, title = "No controller behind this page" }: {
+  /** What the far side said. Only the cold-start page carries one: over a page that has been
+   *  working all afternoon, the heading is the whole message and everything under it is a
+   *  paragraph nobody reads twice. */
+  says?: string;
   retry: () => Promise<void>;
   /** Over a page that already loaded, rather than instead of one that never did. */
   overlay?: boolean;
   title?: string;
-  lede?: string;
-  /** Offered only on the overlay: a controller being restarted deliberately — a driver
-   *  install, a dev rebuild — should not lock somebody out of reading the tree in front of
-   *  them for a minute. */
-  onDismiss?: () => void;
 }) {
   const [tries, setTries] = useState(0);
   useEffect(() => {
@@ -231,8 +223,11 @@ function Unreachable({ says, retry, overlay = false, title = "No controller behi
       <div className="downed-card">
         <img className="downed-logo" src={logo} alt="Juno" />
         <h1>{title}</h1>
-        <p className="lede">{lede}</p>
-        <p className="downed-said">{says}</p>
+        {!overlay && <p className="lede">
+          The configurator is running — it is what drew this. What it forwards to did not
+          answer.
+        </p>}
+        {says && <p className="downed-said">{says}</p>}
         {/* Only when there was never one. Over a page that has been working all afternoon,
             "start a controller from the repository" is advice about a different problem. */}
         {!overlay && <>
@@ -247,7 +242,6 @@ function Unreachable({ says, retry, overlay = false, title = "No controller behi
           <button className="act" onClick={() => { setTries((n) => n + 1); void retry(); }}>
             Try now
           </button>
-          {onDismiss && <button className="act" onClick={onDismiss}>Dismiss</button>}
         </div>
         {/* Counted, because "retrying" that has been saying so for five minutes is a different
             situation from one that started ten seconds ago, and only the number says which. */}

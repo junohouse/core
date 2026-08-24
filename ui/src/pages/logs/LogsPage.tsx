@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ListRestart, SlidersHorizontal } from "lucide-react";
+import { AlertTriangle, Bug, Info, Radio, SlidersHorizontal, XCircle } from "lucide-react";
 import { api, type DriverLogLevel, type LogEntry, type Project } from "../../api";
 import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
 import { useHouseEvents } from "../../lib/ui";
@@ -102,19 +102,11 @@ export function LogsPage({ project }: { project: Project }) {
   ], []);
 
   return <div className="logs-page">
-    <div className="logs-head">
-      <div><h2>Live logs</h2><p>Recent core, driver, and device events. New entries appear as they happen.</p></div>
-      <div className="logs-head-acts">
-        <button className={`act${tuning ? " on" : ""}`} onClick={() => setTuning((open) => !open)}>
-          <SlidersHorizontal size={14} /> Levels
-        </button>
-        <button className="act" onClick={() => void refresh()}><ListRestart size={14} /> Refresh</button>
-      </div>
-    </div>
-    {tuning && <DriverLevels drivers={drivers} onChange={readLevels} />}
     <div className="logs-controls">
       {(["all", "raw", "error", "warn", "info", "debug", "trace"] as Filter[]).map((level) => <button key={level}
-        className={filter === level ? "on" : ""} onClick={() => setFilter(level)}>{label(level)}</button>)}
+        className={filter === level ? "on" : ""} onClick={() => setFilter(level)}>
+        {mark(level)}{label(level)}
+      </button>)}
       <select aria-label="Filter by source" value={source} onChange={(event) => setSource(event.target.value)}>
         <option value="all">Everything</option>
         <option value="core">Core only</option>
@@ -122,7 +114,15 @@ export function LogsPage({ project }: { project: Project }) {
       </select>
       <input aria-label="Filter logs" placeholder="Find in any column" value={query}
              onChange={(event) => setQuery(event.target.value)} />
+      {/* What each driver is allowed to *say*, which is a different question from what this
+          page is currently *showing* — hence a control of its own rather than another pill.
+          No Refresh beside it: the sheet is on the house's event stream. */}
+      <button className={`logs-levels-toggle${tuning ? " on" : ""}`} title="What each driver logs"
+              onClick={() => setTuning((open) => !open)}>
+        <SlidersHorizontal size={12} /> Driver levels
+      </button>
     </div>
+    {tuning && <DriverLevels drivers={drivers} onChange={readLevels} />}
 
     <DataGrid rows={rows} columns={columns} query={query}
       empty="No matching recent logs."
@@ -206,4 +206,18 @@ function normalLevel(level: string): Exclude<Filter, "all" | "raw"> {
 function label(level: Filter) {
   return level === "all" ? "All" : level === "raw" ? "Raw ingress" : level === "warn" ? "Warnings"
     : `${level[0].toUpperCase()}${level.slice(1)}`;
+}
+
+/** The same mark the level column carries, on the pill that filters for it — so the shape in
+ *  the row and the shape in the filter are one thing rather than two vocabularies. */
+function mark(level: Filter) {
+  const size = 11;
+  switch (level) {
+    case "error": return <XCircle size={size} />;
+    case "warn": return <AlertTriangle size={size} />;
+    case "info": return <Info size={size} />;
+    case "debug": case "trace": return <Bug size={size} />;
+    case "raw": return <Radio size={size} />;
+    default: return null;
+  }
 }
