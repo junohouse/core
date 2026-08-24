@@ -796,24 +796,6 @@ name = "CEC Controller"
 "#,
     },
     Kind {
-        id: "juno.virtual.cec_link",
-        proxies: &[(1, "cec_link")],
-        sensor: None,
-        manifest: r#"
-[driver]
-id = "juno.virtual.cec_link"
-name = "CEC link (virtual)"
-manufacturer = "Juno"
-version = "1.0.0"
-runtime = "builtin"
-
-[[proxy]]
-id = 1
-type = "cec_link"
-primary = true
-"#,
-    },
-    Kind {
         id: "juno.virtual.voice",
         proxies: &[(1, "voice_speaker")],
         sensor: None,

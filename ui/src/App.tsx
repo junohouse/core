@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import { toast, Toaster } from "sonner";
+import { Toaster } from "sonner";
 import { api, type LogEntry, type Project, type SpatialPreview } from "./api";
 import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
