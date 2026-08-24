@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, type AddressMatch, type HouseSettings, type Project } from "../../../api";
 import { useDialog } from "../../../components/Dialogs";
@@ -14,6 +14,9 @@ type Draft = {
   latitude: string;
   longitude: string;
 };
+
+/** ≈800kB of map, fetched only when Location is opened with coordinates set. */
+const LocationMap = lazy(() => import("./LocationMap"));
 
 const TABS = ["properties", "location", "clock", "drivers", "backup"] as const;
 export type ProjectTab = typeof TABS[number];
@@ -45,6 +48,9 @@ export function ProjectProperties({ project, refresh, tab: opened, onTab }: {
   const [busy, setBusy] = useState(false);
   const [matches, setMatches] = useState<AddressMatch[]>([]);
   const timezoneHere = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  // What is actually saved, not what is being typed: a half-finished latitude would otherwise
+  // fly the map to the middle of the ocean between keystrokes.
+  const position = details.position;
 
   useEffect(() => {
     setDetails(project.house);
@@ -181,6 +187,10 @@ export function ProjectProperties({ project, refresh, tab: opened, onTab }: {
                   onClick={() => void findAddress()}>Find address…</button>
           <button className="act" disabled={busy} onClick={locate}>Use this device's location</button>
         </div>
+
+        {position && <Suspense fallback={<div className="location-map" />}>
+          <LocationMap latitude={position.latitude} longitude={position.longitude} />
+        </Suspense>}
 
         {matches.length > 0 && <>
           <div className="section">{matches.length === 1 ? "One match" : `${matches.length} matches`}</div>

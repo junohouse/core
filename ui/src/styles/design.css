@@ -430,3 +430,18 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 .geo-matches button:hover { border-color:var(--accent); background:#6ea8ff0d; }
 .geo-matches span { overflow:hidden; font-size:11.5px; text-overflow:ellipsis; white-space:nowrap; }
 .geo-matches small { color:var(--dim); font-size:9.5px; }
+
+/* The house on a map. maplibre's own stylesheet ships with the lazy chunk; these are only the
+   bits that would otherwise be a white control panel on a dark basemap. */
+.location-map { position:relative; height:300px; margin:4px 14px 12px; overflow:hidden;
+  border:1px solid var(--line); border-radius:8px; background:var(--bar); }
+.location-map > div { height:100%; }
+.location-map > p { position:absolute; inset:auto 10px 10px; margin:0; padding:7px 9px;
+  border-radius:6px; background:#0009; color:var(--dim); font-size:10.5px; }
+.location-map .maplibregl-ctrl-group { border:1px solid var(--line); background:var(--side); }
+.location-map .maplibregl-ctrl-group button+button { border-top-color:var(--line); }
+.location-map .maplibregl-ctrl-group button span { filter:invert(1) opacity(.8); }
+.location-map .maplibregl-ctrl-attrib { background:#0009; }
+.location-map .maplibregl-ctrl-attrib,
+.location-map .maplibregl-ctrl-attrib a { color:var(--dim); }
+.location-map .maplibregl-ctrl-attrib-button { filter:invert(1) opacity(.7); }
