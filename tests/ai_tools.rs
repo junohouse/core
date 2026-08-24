@@ -1298,6 +1298,17 @@ fn direct_device_tool_explains_simple_music_and_color_commands() {
 
     assert!(description.contains("generic music"), "{description}");
     assert!(description.contains("set_color takes args.hue"), "{description}");
+
+    let room_description = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "room_command")
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(room_description.contains("bare 'watch TV'"), "{room_description}");
+    assert!(room_description.contains("never the television/display"), "{room_description}");
 }
 
 #[test]

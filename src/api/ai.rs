@@ -1645,6 +1645,9 @@ pub const TOOLS: &[Tool] = &[
                       Lighting always uses all_lights_on (optional args.level) or \
                       all_lights_off, never off or individual device calls. off tears down \
                       everything in the room, including media. watch/listen select a source; \
+                      for bare 'watch TV' with no source named, turn on the room's Screen with \
+                      device_command instead. A watch source is an originating Player/Roku, \
+                      never the television/display itself. \
                       activate_scene takes args.name; set_volume, volume_up, volume_down, set_mute.",
         schema: || {
             json!({ "type": "object", "properties": {
