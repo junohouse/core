@@ -8,6 +8,13 @@ fn registry() -> ProxyRegistry {
     ProxyRegistry::bundled().unwrap()
 }
 
+#[test]
+fn every_built_in_driver_loads_against_the_current_manifest_contract() {
+    let mut runtime = junod::runtime::Runtime::new(registry());
+    junod::builtin_drivers::load_all(&mut runtime)
+        .expect("core must be able to start with every manifest it embeds");
+}
+
 const FIREPLACE: &str = r#"
 [driver]
 id = "generic.fireplace.relay"
