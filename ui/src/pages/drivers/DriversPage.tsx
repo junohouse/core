@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { api, type Driver } from "../../api";
 import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
 import { useDialog } from "../../components/Dialogs";
-import { withoutPrefix } from "../../lib/vendors";
+import { sharedName, withoutPrefix } from "../../lib/vendors";
 import { classIcon } from "../../components/icons";
 import { goingWith, list } from "../../lib/drivers";
 
@@ -233,9 +233,11 @@ function packages(drivers: Driver[]): Pkg[] {
     } else {
       out.set(key, {
         key,
-        // The manufacturer where the package declares one, else the driver's own name: a
-        // sideload has no product line to be part of.
-        name: d.manufacturer || d.name,
+        // Filled in below, once every member is known: a package of one is called what its
+        // driver is called, and a package of several is what their names agree on. Taking the
+        // manufacturer instead gave eighteen single-driver packages one label between them —
+        // eighteen rows all reading "Juno", which is a list that answers nothing.
+        name: d.name,
         origin: d.origin,
         build: build(d),
         devices: d.devices,
@@ -244,6 +246,11 @@ function packages(drivers: Driver[]): Pkg[] {
         lead: d,
         drivers: [d],
       });
+    }
+  }
+  for (const row of out.values()) {
+    if (row.drivers.length > 1) {
+      row.name = sharedName(row.drivers.map((d) => d.name)) || row.lead.manufacturer || row.name;
     }
   }
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
@@ -269,7 +276,7 @@ function columns(busy: string | null, update: (d: Driver) => void, remove: (d: D
 : GridColumns<Pkg> {
   return [
     column.accessor("name", {
-      header: "Package", size: 194,
+      header: "Package", size: 220,
       // Where it came from, marked only when it is not the ordinary answer. Everything on this
       // page was fetched from the catalog except a sideload, and a column reading "package" on
       // every row but one is a column that hides the one.
@@ -280,18 +287,18 @@ function columns(busy: string | null, update: (d: Driver) => void, remove: (d: D
       </span>,
     }),
     column.accessor((row) => row.drivers.length, {
-      id: "drivers", header: "Drivers", size: 64,
+      id: "drivers", header: "Drivers", size: 58,
       cell: (info) => <span className="drv-n">{info.getValue()}</span>,
     }),
     column.accessor("devices", {
-      id: "devices", header: "In use", size: 64,
+      id: "devices", header: "In use", size: 58,
       cell: (info) => info.getValue() > 0
         ? <span className="drv-n on">{info.getValue()}</span>
         : <span className="drv-n dim">—</span>,
     }),
     column.accessor("build", { header: "Build", size: 140 }),
     column.accessor("findings", {
-      header: "Lint", size: 52,
+      header: "Lint", size: 48,
       cell: (info) => info.getValue() > 0
         ? <span className="drv-n warn"><TriangleAlert size={10} strokeWidth={2.2} />
             {info.getValue()}</span>

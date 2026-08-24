@@ -41,144 +41,7 @@ pub const DRIVER_ID: &str = "juno.ui.navigator";
 
 /// `has_cec` is left to the advert rather than hardcoded true. A Pi wired into a television can
 /// drive it over CEC and a tablet in a dock cannot, and both are navigators.
-pub const MANIFEST: &str = r#"
-[driver]
-id = "juno.ui.navigator"
-name = "Juno Navigator"
-manufacturer = "Juno"
-version = "1.0.0"
-runtime = "builtin"
-# Core's own driver, and one whose ordinary operation is what somebody debugging it wants to
-# see. Declared so it can be turned up from the Logs page — see `crate::log`.
-log_level = "info"
-
-[[proxy]]
-id = 1
-type = "navigator"
-primary = true
-# Named for what it is rather than for the box it is part of. A binding drawn under its device
-# does not need to say that device's name again — see `Runtime::adopt_under`, which used to
-# prefix it and gave `Navigator 45AA Screen`.
-name = "Navigator"
-capabilities = { has_cec = true, has_control = true, is_video_source = true, is_audio_source = true, has_voice = true, has_mixing = true, has_pause = true }
-
-# The Pi's HDMI media player, which is a different thing from the screen it draws on and belongs
-# to a different contract. Voice remains on the navigator above: a distributed-audio room can
-# exclude this media output while leaving replies on the television enabled.
-#
-# `has_mixing` is true because the sound card is arranged as two streams — see `pi-osd-os`'s
-# `asound.conf`, where a `dmix` gives the music player and the voice player one HDMI output each.
-# `has_pause` is true because the endpoint can suspend the Sendspin renderer around a short voice
-# reply without touching the independent voice PCM stream.
-#
-# Music Assistant owns providers, library and queues. This endpoint only runs Sendspin and accepts
-# the private player id Core derived from this existing media_output binding.
-[[proxy]]
-id = 2
-type = "media_output"
-name = "Media Output"
-capabilities = { has_media = true, has_voice = false, has_mixing = true, has_pause = true, has_volume = false, has_mute = false, services = "music_assistant" }
-
-# The line to the television this screen is plugged into. A third part of the same device, beside
-# the picture and the sound, because it is the same box and the same cable: what differs is what
-# travels on it. It was a child device of its own for a day, which made a wire look like a machine
-# and made deleting the screen ask about it first.
-[[proxy]]
-id = 3
-type = "cec_link"
-name = "CEC Controller"
-
-# The screen's HDMI lead. Wired in the connections graph to a TV's input; the pathfinder then
-# knows which input to switch the set to when this screen is the room's active source.
-#
-# The device's, not one proxy's, and that is the point of leaving `proxy` off: one cable carries
-# three things at once. The navigator draws the picture on it, the media output plays sound down
-# it, and the CEC link hanging under this device sends control back up it. Naming any one of them
-# as the owner said the other two were somewhere else.
-[[connection]]
-id = 1
-dir = "provider"
-class = "HDMI"
-name = "HDMI Out"
-
-[[transport]]
-kind = "network"
-port = 8080
-keepalive = false
-tls = false
-
-[[property]]
-name = "Address"
-type = "string"
-tooltip = "IP or hostname of the screen, e.g. junoui-b827eba77295.local"
-
-[[property]]
-name = "MAC"
-type = "string"
-tooltip = "Burned-in address. What the room assignment is keyed on, so it survives a reflash."
-
-# Where the audio player answers, as opposed to where the screen does. A property rather than a
-# constant because a Pi serving two displays, or one with the port moved out of the way of
-# something else, is a thing somebody can fix here instead of by rebuilding an image. Empty
-# switches the audio half off entirely — which is right for a tablet in a dock.
-[[property]]
-name = "Audio port"
-type = "string"
-default = "9020"
-tooltip = "Port the screen's audio player listens on. Blank if it has none."
-
-# Kept apart from voice on purpose. In a distributed-audio room the media server feeds ceiling
-# speakers and this Pi must not join network media sessions, while Juno's short replies should
-# still come out of the television. Turning this off reports no media endpoint but leaves the
-# navigator's voice endpoint alone.
-[[property]]
-name = "Media output enabled"
-type = "bool"
-default = true
-tooltip = "Let this navigator play media. Turn off when the room uses a separate distributed-audio output; voice remains available."
-
-# CEC is a *second* way to reach the television, separate from the television's own driver, and
-# the two are not equally good on every set. A VIZIO with working IP control should be driven by
-# its own driver; a set with no network control at all can only be reached this way. Which is why
-# this is a switch rather than something inferred from `has_cec`: whether the screen *can* speak
-# CEC is a fact about the hardware, and whether it *should* be the control path is a decision
-# about this installation. Off means the screen is only ever a screen.
-[[property]]
-name = "Control the television over CEC"
-type = "bool"
-default = true
-tooltip = "Use this screen's HDMI-CEC link to power the television and switch its input. Turn off where the set has its own driver, or where its CEC misbehaves."
-
-# The other direction on the same wire, and a separate decision. The set's own remote reaches this
-# screen as ordinary key presses over CEC, which is what lets somebody navigate Juno with the
-# remote already on the coffee table. Turn it off where those keys should stay with the
-# television — a set whose own menu is being driven at the same time, or a screen driven only by a
-# Juno remote, where a stray CEC press moving the cursor is a fault nobody can see the cause of.
-[[property]]
-name = "Accept the television's remote"
-type = "bool"
-default = true
-tooltip = "Let the set's own remote navigate this screen over HDMI-CEC. Off means only Juno remotes drive it."
-
-# How often to ask the audio player where it is. Declaring this at all is what opts a device into
-# polling — see `Runtime::poll_due` — and this is the one thing on a screen that changes without
-# anybody asking: a track ends, a stream drops, a station names a new song. Ten seconds is a
-# progress bar that is never more than ten seconds stale, which is fine because whoever draws one
-# has a clock and can move it between reports.
-[[property]]
-name = "Poll interval"
-type = "ranged_int"
-min = 0
-max = 300
-default = 10
-unit = "s"
-tooltip = "Seconds between asking the audio player what it is playing. 0 turns polling off."
-
-[discovery]
-# Juno's own service type, published by the OSD image. Deliberately not `_http._tcp`, which half
-# a house answers to.
-mdns = ["_junoui._tcp"]
-"#;
+pub const MANIFEST: &str = include_str!("manifest.toml");
 
 pub struct Navigator;
 
@@ -197,7 +60,8 @@ impl DriverModule for Navigator {
             .and_then(Value::as_str)
             .unwrap_or("start")
         {
-            "adopt" => adopt(state, input),
+            "adopt" => probe(state, input),
+            "probed" => adopt(state, input),
             _ => offer_screens(state),
         }
     }
@@ -629,6 +493,64 @@ pub fn short_id(mac: &str) -> Option<String> {
     (hex.len() >= 4).then(|| hex[hex.len() - 4..].to_uppercase())
 }
 
+/// Ask the screen whether it is there, before offering to add it.
+///
+/// This flow had no probe, on the reasoning that `_junoui._tcp` is Juno's own service type and
+/// the advert had already said everything adoption needed. Which was true of the *advert* and not
+/// of the screen: mDNS caches, a record outlives the Pi that published it by minutes, and an
+/// address typed by hand has no advert behind it at all. So a screen that was off, or never
+/// there, was added anyway — a device in the tree that has never worked and says nothing about
+/// why.
+///
+/// Its own web server, because that is the half a screen cannot do without: `juno-osd` serves the
+/// bundle on this port, and a Pi answering here is a Pi with a screen on it. The CEC agent and
+/// the audio player are separate daemons that can each be stopped without the screen being gone,
+/// which is the whole reason this is not either of them.
+fn probe(state: &Value, input: &Args) -> (SetupStep, Value) {
+    let address = chosen_address(state, input);
+    if address.is_empty() {
+        return (
+            SetupStep::Failed {
+                reason: "no address for the screen".into(),
+            },
+            Value::Null,
+        );
+    }
+    let host = address.split(':').next().unwrap_or(&address).to_string();
+    let mut next = state.clone();
+    if let Some(map) = next.as_object_mut() {
+        map.insert("phase".into(), json!("probed"));
+        // Carried, because the answer comes back as a fetch result and the address is not in it.
+        map.insert("address".into(), json!(address));
+    }
+    (
+        SetupStep::Fetch {
+            request: driver_sdk::HttpRequest::new("GET", format!("http://{host}:{SCREEN_PORT}/")),
+            note: format!("asking {host} whether it is a screen"),
+        },
+        next,
+    )
+}
+
+/// Where `juno-osd` serves the bundle. The screen's own web server, on the port its manifest
+/// already declares as the transport.
+const SCREEN_PORT: u16 = 8080;
+
+/// The address chosen at the picker, or typed into it.
+fn chosen_address(state: &Value, input: &Args) -> String {
+    input
+        .get("address")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .get("address")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
 fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     let address = input
         .get("address")
@@ -646,6 +568,30 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
         return (
             SetupStep::Failed {
                 reason: "no address for the screen".into(),
+            },
+            Value::Null,
+        );
+    }
+
+    // What the probe found. Nothing on the port is the answer that matters — a screen that is off
+    // or was never there — and it is refused rather than added, because a device in the tree that
+    // has never worked and says nothing about why is worse than not having added it.
+    //
+    // Any answer at all counts. A 404 is a web server saying it has no `/`, which is a Pi with
+    // `juno-osd` running on it; what a screen that is not there gives is a refused connection.
+    let status = input.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status == 0 {
+        let why = input
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("nothing answered");
+        return (
+            SetupStep::Failed {
+                reason: format!(
+                    "{address} did not answer on port {SCREEN_PORT}: {why}. That is where a Juno \
+                     screen serves its own page, so either it is switched off, `juno-osd` is not \
+                     running on it, or this is not a screen."
+                ),
             },
             Value::Null,
         );
@@ -789,7 +735,14 @@ mod tests {
         let mut input = Args::new();
         input.insert("address".into(), json!("junoui-b827eba77295.local"));
 
-        let (step, _) = adopt(&state, &input);
+        // The screen is asked whether it is there before it is offered.
+        let (step, state) = probe(&state, &input);
+        assert!(
+            matches!(&step, SetupStep::Fetch { request, .. } if request.url.ends_with(":8080/")),
+            "expected a probe of the screen's own web server, got {step:?}"
+        );
+
+        let (step, _) = adopt(&state, &answered(200));
         let SetupStep::Done { devices, .. } = step else {
             panic!("expected Done, got {step:?}");
         };
@@ -812,12 +765,48 @@ mod tests {
         let mut input = Args::new();
         input.insert("address".into(), json!("10.0.0.44"));
 
-        let (step, _) = adopt(&state, &input);
+        let (_, state) = probe(&state, &input);
+        // A 404 is a web server saying it has no `/`, which is a Pi with `juno-osd` on it.
+        let (step, _) = adopt(&state, &answered(404));
         let SetupStep::Done { devices, .. } = step else {
             panic!("expected Done, got {step:?}");
         };
         assert_eq!(devices[0].properties["MAC"], json!(""));
         assert_eq!(devices[0].verified, "announced itself at 10.0.0.44");
+    }
+
+    /// A screen that does not answer is refused rather than added.
+    ///
+    /// mDNS caches: a record outlives the Pi that published it by minutes, and an address typed
+    /// by hand has no advert behind it at all. Adding one anyway put a device in the tree that
+    /// had never worked and said nothing about why.
+    #[test]
+    fn a_screen_that_does_not_answer_is_not_adopted() {
+        let state = json!({ "phase": "adopt" });
+        let mut input = Args::new();
+        input.insert("address".into(), json!("10.0.0.44"));
+        let (_, state) = probe(&state, &input);
+
+        let mut refused = Args::new();
+        refused.insert("status".into(), json!(0));
+        refused.insert("error".into(), json!("io: Connection refused"));
+        let (step, _) = adopt(&state, &refused);
+
+        let SetupStep::Failed { reason } = step else {
+            panic!("expected Failed, got {step:?}");
+        };
+        assert!(reason.contains("10.0.0.44"), "the reason names the address: {reason}");
+        assert!(
+            reason.contains("Connection refused"),
+            "and says what happened rather than only that something did: {reason}"
+        );
+    }
+
+    /// What core hands back after a `Fetch`.
+    fn answered(status: u64) -> Args {
+        let mut input = Args::new();
+        input.insert("status".into(), json!(status));
+        input
     }
 
     #[test]

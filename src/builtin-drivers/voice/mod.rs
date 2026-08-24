@@ -40,55 +40,7 @@ pub const DRIVER_ID: &str = "juno.voice.endpoint";
 ///
 /// `has_monitor` is the exception to that rule and belongs here anyway: whether a copy of the audio
 /// can be listened to is a fact about the switch holding the socket, not about the speaker.
-pub const MANIFEST: &str = r#"
-[driver]
-id = "juno.voice.endpoint"
-name = "Juno Voice Endpoint"
-manufacturer = "Juno"
-version = "1.0.0"
-runtime = "builtin"
-# Core's own driver, and one whose ordinary operation is what somebody debugging it wants to
-# see. Declared so it can be turned up from the Logs page — see `crate::log`.
-log_level = "info"
-
-[[proxy]]
-id = 1
-type = "voice_speaker"
-primary = true
-name = "Speaker"
-capabilities = { has_adjustable_wake_word = true, wake_word_needs_restart = true, has_route = true, has_monitor = true }
-
-[[transport]]
-kind = "network"
-port = 80
-keepalive = false
-tls = false
-
-[[property]]
-name = "Address"
-type = "string"
-tooltip = "IP or hostname of the speaker, e.g. juno-3558.local"
-
-[[property]]
-name = "Wake word"
-type = "string"
-tooltip = "Model to arm, e.g. wn9_alexa. Blank leaves whatever is flashed."
-
-[[property]]
-name = "Device"
-type = "string"
-tooltip = "Name it announces on the voice switch, e.g. juno-3558"
-
-[[property]]
-name = "Listen API"
-type = "string"
-tooltip = "Control address of the voice switch holding this speaker, e.g. http://10.0.0.2:9011"
-
-[discovery]
-# Deliberately not _http._tcp: half a house answers to that, and core would have to connect to
-# each one to find out what it is.
-mdns = ["_junovoice._tcp"]
-"#;
+pub const MANIFEST: &str = include_str!("manifest.toml");
 
 /// The wake word the firmware arms when nothing else is asked for. Deliberately whatever is
 /// already flashed: a driver that silently changes what a speaker listens for is a driver that

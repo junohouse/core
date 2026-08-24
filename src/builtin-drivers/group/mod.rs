@@ -41,20 +41,7 @@ pub const DRIVER_ID: &str = "juno.group.light";
 /// Declared wide on purpose. What a *particular* group can do is narrowed to its members by
 /// [`intersect`]; this is only the ceiling, and a ceiling below the members' abilities would
 /// make a group of three dimmers undimmable.
-pub const MANIFEST: &str = r#"
-[driver]
-id = "juno.group.light"
-name = "Light Group"
-manufacturer = "Juno"
-version = "1.0.0"
-runtime = "builtin"
-
-[[proxy]]
-id = 1
-type = "light"
-primary = true
-capabilities = { dimmer = true }
-"#;
+pub const MANIFEST: &str = include_str!("manifest.toml");
 
 /// Does nothing, and is meant to.
 ///
