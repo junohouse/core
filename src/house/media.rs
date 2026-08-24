@@ -216,8 +216,23 @@ impl Runtime {
             }
         }
 
-        if let Some(service) = service {
-            let serialized = Value::Array(routes).to_string();
+        // A service whose adapter is not running cannot hear any of this, and a command dropped
+        // on the way to one still reports success — so recording it as sent would mean the house
+        // never says it again. The output set only changes when somebody edits the project, and
+        // neither a controller that has just started nor an adapter that has just crashed has
+        // been edited: the outputs would stay unknown until the next time one was added or
+        // renamed, which could be never.
+        //
+        // So while it is down, forget what it was last told. Everything is said again the moment
+        // it comes back, which is also what a restarted adapter needs — it comes back knowing
+        // nothing at all.
+        if let Some(service) = service
+            && !self.service_is_reachable(service)
+        {
+            self.last_services.remove(&service);
+        }
+        if let Some(service) = service.filter(|s| self.service_is_reachable(*s)) {
+            let serialized = Value::Array(routes.clone()).to_string();
             let now = ("sync_outputs".into(), serialized.clone(), String::new());
             if self.last_services.get(&service) != Some(&now) {
                 let mut args = Args::new();
@@ -233,7 +248,104 @@ impl Runtime {
                     ),
                 }
             }
+            self.publish_now_playing(service, &routes);
         }
+    }
+
+    /// Put what the service says each output is playing onto that output's own binding.
+    ///
+    /// # Why the controller owns this and the box does not
+    ///
+    /// The endpoint has the audio and could read the title off the same socket — the protocol
+    /// carries it. It deliberately does not, and this is the other half of that decision.
+    ///
+    /// A room's screen has to draw what is playing whether or not the media server is reachable
+    /// from it, whether or not it holds a credential for it, and whether or not it is the box
+    /// with the speaker in it. Every screen in the house asks the controller for the house, so
+    /// the answer belongs where the rest of the house is. Two sources for one fact is worse than
+    /// either of them alone: the queue moves on and they disagree, and nothing says which is
+    /// right.
+    ///
+    /// The artwork follows the same rule and for a stronger reason — see `artwork_url` in the
+    /// API, which serves it through the controller so that a screen never fetches from anything
+    /// but the house.
+    ///
+    /// `force_state` rather than a notification: the service is not the output's driver, and
+    /// making it one would mean a Music Assistant driver that can write to any binding it likes.
+    fn publish_now_playing(&mut self, service: BindingId, routes: &[Value]) {
+        let reported = self
+            .state_of(service)
+            .and_then(|state| state.get("outputs"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let reported: Vec<Value> = serde_json::from_str(&reported).unwrap_or_default();
+
+        for route in routes {
+            let Some(binding) = route
+                .get("binding")
+                .and_then(Value::as_u64)
+                .and_then(|b| u32::try_from(b).ok())
+            else {
+                continue;
+            };
+            let player = route.get("player_id").and_then(Value::as_str).unwrap_or("");
+            let now = reported.iter().find(|entry| {
+                entry.get("player_id").and_then(Value::as_str) == Some(player)
+            });
+
+            // Absent means the service has not said anything about this output yet, which is a
+            // different thing from it having gone quiet — so the last answer stands rather than
+            // being cleared on every tick before the first report arrives.
+            let Some(now) = now else { continue };
+            let text = |key: &str| {
+                Value::String(
+                    now.get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            };
+            let count = |key: &str| Value::from(now.get(key).and_then(Value::as_u64).unwrap_or(0));
+            let playing = now
+                .get("playing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            // `source` is what tells a screen whether it may offer a pause button at all, and it
+            // is empty exactly when nothing is playing.
+            self.force_state(binding, "source", match playing {
+                true => Value::String("music_assistant".into()),
+                false => Value::String(String::new()),
+            });
+            for key in ["url", "title", "artist", "artwork"] {
+                self.force_state(binding, key, text(key));
+            }
+            for key in ["duration", "position"] {
+                self.force_state(binding, key, count(key));
+            }
+        }
+    }
+
+    /// Whether the driver behind a service is in a position to be told anything.
+    ///
+    /// Only adapters can fail this. Everything else is answered through core's own transports,
+    /// where an unreachable device is a failed call rather than a frame written into a pipe
+    /// nobody is holding.
+    fn service_is_reachable(&self, service: BindingId) -> bool {
+        let Some(driver_id) = self
+            .project
+            .binding(service)
+            .and_then(|binding| self.project.device(binding.device))
+            .map(|device| device.driver_id.clone())
+        else {
+            return false;
+        };
+        let is_adapter = self
+            .drivers
+            .get(&driver_id)
+            .is_some_and(|loaded| loaded.manifest.adapter.is_some());
+        !is_adapter || self.adapters.get(&driver_id).is_some()
     }
 
     fn music_assistant_service(&self) -> Option<BindingId> {
@@ -255,7 +367,12 @@ impl Runtime {
         let address = properties
             .get("Address")
             .and_then(Value::as_str)
-            .and_then(media_service_host)?;
+            .and_then(media_service_host)
+            // Blank means this controller runs the service itself, in the container its driver
+            // declares. The endpoints being configured are elsewhere in the house, so loopback is
+            // the one answer that cannot work: what they need is the address this controller is
+            // reachable at.
+            .or_else(|| crate::discovery::probe::local_v4().map(|ip| ip.to_string()))?;
         let port = properties
             .get("Sendspin Port")
             .and_then(Value::as_u64)

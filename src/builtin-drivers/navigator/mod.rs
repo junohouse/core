@@ -174,6 +174,18 @@ impl DriverModule for Navigator {
         playing.insert("media".into(), json!(flag("media")));
         playing.insert("voice".into(), json!(flag("voice")));
 
+        // What is playing, when this box is the one that knows.
+        //
+        // It is not, for anything a media service is driving. The endpoint hosting Music
+        // Assistant deliberately reports no title, artist or artwork — the controller has them
+        // from the service and writes them onto this same binding, so that a screen draws one
+        // answer and draws it whether or not the media server is reachable from where it is.
+        // Reporting an empty title here as well would clear that on every ten-second poll.
+        let service_owned = !text("source").is_empty() && text("source") != "url";
+        if service_owned {
+            return vec![HostCall::notify(2, "playing_changed", playing)];
+        }
+
         let mut now = Args::new();
         now.insert("url".into(), json!(text("url")));
         // Which of the things this box hosts is making the sound. A screen needs it to know

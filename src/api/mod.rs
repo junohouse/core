@@ -7336,6 +7336,11 @@ fn route(
                 .map(|(id, running, dropped, restarts)| (id, (running, dropped, restarts)))
                 .collect();
             let pending = rt.pending_nodes();
+            // Why an adapter is not running, when the reason is not the adapter. A driver whose
+            // manifest names a container, on a controller with no Docker, is installed and
+            // correct and will never start — and "not running" on its own reads as a crash.
+            let blocked: std::collections::BTreeMap<String, String> =
+                rt.adapters.blocked().into_iter().collect();
 
             let out: Vec<Value> = rt
                 .available_drivers()
@@ -7394,6 +7399,9 @@ fn route(
                         // Whether there is a screen of its own to show. The page itself is a
                         // second request, because it is large and most renders do not need it.
                         "has_ui": rt.driver_ui(&d.driver_id).is_some(),
+                        // A sentence, or absent. Present means nothing will happen until
+                        // somebody acts on it.
+                        "blocked": blocked.get(&d.driver_id),
                     })
                 })
                 .collect();
@@ -7894,14 +7902,18 @@ fn record_automation_audit(
 /// in a list the device itself supplied. That is deliberate: an endpoint that fetched a URL
 /// the caller handed it would be an open proxy into the LAN, pointed at anything.
 pub fn artwork_url(rt: &Runtime, binding: u32, index: usize) -> Option<String> {
-    let url = rt
-        .state_of(binding)?
-        .get("app_icons")?
-        .as_array()?
-        .get(index)?
-        .as_str()?
-        .trim()
-        .to_string();
+    let state = rt.state_of(binding)?;
+    // Two kinds of picture reach this, and they are asked for the same way. A player publishes a
+    // list of channel icons and the caller names a position in it; a media output has exactly one
+    // picture — the cover of what is playing — and the caller names nothing.
+    //
+    // Serving it through the controller rather than letting a screen fetch it is the point: the
+    // artwork lives on the media server, and a television in a bedroom should not need to be able
+    // to reach that, or to hold a credential for it, to draw a sleeve.
+    let url = match state.get("app_icons") {
+        Some(icons) => icons.as_array()?.get(index)?.as_str()?.trim().to_string(),
+        None => state.get("artwork")?.as_str()?.trim().to_string(),
+    };
     // Drivers report artwork on the device; nothing here should be reaching the internet, and
     // an empty entry means "this one has no picture" — an HDMI input, a bare tuner.
     (!url.is_empty() && url.starts_with("http://")).then_some(url)

@@ -4422,6 +4422,20 @@ impl Runtime {
     /// device id doubles as the `coord` on every frame, so there is nothing to allocate and
     /// nothing that can drift out of step with the project.
     fn coordinators(&self) -> Vec<(String, DeviceId)> {
+        // Drivers whose adapter says it talks to exactly one thing. For those the device somebody
+        // configured *is* the coordinator: a media service has one server and nothing behind it,
+        // so waiting for a child would mean an adapter that never starts.
+        let single: std::collections::BTreeSet<&str> = self
+            .drivers
+            .values()
+            .filter(|d| {
+                d.manifest
+                    .adapter
+                    .as_ref()
+                    .is_some_and(|adapter| adapter.single)
+            })
+            .map(|d| d.manifest.driver.id.as_str())
+            .collect();
         self.project
             .devices
             .iter()
@@ -4430,8 +4444,12 @@ impl Runtime {
             // same driver, so the parent is what separates them — and it separates a coordinator
             // from a mesh node too, whose parent is the coordinator rather than the adapter.
             .filter(|d| {
-                d.parent
-                    .is_some_and(|p| self.adapter_device(&d.driver_id) == Some(p))
+                if single.contains(d.driver_id.as_str()) {
+                    d.parent.is_none()
+                } else {
+                    d.parent
+                        .is_some_and(|p| self.adapter_device(&d.driver_id) == Some(p))
+                }
             })
             .map(|d| (d.driver_id.clone(), d.id))
             .collect()
@@ -4713,7 +4731,11 @@ impl Runtime {
             }
             // Idempotent: `open` returns immediately for a coordinator already up.
             let address = self.address_of(*coord).unwrap_or_default();
-            if !address.is_empty() {
+            // A radio with no address is one nobody has finished adding, and opening it would be
+            // a connection to nothing. A service the controller runs itself has no address to
+            // enter and never will — its adapter is on the same machine as its container, and
+            // making somebody type `127.0.0.1` to say so would be a question with one answer.
+            if !address.is_empty() || decl.single {
                 let config = self
                     .project
                     .device(*coord)
@@ -4724,10 +4746,22 @@ impl Runtime {
                 let props = self.project.resolved_properties(*coord);
                 self.adapters
                     .open(driver_id, *coord, &address, config, props);
+                if decl.single {
+                    // Dispatch routes a command by looking the device up in `node_of`, which is
+                    // built from what a coordinator reports it has behind it. A service reports
+                    // nothing behind it, so without this every command to it is dropped with
+                    // "not behind any running coordinator" — which is true of a mesh node and
+                    // nonsense about the server itself.
+                    self.adapters
+                        .node_of
+                        .lock()
+                        .insert(*coord, (*coord, String::new()));
+                }
             }
         }
 
         self.report_adapter_health(&coordinators, &mut events);
+        self.report_blocked_adapters();
 
         let drained: Vec<(String, crate::driver::Up)> = self.inbox.lock().drain(..).collect();
         for (driver, frame) in drained {
@@ -4736,6 +4770,32 @@ impl Runtime {
 
         self.adapters.flush();
         events
+    }
+
+    /// Tell somebody when an adapter cannot start for a reason nothing in the house can fix.
+    ///
+    /// Docker, in practice: a driver whose manifest names an image, installed onto a controller
+    /// that has no container runtime. Everything looks right — the driver is installed, the
+    /// device is in the project, the page is there — and nothing will ever happen. A log line is
+    /// not enough for that; it has to reach whoever is looking at the house.
+    ///
+    /// `notify_user` only lets the first of an identical title through, so this being called
+    /// several times a second costs one prompt, not a stream of them.
+    fn report_blocked_adapters(&mut self) {
+        for (driver_id, why) in self.adapters.blocked() {
+            let name = self
+                .drivers
+                .get(&driver_id)
+                .map(|d| d.manifest.driver.name.clone())
+                .unwrap_or_else(|| driver_id.clone());
+            let device = self.adapter_device(&driver_id);
+            self.notify_user(
+                "adapter_blocked",
+                device,
+                format!("{name} cannot start"),
+                format!("{why}. It stays installed and will start by itself once that is fixed."),
+            );
+        }
     }
 
     /// Say whether each adapter's process is up, on the adapter's own device.
@@ -4926,7 +4986,14 @@ impl Runtime {
             }
             Up::Present { coord, nodes } => self.present_nodes(coord, nodes, events),
             Up::Push { coord, node, calls } => {
-                let Some(device) = self.device_of_node(coord, &node) else {
+                // An empty node is the coordinator talking about itself. A radio always has one
+                // behind its report; a service has one server and nothing behind it, so there is
+                // no name to give and the coordinator is the subject.
+                let found = match node.is_empty() {
+                    true => self.project.device(coord).map(|d| d.id),
+                    false => self.device_of_node(coord, &node),
+                };
+                let Some(device) = found else {
                     // A node nobody has adopted talking is normal on a mesh — it is in the
                     // offers list, and its reports are not state until somebody says it is
                     // theirs.

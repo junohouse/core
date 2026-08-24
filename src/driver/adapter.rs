@@ -581,6 +581,14 @@ mod tests {
 /// process. Deleting the last coordinator stops it.
 pub struct Adapters {
     running: Handles,
+    /// Containers some adapters cannot work without. Empty for every adapter that is only a
+    /// script and a radio, which is all of them but one. See [`crate::driver::docker`].
+    containers: crate::driver::docker::Containers,
+    /// Why an adapter is not running, when the reason is its container rather than itself.
+    /// Read by the tick, which turns a change here into something a person is told once.
+    blocked: std::collections::BTreeMap<String, String>,
+    /// The last thing said about a container that is still coming up, so it is said once.
+    waiting: std::collections::BTreeMap<String, String>,
     /// Where each device lives, shared with every [`RemoteModule`] so dispatch can route.
     pub node_of: Arc<Mutex<std::collections::BTreeMap<u32, (u32, String)>>>,
     /// Coordinators currently open, per driver. Diffed the same way processes are.
@@ -599,6 +607,9 @@ impl Adapters {
     pub fn new() -> Adapters {
         Adapters {
             running: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            containers: crate::driver::docker::Containers::default(),
+            blocked: std::collections::BTreeMap::new(),
+            waiting: std::collections::BTreeMap::new(),
             node_of: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             open: std::collections::BTreeMap::new(),
             backoff: std::collections::BTreeMap::new(),
@@ -674,6 +685,38 @@ impl Adapters {
         decoders: &std::path::Path,
         on_up: impl Fn(Up) + Send + 'static,
     ) -> Option<Arc<Mutex<Adapter>>> {
+        // A container this adapter needs, if it declares one. Never blocking: the answer is
+        // whatever the container's own thread has got to, and "still downloading" is a normal
+        // state for the first few minutes after an install rather than a failure.
+        if let Some(image) = &decl.docker {
+            use crate::driver::docker::Status;
+            match self.containers.status(driver_id, image) {
+                Status::Ready => {
+                    self.blocked.remove(driver_id);
+                    self.waiting.remove(driver_id);
+                }
+                Status::Starting(what) => {
+                    self.blocked.remove(driver_id);
+                    // Once per change. The tick runs eighteen times a second and a first pull is
+                    // minutes; logging it every time would bury everything else in the file
+                    // somebody is reading to find out why it is taking minutes.
+                    if self.waiting.get(driver_id) != Some(&what) {
+                        tracing::info!(driver = driver_id, "{what}");
+                        self.waiting.insert(driver_id.to_string(), what);
+                    }
+                    return None;
+                }
+                Status::Failed(why) => {
+                    // Recorded rather than logged and forgotten. `run` on a controller with no
+                    // Docker is the case this exists for, and it has to reach a person: the
+                    // driver is installed, the device is in the project, and nothing will ever
+                    // happen until somebody is told why.
+                    self.blocked.insert(driver_id.to_string(), why);
+                    return None;
+                }
+            }
+        }
+
         {
             let mut running = self.running.lock();
             if let Some(existing) = running.get(driver_id) {
@@ -813,6 +856,20 @@ impl Adapters {
         }
         self.open.remove(driver_id);
         self.backoff.remove(driver_id);
+        self.blocked.remove(driver_id);
+        // The same rule the process follows: it exists because something in the project uses it,
+        // and it goes when that stops being true.
+        self.containers.stop(driver_id);
+    }
+
+    /// Why an adapter cannot run, when the reason is a container rather than the adapter.
+    ///
+    /// Owned, per the lock rule at the top of this file.
+    pub fn blocked(&self) -> Vec<(String, String)> {
+        self.blocked
+            .iter()
+            .map(|(id, why)| (id.clone(), why.clone()))
+            .collect()
     }
 
     /// Stop every protocol process and forget its open coordinators. Testing Mode uses this to

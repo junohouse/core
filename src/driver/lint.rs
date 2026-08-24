@@ -52,6 +52,27 @@ pub struct Finding {
 pub fn check(manifest: &Manifest, proxies: &ProxyRegistry) -> Vec<Finding> {
     let mut out = Vec::new();
 
+    // A container the controller runs on the driver's behalf, pinned to whatever somebody
+    // pushed most recently. The house then upgrades its media server on a restart it did not
+    // ask for, because a tag moved somewhere else — and the version that worked is not
+    // recoverable from anything in the project.
+    if let Some(image) = manifest
+        .adapter
+        .as_ref()
+        .and_then(|a| a.docker.as_ref())
+        .map(|d| d.image.as_str())
+        && (image.ends_with(":latest") || !image.contains(':'))
+    {
+        out.push(Finding {
+            proxy: "adapter".into(),
+            says: format!(
+                "runs the container `{image}`, which is not pinned — the house will change what                  it is running whenever somebody else pushes a tag"
+            ),
+            fix: "name an exact version, as `ghcr.io/example/server:2.9.12`".into(),
+            confidence: "likely",
+        });
+    }
+
     for declared in &manifest.proxy {
         let Some(proxy) = proxies.get(&declared.ty) else {
             continue; // `manifest.validate` already refuses this
