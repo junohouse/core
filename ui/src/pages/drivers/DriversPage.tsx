@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, Trash2, TriangleAlert, Upload } from "lucide-react";
+import { Download, History, Pin, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
-import { api, type Driver } from "../../api";
+import { api, type Driver, type DriverUpdate } from "../../api";
+import { VersionsDialog } from "./VersionsDialog";
 import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
 import { useDialog } from "../../components/Dialogs";
 import { sharedName, withoutPrefix } from "../../lib/vendors";
@@ -16,9 +17,11 @@ import { goingWith, list } from "../../lib/drivers";
  *  television still asking for an address after the change that stopped it doing so had
  *  shipped, with no way to see that the copy in the house was older than the fix.
  *
- *  Current is judged by commit and not by version. Nothing here is released and every driver
- *  tracks `main`, so `version` reads `1.0.0` on every build a house could be running — see
- *  `Release::commit`.
+ *  What counts as an update is not decided here. Core answers it — see `catalog::Update` —
+ *  because the check that runs at start *takes* the builds it is allowed to take, and a page
+ *  badging a second opinion would be describing a house it is not looking at. Same major
+ *  installs itself; a new major waits here, with what changed, for somebody to say yes; a beta
+ *  is every build of `main` and is always taken.
  *
  *  A tab on the Project rather than a page of its own: what a controller has installed is a
  *  property of the project the same way its name and its backup are, and the list of what
@@ -28,6 +31,9 @@ import { goingWith, list } from "../../lib/drivers";
 export function DriversPage() {
   const [drivers, setDrivers] = useState<Driver[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  // Which driver's builds are being read. One at a time, and only on request: the list costs
+  // a fetch of the catalog per driver.
+  const [versionsFor, setVersionsFor] = useState<Driver | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const dialog = useDialog();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -84,13 +90,15 @@ export function DriversPage() {
   }, []);
   useEffect(() => { void load(); }, [load]);
 
-  async function update(d: Driver) {
+  /** Fetch and install, optionally a named version — which is what a rollback is, and what
+   *  taking a new major after reading its notes is. Core pins anything taken by name. */
+  async function update(d: Driver, version?: string) {
     setBusy(d.driver_id);
-    const t = toast.loading(`Updating ${d.name}…`);
+    const t = toast.loading(`${version ? `Installing ${d.name} ${version}` : `Updating ${d.name}`}…`);
     try {
-      const r = await api.installFromRegistry(d.driver_id);
+      const r = await api.installFromRegistry(d.driver_id, undefined, version);
       if (r.error) toast.error(`${d.name}: ${r.error}`, { id: t });
-      else toast.success(`${d.name} updated`, { id: t });
+      else toast.success(version ? `${d.name} is on ${version}` : `${d.name} updated`, { id: t });
       await load();
     } catch (e) {
       toast.error(String(e), { id: t });
@@ -99,7 +107,7 @@ export function DriversPage() {
     }
   }
 
-  /** Every stale driver, one after another.
+  /** Every driver with an update waiting, one after another.
    *
    *  Sequentially rather than at once: each one is a download and an install that replaces a
    *  loaded package, and eleven of those in flight against one controller is a way to find out
@@ -159,7 +167,11 @@ export function DriversPage() {
   if (!drivers) return <div className="panel-body"><p className="empty">Loading…</p></div>;
 
   const rows = packages(drivers);
-  const staleRows = rows.filter((row) => row.stale);
+  // Blocked rows are not in here: nothing this button does can install a build that needs a
+  // newer core, and an Update All that silently skips half of what it counted is worse than
+  // one that counts what it can do. Nor is a held one — somebody rolled that back deliberately,
+  // and a bulk button is not where that decision gets reversed. Its own row still can.
+  const staleRows = rows.filter((row) => installable(row.update) && !row.pinned);
 
   return (
     <>
@@ -188,10 +200,20 @@ export function DriversPage() {
                }} />
       </div>
 
-      <DataGrid rows={rows} columns={columns(busy, update, remove)} rowHeight={25}
+      {versionsFor && <VersionsDialog
+        driver={versionsFor}
+        onClose={() => setVersionsFor(null)}
+        onInstall={async (version) => { setVersionsFor(null); await update(versionsFor, version); }}
+        onUnpin={async () => {
+          await api.pinDriver(versionsFor.driver_id);
+          setVersionsFor(null);
+          await load();
+        }} />}
+
+      <DataGrid rows={rows} columns={columns(busy, update, remove, setVersionsFor)} rowHeight={25}
         getRowId={(row) => row.key}
         empty="No drivers installed. Drop a .junodrv anywhere, or use Upload."
-        rowClass={(row) => row.stale ? "drv-stale" : undefined}
+        rowClass={(row) => installable(row.update) ? "drv-stale" : undefined}
         detail={(row) => <>
           <span className="grid-formula-key">{row.name} · {row.origin}
             {row.key.endsWith(".junodrv") && <><br />{row.key}</>}</span>
@@ -201,9 +223,6 @@ export function DriversPage() {
               <b>{withoutPrefix(d.name, row.name)}</b>
               <code>{d.driver_id}</code>
               {d.devices > 0 && <em>{d.devices} in use</em>}
-              {d.findings?.map((f, i) => <u key={i} title={f.fix}>
-                <TriangleAlert size={10} strokeWidth={2.2} /> {f.says}
-              </u>)}
             </span>)}
           </div>
         </>} />
@@ -228,8 +247,9 @@ function packages(drivers: Driver[]): Pkg[] {
     if (row) {
       row.drivers.push(d);
       row.devices += d.devices;
-      row.findings += d.findings?.length ?? 0;
-      row.stale ||= isStale(d);
+      // Every driver in a package shares its build, so the first one with something on offer
+      // speaks for the row.
+      row.update ??= offered(d);
     } else {
       out.set(key, {
         key,
@@ -241,8 +261,8 @@ function packages(drivers: Driver[]): Pkg[] {
         origin: d.origin,
         build: build(d),
         devices: d.devices,
-        findings: d.findings?.length ?? 0,
-        stale: isStale(d),
+        update: offered(d),
+        pinned: d.pinned ?? "",
         lead: d,
         drivers: [d],
       });
@@ -262,8 +282,10 @@ type Pkg = {
   origin: string;
   build: string;
   devices: number;
-  findings: number;
-  stale: boolean;
+  /** What the catalog is offering, when it is offering anything. */
+  update?: Offered;
+  /** The version this package is held at by hand, if any. */
+  pinned: string;
   /** The driver the fetch is addressed to. Fetching any one of a package's drivers fetches
    *  the package, so this is simply the first one seen. */
   lead: Driver;
@@ -272,8 +294,12 @@ type Pkg = {
 
 const column = gridColumns<Pkg>();
 
-function columns(busy: string | null, update: (d: Driver) => void, remove: (d: Driver) => void)
-: GridColumns<Pkg> {
+function columns(
+  busy: string | null,
+  update: (d: Driver, version?: string) => void,
+  remove: (d: Driver) => void,
+  versions: (d: Driver) => void,
+): GridColumns<Pkg> {
   return [
     column.accessor("name", {
       header: "Package", size: 220,
@@ -296,24 +322,49 @@ function columns(busy: string | null, update: (d: Driver) => void, remove: (d: D
         ? <span className="drv-n on">{info.getValue()}</span>
         : <span className="drv-n dim">—</span>,
     }),
-    column.accessor("build", { header: "Build", size: 140 }),
-    column.accessor("findings", {
-      header: "Lint", size: 48,
-      cell: (info) => info.getValue() > 0
-        ? <span className="drv-n warn"><TriangleAlert size={10} strokeWidth={2.2} />
-            {info.getValue()}</span>
-        : <span className="drv-n dim">—</span>,
+    column.accessor("build", {
+      header: "Version", size: 168,
+      cell: (info) => <span className="drv-build">
+        {info.getValue()}
+        {/* Held by hand. Said on the row rather than only in the version pane, because a
+            driver that is not following the catalog looks exactly like one that is up to
+            date until somebody goes looking for why it never moves. */}
+        {info.row.original.pinned && <em title={`Held at ${info.row.original.pinned}`}>
+          <Pin size={9} strokeWidth={2.4} /> held
+        </em>}
+      </span>,
     }),
     column.display({
       id: "actions", header: "", size: 124,
       cell: (info) => {
         const row = info.row.original;
+        const update_ = row.update;
+        // Three different acts wearing one button. Taking a build that installs itself anyway
+        // needs no ceremony; a new major is a decision, so it goes through the pane that can
+        // say what changed; and a build this core cannot run is not an offer at all.
+        const blocked = update_?.kind === "blocked" ? update_ : undefined;
         return <span className="drv-acts">
-          <button className={"act" + (row.stale ? " primary" : "")} disabled={!!busy}
-                  title={row.drivers.length > 1
-                    ? `${row.drivers.length} drivers, one package` : undefined}
-                  onClick={(event) => { event.stopPropagation(); update(row.lead); }}>
-            <Download size={11} strokeWidth={2} />{row.stale ? "Update" : "Refetch"}
+          <button className={"act" + (installable(update_) ? " primary" : "")}
+                  disabled={!!busy || !!blocked}
+                  title={blocked
+                    ? `${blocked.version} needs core ${blocked.needs_core}`
+                    : row.drivers.length > 1
+                      ? `${row.drivers.length} drivers, one package` : undefined}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (update_?.kind === "manual") versions(row.lead);
+                    else update(row.lead);
+                  }}>
+            <Download size={11} strokeWidth={2} />
+            {update_?.kind === "manual" ? "Update…" : installable(update_) ? "Update" : "Refetch"}
+          </button>
+          {/* Everything the catalog holds for this driver, and the way back to a build that
+              worked. Its own button rather than a menu: rolling back is the thing somebody is
+              looking for at the worst moment, and it should not be hidden behind a right
+              click. */}
+          <button className="act icon" disabled={!!busy} title="Versions and release notes"
+                  onClick={(event) => { event.stopPropagation(); versions(row.lead); }}>
+            <History size={11} strokeWidth={2} />
           </button>
           {/* Refused by core while anything still uses it, which is the right way round — a
               project full of devices whose driver has gone is not recoverable from here.
@@ -331,14 +382,23 @@ function columns(busy: string | null, update: (d: Driver) => void, remove: (d: D
   ];
 }
 
-/** Whether the catalog is offering a different build from the one installed.
+/** What the catalog is offering for this driver, if anything.
  *
- *  Both halves have to be known. An unreachable registry, a sideloaded driver, a package built
- *  by hand: any of those leaves one side empty, and "unknown" is not "stale" — badging those as
- *  out of date would be telling somebody to fix something nobody can see. */
-function isStale(d: Driver): boolean {
-  if (isBuiltIn(d)) return false;
-  return !!d.commit && !!d.latest_commit && d.commit !== d.latest_commit;
+ *  Core's answer, not a second one worked out here — see `DriverUpdate`. Absent means the
+ *  registry could not be reached or has never heard of this driver, and unknown is not stale:
+ *  badging a sideload as out of date would be telling somebody to fix something nobody can see.
+ */
+function offered(d: Driver): Offered | undefined {
+  if (isBuiltIn(d) || !d.update || d.update.kind === "current") return undefined;
+  return d.update;
+}
+
+/** An update that exists — the same type minus the case that means there is nothing. */
+type Offered = Exclude<DriverUpdate, { kind: "current" }>;
+
+/** Whether pressing Update can actually install it, right now, without a conversation. */
+function installable(update?: Offered): boolean {
+  return update?.kind === "automatic";
 }
 
 /** Shipped inside the controller rather than fetched.
@@ -349,9 +409,20 @@ function isBuiltIn(d: Driver): boolean {
   return d.origin === "built-in";
 }
 
-/** The build, short enough to read and long enough to tell two apart. */
+/** The build, short enough to read and long enough to tell two apart.
+ *
+ *  By version where a version means something, and by commit where it does not. On beta every
+ *  build of an unreleased version reads `1.0.0-beta.n` of the same `1.0.0`, and the manifest
+ *  the house installed reads plain `1.0.0` — so on that channel the only thing that separates
+ *  two builds is the commit, and it is the commit that gets shown. */
 function build(d: Driver): string {
-  if (!d.commit) return `v${d.version}`;
-  const short = d.commit.slice(0, 7);
-  return isStale(d) ? `${short} → ${d.latest_commit!.slice(0, 7)}` : short;
+  const to = offered(d)?.version ?? "";
+  const rolling = [d.version, d.latest_version ?? ""].some((v) => v.includes("-"));
+  if (rolling && d.commit) {
+    const short = d.commit.slice(0, 7);
+    return d.latest_commit && d.latest_commit !== d.commit
+      ? `${short} → ${d.latest_commit.slice(0, 7)}`
+      : short;
+  }
+  return to ? `${d.version} → ${to}` : d.version;
 }

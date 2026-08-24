@@ -445,3 +445,23 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 .location-map .maplibregl-ctrl-attrib,
 .location-map .maplibregl-ctrl-attrib a { color:var(--dim); }
 .location-map .maplibregl-ctrl-attrib-button { filter:invert(1) opacity(.7); }
+
+/* The version pane: every build of one driver, what each says about itself, and the way back
+   to one that worked — see `VersionsDialog`. On the dialog surface rather than a shape of its
+   own, so a popup that is mostly a changelog still reads as part of this application. */
+.drv-versions { max-width: 620px; width: 92vw; }
+.drv-rels { overflow-y: auto; max-height: min(52vh, 460px); padding: 4px 20px 2px; }
+.drv-rel { border-top: 1px solid var(--line); padding: 10px 0 2px; }
+.drv-rel:first-child { border-top: 0; }
+.drv-rel-head { display: flex; align-items: center; gap: 8px; }
+.drv-rel-head b { font-size: 13px; }
+.drv-rel-head code { font-family: ui-monospace, monospace; font-size: 11px; color: var(--dim); }
+.drv-rel-head em { display: inline-flex; align-items: center; gap: 3px; font-style: normal;
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--dim); }
+.drv-rel-head em.warn { color: var(--warn); }
+.drv-rel-head .act { margin-left: auto; }
+.drv-rel .md { padding: 6px 0 4px; max-width: none; }
+.drv-rel .hint { margin: 6px 0 4px; }
+.drv-build { display: inline-flex; align-items: center; gap: 6px; }
+.drv-build em { display: inline-flex; align-items: center; gap: 3px; font-style: normal;
+  font-size: 10px; text-transform: uppercase; color: var(--dim); }

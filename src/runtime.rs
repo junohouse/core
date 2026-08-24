@@ -1667,6 +1667,36 @@ impl Runtime {
             .unwrap_or_default()
     }
 
+    /// Where a driver held back by hand records the version it is held at.
+    ///
+    /// Beside `.commit` and for the same reason: it is a fact about the files on disk, and it
+    /// has to be as replaceable as they are. A pin is what a rollback leaves behind — without
+    /// one, going back to the build that worked lasts until the next restart, which walks the
+    /// house straight back onto the build it was rolled back from.
+    fn pin_marker(&self, driver_id: &str) -> std::path::PathBuf {
+        self.plugin_dir.join(driver_id).join(".pin")
+    }
+
+    /// Hold a driver at a version, or let it follow the catalog again when `version` is empty.
+    pub fn set_pin(&self, driver_id: &str, version: &str) {
+        let path = self.pin_marker(driver_id);
+        if version.trim().is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, version.trim());
+    }
+
+    /// The version this driver is held at, or empty when it follows the catalog.
+    pub fn pin_of(&self, driver_id: &str) -> String {
+        std::fs::read_to_string(self.pin_marker(driver_id))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn driver_dir(&self) -> std::path::PathBuf {
         self.driver_dir.clone()
     }
@@ -2117,6 +2147,7 @@ impl Runtime {
                     .count(),
                 readme: d.readme.clone(),
                 commit: self.commit_of(&d.manifest.driver.id),
+                pinned: self.pin_of(&d.manifest.driver.id),
                 // By file name: it is the same string for every driver in the package, which
                 // is all anything needs it for, and it is not a path off this machine.
                 package: d

@@ -12,7 +12,7 @@
 //! are, and which of them we vouch for.
 
 pub use driver_sdk::catalog::{
-    Discovered, DiscoveryHints, Entry, Index, Release, SUPPORTED_SCHEMA, Source, norm_mac,
+    Discovered, DiscoveryHints, Entry, Index, Release, SUPPORTED_SCHEMA, Source, Update, norm_mac,
 };
 pub use driver_sdk::sddp::SddpMatch;
 

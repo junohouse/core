@@ -4643,6 +4643,15 @@ fn route(
             let channel = crate::driver::catalog::Channel::asked_for(
                 req.get("channel").and_then(Value::as_str),
             );
+            // A named version is somebody choosing a build off a list — a rollback, or an
+            // update they read the notes for. It is also a decision the controller must not
+            // undo: taking a version by name pins the driver to it, and the automatic path
+            // leaves pinned drivers alone until somebody clears the pin.
+            let want = req
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|v| !v.trim().is_empty());
             // Core never waits. Fetching a package crosses the internet twice and can take
             // minutes over a bad link, so this starts the work and answers with its id —
             // whoever asked watches `/events` like they watch everything else.
@@ -4658,6 +4667,7 @@ fn route(
                         channel,
                         &dir,
                         env!("CARGO_PKG_VERSION"),
+                        want.as_deref(),
                     )?;
                     if progress.cancelled() {
                         return Ok(json!({ "cancelled": true }));
@@ -4665,31 +4675,49 @@ fn route(
                     // The one step that needs the house, and it is the fast one.
                     progress.note("installing");
                     let installed = house.lock().install_fetched(fetched)?;
+                    // Every driver the package carried, not just the one asked for: they came
+                    // out of one artifact and the next update replaces all of them together,
+                    // so a pin on the lead alone would be undone by a sibling being updated.
+                    //
+                    // And taking the newest by hand *clears* a pin, rather than leaving one
+                    // behind that names a version this driver is no longer on. A row reading
+                    // "held at 1.0.0" while 1.0.1 is loaded is worse than no label at all.
+                    {
+                        let house = house.lock();
+                        for id in &installed {
+                            house.set_pin(id, want.as_deref().unwrap_or(""));
+                        }
+                    }
                     Ok(json!({ "installed": installed }))
                 }
             });
             json!({ "ok": true, "job": started })
         }
 
-        // Everything installed, with what the catalog is offering for it. The comparison is
-        // by commit and not by version: nothing here is released, every driver tracks `main`,
-        // and so `version` reads the same on every build a house could be running.
+        // Everything installed, with what the catalog is offering for it, and what should
+        // happen about the difference — see `catalog::Update`, which is where that is decided.
+        //
+        // Not decided here, and not decided again in the pane: the check that runs at start
+        // takes builds without asking, so the page has to be badging exactly the same rule.
+        // Two readings of "is this an update" is an update that installs itself under a house
+        // that was never told.
         ("GET", "/drivers") => {
             let channel = crate::driver::catalog::Channel::asked_for(param("channel").as_deref());
+            let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
             // Unreachable registry is not an error. What is installed is still worth listing;
             // only "is it current" goes unanswered, and saying nothing beats guessing.
-            let offered: std::collections::BTreeMap<String, String> =
+            //
+            // The newest release published rather than the newest runnable one: a controller
+            // too old for the newest build has to be told that is why, and `best_for` on its
+            // own cannot tell "nothing newer" from "the newer one is out of reach".
+            let offered: std::collections::BTreeMap<String, crate::driver::catalog::Release> =
                 crate::driver::catalog::fetch_index(&channel.url())
                     .ok()
                     .map(|index| {
-                        let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
                         index
                             .drivers
                             .iter()
-                            .filter_map(|e| {
-                                let release = core.as_ref().and_then(|v| e.best_for(v))?;
-                                Some((e.id.clone(), release.commit.clone()))
-                            })
+                            .filter_map(|e| e.newest().map(|r| (e.id.clone(), r.clone())))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -4699,27 +4727,107 @@ fn route(
                 .available_drivers()
                 .into_iter()
                 .map(|d| {
-                    let latest = offered.get(&d.driver_id).cloned().unwrap_or_default();
-                    let findings = rt.driver_findings(&d.driver_id);
                     let mut out = serde_json::to_value(&d).unwrap_or(Value::Null);
-                    if let Some(obj) = out.as_object_mut() {
-                        obj.insert("latest_commit".into(), json!(latest));
-                    }
-                    if let Some(obj) = out.as_object_mut()
-                        && !findings.is_empty()
+                    if let (Some(obj), Some(release), Some(core)) =
+                        (out.as_object_mut(), offered.get(&d.driver_id), core.as_ref())
                     {
-                        // Beside the driver, so the pane can badge it. The alternative is an
-                        // installer discovering the problem from a rule that will not save.
+                        obj.insert("latest_version".into(), json!(release.version));
+                        obj.insert("latest_commit".into(), json!(release.commit));
                         obj.insert(
-                            "likely_misconfigured".into(),
-                            json!(crate::driver::lint::has_likely_problem(&findings)),
+                            "update".into(),
+                            json!(release.update_from(&d.version, &d.commit, core)),
                         );
-                        obj.insert("findings".into(), json!(findings));
                     }
                     out
                 })
                 .collect();
             json!({ "drivers": drivers })
+        }
+
+        // Every build of one driver the catalog holds, newest first, with what each one says
+        // about itself. What the version pane reads: the changelog somebody is deciding on,
+        // and the older build they are going back to.
+        //
+        // Only on request. It is a fetch per driver, and the list page already asks the
+        // catalog one question for all of them.
+        ("GET", "/drivers/versions") => {
+            let Some(driver_id) = param("driver_id") else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let channel = crate::driver::catalog::Channel::asked_for(param("channel").as_deref());
+            // Read before the fetch, and not across it: this reaches out to the internet, and
+            // nothing in the house should stop while somebody else's CDN answers.
+            let (version, commit, pinned) = {
+                let rt = rt.lock();
+                let found = rt
+                    .available_drivers()
+                    .into_iter()
+                    .find(|d| d.driver_id == driver_id);
+                match found {
+                    Some(d) => (d.version, d.commit, d.pinned),
+                    None => (String::new(), String::new(), String::new()),
+                }
+            };
+            let index = match crate::driver::catalog::fetch_index(&channel.url()) {
+                Ok(index) => index,
+                Err(e) => return json!({ "error": e }),
+            };
+            let Some(entry) = index.get(&driver_id) else {
+                return json!({
+                    "error": format!("no driver `{driver_id}` in the {} catalog", channel.name())
+                });
+            };
+            let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+            let mut releases: Vec<&crate::driver::catalog::Release> = entry.versions.iter().collect();
+            releases.sort_by(|a, b| b.semver().cmp(&a.semver()));
+            let releases: Vec<Value> = releases
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "version": r.version,
+                        "commit": r.commit,
+                        "size": r.size,
+                        // Empty on a beta, always: a rolling build of `main` has no released
+                        // version for a changelog section to be about.
+                        "notes": r.notes,
+                        "needs_core": r.core_req,
+                        "runs_on": core.as_ref().is_some_and(|c| r.runs_on(c)),
+                        // The build in the house. By commit where there is one, because on
+                        // beta every build of an unreleased version reads the same number.
+                        "installed": r.version == version
+                            && (r.commit.is_empty() || commit.is_empty() || r.commit == commit),
+                        "update": core
+                            .as_ref()
+                            .map(|c| json!(r.update_from(&version, &commit, c))),
+                    })
+                })
+                .collect();
+            json!({
+                "driver_id": driver_id,
+                "channel": channel.name(),
+                "installed": { "version": version, "commit": commit },
+                "pinned": pinned,
+                "releases": releases,
+            })
+        }
+
+        // Hold a driver at the version it is on, or let it follow the catalog again.
+        //
+        // What a rollback leaves behind. Without it, going back to the build that worked lasts
+        // until the next start, which walks the house straight onto the build it was rolled
+        // back from — and the automatic path cannot tell a build nobody has seen from one
+        // somebody has already rejected.
+        ("POST", "/drivers/pin") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver_id) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let version = req.get("version").and_then(Value::as_str).unwrap_or("");
+            let rt = rt.lock();
+            rt.set_pin(driver_id, version);
+            json!({ "ok": true, "pinned": version })
         }
 
         // Install a package already on the controller — what the configurator calls after an
@@ -7445,21 +7553,28 @@ fn route(
     }
 }
 
-/// Which installed drivers the catalog is offering a newer build of.
+/// Take the builds a controller is allowed to take, and say so about the ones it is not.
 ///
 /// Run once at start, because a controller that has been up for a month is a controller whose
 /// drivers were current a month ago, and nothing else asks: the Drivers page answers it, but
 /// only for somebody who happens to open the Drivers page.
 ///
-/// By commit and not by version — nothing here is released, every driver tracks `main`, and
-/// `version` reads the same on every build a house could be running. A driver with no commit
-/// is a sideload or a hand-built package: unknown is not stale, and telling somebody to update
-/// something the catalog has never heard of is worse than saying nothing.
+/// What "allowed" means is [`catalog::Update`], and it is decided there rather than here so
+/// that this and the pane badging a row cannot drift apart. In short: same major, install it;
+/// new major, notify and wait, because the author is saying something does not carry over. A
+/// beta is every build of `main` and is always taken — following the newest build continuously
+/// is what asking for beta *is*.
+///
+/// A pinned driver is left alone entirely. Somebody rolled it back, and a controller that
+/// cannot tell a build nobody has seen from one that has already been rejected must not be the
+/// one deciding.
 ///
 /// Says nothing at all when everything is current. A notification is for something a person
 /// has to decide about, and "no news" is not one — see [`Runtime::notify_user`], which holds a
 /// repeat back but cannot un-say a message that should not have been sent.
-fn check_for_updates(rt: &Mutex<Runtime>) {
+fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
+    use crate::driver::catalog::Update;
+
     let channel = crate::driver::catalog::Channel::configured();
     let Ok(index) = crate::driver::catalog::fetch_index(&channel.url()) else {
         // Not a warning. A house on a network with no route out is a house that works, and a
@@ -7467,46 +7582,100 @@ fn check_for_updates(rt: &Mutex<Runtime>) {
         tracing::info!("registry unreachable — not checking whether any driver is out of date");
         return;
     };
-    let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
-    let offered: std::collections::BTreeMap<&str, &str> = index
-        .drivers
-        .iter()
-        .filter_map(|e| {
-            let release = core.as_ref().and_then(|v| e.best_for(v))?;
-            Some((e.id.as_str(), release.commit.as_str()))
-        })
-        .collect();
+    let Ok(core) = semver::Version::parse(env!("CARGO_PKG_VERSION")) else {
+        return;
+    };
 
-    let stale: Vec<(String, String)> = rt
-        .lock()
-        .available_drivers()
-        .into_iter()
-        .filter(|d| !d.commit.is_empty())
-        .filter(|d| offered.get(d.driver_id.as_str()).is_some_and(|c| *c != d.commit))
-        .map(|d| (d.driver_id, d.name))
-        .collect();
-
-    if stale.is_empty() {
+    // What to do about each installed driver, worked out with the lock held once and then
+    // released: everything below this crosses the internet.
+    let (dir, wanted): (std::path::PathBuf, Vec<(String, String, Update)>) = {
+        let rt = rt.lock();
+        let wanted = rt
+            .available_drivers()
+            .into_iter()
+            .filter(|d| d.pinned.is_empty())
+            .filter_map(|d| {
+                let release = index.get(&d.driver_id)?.newest()?;
+                let update = release.update_from(&d.version, &d.commit, &core);
+                update.is_offered().then_some((d.driver_id, d.name, update))
+            })
+            .collect();
+        (rt.driver_dir(), wanted)
+    };
+    if wanted.is_empty() {
         tracing::info!("every installed driver is the build the {channel:?} catalog offers");
         return;
     }
-    tracing::info!(
-        "{} driver(s) have a newer build: {}",
-        stale.len(),
-        stale.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")
-    );
-    // And on a screen, because the terminal is not where anybody is. `driver_updates` rather
-    // than one per driver: eleven notifications saying the same thing is a list somebody
-    // dismisses without reading, and Update All is one button on one page.
-    rt.lock().notify_user(
-        "driver_updates",
-        None,
-        match stale.as_slice() {
-            [(_, name)] => format!("{name} has a newer build"),
-            _ => format!("{} drivers have a newer build", stale.len()),
-        },
-        "Open the Drivers page to update them.",
-    );
+
+    // One package carries several drivers, and installing it updates all of them. Without
+    // this, a Hue package would be downloaded once per bulb it ships.
+    let mut done: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut waiting: Vec<(String, Update)> = Vec::new();
+    for (driver_id, name, update) in wanted {
+        if !update.is_automatic() {
+            waiting.push((name, update));
+            continue;
+        }
+        if done.contains(&driver_id) {
+            continue;
+        }
+        let version = update.version().unwrap_or_default().to_string();
+        // The fetch takes no runtime — see `fetch_for_install` — so nothing in the house
+        // stops while somebody else's CDN answers.
+        match crate::discovery::survey::fetch_for_install(
+            &driver_id,
+            channel,
+            &dir,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )
+        .and_then(|fetched| rt.lock().install_fetched(fetched))
+        {
+            Ok(installed) => {
+                tracing::info!("updated {driver_id} to {version}");
+                done.extend(installed);
+            }
+            // Loud, but not fatal: the rest of the drivers still get their turn, and a house
+            // whose update failed is a house running the build it was already running.
+            Err(e) => rt
+                .lock()
+                .record_log(None, "warn", format!("could not update {name}: {e}")),
+        }
+    }
+
+    if done.len() > 1 || !done.is_empty() {
+        rt.lock().notify_user(
+            "drivers_updated",
+            None,
+            match done.len() {
+                1 => "A driver was updated".to_string(),
+                n => format!("{n} drivers were updated"),
+            },
+            "Their new builds are running now.",
+        );
+    }
+
+    // And what would not go on its own. Named rather than counted where there is one of them:
+    // "2 drivers need attention" sends somebody through a list to find out which two.
+    if !waiting.is_empty() {
+        let blocked = waiting
+            .iter()
+            .filter(|(_, u)| matches!(u, Update::Blocked { .. }))
+            .count();
+        rt.lock().notify_user(
+            "driver_updates",
+            None,
+            match waiting.as_slice() {
+                [(name, _)] => format!("{name} has an update waiting"),
+                _ => format!("{} drivers have updates waiting", waiting.len()),
+            },
+            if blocked == waiting.len() {
+                "They need a newer core than this controller is running."
+            } else {
+                "Open the Drivers page to read what changed and install them."
+            },
+        );
+    }
 }
 
 /// What a pump pass could not do, said once each.

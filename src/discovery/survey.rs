@@ -1287,11 +1287,17 @@ pub struct Fetched {
 /// Deliberately a free function rather than a method. The compiler cannot stop somebody
 /// holding a lock across this, but it can stop them holding *this* lock: there is no `self`
 /// here to have come from a guard.
+///
+/// `want` names a version instead of taking the newest one this core can run — what a rollback
+/// is. Still checked against this core: a build somebody picked off a list is as unrunnable as
+/// one resolved automatically, and finding that out afterwards means a driver that will not
+/// load rather than a sentence saying why.
 pub fn fetch_for_install(
     driver_id: &str,
     channel: crate::driver::catalog::Channel,
     driver_dir: &std::path::Path,
     core_version: &str,
+    want: Option<&str>,
 ) -> Result<Fetched, String> {
     let index = catalog::fetch_index(&channel.url())?;
     let entry = index
@@ -1299,15 +1305,33 @@ pub fn fetch_for_install(
         .ok_or_else(|| format!("no driver `{driver_id}` in the {} catalog", channel.name()))?;
 
     let core_version = semver::Version::parse(core_version).map_err(|e| e.to_string())?;
-    let release = entry.best_for(&core_version).ok_or_else(|| {
-        match entry.blocked_for(&core_version).first() {
-            Some(r) => format!(
-                "{driver_id} {} needs core {} — this is core {core_version}",
-                r.version, r.core_req
-            ),
-            None => format!("{driver_id} has no builds"),
+    let release = match want {
+        Some(version) => {
+            let release = entry
+                .versions
+                .iter()
+                .find(|r| r.version == version)
+                .ok_or_else(|| {
+                    format!("the {} catalog has no {driver_id} {version}", channel.name())
+                })?;
+            if !release.runs_on(&core_version) {
+                return Err(format!(
+                    "{driver_id} {version} needs core {} — this is core {core_version}",
+                    release.core_req
+                ));
+            }
+            release
         }
-    })?;
+        None => entry.best_for(&core_version).ok_or_else(|| {
+            match entry.blocked_for(&core_version).first() {
+                Some(r) => format!(
+                    "{driver_id} {} needs core {} — this is core {core_version}",
+                    r.version, r.core_req
+                ),
+                None => format!("{driver_id} has no builds"),
+            }
+        })?,
+    };
 
     let package = catalog::download_release(release, driver_dir)?;
     let (release_url, entry_id) = (release.url.clone(), entry.id.clone());

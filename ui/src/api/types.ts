@@ -640,6 +640,45 @@ export type AutomationAudit = {
   suggestion: number | null; name: string; outcome: string; detail: Record<string, unknown> | null;
 };
 
+/** What a controller should do about a build that is not the one it is running.
+ *
+ *  Core's `catalog::Update`, verbatim. The rule is semver and it is decided there, once: the
+ *  check that runs at start installs what it may, and this page badges the same answer. A
+ *  second reading of "is this an update" here would be an update installing itself under a
+ *  house the page told nothing about.
+ */
+export type DriverUpdate =
+  /** Running what the catalog offers — or unable to tell, which calls for the same nothing. */
+  | { kind: "current" }
+  /** Same major: a drop-in, and the controller takes it on its own at the next start. */
+  | { kind: "automatic"; version: string }
+  /** A new major. The author is saying something does not carry over, so it waits. */
+  | { kind: "manual"; version: string; why: string }
+  /** Newer, and this controller is too old to run it. */
+  | { kind: "blocked"; version: string; needs_core: string };
+
+/** One build of one driver, as the catalog holds it. */
+export type DriverRelease = {
+  version: string;
+  commit: string;
+  size: number;
+  /** What changed, as Markdown. Always empty on beta — a rolling build of `main` has no
+   *  released version for a changelog section to be about. */
+  notes: string;
+  needs_core: string;
+  runs_on: boolean;
+  installed: boolean;
+  update: DriverUpdate | null;
+};
+
+export type DriverVersions = {
+  driver_id: string;
+  channel: string;
+  installed: { version: string; commit: string };
+  pinned: string;
+  releases: DriverRelease[];
+};
+
 export type Driver = {
   driver_id: string;
   name: string;
@@ -668,8 +707,14 @@ export type Driver = {
   commit?: string;
   /** What the catalog is currently offering for it. Empty when the registry was unreachable. */
   latest_commit?: string;
-  /** Anything the linter said about it, so the pane can badge a driver that will not behave. */
-  findings?: { proxy: string; says: string; fix: string; confidence: string }[];
+  /** The newest version published, runnable or not. */
+  latest_version?: string;
+  /** What should happen about the difference, decided by core — see `DriverUpdate`. Absent
+   *  when the registry could not be reached, which is not the same as "current". */
+  update?: DriverUpdate;
+  /** The version this driver is held at by hand, if any. What a rollback leaves behind: a
+   *  pinned driver is not moved by the automatic update at start. */
+  pinned?: string;
   /** The `.junodrv` it came out of, by file name — the same string for every driver in it.
    *  A package is a product line and can only be installed or removed whole. */
   package?: string;

@@ -8,7 +8,7 @@
 import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
-  DeviceWiring, Driver, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
+  DeviceWiring, Driver, DriverAction, DriverVersions, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, DriverLogLevel, Notification, Floorplan,
   AiTurn, AiConversation, AiSystemDocument, AiSystemTool, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
@@ -693,6 +693,17 @@ export const api = {
   removeDriver: (driver_id: string) =>
     post<Record<string, unknown>>("/drivers/remove", { driver_id }),
 
+  /** Every build of one driver the catalog holds, newest first, with what each says about
+   *  itself. A fetch per driver, so it is asked when a version pane opens and not before. */
+  driverVersions: (driver_id: string, channel?: "stable" | "beta") =>
+    json<DriverVersions & { error?: string }>(
+      `/drivers/versions?driver_id=${encodeURIComponent(driver_id)}`
+      + (channel ? `&channel=${channel}` : "")),
+
+  /** Hold a driver at a version, or — with no version — let it follow the catalog again. */
+  pinDriver: (driver_id: string, version?: string) =>
+    post<{ ok?: boolean; error?: string }>("/drivers/pin", { driver_id, version: version ?? "" }),
+
   /** `icon` only when somebody picked one — left out, the room follows its name. */
   addRoom: (title: string, icon?: string) =>
     post<{ error?: string; id?: number }>("/room", { title, icon }),
@@ -975,9 +986,12 @@ export const api = {
    *  Resolves with every driver the package registered, which for a bridge is the bridge and
    *  everything that lives behind it.
    */
-  installFromRegistry: async (driver_id: string, channel?: "stable" | "beta") => {
+  /** `version` names a build off the list instead of taking the newest — a rollback, or an
+   *  update somebody read the notes for first. Core pins the driver to a version taken by
+   *  name, so the automatic update at the next start does not undo it. */
+  installFromRegistry: async (driver_id: string, channel?: "stable" | "beta", version?: string) => {
     const started = await post<{ ok?: boolean; job?: string; installed?: string[];
-                                error?: string }>("/discover/install", { driver_id, channel });
+                                error?: string }>("/discover/install", { driver_id, channel, version });
     if (started.error || !started.job) return started;
     const done = await awaitJob<{ installed?: string[]; cancelled?: boolean }>(started.job);
     if (done.error) return { error: done.error };
