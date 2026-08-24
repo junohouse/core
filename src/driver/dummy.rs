@@ -76,6 +76,16 @@ const OUTCOMES: &[(&str, &str, &str)] = &[
     ("stop", "moving", "stopped"),
 ];
 
+/// Zero-argument relative commands whose result depends on current numeric state.
+///
+/// Like `toggle`, these cannot be derived by echoing arguments because there are none. Keeping
+/// the mapping about command/state vocabulary rather than proxy classes lets Testing Mode behave
+/// correctly for any current or future contract that exposes the same operation.
+const RELATIVE_OUTCOMES: &[(&str, &str, f64)] = &[
+    ("volume_up", "volume", 5.0),
+    ("volume_down", "volume", -5.0),
+];
+
 /// The note [`Runtime::deliver`](crate::runtime::Runtime::deliver) carries when the
 /// configurator sets a value by hand. Not a proxy command — sensors have none — so it comes in
 /// the same door as bytes off a socket would.
@@ -435,6 +445,20 @@ impl DriverModule for Dummy {
             cmd
         };
 
+        for (name, key, delta) in RELATIVE_OUTCOMES {
+            if *name != cmd || !self.contract.state.contains_key(*key) {
+                continue;
+            }
+            let current = inst.scratch.get(*key).and_then(Value::as_f64).unwrap_or(0.0);
+            let next = (current + delta).clamp(0.0, 100.0).round();
+            let value = json!(next as i64);
+            let Some(call) = self.report(key, &value) else {
+                continue;
+            };
+            inst.scratch.insert((*key).to_string(), value);
+            return vec![call];
+        }
+
         for (name, key, value) in OUTCOMES {
             if *name != cmd {
                 continue;
@@ -670,6 +694,23 @@ mod tests {
         ));
         assert_eq!(name, "transport_changed");
         assert_eq!(out.get("state"), Some(&json!("stopped")));
+    }
+
+    #[test]
+    fn relative_volume_uses_the_current_reported_level() {
+        let registry = registry();
+        let player = dummy(&registry, "media_player");
+        let mut inst = Instance::new(1);
+        inst.scratch.insert("volume".into(), json!(20));
+
+        let (name, out) = notification(&player.on_command(
+            &mut inst,
+            1,
+            "volume_down",
+            &Args::new(),
+        ));
+        assert_eq!(name, "volume_changed");
+        assert_eq!(out.get("level"), Some(&json!(15)));
     }
 
     /// The whole reason the sensors exist: a sensor takes no commands, so tripping one by hand
