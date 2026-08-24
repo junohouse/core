@@ -1608,7 +1608,10 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "device_command",
-        description: "Run a command on one device. Only commands listed for that device are valid.",
+        description: "Run one listed command on one device. For generic music, call play on the \
+                      room's media player; browse_media is only for choosing named content. For \
+                      a color-capable light, set_color takes args.hue (0-360) and args.sat \
+                      (0-100). Only commands listed for that device are valid.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "device": { "type": "string", "description": "Device name, or its [id] from a room listing" },
@@ -4626,12 +4629,17 @@ const LOCAL_COMPACT_BODY: &str = "OPERATING RULES\n\
          Use exact names from live context or read tools. 'Here' means the current room; a state \
          question is read-only. If a named room or device does not exist, ask one short correction \
          instead of inventing it. Ask only when the target is genuinely ambiguous.\n\
-         Complete every explicit step. 'For now, then' is a one-time scheduled action. When \
+         Complete every explicit step. 'For now, then' is a one-time scheduled action. \
          A room's lights always use room_command all_lights_on or all_lights_off, never off or \
          individual device calls. When somebody is heading to another room, make the destination \
          usable and turn off only the room they are leaving when they ask for that. 'Heading to \
          X; turn off the lights behind me' means all_lights_on for X and all_lights_off for the \
-         current room, in the same response.\n\
+         current room, in the same response. 'I'm going to bed' from outside a bedroom means make \
+         the bedroom usable and turn off the current room; never turn the destination bedroom off.\n\
+         An aesthetic or atmosphere request is a reversible lighting request: make a visible \
+         brightness change and use color when a live light supports it. If a requested setup is \
+         explicitly waiting for a future event Core cannot observe, do not act early; treat the \
+         person's later conversational confirmation as the trigger.\n\
          Store an explicit lasting fact or preference with memory tools. Existing state plus 'I \
          love how this feels', 'usually', or 'we all like this' means learn the state, not change \
          it. Copy the exact level or value from LIVE state into memory; never estimate a new one. \

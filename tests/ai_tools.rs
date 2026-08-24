@@ -1274,11 +1274,30 @@ fn the_house_tier_has_detailed_goal_reasoning_and_the_local_tier_stays_compact()
     assert!(local.len() < 6_000, "local prompt grew to {} chars", local.len());
     assert!(local.contains("make the destination usable"), "{local}");
     assert!(local.contains("one-time scheduled action"), "{local}");
+    assert!(local.contains("never turn the destination bedroom off"), "{local}");
+    assert!(local.contains("use color when a live light supports it"), "{local}");
+    assert!(local.contains("later conversational confirmation as the trigger"), "{local}");
     assert!(!local.contains("GOAL-ORIENTED ACTIVITY"), "{local}");
     assert!(upstairs.contains("GOAL-ORIENTED ACTIVITY"), "{upstairs}");
     assert!(upstairs.contains("I gotta pee"), "{upstairs}");
     assert!(upstairs.contains("necessary transit rooms"), "{upstairs}");
     assert!(upstairs.contains("schedule_actions once"), "{upstairs}");
+}
+
+#[test]
+fn direct_device_tool_explains_simple_music_and_color_commands() {
+    let listed = ai::tools();
+    let description = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "device_command")
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+
+    assert!(description.contains("generic music"), "{description}");
+    assert!(description.contains("set_color takes args.hue"), "{description}");
 }
 
 #[test]
