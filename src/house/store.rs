@@ -2541,29 +2541,15 @@ impl Runtime {
                 if moved == 1 { "" } else { "s" }
             ));
         }
-        // A screen adopted while CEC was two buttons on the navigator has no link device. Grown
-        // here rather than left to the installer, who has no way of knowing it is missing: the
-        // controls simply are not there and nothing says why. Done after the project is in place
-        // so `has_cec` can be read off the resolved contract.
-        //
-        // Collected first, because creating one borrows the runtime.
-        let screens: Vec<crate::driver::DeviceId> = project
-            .devices
-            .iter()
-            .filter(|d| d.driver_id == crate::builtin_drivers::navigator::DRIVER_ID)
-            .map(|d| d.id)
-            .collect();
-
-        // A wire is not in a room, and does not need its screen's name repeated on it.
-        let tidied = project.tidy_cec_links();
-        if tidied > 0 {
+        // A screen's CEC line is part of the screen, not a device of its own.
+        let folded = project.fold_cec_into_screens();
+        if folded > 0 {
             problems.push(format!(
-                "took {tidied} CEC link{} out of the room and off its screen's name",
-                if tidied == 1 { "" } else { "s" }
+                "folded the CEC line into {folded} screen{}",
+                if folded == 1 { "" } else { "s" }
             ));
         }
 
-        // The same, for screens adopted while a navigator was named after its hostname.
         // The proxy names each driver declared, so a binding built from the old device name goes
         // back to the name its manifest gave rather than to another composed one.
         let proxy_names: BTreeMap<String, Vec<Option<String>>> = self
@@ -2581,10 +2567,7 @@ impl Runtime {
         // not that name needed changing.
         project.tidy_binding_names(
             &proxy_names,
-            &[
-                crate::builtin_drivers::navigator::DRIVER_ID,
-                crate::builtin_drivers::cec::DRIVER_ID,
-            ],
+            &[crate::builtin_drivers::navigator::DRIVER_ID],
         );
         if renamed > 0 {
             problems.push(format!(
@@ -2661,18 +2644,6 @@ impl Runtime {
             self.bump_automation_counter(id);
         }
 
-        // Last, because it reads resolved contracts and creates devices: both need the project to
-        // be fully in place. A screen that already has its link gets nothing.
-        let grown = screens
-            .into_iter()
-            .filter(|screen| self.ensure_cec_link(*screen).is_some())
-            .count();
-        if grown > 0 {
-            problems.push(format!(
-                "gave {grown} screen{} the CEC link that drives its television",
-                if grown == 1 { "" } else { "s" }
-            ));
-        }
         problems
     }
 }

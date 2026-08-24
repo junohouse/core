@@ -1117,7 +1117,6 @@ port = 36669
 
     let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
     junod::builtin_drivers::navigator::load(&mut rt).unwrap();
-    junod::builtin_drivers::cec::load(&mut rt).unwrap();
     for manifest in [OVER_IP, OVER_IR, OVER_MQTT] {
         rt.load_driver(
             Manifest::parse(manifest).unwrap(),
@@ -1136,19 +1135,16 @@ port = 36669
     let screen_binding = rt.project.binding_of(screen, 1).unwrap();
     rt.project.assign(den, screen_binding);
 
-    // The link is made for the screen rather than added by hand — there is nothing to discover,
-    // because a screen plugged into a television has one by construction.
-    let link_device = rt
-        .ensure_cec_link(screen)
-        .expect("a screen with a CEC line gets a link");
+    // The line is part of the screen, not a device hanging off it: one box, one cable, three
+    // things travelling on it.
     let link = rt
         .cec_link_of(screen)
-        .expect("and it hangs under that screen");
+        .expect("a screen declares its CEC line as a proxy of itself");
     assert_eq!(
-        rt.project.device(link_device).and_then(|d| d.parent),
-        Some(screen)
+        rt.project.binding(link).map(|b| b.device),
+        Some(screen),
+        "the line is a binding on the screen"
     );
-    assert!(rt.ensure_cec_link(screen).is_none(), "and only once");
 
     // A screen nobody has wired reaches nothing, whatever is in the room with it. Said out loud
     // rather than left looking ready, because the fix is a cable on the connections canvas and

@@ -1216,11 +1216,6 @@ impl Runtime {
             self.dismiss_about(&host);
         }
 
-        // A screen with a CEC line gets the device that drives it, here rather than as a second
-        // thing to add by hand. Nothing to discover — the wire exists because the screen is
-        // plugged in — and this is the one place every adoption path goes through.
-        self.ensure_cec_link(device);
-
         Ok(Adopted {
             device,
             name,

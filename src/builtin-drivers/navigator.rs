@@ -79,6 +79,15 @@ type = "media_output"
 name = "Media Output"
 capabilities = { has_media = true, has_voice = false, has_mixing = true, has_pause = true, has_volume = false, has_mute = false, services = "music_assistant" }
 
+# The line to the television this screen is plugged into. A third part of the same device, beside
+# the picture and the sound, because it is the same box and the same cable: what differs is what
+# travels on it. It was a child device of its own for a day, which made a wire look like a machine
+# and made deleting the screen ask about it first.
+[[proxy]]
+id = 3
+type = "cec_link"
+name = "CEC Controller"
+
 # The screen's HDMI lead. Wired in the connections graph to a TV's input; the pathfinder then
 # knows which input to switch the set to when this screen is the room's active source.
 #
@@ -251,10 +260,15 @@ impl DriverModule for Navigator {
         // the ten-second heartbeat that notices a track ending. A stream ending is the one thing
         // about a screen that changes with nobody having asked, and nothing else would see it.
         if !media_endpoint.is_empty() {
-            calls.push(HostCall::Http(HttpRequest::new(
-                "GET",
-                format!("{media_endpoint}/status"),
-            )));
+            calls.push(HostCall::Http(
+                HttpRequest::new("GET", format!("{media_endpoint}/status"))
+                    // The audio player is a second daemon on the same box, and the screen is a
+                    // page that finds the controller by itself and is never asked anything. So a
+                    // silent player is a silent player: with this poll counted as the device's
+                    // health, stopping `juno-audio` reported a working screen as one core could
+                    // not connect to.
+                    .beside_the_device(),
+            ));
         }
         calls
     }
@@ -346,6 +360,36 @@ impl DriverModule for Navigator {
         if proxy == 2 {
             return audio_command(inst, cmd, args);
         }
+        // The CEC line. `juno-cec` owns `/dev/cec0` and speaks HTTP, because the browser drawing
+        // the OSD has no business owning a hardware bus — so these do not go near the page's
+        // control channel. Two directions on one wire, two listeners, two transports.
+        if proxy == 3 {
+            let sent = match cmd {
+                "tv_power" => cec(
+                    inst,
+                    "/power",
+                    serde_json::json!({
+                        "on": args.get("on").and_then(Value::as_bool).unwrap_or(true),
+                    }),
+                ),
+                // "Make this Pi the thing on screen" — how a set is switched to the input a
+                // device is plugged into without anybody knowing which input that is.
+                "tv_select" => cec(inst, "/source", serde_json::json!({})),
+                other => {
+                    return vec![HostCall::Log {
+                        level: "warn".into(),
+                        msg: format!("a CEC line cannot do `{other}`"),
+                    }];
+                }
+            };
+            return match sent {
+                Some(call) => vec![call],
+                None => vec![HostCall::Log {
+                    level: "warn".into(),
+                    msg: "this screen has no address, so its CEC agent cannot be reached".into(),
+                }],
+            };
+        }
         match cmd {
             // The d-pad carries which key in an argument; the transport keys are their own
             // commands. Flattened to one `key` on the wire so the screen has one thing to read.
@@ -370,9 +414,6 @@ impl DriverModule for Navigator {
                     payload: serde_json::json!({ "key": key }),
                 }]
             }
-            // The television on the other end of the HDMI lead is not this device. It has one of
-            // its own — see `super::cec` — because it is neither the screen nor the set, and on
-            // this contract `tv_power` read as a way to turn the screen off.
             // Still worth saying out loud rather than swallowing: the contract gates commands by
             // capability, so anything arriving here that is not above is a real mismatch.
             other => vec![HostCall::Log {
@@ -382,6 +423,31 @@ impl DriverModule for Navigator {
         }
     }
 }
+
+/// A request to this screen's CEC agent.
+///
+/// Same box as the screen, its own port: `juno-cec` announces itself separately and holds
+/// `/dev/cec0`, because the browser showing the OSD has no business owning a hardware bus.
+fn cec(inst: &Instance, path: &str, body: Value) -> Option<HostCall> {
+    let address = inst.property("Address").as_str()?.to_string();
+    if address.is_empty() {
+        return None;
+    }
+    // Port-less: the property is a host, and the agent's port is its own business rather than
+    // something an installer should have to type.
+    let host = address.split(':').next().unwrap_or(&address);
+    let mut request =
+        driver_sdk::HttpRequest::new("POST", format!("http://{host}:{CEC_PORT}{path}"));
+    request
+        .headers
+        .push(("content-type".into(), "application/json".into()));
+    request.body = Some(body.to_string());
+    Some(HostCall::Http(request))
+}
+
+/// Where `juno-cec` listens. Fixed rather than discovered: it ships in the same image as the
+/// screen, so a screen at a known address has its agent at a known port.
+const CEC_PORT: u16 = 7460;
 
 /// Whatever announced itself, with an address as the fallback.
 ///

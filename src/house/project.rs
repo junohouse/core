@@ -421,11 +421,6 @@ pub struct Project {
     next_id: u32,
 }
 
-/// What a screen's CEC link is called. Not the screen's name again: it is drawn under that
-/// screen, which is the one place repeating it cannot help — and not "Television" either, which
-/// is the thing at the far end rather than this.
-pub const CEC_LINK_NAME: &str = "CEC Controller";
-
 /// A point on the connections canvas, in its own coordinates. Not meters, not pixels: the
 /// canvas is zoomable and the numbers only ever mean something relative to each other.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -833,14 +828,6 @@ impl Project {
         renamed
     }
 
-    /// Take CEC links out of the rooms they were filed in, and off their screen's name.
-    ///
-    /// A wire is not in a room. It belongs to the machine at its end, and the screen is what a
-    /// room holds — so a link listed beside the television it drives read as a second device
-    /// somebody had added, and its name repeated the screen's for no reason: it is drawn under
-    /// that screen, where saying its name again is the one place it cannot help.
-    ///
-    /// Returns how many were changed.
     /// Take a device's name back off the bindings that were built from it.
     ///
     /// A device with several proxies had them named `{device} {proxy}` at adoption, which was for
@@ -892,32 +879,65 @@ impl Project {
         tidied
     }
 
-    pub(crate) fn tidy_cec_links(&mut self) -> usize {
-        let links: Vec<DeviceId> = self
+    /// Fold a screen's CEC line back into the screen, as a proxy of it.
+    ///
+    /// It was a child device of its own for a day, which was wrong twice over: a wire is not a
+    /// machine, and being a device meant deleting the screen asked about it first — as though
+    /// somebody might want the screen gone and its HDMI line kept.
+    ///
+    /// So the child devices go, and the screens that lost one gain the binding the manifest now
+    /// declares. Bindings are only made at install, so a manifest that grows a proxy does not
+    /// reach the houses already running: this is what does.
+    ///
+    /// Returns how many screens changed.
+    pub(crate) fn fold_cec_into_screens(&mut self) -> usize {
+        const WAS: &str = "juno.ui.navigator.cec";
+        let mut changed = 0;
+
+        let orphans: Vec<DeviceId> = self
             .devices
             .iter()
-            .filter(|d| d.driver_id == crate::builtin_drivers::cec::DRIVER_ID)
+            .filter(|d| d.driver_id == WAS)
             .map(|d| d.id)
             .collect();
-        let mut changed = 0;
-        for link in links {
-            let bindings: Vec<BindingId> = self.bindings_of(link).map(|b| b.id).collect();
-            let was_filed = self
-                .rooms
-                .iter()
-                .any(|r| r.bindings.iter().any(|b| bindings.contains(b)));
+        for device in &orphans {
+            let bindings: Vec<BindingId> = self.bindings_of(*device).map(|b| b.id).collect();
             for room in &mut self.rooms {
                 room.bindings.retain(|b| !bindings.contains(b));
             }
-            let named_after_its_screen = self.device(link).is_some_and(|d| d.name != CEC_LINK_NAME);
-            if let Some(d) = self.devices.iter_mut().find(|d| d.id == link) {
-                d.name = CEC_LINK_NAME.to_string();
-            }
-            if was_filed || named_after_its_screen {
-                changed += 1;
-            }
+            self.bindings.retain(|b| b.device != *device);
         }
-        changed
+        self.devices.retain(|d| d.driver_id != WAS);
+
+        let screens: Vec<DeviceId> = self
+            .devices
+            .iter()
+            .filter(|d| d.driver_id == crate::builtin_drivers::navigator::DRIVER_ID)
+            .map(|d| d.id)
+            .collect();
+        for screen in screens {
+            if self
+                .bindings
+                .iter()
+                .any(|b| b.device == screen && b.proxy_type == "cec_link")
+            {
+                continue;
+            }
+            let id = self.next();
+            self.bindings.push(Binding {
+                id,
+                device: screen,
+                // The manifest's third proxy. Hard-coded here because this is a migration to one
+                // known shape rather than a general reconciler — a driver that grows a proxy is
+                // otherwise nobody's business but its own.
+                local: 3,
+                proxy_type: "cec_link".to_string(),
+                name: "CEC Controller".to_string(),
+                voice_out: None,
+            });
+            changed += 1;
+        }
+        changed + orphans.len()
     }
 
     pub fn add_room(&mut self, key: &str, title: &str) -> RoomId {
