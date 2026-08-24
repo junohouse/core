@@ -318,6 +318,21 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 /* The build, monospaced because it is a commit and somebody may be comparing it by eye. */
 .drv-build { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:11px; }
 .drv-acts { display:flex; align-items:center; gap:6px; flex:none; }
+/* A package as a line that opens. The heading variant is the card's own title doing the job,
+   for a vendor whose drivers all came in one file. */
+.drv-head { display:flex; align-items:center; gap:10px; margin-bottom:2px; }
+.drv-head h3 { margin:0; }
+.drv-head > .drv-meta { margin-left:auto; }
+.drv-fold { display:flex; align-items:center; gap:8px; flex:1; min-width:0;
+	background:none; border:0; padding:0; margin:0; font:inherit; color:inherit;
+	text-align:left; cursor:pointer; }
+.drv-fold .chev { flex:none; opacity:.6; transition:transform .12s ease; }
+.drv-fold[aria-expanded="true"] .chev { transform:rotate(90deg); }
+.drv-fold:hover .chev { opacity:1; }
+/* A driver inside an opened package. Indented past the chevron, and quieter than the package
+   above it, which is the thing being acted on. */
+.drv-in { padding-left:22px; }
+.drv-in .drv-main b { font-weight:500; color:var(--dim); }
 .drv-acts .act { display:flex; align-items:center; gap:5px; padding:4px 9px; font-size:12px; }
 .drv-acts .act.danger { color:var(--bad); border-color:#5a2b2b; }
 .drv-acts .act.danger:hover:not(:disabled) { background:#7a2b2b; color:#fff; }

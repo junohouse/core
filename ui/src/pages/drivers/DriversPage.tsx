@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, Trash2, TriangleAlert, Upload } from "lucide-react";
+import { ChevronRight, Download, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Driver } from "../../api";
 import { useDialog } from "../../components/Dialogs";
-import { byVendor, withoutPrefix } from "../../lib/vendors";
+import { byVendor, sharedName, withoutPrefix } from "../../lib/vendors";
 import { classIcon } from "../../components/icons";
 import { goingWith, inUse, list } from "../../lib/drivers";
 
@@ -27,6 +27,9 @@ import { goingWith, inUse, list } from "../../lib/drivers";
 export function DriversPage() {
   const [drivers, setDrivers] = useState<Driver[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  // Collapsed until asked. A package is the unit somebody came here to act on — one version,
+  // one download, one removal — and eleven Hue rows are its contents, not its identity.
+  const [opened, setOpened] = useState<Set<string>>(new Set());
   const [err, setErr] = useState<string | null>(null);
   const dialog = useDialog();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -154,6 +157,98 @@ export function DriversPage() {
     }
   }
 
+  function fold(key: string) {
+    setOpened((was) => {
+      const now = new Set(was);
+      if (!now.delete(key)) now.add(key);
+      return now;
+    });
+  }
+
+  /** Update and Remove, which are a package's to answer for and not a driver's.
+   *
+   *  Core installs and removes one whole `.junodrv` — see `goingWith` — so both buttons do the
+   *  same thing from any member of it, and the first member is the one that says so. */
+  function acts(p: Pack) {
+    const head = p.members[0];
+    return (
+      <div className="drv-acts">
+        <button className={"act" + (p.members.some(isStale) ? " primary" : "")}
+                disabled={!!busy}
+                title={p.members.length > 1
+                  ? `${p.members.length} drivers, one package`
+                  : undefined}
+                onClick={() => void update(head)}>
+          <Download size={13} strokeWidth={2} />
+          {p.members.some(isStale) ? "Update" : "Refetch"}
+        </button>
+        {/* Refused by core while anything still uses it, which is the right way round — a
+            project full of devices whose driver has gone is not recoverable from here. Disabled
+            rather than hidden, so the count explains why. Counted over the whole package:
+            removing a bridge takes the lights behind it, so a light still in the project
+            refuses the bridge. */}
+        <button className="act danger"
+                disabled={busy === head.driver_id || inUse(head, drivers) > 0}
+                title={inUse(head, drivers) > 0
+                  ? `${inUse(head, drivers)} device(s) still use this package`
+                  : "Remove"}
+                onClick={() => void remove(head)}>
+          <Trash2 size={13} strokeWidth={2} />
+        </button>
+      </div>
+    );
+  }
+
+  /** One driver, as a line. `inside` is a member of an opened package: the package above it
+   *  already carries the version and the buttons, and repeating either implies they are its
+   *  own. */
+  function row(d: Driver, label: string, inside: boolean, tail?: React.ReactNode) {
+    return (
+      <div className={inside ? "drv drv-in" : "drv"} key={d.driver_id}>
+        <span className="drv-ic">{classIcon(d.proxies[0] ?? "")}</span>
+        <div className="drv-main">
+          <b>{label}</b>
+          <span className="sub">{d.driver_id}</span>
+        </div>
+        <div className="drv-meta">
+          {!inside && <span className="tag">{d.origin}</span>}
+          {d.devices > 0 && <span className="tag accent">{d.devices} in use</span>}
+          {!!d.findings?.length && (
+            <span className="tag warn" title={d.findings[0].says}>
+              <TriangleAlert size={10} strokeWidth={2.2} /> {d.findings.length}
+            </span>
+          )}
+          {!inside && <span className="sub drv-build">{build(d)}</span>}
+        </div>
+        {tail}
+      </div>
+    );
+  }
+
+  /** A package, as a line that opens. What it is called, how many drivers came in it, the one
+   *  build they all share, and the two buttons that act on the file rather than on a row. */
+  function packRow(p: Pack, vendorLabel: string) {
+    return (
+      <div className="drv" key={p.key}>
+        <button className="drv-fold" aria-expanded={opened.has(p.key)} onClick={() => fold(p.key)}>
+          <ChevronRight size={13} strokeWidth={2.4} className="chev" />
+          <span className="drv-main">
+            <b>{withoutPrefix(p.label, vendorLabel) || p.label}</b>
+            <span className="sub">{p.members.length} drivers</span>
+          </span>
+        </button>
+        <div className="drv-meta">
+          <span className="tag">{p.members[0].origin}</span>
+          {inUse(p.members[0], drivers) > 0 && (
+            <span className="tag accent">{inUse(p.members[0], drivers)} in use</span>
+          )}
+          <span className="sub drv-build">{build(p.members[0])}</span>
+        </div>
+        {acts(p)}
+      </div>
+    );
+  }
+
   if (err) return <div className="panel-body"><p className="err" style={{ padding: 14 }}>{err}</p></div>;
   if (!drivers) return <div className="panel-body"><p className="empty">Loading…</p></div>;
 
@@ -194,62 +289,49 @@ export function DriversPage() {
         or use Upload.
       </p>
 
-      {groups.map((g) => (
-        <div className="card" key={g.vendor}>
-          <h3>{g.label}</h3>
-          {g.entries.map((d) => (
-            <div className="drv" key={d.driver_id}>
-              <span className="drv-ic">{classIcon(d.proxies[0] ?? "")}</span>
-              <div className="drv-main">
-                <b>{g.entries.length > 1 ? withoutPrefix(d.name, g.label) : d.name}</b>
-                <span className="sub">{d.driver_id}</span>
-              </div>
-              <div className="drv-meta">
-                <span className="tag">{d.origin}</span>
-                {d.devices > 0 && <span className="tag accent">{d.devices} in use</span>}
-                {!!d.findings?.length && (
-                  <span className="tag warn" title={d.findings[0].says}>
-                    <TriangleAlert size={10} strokeWidth={2.2} /> {d.findings.length}
-                  </span>
-                )}
-                <span className="sub drv-build">{build(d)}</span>
-              </div>
-              <div className="drv-acts">
-                {/* One fetch per *package*, on the row that speaks for it. The Hue package is a
-                    bridge, five kinds of bulb, three controls and a sensor — one file, one
-                    version, one download — and a Refetch button on each of the eleven offered
-                    eleven ways to do the same thing and implied they could drift apart. A driver
-                    with no package behind it is its own, which is right for a sideload. */}
-                {speaksFor(d, g.entries) && (
-                  <button className={"act" + (isStale(d) ? " primary" : "")}
-                          disabled={!!busy}
-                          title={siblings(d, g.entries) > 1
-                            ? `${siblings(d, g.entries)} drivers, one package`
-                            : undefined}
-                          onClick={() => void update(d)}>
-                    <Download size={13} strokeWidth={2} />
-                    {isStale(d) ? "Update" : "Refetch"}
-                    {siblings(d, g.entries) > 1 && ` (${siblings(d, g.entries)})`}
-                  </button>
-                )}
-                {/* Refused by core while anything still uses it, which is the right way round —
-                    a project full of devices whose driver has gone is not recoverable from
-                    here. Disabled rather than hidden, so the count explains why. Counted over
-                    everything that would go with it: removing a bridge takes the lights behind
-                    it, so a light still in the project refuses the bridge. */}
-                <button className="act danger"
-                        disabled={busy === d.driver_id || inUse(d, drivers) > 0}
-                        title={inUse(d, drivers) > 0
-                          ? `${inUse(d, drivers)} device(s) still use this package`
-                          : "Remove"}
-                        onClick={() => void remove(d)}>
-                  <Trash2 size={13} strokeWidth={2} />
+      {groups.map((g) => {
+        const packs = packsIn(g.entries);
+        // A vendor card that holds exactly one package *is* that package: the heading already
+        // names it, and a row underneath saying the same thing again would be the package
+        // filed inside itself. So the heading takes the fold and the buttons.
+        const alone = packs.length === 1 && packs[0].members.length > 1 ? packs[0] : null;
+        return (
+          <div className="card" key={g.vendor}>
+            {alone ? (
+              <div className="drv-head">
+                <button className="drv-fold" aria-expanded={opened.has(alone.key)}
+                        onClick={() => fold(alone.key)}>
+                  <ChevronRight size={14} strokeWidth={2.4} className="chev" />
+                  <h3>{g.label}</h3>
+                  <span className="sub">{alone.members.length} drivers</span>
                 </button>
+                <div className="drv-meta">
+                  <span className="tag">{alone.members[0].origin}</span>
+                  {inUse(alone.members[0], drivers) > 0 && (
+                    <span className="tag accent">{inUse(alone.members[0], drivers)} in use</span>
+                  )}
+                  <span className="sub drv-build">{build(alone.members[0])}</span>
+                </div>
+                {acts(alone)}
               </div>
-            </div>
-          ))}
-        </div>
-      ))}
+            ) : (
+              <h3>{g.label}</h3>
+            )}
+
+            {(alone ? [alone] : packs).map((p) =>
+              p.members.length === 1 && !alone
+                ? row(p.members[0], withoutPrefix(p.members[0].name, g.label), false, acts(p))
+                : (
+                  <div key={p.key}>
+                    {!alone && packRow(p, g.label)}
+                    {opened.has(p.key) &&
+                      p.members.map((d) => row(d, withoutPrefix(d.name, p.label) || d.name, true))}
+                  </div>
+                ),
+            )}
+          </div>
+        );
+      })}
       </div>
     </>
   );
@@ -265,19 +347,32 @@ function isStale(d: Driver): boolean {
   return !!d.commit && !!d.latest_commit && d.commit !== d.latest_commit;
 }
 
-/** Whether this row carries the fetch action for the package it came out of.
- *
- *  A package is installed and removed whole — see `Available.package` — so fetching it from any
- *  one of its drivers fetches all of them. The first row of a package is the one that says so.
- *  A driver with no package speaks for itself, which is what a sideload is. */
-function speaksFor(d: Driver, group: Driver[]): boolean {
-  if (!d.package) return true;
-  return group.find((x) => x.package === d.package)?.driver_id === d.driver_id;
-}
+/** The drivers of one `.junodrv`, and what to call it. */
+type Pack = { key: string; label: string; members: Driver[] };
 
-/** How many drivers in this group came out of the same package, this one included. */
-function siblings(d: Driver, group: Driver[]): number {
-  return d.package ? group.filter((x) => x.package === d.package).length : 1;
+/** A vendor's drivers, gathered into the files they arrived in.
+ *
+ *  The unit anybody acts on here is the package: core installs and removes one whole file — see
+ *  `goingWith` — so a Hue bridge, five kinds of bulb, three controls and a sensor are one
+ *  version and one download, not eleven of each. A driver with no package is its own, which is
+ *  what a sideload is.
+ *
+ *  Order is the order the drivers came in, so the list does not reshuffle when a package is
+ *  opened or updated. */
+function packsIn(entries: Driver[]): Pack[] {
+  const packs = new Map<string, Pack>();
+  for (const d of entries) {
+    const key = d.package ?? `\u0000${d.driver_id}`;
+    const pack = packs.get(key);
+    if (pack) pack.members.push(d);
+    else packs.set(key, { key, label: d.name, members: [d] });
+  }
+  // Named by what its drivers agree on — `Philips Hue Bridge` and `Philips Hue Colour Bulb` are
+  // `Philips Hue` — rather than by the file name, which is a build artefact and reads like one.
+  for (const pack of packs.values()) {
+    if (pack.members.length > 1) pack.label = sharedName(pack.members.map((d) => d.name));
+  }
+  return [...packs.values()];
 }
 
 /** Shipped inside the controller rather than fetched.
