@@ -10,14 +10,21 @@ import { sharedName } from "./vendors.ts";
  *  Listed as drivers, the shelf reads as a warehouse: eleven equal rows where there are two
  *  things to buy, and a bridge icon on the row somebody was looking for a bulb under.
  */
+/** A device class a product belongs to: what it is called, and which family of shelves it
+ *  sorts under. Both come off the proxy contract, sent per row by core. */
+export type Kind = { kind: string; title: string; group: string };
+
 export type Product = {
   /** The driver the product leads with — what `Add` acts on when there is no choice to make. */
   lead: CatalogDriver;
   name: string;
-  /** What it is, as a device class. Decides the icon. */
-  kind: string;
-  /** Which shelf it sits on — the proxy contract's own category. */
-  group: string;
+  /** What it is, as a device class — one entry per shelf it belongs on.
+   *
+   *  Usually one. A Roku is two: `roku.player` is a streamer and `roku.tv` is a television
+   *  with a streamer inside it, and they are one product, one download, one row — but a
+   *  television is not a media player, and somebody looking for either has to find it. So it
+   *  sits on both shelves, drawn as whichever that shelf is. */
+  kinds: Kind[];
   /** Other ways into the same hardware: network or IR, panel or panel-with-automation.
    *  Empty for almost everything. */
   variants: CatalogDriver[];
@@ -78,8 +85,10 @@ export function products(catalog: CatalogDriver[]): Product[] {
         // `Philips Hue`. The fallback is why most packages need not declare anything, and it
         // fails exactly where the names disagree, which is what `product` is for.
         name: lead.product || sharedName(all.map((d) => d.name)),
-        kind: lead.kind || lead.proxies[0] || "",
-        group: lead.group || "other",
+        // The lead's, and every variant's that differs. Only variants: a television that also
+        // implements `media_player` is still one thing on one shelf — a Hisense is a set, not
+        // a set and a streamer — so a driver's *other* proxies say nothing here.
+        kinds: kindsOf([lead, ...variants]),
         variants,
         children,
         devices: all.reduce((n, d) => n + d.devices, 0),
@@ -90,6 +99,24 @@ export function products(catalog: CatalogDriver[]): Product[] {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** The distinct device classes a set of drivers leads with, in the order they were declared. */
+export function kindsOf(drivers: CatalogDriver[]): Kind[] {
+  const out: Kind[] = [];
+  for (const d of drivers) {
+    const kind = d.kind || d.proxies[0] || "";
+    if (!kind || out.some((k) => k.kind === kind)) continue;
+    // The contract's own title, and failing that the kind made readable — a build talking to a
+    // newer core can meet a proxy it has no name for, and `security_partition` as a heading is
+    // still better than nothing there.
+    out.push({
+      kind,
+      title: d.title || kind.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()),
+      group: d.group || "other",
+    });
+  }
+  return out;
+}
+
 /** Every driver a product is made of. What a search has to look through, and what `In
  *  project` has to count: a Hue bridge with no devices of its own still belongs in that list
  *  when nine of its bulbs are in the house. */
@@ -97,40 +124,102 @@ export function driversOf(p: Product): CatalogDriver[] {
   return [p.lead, ...p.variants, ...p.children];
 }
 
-/** The shelves, in the order an installer works down them, and what each is called.
+/** Whether two drivers are reached differently.
  *
- *  The keys are the proxy contracts' own `category` — core reads it off the contract and
- *  sends it with each row, so a new proxy joins a shelf without this list changing. What is
- *  here is the *order* and the wording, which are a matter of the panel rather than of the
- *  contract: `av` is the contract's word and "Audio & Video" is the shelf's.
+ *  The one test behind both halves of what a variant means. An Apple TV is a Companion socket
+ *  or an IR emitter: only somebody standing in the room knows which, so both are offered and
+ *  the answer decides which setup runs. A Roku is `roku:ecp` either way — what differs is
+ *  whether the box has a screen, which its own setup flow reads off the device — so there is
+ *  nothing to offer and nothing to ask.
+ *
+ *  Read off what each driver declares (its controls, else its transports; see
+ *  `Manifest::reach`) rather than off anything anybody had to remember to write down.
  */
-const GROUPS: [string, string][] = [
-  ["lighting", "Lighting"],
-  ["av", "Audio & Video"],
-  ["environment", "Climate & Sensors"],
-  ["security", "Security"],
-  ["interface", "Screens"],
-  ["voice", "Voice"],
-  ["connection", "Wiring"],
-  ["system", "System"],
-];
+export function reachedDifferently(a: { reach?: string[] }, b: { reach?: string[] }): boolean {
+  return (a.reach ?? []).join("+") !== (b.reach ?? []).join("+");
+}
 
-export type Shelf = { group: string; title: string; items: Product[] };
+/** The words for how something is reached, when they are worth reading.
+ *
+ *  A driver's `reach` is spelled the way its manifest is — `ir_out`, `network`, `mqtt` — which
+ *  is right in a contract and wrong in front of somebody choosing between two of them. Only
+ *  the ones that read badly are here; an acronym is already what a person would say.
+ */
+const OVER: Record<string, string> = {
+  network: "the network",
+  ir_out: "an IR emitter",
+  relay: "a relay",
+  contact: "a contact closure",
+  serial_port: "a serial port",
+};
+
+/** `Over the network`, `Over an IR emitter`. Empty when the driver declares nothing — a child
+ *  of a bridge is reached through whatever its parent holds, which is not this row's business. */
+export function overWhat(reach?: string[]): string {
+  if (!reach?.length) return "";
+  return `Over ${reach.map((r) => OVER[r] ?? r.toUpperCase()).join(" and ")}`;
+}
+
+/** The other ways into the same hardware.
+ *
+ *  Not every variant. One reached the same way as the lead is the same box seen from the other
+ *  side, and giving it a row of its own would offer somebody a second thing to add that adds
+ *  the first. It appears as a second *shelf* instead — see `Product.kinds`.
+ */
+export function waysIn(p: Product): CatalogDriver[] {
+  return p.variants.filter((v) => reachedDifferently(v, p.lead));
+}
+
+/** The families of shelves, in the order an installer works down them.
+ *
+ *  The keys are the proxy contracts' own `category`, so a new proxy joins a family without
+ *  this list changing. What is here is only the order — which is a matter of the panel rather
+ *  than of the contract. A shelf is one *kind* inside a family, because a television and a
+ *  streamer are both `av` and are not the same thing to go looking for.
+ */
+const FAMILIES = ["lighting", "av", "environment", "security", "interface", "voice",
+                  "connection", "system"];
+
+/** Shelf names that read badly as a plural of the contract's own title. Short on purpose:
+ *  anything not here is the title with an `s` on it, which is right for almost all of them. */
+const NAMED: Record<string, string> = {
+  media_output: "Speakers",
+  security_partition: "Security Panels",
+  weather: "Weather",
+};
+
+/** `TV` → `TVs`, `Switch` → `Switches`. */
+function plural(word: string): string {
+  return /(?:s|x|ch|sh)$/i.test(word) ? `${word}es` : `${word}s`;
+}
+
+export type Shelf = { kind: string; title: string; items: Product[] };
 
 /** Products under their shelves, empty shelves dropped.
  *
- *  A category nothing declares is not a mistake worth a heading of its own, but it is worth
- *  showing: `Other` at the bottom is how a product with a kind this build does not recognise
- *  stays reachable instead of vanishing out of the list.
+ *  A product with two kinds appears on both, which is the point: one Roku, found by whoever
+ *  is looking for a television and by whoever is looking for a streamer.
  */
-export function byGroup(list: Product[]): Shelf[] {
-  const known = new Set(GROUPS.map(([g]) => g));
-  const shelves: Shelf[] = GROUPS.map(([group, title]) => ({
-    group,
-    title,
-    items: list.filter((p) => p.group === group),
-  }));
-  const other = list.filter((p) => !known.has(p.group));
-  if (other.length) shelves.push({ group: "other", title: "Other", items: other });
-  return shelves.filter((s) => s.items.length > 0);
+export function shelves(list: Product[]): Shelf[] {
+  const out = new Map<string, Shelf>();
+  const rank = new Map<string, number>();
+  for (const p of list) {
+    for (const k of p.kinds) {
+      let shelf = out.get(k.kind);
+      if (!shelf) {
+        out.set(k.kind, (shelf = {
+          kind: k.kind,
+          title: NAMED[k.kind] ?? plural(k.title),
+          items: [],
+        }));
+        // A family this build does not know sorts last rather than first, which is where an
+        // unrecognised thing belongs.
+        const family = FAMILIES.indexOf(k.group);
+        rank.set(k.kind, family < 0 ? FAMILIES.length : family);
+      }
+      shelf.items.push(p);
+    }
+  }
+  return [...out.values()].sort((a, b) =>
+    (rank.get(a.kind)! - rank.get(b.kind)!) || a.title.localeCompare(b.title));
 }

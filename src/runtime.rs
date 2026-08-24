@@ -2108,6 +2108,7 @@ impl Runtime {
                 // existed still lands in a group instead of nowhere.
                 kind: d.manifest.kind().map(str::to_string),
                 variant_of: d.manifest.driver.variant_of.clone(),
+                reach: d.manifest.reach(),
                 devices: self
                     .project
                     .devices

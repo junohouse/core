@@ -4471,6 +4471,11 @@ fn route(
                 let proxy = rt.proxies.get(kind?)?;
                 (!proxy.category.is_empty()).then(|| proxy.category.clone())
             };
+            // And what the shelf is called. From the contract rather than from a table in the
+            // browser, so a new proxy arrives already named.
+            let title_of = |kind: Option<&str>| -> Option<String> {
+                rt.proxies.get(kind?).map(|p| p.title.clone())
+            };
 
             let mut out: Vec<Value> = rt
                 .available_drivers()
@@ -4486,7 +4491,8 @@ fn route(
                         // name nor the class of one is readable off the driver that leads it.
                         "product": d.product, "kind": d.kind,
                         "group": group_of(d.kind.as_deref()),
-                        "variant_of": d.variant_of,
+                        "title": title_of(d.kind.as_deref()),
+                        "variant_of": d.variant_of, "reach": d.reach,
                         // So the browser can keep core's own drivers out of a list of things
                         // to buy without keeping a list of their ids.
                         "runtime": d.runtime,
@@ -4523,7 +4529,8 @@ fn route(
                         // know how.
                         "product": e.product,
                         "kind": kind, "group": group_of(kind.as_deref()),
-                        "variant_of": e.variant_of,
+                        "title": title_of(kind.as_deref()),
+                        "variant_of": e.variant_of, "reach": e.reach,
                         "runtime": e.runtime,
                     }));
                 }

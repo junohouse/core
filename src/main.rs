@@ -475,6 +475,7 @@ fn main() -> Result<()> {
                     // of `proxies`, which gets every hub wrong.
                     kind: m.kind().map(str::to_string),
                     variant_of: m.driver.variant_of.clone(),
+                    reach: m.reach(),
                     repo: repo.clone(),
                     source,
                     proxies: m.proxy.iter().map(|p| p.ty.clone()).collect(),

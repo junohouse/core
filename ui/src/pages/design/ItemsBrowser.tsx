@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Cpu, Info, Plus } from "lucide-react";
+import { Info, Plus } from "lucide-react";
 import { api, type CatalogDriver, type Driver, type Project, type Sighting } from "../../api";
 import { activate, toggleIn } from "../../lib/ui";
 import { Tip, useDialog } from "../../components/Dialogs";
 import { Tabs } from "../../components/Tabs";
 import { classIcon, Twisty } from "../../components/icons";
-import { byGroup, driversOf, products, type Product } from "../../lib/items";
+import { driversOf, kindsOf, products, shelves, waysIn, type Kind, type Product }
+  from "../../lib/items";
 import { withoutPrefix } from "../../lib/vendors";
 import { DiscoveryPanel } from "./Discovery";
 
@@ -17,13 +18,14 @@ import { DiscoveryPanel } from "./Discovery";
  *  about it. A **child** is neither: it arrives with its product, so it cannot be picked and
  *  has no Add. It is listed so that searching for "bulb" finds the bridge that has them.
  */
-function DriverRow({ d, name, kind, picked, setPicked, project, onMenu, child, twisty, kids,
+function DriverRow({ d, name, kinds, picked, setPicked, project, onMenu, child, twisty, kids,
                      depth, onPlus, about }: {
   d: CatalogDriver;
   /** What this row is called here, which is not always the driver's own name. */
   name: string;
-  /** What to draw it as. A product's kind is the product's, not the lead driver's. */
-  kind: string;
+  /** What to draw it as. More than one when a search has collapsed the shelves and the row
+   *  stands for a product that is on several of them — see `MarkFor`. */
+  kinds: Kind[];
   picked: string | null;
   setPicked: (id: string | null) => void;
   project: Project;
@@ -70,7 +72,7 @@ function DriverRow({ d, name, kind, picked, setPicked, project, onMenu, child, t
         {/* What it is, from the contract it declares — the same icon the tree will draw once
             it has been added. It used to be a list of proxy names in a right-hand column,
             which is a word for a thing that has a picture. */}
-        <span className="tw-ic">{classIcon(kind)}</span>
+        <MarkFor kinds={kinds} />
         <span className="tw-label">{name}</span>
         {/* One dot, not a word. Whether this is already here is worth knowing at a glance and
             not worth a label on every row. */}
@@ -118,6 +120,26 @@ function DriverRow({ d, name, kind, picked, setPicked, project, onMenu, child, t
   );
 }
 
+/** What a row is, drawn.
+ *
+ *  One icon, unless the shelves are down. A search shows every product once, and a Roku is a
+ *  television *and* a streamer — so it wears both marks with a slash between them, which is
+ *  how the same box gets found by whoever is looking for either. On a shelf there is nothing
+ *  to disambiguate: the heading has already said which one this is.
+ */
+function MarkFor({ kinds }: { kinds: Kind[] }) {
+  return (
+    <span className="tw-ic" title={kinds.map((k) => k.title).join(" / ")}>
+      {kinds.map((k, i) => (
+        <span key={k.kind}>
+          {i > 0 && <i className="slash">/</i>}
+          {classIcon(k.kind)}
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /** The chips over the list. Any number can be on at once — see `matches`. */
 type Filter = "used" | "registry" | "internal";
 
@@ -139,7 +161,7 @@ function matches(p: Product, on: Set<Filter>): boolean {
 }
 
 export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd, onAdoptFound,
-                               onPlus, showDiscovery, onManageDrivers }: {
+                               onPlus, showDiscovery }: {
   project: Project; picked: string | null; setPicked: (id: string | null) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "driver"; driver: Driver }) => void;
   refresh: () => void;
@@ -149,8 +171,6 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   /** Adopt a find a driver reported rather than one heard on the network — passed straight
    *  through to the discovery list, which is where such a row appears. */
   onAdoptFound?: (s: Sighting) => void;
-  /** Select the project and open its Drivers tab. */
-  onManageDrivers: () => void;
   /** Add a driver straight from its row — the same thing the panel's Add button does. */
   onPlus: (driverId: string) => void;
   /** Bumped when somebody pressed Show on a notification about something on the network. */
@@ -213,24 +233,30 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
     internal: all.filter((p) => p.internal).length,
   }), [all]);
 
-  const shelves = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    const shown = all.filter((p) => {
-      // Core's own — a light group, the voice endpoint — are not things anybody buys, and a
-      // catalog that lists them beside Philips Hue is describing two different kinds of thing
-      // in one list. Still reachable, because they are still drivers and somebody debugging a
-      // house needs to see them.
-      if (p.internal !== filters.has("internal")) return false;
-      if (filters.size > 0 && !p.internal && !matches(p, filters)) return false;
-      // The whole product, not just its lead: searching for "bulb" has to find the bridge that
-      // brings them, and searching for "IR" has to find the Apple TV that can be reached that
-      // way. A match anywhere shows the product; the row that matched is underneath it.
-      return !needle || driversOf(p).some((d) =>
-        `${p.name} ${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`
-          .toLowerCase().includes(needle));
-    });
-    return byGroup(shown);
-  }, [all, q, filters]);
+  const needle = q.trim().toLowerCase();
+
+  const shown = useMemo(() => all.filter((p) => {
+    // Core's own — a light group, the voice endpoint — are not things anybody buys, and a
+    // catalog that lists them beside Philips Hue is describing two different kinds of thing
+    // in one list. Still reachable, because they are still drivers and somebody debugging a
+    // house needs to see them.
+    if (p.internal !== filters.has("internal")) return false;
+    if (filters.size > 0 && !p.internal && !matches(p, filters)) return false;
+    // The whole product, not just its lead: searching for "bulb" has to find the bridge that
+    // brings them, and searching for "IR" has to find the Apple TV that can be reached that
+    // way. A match anywhere shows the product; the row that matched is underneath it.
+    return !needle || driversOf(p).some((d) =>
+      `${p.name} ${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`
+        .toLowerCase().includes(needle));
+  }), [all, needle, filters]);
+
+  // Searching takes the shelves down.
+  //
+  // Somebody who typed "roku" has already said what they are looking for, and headings then
+  // split three matches across two of them and show the Roku twice. Flat, each product is one
+  // row wearing every mark it has — see `MarkFor` — which is the same information without the
+  // furniture.
+  const grouped = useMemo(() => (needle ? [] : shelves(shown)), [shown, needle]);
 
   // A Hue bulb is not a thing you add — it arrives with the bridge. Flat, the list said that
   // in gray text on nine rows; nested, the shape says it.
@@ -241,16 +267,12 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
 
   return (
     <>
+      {/* The link to the Drivers page used to sit here, on the tab strip, where it read as a
+          third tab that behaved differently from the other two. It is a button under Add now —
+          see the panel's toolbar. */}
       <Tabs className="panel-tabs" value={tab} onChange={setTab}
             tabs={[{ id: "items" as const, label: "Items" },
-                   { id: "discovery" as const, label: "Discovery" }]}>
-        {/* This list is what a house *could* have; what it already has, and which build, is
-            the Project's Drivers tab. Same subject from the other end, two panels away, and
-            with no link nothing here said the other existed. */}
-        <button className="panel-tabs-link" onClick={onManageDrivers}>
-          <Cpu size={12} /> Manage drivers
-        </button>
-      </Tabs>
+                   { id: "discovery" as const, label: "Discovery" }]} />
 
       {tab === "discovery" ? (
         <DiscoveryPanel
@@ -282,27 +304,33 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
             )}
           </div>
           <div className="panel-body">
-            {shelves.map((shelf) => {
-              const key = `shelf:${shelf.group}`;
-              // Shelves start open. There are a handful of them and the whole point is to be
-              // able to see, without doing anything, that this house's lighting is two
-              // products and its AV is five.
-              const shown = !open.has(key);
-              return (
-                <div key={key}>
-                  <div className="tw-row shelf" role="treeitem" tabIndex={0} aria-expanded={shown}
-                       onKeyDown={(e) => activate(e, () => toggle(key))}
-                       onClick={() => toggle(key)}>
-                    <Twisty open={shown} />
-                    <span className="tw-label">{shelf.title}</span>
-                    <span className="tw-meta">{shelf.items.length}</span>
+            {needle
+              ? shown.map((p) => productRow(p, p.kinds))
+              : grouped.map((shelf) => {
+                const key = `shelf:${shelf.kind}`;
+                // Shelves start open. There are a handful of them and the whole point is to
+                // be able to see, without doing anything, that this house's lighting is two
+                // products and its televisions are three.
+                const open_ = !open.has(key);
+                return (
+                  <div key={key}>
+                    <div className="tw-row shelf" role="treeitem" tabIndex={0}
+                         aria-expanded={open_}
+                         onKeyDown={(e) => activate(e, () => toggle(key))}
+                         onClick={() => toggle(key)}>
+                      <Twisty open={open_} />
+                      <span className="tw-label">{shelf.title}</span>
+                      <span className="tw-meta">{shelf.items.length}</span>
+                    </div>
+                    {/* Drawn as this shelf's kind, not as everything it is. Under `TVs`, a
+                        Roku is a television; the heading has already said so. */}
+                    {open_ && shelf.items.map((p) =>
+                      productRow(p, p.kinds.filter((k) => k.kind === shelf.kind)))}
                   </div>
-                  {shown && shelf.items.map((p) => productRow(p))}
-                </div>
-              );
-            })}
+                );
+              })}
             {catalog === null && <p className="hint" style={{ paddingTop: 12 }}>Loading…</p>}
-            {catalog !== null && shelves.length === 0 &&
+            {catalog !== null && shown.length === 0 &&
               <p className="hint" style={{ paddingTop: 12 }}>Nothing matches.</p>}
           </div>
         </>
@@ -310,29 +338,36 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
     </>
   );
 
-  /** One product, and underneath it the other ways in and whatever comes with it. */
-  function productRow(p: Product) {
-    const under = [...p.variants, ...p.children];
+  /** One product, and underneath it the other ways in and whatever comes with it.
+   *
+   *  `marks` is what to draw it as here, which is not always everything it is: on a shelf it
+   *  is that shelf's kind, and in a search it is all of them.
+   */
+  function productRow(p: Product, marks: Kind[]) {
     const shown = isOpen(p.lead.driver_id);
+    const alternatives = waysIn(p);
+    // What actually opens. Not every variant: a Roku's second driver is suppressed here (it is
+    // the same box, on a second shelf) and a twisty over it would open onto nothing.
+    const under = [...alternatives, ...p.children];
     return (
       <div key={p.lead.driver_id}>
-        <DriverRow d={p.lead} name={p.name} kind={p.kind} picked={picked} setPicked={setPicked}
+        <DriverRow d={p.lead} name={p.name} kinds={marks} picked={picked} setPicked={setPicked}
                    project={project} onMenu={onMenu} onPlus={onPlus} depth={1}
                    twisty={under.length > 0
                      ? { open: shown, toggle: () => toggle(p.lead.driver_id) }
                      : undefined}
                    kids={p.children.length}
-                   about={p.variants.length
-                     ? [["Also reachable", p.variants.map((v) => v.name).join(", ")]]
+                   about={alternatives.length
+                     ? [["Also reachable", alternatives.map((v) => v.name).join(", ")]]
                      : undefined} />
-        {shown && p.variants.map((v) => (
-          <DriverRow key={v.driver_id} d={v} kind={v.kind || v.proxies[0] || p.kind}
+        {shown && alternatives.map((v) => (
+          <DriverRow key={v.driver_id} d={v} kinds={kindsOf([v])}
                      name={withoutPrefix(v.name, p.name)} picked={picked} setPicked={setPicked}
                      project={project} onMenu={onMenu} onPlus={onPlus} depth={2}
                      about={[["Another way into", p.name]]} />
         ))}
         {shown && p.children.map((c) => (
-          <DriverRow key={c.driver_id} d={c} kind={c.kind || c.proxies[0] || ""}
+          <DriverRow key={c.driver_id} d={c} kinds={kindsOf([c])}
                      name={withoutPrefix(c.name, p.name)} picked={picked} setPicked={setPicked}
                      project={project} onMenu={onMenu} child depth={2} />
         ))}

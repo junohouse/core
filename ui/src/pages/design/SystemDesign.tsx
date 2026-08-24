@@ -12,6 +12,7 @@ import { toggleIn } from "../../lib/ui";
 import { useDialog, Tip } from "../../components/Dialogs";
 import { ContextMenu, useContextMenu, type MenuItem } from "../../components/ContextMenu";
 import { ItemsBrowser } from "./ItemsBrowser";
+import { overWhat, reachedDifferently } from "../../lib/items";
 import { SetupWizard } from "./SetupWizard";
 import { SystemTree } from "./SystemTree";
 import { visibleDevices } from "./tree";
@@ -177,18 +178,27 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
     // setup that follows: the network flow pairs and shows a code on the television, the IR
     // flow asks which emitter port is pointed at the box.
     //
+    // Only when they are reached *differently*. A Roku's two drivers are both `roku:ecp` on
+    // 8060; what differs is whether the box has a screen, and its own setup flow reads that
+    // off the device — so there is nothing to ask and asking would offer to disbelieve it.
+    // Same test as the panel's, and for the same reason: see `reachedDifferently`.
+    //
     // Not asked when Discovery sent this: something heard on the network was heard *as* one of
     // them, and asking would be offering to disbelieve what was just found. Not asked either
     // when a variant's own row was the thing dragged — that row *is* the answer.
-    const ways = installed.filter((d) => d.variant_of === driver!.driver_id);
+    const ways = installed.filter((d) =>
+      d.variant_of === driver!.driver_id && reachedDifferently(d, driver!));
     if (ways.length > 0 && !found) {
       const chosen = await dialog.choose({
         title: `How is ${driver.product ?? driver.name} connected?`,
         description: "This changes the setup that follows.",
+        // What differs between them, in words, because that is the whole question. The id is
+        // the fallback rather than the answer: two rows both reading `Fixture Box` with
+        // nothing under them is the dialog this replaced.
         options: [driver, ...ways].map((d) => ({
           id: d.driver_id,
           label: d.name,
-          detail: d.driver_id,
+          detail: overWhat(d.reach) || d.driver_id,
         })),
       });
       if (!chosen) return;
@@ -661,21 +671,21 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
             <PanelRightOpen size={13} /><span>Items</span>
           </button>
         : <div className="panel items">
-        <div className="panel-head"><span className="panel-title">Items</span>
-          <span style={{ marginLeft: "auto" }} />
+        {/* Mirrored, not copied: the tree on the far left reads title-then-controls because
+            its controls are on the inside edge, and this panel's are on the other one. Both
+            put the button against the outside of the window and the title against the work. */}
+        <div className="panel-head">
           <Tip text="Hide items">
             <button className="icon-btn" aria-label="Hide items"
                     onClick={() => items.current?.collapse()}>
               <PanelRightClose size={15} strokeWidth={2} />
             </button>
           </Tip>
+          <span style={{ marginLeft: "auto" }} />
+          <span className="panel-title">Items</span>
         </div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
                       refresh={refresh} onMenu={menu.show} showDiscovery={showDiscovery}
-                      onManageDrivers={() => {
-                        setSel({ kind: "project" });
-                        setProjectTab("drivers");
-                      }}
                       onPlus={(driverId) => addTo(driverId, selectedRoom)}
                       onAdd={async (driverId, foundAt) => {
                         // Read again when it is not in the copy this render is holding: a
@@ -712,7 +722,11 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                         if (r.error) toast.error(r.error, { id: t });
                         else { toast.success(`Added ${s.name}`, { id: t }); refresh(); }
                       }} />
-        <div className="toolbar">
+        {/* Two rows, and the second is deliberately not a second Add. What is installed and
+            which build is a different job from picking something to put in a room — it was a
+            link on the tab strip, where it read as a third tab that behaved unlike the other
+            two. Under the button, styled as the quieter thing it is. */}
+        <div className="toolbar stack">
           <Tip text={selectedRoom ? "Add to the selected room"
                      : pickedIsBridge ? "A hub serves the whole house — its devices get their "
                                         + "rooms afterwards"
@@ -731,6 +745,12 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
               </button>
             </span>
           </Tip>
+          <button className="act quiet" onClick={() => {
+            setSel({ kind: "project" });
+            setProjectTab("drivers");
+          }}>
+            <Cpu size={13} /> Manage drivers
+          </button>
         </div>
       </div>}
       </Panel>
