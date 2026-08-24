@@ -121,7 +121,7 @@ export function DevUpdate() {
               <>
                 <p>
                   {dirty} uncommitted change{dirty === 1 ? "" : "s"} here. Nothing is pulled until
-                  they are dealt with.
+                  {dirty === 1 ? " it is" : " they are"} dealt with.
                 </p>
                 <ul className="dev-files">
                   {status.dirty.slice(0, 12).map((file) => <li key={file}>{file}</li>)}

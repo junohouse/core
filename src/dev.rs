@@ -77,7 +77,7 @@ fn fetch_occasionally() {
         }
     }
     if let Err(error) = git(&["fetch", "--quiet"]) {
-        tracing::debug!("dev: fetch failed: {error}");
+        tracing::debug!("fetch failed: {error}");
     }
 }
 
@@ -161,7 +161,7 @@ fn restart(rt: &Arc<Mutex<Runtime>>) {
     let leaving = Arc::clone(rt);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(400));
-        tracing::info!("dev: pulled — restarting on it");
+        tracing::info!("pulled — restarting on it");
         for _ in 0..10 {
             if let Some(mut rt) = leaving.try_lock_for(Duration::from_millis(50)) {
                 rt.adapters.stop_all();
