@@ -44,6 +44,9 @@ name = "Television (CEC)"
 manufacturer = "Juno"
 version = "1.0.0"
 runtime = "builtin"
+# Core's own driver, and one whose ordinary operation is what somebody debugging it wants to
+# see. Declared so it can be turned up from the Logs page — see `crate::log`.
+log_level = "info"
 parent = "juno.ui.navigator"
 
 [[proxy]]

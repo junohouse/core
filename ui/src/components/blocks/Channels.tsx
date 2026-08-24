@@ -14,7 +14,10 @@ import { Tip } from "../Dialogs";
  */
 export function Channels({ apps, send, artwork, playing, busy = false, title = "Channels", className = "" }: {
   apps: readonly string[];
-  send: (app: string) => void;
+  /** The index comes along because two callers need it and neither can get it back from the
+   *  name: a television's inputs are ids with names hung on them, and a duplicate spelling in a
+   *  box's own list would otherwise resolve to the wrong one. */
+  send: (app: string, index: number) => void;
   artwork?: (app: string, index: number) => string | null;
   /** What is on now, drawn as the lit tile. */
   playing?: string | null;
@@ -35,7 +38,7 @@ export function Channels({ apps, send, artwork, playing, busy = false, title = "
           return (
             <Tip key={app} text={app}>
               <button className={"tile" + (app === playing ? " on" : "")}
-                      disabled={busy} onClick={() => send(app)}>
+                      disabled={busy} onClick={() => send(app, i)}>
                 {src && (
                   <img src={src} alt="" loading="lazy"
                        onError={(e) => { e.currentTarget.style.display = "none"; }} />

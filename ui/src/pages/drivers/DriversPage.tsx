@@ -88,6 +88,33 @@ export function DriversPage() {
     }
   }
 
+  /** Every stale driver, one after another.
+   *
+   *  Sequentially rather than at once: each one is a download and an install that replaces a
+   *  loaded package, and eleven of those in flight against one controller is a way to find out
+   *  what it does under load rather than a way to update drivers. The count in the toast is
+   *  what makes waiting for it bearable. */
+  async function updateAll(stale: Driver[]) {
+    setBusy("all");
+    const t = toast.loading(`Updating ${stale.length} drivers…`);
+    const failed: string[] = [];
+    for (const [i, d] of stale.entries()) {
+      toast.loading(`Updating ${d.name} — ${i + 1} of ${stale.length}…`, { id: t });
+      try {
+        const r = await api.installFromRegistry(d.driver_id);
+        if (r.error) failed.push(`${d.name}: ${r.error}`);
+      } catch (e) {
+        failed.push(`${d.name}: ${e}`);
+      }
+    }
+    // Named, not counted. "3 failed" sends somebody back through the list one at a time to
+    // find out which three.
+    if (failed.length === 0) toast.success(`Updated ${stale.length} drivers`, { id: t });
+    else toast.error(failed.join(" · "), { id: t, duration: 12_000 });
+    await load();
+    setBusy(null);
+  }
+
   async function remove(d: Driver) {
     const going = goingWith(d, drivers ?? []);
     const others = going.filter((x) => x.driver_id !== d.driver_id);
@@ -121,12 +148,21 @@ export function DriversPage() {
   if (!drivers) return <div className="pane"><p className="empty">Loading…</p></div>;
 
   const groups = byVendor(drivers, (d) => d.driver_id, (d) => [d.name]);
-  const stale = drivers.filter(isStale).length;
+  const staleDrivers = drivers.filter(isStale);
+  const stale = staleDrivers.length;
 
   return (
     <div className="pane">
       <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
         <h1>Drivers</h1>
+        {/* Only when there is something to update. A permanently disabled button on a page
+            where everything is current reads as a feature that is broken. */}
+        {staleDrivers.length > 0 && (
+          <button className="act primary" disabled={!!busy}
+                  onClick={() => void updateAll(staleDrivers)}>
+            <Download size={13} strokeWidth={2} /> Update all ({staleDrivers.length})
+          </button>
+        )}
         <button className="act" disabled={busy === "upload"}
                 onClick={() => fileRef.current?.click()}>
           <Upload size={13} strokeWidth={2} /> Upload driver…
@@ -166,7 +202,7 @@ export function DriversPage() {
               </div>
               <div className="drv-acts">
                 <button className={"act" + (isStale(d) ? " primary" : "")}
-                        disabled={busy === d.driver_id}
+                        disabled={!!busy}
                         onClick={() => void update(d)}>
                   <Download size={13} strokeWidth={2} />
                   {isStale(d) ? "Update" : "Refetch"}

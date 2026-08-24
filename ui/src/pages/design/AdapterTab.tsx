@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, type Adapter, type AdapterNode, type Device, type Project } from "../../api";
 import { Tip } from "../../components/Dialogs";
@@ -99,10 +99,6 @@ export function AdapterTab({ device, project, refresh }: {
     <div className="ctl-adapter">
       <Health adapter={adapter} coordinators={adapter?.coordinators.length ?? 0} />
 
-      {device.driver_id === "juno.zigbee" && (
-        <JoinStatus coordinator={adapter?.coordinators.find((c) => c.id === device.id) ?? null} />
-      )}
-
       {nodes.length > 0 && (
         <div className="card">
           <h3>
@@ -159,30 +155,6 @@ export function AdapterTab({ device, project, refresh }: {
   );
 }
 
-function JoinStatus({ coordinator }: {
-  coordinator: Adapter["coordinators"][number] | null;
-}) {
-  const waiting = coordinator?.online === true && coordinator.detail === "join:open";
-  const unavailable = coordinator?.online === false;
-  return (
-    <div className="card">
-      <h3>
-        <span className="ctl-row" style={{ gap: 8 }}>
-          <span className={"dot " + (waiting ? "near" : unavailable ? "far" : "")} />
-          {waiting ? "Waiting for devices" : unavailable ? "Radio unavailable" : "Network closed"}
-        </span>
-      </h3>
-      <p>
-        {waiting
-          ? "Put devices into pairing mode and they appear below."
-          : unavailable
-            ? "Reconnecting to the coordinator."
-            : "Open the network from the controls below to pair a device."}
-      </p>
-    </div>
-  );
-}
-
 function Health({ adapter, coordinators }: { adapter: Adapter | null; coordinators: number }) {
   if (!adapter) return <p className="empty">Reading…</p>;
   // Stopped with nothing to talk to is the resting state. Stopped *with* a system configured
@@ -226,6 +198,8 @@ function Health({ adapter, coordinators }: { adapter: Adapter | null; coordinato
 function DriverUi({ driverId, device }: { driverId: string; device: number }) {
   const [html, setHtml] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [height, setHeight] = useState(460);
+  const frame = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
     let live = true;
@@ -234,6 +208,22 @@ function DriverUi({ driverId, device }: { driverId: string; device: number }) {
       .catch((e) => { if (live) setErr(String(e)); });
     return () => { live = false; };
   }, [driverId]);
+
+  // A page that says how tall it is gets to be that tall. A fixed frame is fine for a driver
+  // with three buttons and wrong for one with a device table in it: the inner scrollbar hides
+  // exactly the rows somebody opened the page to read. Clamped, because the frame is still a
+  // panel in somebody else's layout and a page with an arithmetic bug must not take the tab.
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (e.source !== frame.current?.contentWindow) return;
+      const wanted = Number((e.data as { juno?: string; height?: number })?.height);
+      if ((e.data as { juno?: string })?.juno === "height" && Number.isFinite(wanted)) {
+        setHeight(Math.max(200, Math.min(2400, Math.ceil(wanted))));
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
 
   if (err) return <p className="err">{err}</p>;
   if (html === null) return <p className="empty">Loading the driver's page…</p>;
@@ -247,11 +237,14 @@ function DriverUi({ driverId, device }: { driverId: string; device: number }) {
 
   return (
     <iframe
+      ref={frame}
       title={`${driverId} settings`}
       srcDoc={context + html}
-      sandbox="allow-scripts allow-same-origin allow-forms"
+      // `allow-downloads` so a driver can hand somebody a file — a Zigbee network backup is
+      // the case, and a backup that cannot leave the screen is not a backup.
+      sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
       style={{
-        width: "100%", height: 460, border: "1px solid var(--line, #333)",
+        width: "100%", height, border: "1px solid var(--line, #333)",
         borderRadius: 6, background: "transparent", resize: "vertical",
       }}
     />

@@ -509,7 +509,7 @@ pub fn mine(rt: &Runtime, store: &Store, now: i64) -> Result<Mined> {
     if held_back > 0 {
         // Said out loud rather than silently truncated. "We found three" and "we found nine and
         // showed you three" are different facts about the house.
-        eprintln!("insight: {held_back} further suggestion(s) held back this run");
+        tracing::info!("{held_back} further suggestion(s) held back this run");
     }
 
     Ok(Mined {
@@ -725,7 +725,7 @@ pub fn record_review(
             "amended": verdict.amend.is_some(),
         }),
     ) {
-        eprintln!("automation audit: could not record review: {e:#}");
+        tracing::error!("automation audit: could not record review: {e:#}");
     }
     Ok(review)
 }
@@ -1748,8 +1748,8 @@ fn push(
     // a lock are not the same bet, and one flat threshold for both is calibrated to neither.
     let floor = risk_floor(rt, &draft);
     if precision < floor {
-        eprintln!(
-            "insight: dropped a {kind} candidate — {:.0}% is under the {:.0}% this routine needs",
+        tracing::debug!(
+            "dropped a {kind} candidate — {:.0}% is under the {:.0}% this routine needs",
             precision * 100.0,
             floor * 100.0
         );
@@ -1758,8 +1758,8 @@ fn push(
 
     let problems = rt.check_automation(&draft);
     if !problems.is_empty() {
-        eprintln!(
-            "insight: dropped a {kind} candidate — {}",
+        tracing::debug!(
+            "dropped a {kind} candidate — {}",
             problems.join("; ")
         );
         return;
@@ -2354,7 +2354,7 @@ pub fn propose(
             "backtest": backtest,
         }),
     ) {
-        eprintln!("automation audit: could not record proposal: {e:#}");
+        tracing::error!("automation audit: could not record proposal: {e:#}");
     }
 
     Ok(suggestion)

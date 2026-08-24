@@ -6,3 +6,19 @@
 .logs-controls input { margin-left:auto; min-width:230px; max-width:350px; }
 .logs-list { overflow:auto; padding:0 20px 18px; }.log-row { display:grid; grid-template-columns:18px 76px minmax(120px, 210px) minmax(0,1fr); gap:10px; align-items:start; padding:10px 8px; border-bottom:1px solid #ffffff0a; color:#9fcaff; }.log-row.warn { color:#f6c766; }.log-row.error { color:#ff7c7c; }.log-row.debug { color:#8b93a3; }.log-row time { color:var(--dim); font:11px ui-monospace, SFMono-Regular, Menlo, monospace; padding-top:2px; }.log-source { color:var(--text); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding-top:1px; }.log-row p, .log-row pre { margin:0; min-width:0; color:#dce2ed; font:12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap:anywhere; white-space:pre-wrap; }.log-row.raw { background:#8b93a308; }.log-row.raw pre { max-height:220px; overflow:auto; }
 @media (max-width:700px) { .logs-controls input { margin-left:0; width:100%; max-width:none; }.log-row { grid-template-columns:18px 64px minmax(0,1fr); }.log-source { grid-column:3; }.log-row p, .log-row pre { grid-column:1 / -1; padding-left:28px; } }
+
+/* The level panel, above the filters and below the heading — where it reads as a setting for
+   the page rather than another filter on it. */
+.logs-head-acts { display:flex; gap:8px; align-items:center; }
+.logs-controls select { border:1px solid var(--line); background:transparent; color:var(--dim); border-radius:5px; padding:4px 8px; font:inherit; font-size:11.5px; }
+.log-levels { padding:12px 20px 14px; border-bottom:1px solid var(--line); background:var(--bar); }
+.log-levels > p.small { margin:0 0 10px; max-width:70ch; }
+.log-levels-failed { margin:0 0 10px; color:#ff7c7c; font-size:12px; }
+.log-levels-rows { display:flex; flex-direction:column; gap:2px; max-height:230px; overflow:auto; }
+.log-level-row { display:grid; grid-template-columns:minmax(120px,1fr) 80px 110px 64px; gap:10px; align-items:center; padding:4px 0; }
+.log-level-name { font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.log-level-row select { border:1px solid var(--line); background:transparent; color:var(--text); border-radius:5px; padding:3px 6px; font:inherit; font-size:11.5px; }
+.log-level-row button.link { border:0; background:none; color:var(--dim); font:inherit; font-size:11.5px; cursor:pointer; text-align:left; padding:0; }
+.log-level-row button.link:disabled { opacity:0.45; cursor:default; }
+.log-level-fixed { text-align:center; }
+@media (max-width:700px) { .log-level-row { grid-template-columns:minmax(0,1fr) 110px; }.log-level-row .small.dim:not(.log-level-fixed) { display:none; } }

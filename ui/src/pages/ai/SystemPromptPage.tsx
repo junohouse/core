@@ -320,3 +320,4 @@ function focusTemplateLine(line: number) {
   editor.focus();
   editor.setSelectionRange(position, position);
 }
+

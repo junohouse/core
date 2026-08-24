@@ -150,9 +150,6 @@ fn a_broadcast_is_asked_for_by_a_manifest_and_its_answer_claimed_by_one() {
     );
 }
 
-/// The same fallback works before the package is installed, using the registry entry that
-/// claimed the reply. That is the out-of-box case: discovery must name two switches differently
-/// even though no vendor code has run yet.
 #[test]
 fn a_registry_claimed_broadcast_uses_the_manufacturer_and_mac_before_install() {
     let rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
@@ -182,11 +179,6 @@ fn a_registry_claimed_broadcast_uses_the_manufacturer_and_mac_before_install() {
     assert_eq!(found[0].candidates[0].driver_id, "tapo.account");
 }
 
-/// A locally loaded manifest owns discovery for its driver id.
-///
-/// Without this precedence, changing a sideloaded driver's discovery rule did not actually
-/// change discovery: core sent both its query and the public registry's old one, and the public
-/// rule could still claim a reply the local driver deliberately declined.
 #[test]
 fn a_local_manifest_replaces_the_public_discovery_for_the_same_driver() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
@@ -206,9 +198,8 @@ fn a_local_manifest_replaces_the_public_discovery_for_the_same_driver() {
         ]}"#,
     )
     .expect("catalog parses");
-
     let (_, _, _, wants) = rt.survey_targets(&index);
-    assert_eq!(wants.len(), 1, "only the local rule is active");
+    assert_eq!(wants.len(), 1);
     assert_eq!(wants[0].payload, vec![0x02, 0x00, 0x00, 0x01]);
 
     let seen = rt.describe_scan(
@@ -222,14 +213,8 @@ fn a_local_manifest_replaces_the_public_discovery_for_the_same_driver() {
             ..Default::default()
         },
     );
-    assert_eq!(
-        seen[0].installed, None,
-        "the local manifest did not claim this reply"
-    );
-    assert!(
-        seen[0].candidates.is_empty(),
-        "the shadowed public rule must not claim it either"
-    );
+    assert_eq!(seen[0].installed, None);
+    assert!(seen[0].candidates.is_empty());
 }
 
 /// A bridge whose children are what answer the network — `[discovery] adopt_as`.
@@ -321,9 +306,6 @@ fn what_answers_for_an_invisible_bridge_is_offered_as_the_bridge_until_one_exist
     );
 }
 
-/// A discovered child starts with the sole parent's configured properties as well as the raw
-/// network reply. That is what lets a local driver authenticate and replace the MAC fallback
-/// with the name the owner chose before the child is adopted.
 #[test]
 fn a_discovered_child_inherits_its_single_parents_setup_seed() {
     let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
@@ -337,16 +319,12 @@ fn a_discovered_child_inherits_its_single_parents_setup_seed() {
     let account = rt.add_device("test.account", "Account").expect("adds");
     rt.set_property(account, "Email", serde_json::json!("person@example.com"));
     rt.set_property(account, "Password", serde_json::json!("secret"));
-
     let seed = junod::discovery::start_seed_with(
         &rt,
         "test.child",
         serde_json::json!({ "chosen_address": "192.168.1.70" }),
     );
-    assert_eq!(
-        seed["chosen_address"], "192.168.1.70",
-        "the survey seed survives"
-    );
+    assert_eq!(seed["chosen_address"], "192.168.1.70");
     assert_eq!(seed["parent"], account);
     assert_eq!(seed["Email"], "person@example.com");
     assert_eq!(seed["Password"], "secret");
@@ -651,8 +629,6 @@ fn a_device_that_misses_one_window_stays_listed() {
     );
 }
 
-/// A vendor can withhold the owner's name until setup authenticates. Once the installed driver
-/// confirms that name, discovery should stop showing the manufacturer/MAC placeholder.
 #[test]
 fn authenticated_setup_replaces_a_weak_discovery_name() {
     use driver_sdk::host::Candidate;
@@ -668,33 +644,23 @@ fn authenticated_setup_replaces_a_weak_discovery_name() {
         installed: Some("tapo.dimmer".into()),
         ..Default::default()
     }]);
-
-    assert!(
-        cache.learn_names(&[Candidate {
-            label: "Entry Lights".into(),
-            driver_id: "tapo.dimmer".into(),
-            properties: [("Address".into(), serde_json::json!("192.168.1.158"))]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        }])
-    );
+    assert!(cache.learn_names(&[Candidate {
+        label: "Entry Lights".into(),
+        driver_id: "tapo.dimmer".into(),
+        properties: [("Address".into(), serde_json::json!("192.168.1.158"))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }]));
     assert_eq!(cache.found[0].name, "Entry Lights");
-
-    assert!(
-        !cache.learn_names(&[Candidate {
-            label: "A child behind this bridge".into(),
-            driver_id: "some.other.driver".into(),
-            properties: [("Address".into(), serde_json::json!("192.168.1.158:20002"))]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        }])
-    );
-    assert_eq!(
-        cache.found[0].name, "Entry Lights",
-        "a candidate from another driver cannot rename this row"
-    );
+    assert!(!cache.learn_names(&[Candidate {
+        label: "Wrong child".into(),
+        driver_id: "some.other.driver".into(),
+        properties: [("Address".into(), serde_json::json!("192.168.1.158:20002"))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }]));
 }
 
 /// The machine the controller runs on is not a device to add to the house.

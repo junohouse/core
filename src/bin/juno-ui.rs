@@ -72,6 +72,7 @@ fn env_or(key: &str, fallback: impl Into<String>) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    junod::log::init();
     let listen = env_or("JUNO_LISTEN", "127.0.0.1:7421");
     let core = env_or("JUNO_CORE", "http://127.0.0.1:7420")
         .trim_end_matches('/')
@@ -83,11 +84,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the configurator, which is at least not a dead end.
     let control = env_or("JUNO_CONTROL", "/ui/");
 
-    println!("Juno configurator on http://{listen}/ui  —  forwarding to {core}");
-    println!("  \"Control →\" and / go to {control}");
+    tracing::info!("configurator on http://{listen}/ui  —  forwarding to {core}");
+    tracing::info!("\"Control →\" and / go to {control}");
     if !configurator.is_dir() {
-        println!(
-            "  no build at {} — run `npm run build` in ui/",
+        tracing::warn!(
+            "no build at {} — run `npm run build` in ui/",
             configurator.display()
         );
     } else if let Some(age) = stale_by(&configurator) {
@@ -95,8 +96,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // expensive kind of wrong here: every fix looks like it did not work, and nothing on
         // screen says which build is on screen. This is a whole evening's debugging avoided by
         // one line at startup.
-        println!(
-            "  ⚠ this build is {age} older than ui/src — run `npm run build` in ui/ \
+        tracing::warn!(
+            "this build is {age} older than ui/src — run `npm run build` in ui/ \
              or you are looking at an old configurator"
         );
     }

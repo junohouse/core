@@ -196,7 +196,7 @@ pub fn scan(service_types: &[String], window: Duration) -> Vec<Found> {
             match daemon.browse(&full) {
                 Ok(receiver) => Some(receiver),
                 Err(error) => {
-                    eprintln!("mDNS browse failed for {full}: {error}");
+                    tracing::warn!("browse failed for {full}: {error}");
                     None
                 }
             }

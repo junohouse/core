@@ -613,7 +613,7 @@ fn editable_ai_system_configuration_is_active_and_durable() {
 }
 
 #[test]
-fn tagged_ai_test_sessions_isolate_knowledge_and_run_concurrently() {
+fn browser_ai_test_project_knowledge_is_restored_after_its_oracle_reads_it() {
     let store = Arc::new(Mutex::new(Store::memory().unwrap()));
     let server = start_with(Some(Arc::clone(&store)));
     let (preflight, _) = request_with_headers(

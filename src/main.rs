@@ -162,7 +162,29 @@ impl From<ChannelArg> for junod::driver::catalog::Channel {
     }
 }
 
+/// The controller announcing itself, once, at the top of a terminal.
+///
+/// Deliberately not a log line and deliberately not filterable. It carries nothing a log line
+/// should carry; what it is for is being the thing you can find when scrolling back through a
+/// day of output to where *this* run started. Everything after it is [`junod::log`]'s.
+///
+/// The real `slant` font from `figlet-rs`, bundled with `include_str!` rather than shelled out
+/// to a `figlet` binary — this runs the same way whether or not one happens to be installed.
+fn splash() -> String {
+    let Ok(font) = figlet_rs::FIGlet::slant() else {
+        return "Juno\n".into();
+    };
+    match font.convert("Juno") {
+        Some(figure) => figure.to_string(),
+        None => "Juno\n".into(),
+    }
+}
+
 fn main() -> Result<()> {
+    // Before anything that could have something to say. Every subcommand here can load
+    // drivers or touch the store, and a diagnostic emitted before the subscriber exists goes
+    // nowhere at all — which is the one failure mode a logging change must not introduce.
+    junod::log::init();
     let cli = Cli::parse();
     let proxies = cli.proxies.clone();
 
@@ -487,6 +509,8 @@ fn main() -> Result<()> {
             use parking_lot::Mutex;
             use std::sync::Arc;
 
+            print!("{}", splash());
+
             junod::driver::catalog::Channel::from(channel).set_configured();
 
             let reg = registry(proxies.as_deref())?;
@@ -520,15 +544,15 @@ fn main() -> Result<()> {
             if drivers.is_dir() {
                 let (loaded, failed) = rt.install_dir(&drivers, "package");
                 for problem in &failed {
-                    eprintln!("driver package failed to load: {problem}");
+                    tracing::error!("driver package failed to load: {problem}");
                 }
-                println!(
+                tracing::info!(
                     "{} driver package(s) from {}",
                     loaded.len(),
                     drivers.display()
                 );
             } else {
-                eprintln!(
+                tracing::warn!(
                     "no driver packages at {} — nothing to drive",
                     drivers.display()
                 );
@@ -537,13 +561,13 @@ fn main() -> Result<()> {
             // Contract-generated simulators are available in an ordinary project. They go in
             // before `restore`, for the same reason real drivers do: a saved virtual item or
             // contract-accurate device copy still names its driver after a restart.
-            println!(
+            tracing::info!(
                 "{} simulator driver(s) — full dummy device catalog",
                 rt.load_simulators()
             );
 
             for problem in rt.restore(&store)? {
-                eprintln!("restoring: {problem}");
+                tracing::warn!("restoring: {problem}");
             }
 
             // A group's contract is the intersection of its members', so it can only be worked
@@ -565,7 +589,7 @@ fn main() -> Result<()> {
             if demo && rt.project.rooms.is_empty() && rt.project.devices.is_empty() {
                 junod::demo::seed(&mut rt).map_err(|e| anyhow::anyhow!(e))?;
                 rt.save(&store)?;
-                println!(
+                tracing::info!(
                     "seeded a dummy house at {} — no hardware behind it",
                     data.display()
                 );
@@ -581,7 +605,7 @@ fn main() -> Result<()> {
             // A URL to click, not the bind string: `http://0.0.0.0:7420` is not somewhere to
             // go. Where it is listening is still said, because "every interface" is the part
             // worth knowing when it is true.
-            println!(
+            tracing::info!(
                 "Juno on http://{}{}  —  {} rooms, {devices} devices, house at {}",
                 reachable(&addr),
                 if reachable(&addr) == addr {
@@ -601,7 +625,7 @@ fn main() -> Result<()> {
             // started. That is the 502 that looks like the controller is down while the
             // controller is plainly up in the terminal beside it.
             if no_ui {
-                println!("  API only — the configurator is `cargo run --bin juno-ui`");
+                tracing::info!("API only — the configurator is `cargo run --bin juno-ui`");
             }
 
             let rt = Arc::new(Mutex::new(rt));
@@ -616,11 +640,11 @@ fn main() -> Result<()> {
             // buys remote and local clients travelling identical routes.
             match std::env::var("JUNO_LINK") {
                 Ok(url) if !url.trim().is_empty() => {
-                    println!("  remote access via {url}");
+                    tracing::info!("remote access via {url}");
                     let (store, api) = (Arc::clone(&store), addr.clone());
                     std::thread::spawn(move || junod::site::link::run(&url, store, api));
                 }
-                _ => println!("  no remote access — set JUNO_LINK to a wss:// address"),
+                _ => tracing::info!("no remote access — set JUNO_LINK to a wss:// address"),
             }
 
             // Announce the controller so voice endpoints find it by themselves. Held for the
@@ -638,8 +662,8 @@ fn main() -> Result<()> {
                 .unwrap_or(7420);
             let _advert = junod::discovery::announce_controller(api_port, &voice_route);
             if _advert.is_some() {
-                println!(
-                    "  announcing _junocore._tcp on {api_port}{}",
+                tracing::info!(
+                    "announcing _junocore._tcp on {api_port}{}",
                     if voice_route.is_empty() {
                         " — no voice route set (JUNO_VOICE_ROUTE)".to_string()
                     } else {
@@ -666,7 +690,7 @@ fn main() -> Result<()> {
                         // Not an error. A controller built with `--bin junod` alone is a legal
                         // thing to run, and refusing to start over a missing page server would
                         // be the wrong end of the stick entirely.
-                        println!("  no configurator beside this binary — build `juno-ui` for a UI");
+                        tracing::warn!("no configurator beside this binary — build `juno-ui` for a UI");
                         return None;
                     }
                     match std::process::Command::new(&binary)
@@ -687,7 +711,7 @@ fn main() -> Result<()> {
                     {
                         Ok(child) => Some(Child(child)),
                         Err(e) => {
-                            println!("  configurator did not start: {e}");
+                            tracing::error!("configurator did not start: {e}");
                             None
                         }
                     }

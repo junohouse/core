@@ -13,11 +13,13 @@ import { WorldDiff } from "./WorldDiff";
 import { TestMemoryViewer } from "./TestMemoryViewer";
 import { approveBenchmark, expectedStatePreview, markBenchmarkDraft } from "./benchmark";
 import { AiTraceViewer } from "./AiTraceViewer";
+import { useDialog } from "../../components/Dialogs";
 
 export function AiTestsPage({ project, refresh }: {
   project: Project;
   refresh: () => Promise<void> | void;
 }) {
+  const dialog = useDialog();
   const [initial] = useState(() => restoreAiTestSuite(project));
   const [scenarios, setScenarios] = useState(initial);
   const [selectedId, setSelectedId] = useState(() =>
@@ -188,8 +190,12 @@ export function AiTestsPage({ project, refresh }: {
     }
   }
 
-  function resetSuite() {
-    if (!window.confirm("Replace this browser’s benchmark set with the 24 current project scenarios?")) return;
+  async function resetSuite() {
+    if (!await dialog.confirm({
+      title: "Restore the benchmark set?",
+      description: "This browser’s scenarios are replaced with the 20 current project ones.",
+      confirmLabel: "Restore", danger: true,
+    })) return;
     const next = seedScenarios(project);
     setScenarios(next);
     setSelectedId(next[0]?.id ?? "");
@@ -211,8 +217,12 @@ export function AiTestsPage({ project, refresh }: {
       ?.scrollIntoView({ behavior: "smooth", block: "start" }));
   }
 
-  function removeScenario() {
-    if (!selected || !window.confirm(`Remove “${selected.title}”?`)) return;
+  async function removeScenario() {
+    if (!selected?.custom) return;
+    if (!await dialog.confirm({
+      title: `Remove “${selected.title}”?`,
+      confirmLabel: "Remove", danger: true,
+    })) return;
     const index = scenarios.findIndex((scenario) => scenario.id === selected.id);
     const next = scenarios.filter((scenario) => scenario.id !== selected.id);
     setScenarios(next);

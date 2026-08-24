@@ -25,7 +25,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
    *  Pairing later has to fill *that* device in. Adopting would leave the first one sitting
    *  there, unfinished, next to a working duplicate. */
   applyTo?: number;
-  /** `browse` continues a two-stage adoption on the bridge that was just added. */
   onDone: (browse?: number) => void; onCancel: () => void;
 }) {
   const [session, setSession] = useState<Session | null>(null);
@@ -165,9 +164,6 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
       );
       if (r.error) setErr(r.error);
       else if (quietly && !r.problems?.length) {
-        // Straight out, or straight into stage two for an invisible bridge. The device is in
-        // the tree already; browsing it now is what turns account credentials into the named
-        // dimmers the person originally dragged in.
         onDone(r.browse);
       } else {
         setAdded(r.added ?? []);

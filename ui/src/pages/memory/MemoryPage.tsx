@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, type Project, type WorkingMemory, type MemorySubject } from "../../api";
+import { useDialog } from "../../components/Dialogs";
 
 type Draft = {
   id: number; scope: "household" | "person"; person: string; subject: string;
@@ -34,6 +35,7 @@ const toDraft = (memory?: WorkingMemory): Draft => ({
 const when = (at: number) => new Date(at * 1_000).toLocaleString();
 
 export function MemoryPage({ project, refresh }: { project: Project; refresh: () => void }) {
+  const dialog = useDialog();
   const [memories, setMemories] = useState<WorkingMemory[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [query, setQuery] = useState("");
@@ -105,7 +107,11 @@ export function MemoryPage({ project, refresh }: { project: Project; refresh: ()
   };
 
   const forget = async (memory: WorkingMemory) => {
-    if (!window.confirm(`Forget “${memory.summary}” and its audit evidence?`)) return;
+    if (!await dialog.confirm({
+      title: "Forget this?",
+      description: `“${memory.summary}” and its audit evidence.`,
+      confirmLabel: "Forget", danger: true,
+    })) return;
     const result = await api.forgetMemory(memory.id);
     if (result.error) return toast.error(result.error);
     await load(); refresh();

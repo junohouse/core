@@ -557,12 +557,22 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
                         .unwrap_or_default()
                 })
                 .filter(|found: &Vec<_>| !found.is_empty());
+            // `apps` is not read off the state key directly, though it is one. A set that can
+            // launch an app and cannot list what it has — a VIZIO — reports nothing there, and
+            // reading the raw key offered no channels at all, to the assistant or to any screen
+            // that draws this parameter. `playable_apps` is the same answer a room's rail is
+            // built from, so what can be asked for here and what is offered there agree.
             let from_device = p.values_from.as_ref().and_then(|key| {
-                let found = rt.state_of(binding)?.get(key)?.as_array()?.clone();
-                let names: Vec<String> = found
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
+                let names: Vec<String> = match key.as_str() {
+                    "apps" => rt.playable_apps(binding),
+                    _ => rt
+                        .state_of(binding)?
+                        .get(key)?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                };
                 (!names.is_empty()).then_some(names)
             });
             let (min, max) = p.range(&caps);

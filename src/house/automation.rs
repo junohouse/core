@@ -986,8 +986,8 @@ impl Runtime {
         // ignored somebody. Said out loud rather than left to be inferred from a light that
         // did not come on — the codebase's own rule about caps that truncate.
         if !pending.is_empty() {
-            eprintln!(
-                "automation: stopped after {rounds} rounds with {} event(s) still to consider \
+            tracing::error!(
+                "stopped after {rounds} rounds with {} event(s) still to consider \
                  — a rule's actions are re-triggering rules, which is a loop rather than a \
                  workload. The rules involved will not have run.",
                 pending.len()
@@ -1353,6 +1353,54 @@ pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
     });
     let condition = a.conditions.iter().any(|c| mentions_condition(c, bindings));
     trigger || action || condition
+}
+
+/// Take a device out of a rule rather than throwing the rule away with it.
+///
+/// A rule is several sentences and only one of them was about the device that went. "When the
+/// front door opens, if it is after dark, turn on the hall light and the porch light" should
+/// not stop existing because the porch light was replaced — it should turn on the hall light.
+/// Deleting the whole rule was the old behaviour and it lost work nobody meant to give up.
+///
+/// Returns whether anything worth running is left. A rule with no trigger can never fire and a
+/// rule with no action would do nothing if it did, so those two go — they are not rules any
+/// more, they are wreckage that reads like one.
+///
+/// A condition that named the device goes too. It can never be evaluated again, and leaving it
+/// in makes the rule permanently unable to pass its own guard, which looks exactly like a rule
+/// that is broken for no reason. Dropping it widens what the rule allows, which is why it is
+/// worth saying out loud: see the count reported by `Runtime::forget`.
+pub fn forget_bindings(a: &mut Automation, bindings: &[BindingId]) -> bool {
+    a.triggers.retain(|t| match t {
+        Trigger::State { binding, .. }
+        | Trigger::StateFor { binding, .. }
+        | Trigger::Event { binding, .. } => !bindings.contains(binding),
+        Trigger::Time { .. } | Trigger::Sun { .. } => true,
+    });
+    a.actions.retain(|act| match act {
+        Action::Device { binding, .. } => !bindings.contains(binding),
+        Action::Room { .. } => true,
+    });
+    a.conditions.retain_mut(|c| keep_condition(c, bindings));
+    !a.triggers.is_empty() && !a.actions.is_empty()
+}
+
+/// One condition, with the device taken out of it. `false` means the condition itself should
+/// go. A group that loses every member goes with them: an `all` of nothing passes always and an
+/// `any` of nothing passes never, and neither is what the person who wrote it meant.
+fn keep_condition(c: &mut Condition, bindings: &[BindingId]) -> bool {
+    match c {
+        Condition::State { binding, .. } => !bindings.contains(binding),
+        Condition::RoomLightsOff { .. }
+        | Condition::RoomLightsAt { .. }
+        | Condition::TimeRange { .. }
+        | Condition::SunRange { .. } => true,
+        Condition::All { of } | Condition::Any { of } => {
+            of.retain_mut(|x| keep_condition(x, bindings));
+            !of.is_empty()
+        }
+        Condition::Not { of } => keep_condition(of, bindings),
+    }
 }
 
 /// Conditions nest, so this recurses into `all`/`any`/`not` groups.

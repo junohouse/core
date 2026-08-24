@@ -130,7 +130,7 @@ pub fn find(agent: Agent) -> Option<String> {
         .map(|found| format!("http://{}:{}", found.address, found.port))?;
 
     *cache(agent).lock() = Some((found.clone(), Instant::now()));
-    println!("agents: found the {} at {found}", agent.label());
+    tracing::info!("found the {} at {found}", agent.label());
     Some(found)
 }
 

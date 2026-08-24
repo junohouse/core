@@ -169,11 +169,6 @@ impl Runtime {
     }
 
     /// The opening scan, with child-finding rules enabled when an existing bridge is browsed.
-    ///
-    /// `adopt_as` means a fresh account setup must not wait on a broadcast for devices it is
-    /// not adding yet. Browsing that account is the opposite case: those children are exactly
-    /// what the flow is opening to list, so suppressing the same query there produces an empty
-    /// second wizard even while the survey is showing the dimmers.
     fn discovery_seed_for(&self, driver_id: &str, browsing: bool) -> Value {
         let manifest = self.manifest_of_driver(driver_id);
         let ssdp_targets = manifest
@@ -611,10 +606,10 @@ fn make_identity(common_name: &str) -> Result<(String, String), String> {
     // Embedded mutual-TLS servers are much less liberal than browsers. In particular, an IQ
     // Panel signs an ECDSA request successfully and then its MQTT broker rejects that very
     // certificate during the first handshake. Its own IQ Remote client and the established
-    // local implementations use RSA-2048. AWS-LC gives rcgen that key generator; the default
-    // ring backend can only generate EC keys.
+    // integrations use RSA-2048, so make pairing identities compatible with that class of
+    // device instead of relying on rcgen's ECDSA default.
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
-        .map_err(|e| format!("generating an RSA pairing key: {e}"))?;
+        .map_err(|e| format!("generating a key: {e}"))?;
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -802,7 +797,7 @@ pub fn announce_controller(port: u16, route: &str) -> Option<Advert> {
     match advertise_with_txt("_junocore._tcp", "juno-core", port, &txt) {
         Ok(a) => Some(a),
         Err(e) => {
-            eprintln!("  not announcing over mDNS: {e}");
+            tracing::warn!("not announcing over mDNS: {e}");
             None
         }
     }
@@ -1764,21 +1759,13 @@ pub fn start_seed(rt: &Runtime, driver_id: &str) -> Value {
     start_seed_with(rt, driver_id, Value::Null)
 }
 
-/// Complete a fresh or survey-provided seed with the one parent a child driver belongs to.
-///
-/// A discovery row already carries the child's address and raw announcement, so the API must
-/// keep that seed. It also needs the configured bridge/account properties, which are what let
-/// the child authenticate during setup and replace `manufacturer + MAC` with the name its owner
-/// chose. Only one parent is unambiguous; `adopt_under` gives the same answer at adoption time.
+/// Complete a survey-provided child seed with its sole parent's configured properties.
 pub fn start_seed_with(rt: &Runtime, driver_id: &str, seed: Value) -> Value {
     let mut seed = if seed.is_null() {
         rt.discovery_seed(driver_id)
     } else {
         seed
     };
-    // Browsing an invisible account/bridge is the moment its child-finding discovery rule is
-    // supposed to run. The fresh account flow deliberately skipped it; carry the credentials
-    // forward and add the new network answers alongside them.
     if seed.get("browse").and_then(Value::as_bool) == Some(true) {
         refresh_candidates(&mut seed, rt.discovery_seed_for(driver_id, true));
     }
@@ -1798,7 +1785,6 @@ pub fn start_seed_with(rt: &Runtime, driver_id: &str, seed: Value) -> Value {
     let [parent] = parents.as_slice() else {
         return seed;
     };
-
     let mut state = seed.as_object().cloned().unwrap_or_default();
     state.entry("parent").or_insert_with(|| json!(parent));
     for (key, value) in rt.project.resolved_properties(*parent) {

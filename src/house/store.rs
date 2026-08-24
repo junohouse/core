@@ -664,6 +664,23 @@ impl Store {
     /// For the handful of scalars that are neither project nor rule — when the household was last
     /// asked something, which is the kind of fact that has to survive a restart or the once-a-day
     /// promise becomes once-per-process.
+    /// What somebody chose for each driver's logging, by driver id.
+    ///
+    /// In `meta` rather than in the project: it is a diagnostic setting for this controller,
+    /// not a fact about the house, and a project exported from a box that was being debugged
+    /// should not arrive somewhere else with a driver turned up to `trace`.
+    pub fn driver_log_levels(&self) -> BTreeMap<String, String> {
+        self.meta("driver_log_levels")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_driver_log_levels(&self, levels: &BTreeMap<String, String>) -> Result<()> {
+        self.set_meta("driver_log_levels", &serde_json::to_string(levels)?)
+    }
+
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .config
@@ -2473,6 +2490,11 @@ impl Runtime {
     /// Restore a saved project. Drivers must already be loaded — a project references them by
     /// id, and a device whose driver is missing is reported rather than silently dropped.
     pub fn restore(&mut self, store: &Store) -> Result<Vec<String>> {
+        // Before the early return: a controller with no saved house can still have drivers
+        // installed and somebody's chosen levels for them, and losing those on every start of
+        // a house that has not been commissioned yet is the case somebody is most likely to be
+        // holding a log page open for.
+        crate::log::restore(&store.driver_log_levels());
         let Some(project) = store.load_project()? else {
             return Ok(Vec::new());
         };

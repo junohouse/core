@@ -47,6 +47,9 @@ name = "Juno Voice Endpoint"
 manufacturer = "Juno"
 version = "1.0.0"
 runtime = "builtin"
+# Core's own driver, and one whose ordinary operation is what somebody debugging it wants to
+# see. Declared so it can be turned up from the Logs page — see `crate::log`.
+log_level = "info"
 
 [[proxy]]
 id = 1
@@ -58,7 +61,6 @@ capabilities = { has_adjustable_wake_word = true, wake_word_needs_restart = true
 [[transport]]
 kind = "network"
 port = 80
-discovery = "mdns"
 keepalive = false
 tls = false
 

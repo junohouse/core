@@ -1,4 +1,8 @@
 //! Shared fixtures for the integration tests.
+//!
+//! Every test binary compiles this whole module but uses only the fixtures it needs, so
+//! without this each target warns about the ones it does not touch.
+#![allow(dead_code)]
 
 use junod::driver::manifest::LocalId;
 use junod::driver::{Args, DriverModule, HostCall, Instance};

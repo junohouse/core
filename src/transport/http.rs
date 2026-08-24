@@ -203,7 +203,6 @@ impl Http {
                 headers,
             });
         }
-
         let request = build
             .body(outgoing)
             .map_err(|e| format!("`{url}` is not a usable request: {e}"))?;

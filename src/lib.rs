@@ -61,6 +61,9 @@ pub mod floorplan;
 // is not.
 pub use builtin_drivers::group;
 pub mod house;
+// Named `log` and not `logging` because that is what it is, and the `log` crate is not a
+// dependency here — there is nothing for it to shadow.
+pub mod log;
 pub mod runtime;
 pub mod site;
 pub mod transport;

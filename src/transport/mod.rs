@@ -39,6 +39,7 @@ pub use sse::Sse;
 pub use tls::Tls;
 pub use ws::Ws;
 
+use crate::driver::host::HttpRequest;
 use crate::driver::{Args, DeviceId};
 use crate::house::command::{Command, Issued};
 use crate::runtime::{Cause, Event, Runtime};
@@ -151,6 +152,110 @@ enum Secure {
     Mutual(String, String),
 }
 
+/// Where this device answers, out of the project rather than out of the driver.
+///
+/// `Bridge address` is the second name because a child inherits its bridge's — a Hue bulb has
+/// no address of its own and never will, and asking the bulb is asking the wrong thing.
+fn address_of(rt: &Runtime, device: DeviceId) -> Option<String> {
+    let inst = rt.instance(device)?;
+    inst.property("Address")
+        .as_str()
+        .or_else(|| inst.property("Bridge address").as_str())
+        .map(str::to_string)
+}
+
+/// The port for this device, if anything has said one — with no default, because the right
+/// default depends on what is about to be spoken over it.
+///
+/// A device's own `Port` wins over the manifest's, for the same reason `Address` is a property
+/// rather than a manifest field: a port is per *device* whenever it came from mDNS. A Companion
+/// link and a HAP accessory both pick one at boot and announce it in their SRV record, so the
+/// manifest cannot name one — and a child with neither falls back to its bridge's, the same
+/// inheritance its address already has.
+fn declared_port(rt: &Runtime, device: DeviceId) -> Option<u16> {
+    rt.instance(device)
+        .and_then(|inst| inst.property("Port").as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .or_else(|| transport_for(rt, device).and_then(|t| t.port))
+}
+
+/// The transport this device is reached over: its own, or the bridge's it hangs behind.
+///
+/// Cloned rather than borrowed because the two arms come from different manifests and a
+/// borrow would have to outlive whichever one it picked.
+fn transport_for(
+    rt: &Runtime,
+    device: DeviceId,
+) -> Option<driver_sdk::manifest::TransportDecl> {
+    if let Some(own) = rt.manifest_of(device).and_then(|m| m.transport.first()) {
+        return Some(own.clone());
+    }
+    let parent = rt.project.device(device)?.parent?;
+    rt.manifest_of(parent)
+        .and_then(|m| m.transport.first())
+        .cloned()
+}
+
+/// Turn a device-relative request into an absolute one, or leave it alone.
+///
+/// A driver that writes `GET /query/apps` is asking for its own hardware, and core already
+/// knows where that is: the address is a property it resolved (through the bridge, for a child
+/// that has none of its own), the port is `Port` or the manifest's, and whether it is `https`
+/// is the transport's `tls`. Every HTTP driver used to rebuild that prefix itself, which meant
+/// every one of them also wrote the port down a second time next to the manifest's copy and was
+/// free to disagree with it.
+///
+/// **Only for `/`-leading URLs**, and the rest keep working untouched — because some of them
+/// genuinely cannot be relative. A setup flow's `SetupStep::Fetch` runs before the device
+/// exists at all, against an address somebody has just typed or that discovery just found; and
+/// an artwork URL a driver hands to a screen has to be absolute, since what dereferences it is
+/// a browser rather than this function.
+///
+/// `hap://` is not a scheme anyone dials — see [`super::http`], which routes it to the HomeKit
+/// transport instead. It is spelled here because a manifest saying `kind = "hap"` is the only
+/// place that fact is written down.
+fn base_for(
+    rt: &Runtime,
+    device: DeviceId,
+    request: &HttpRequest,
+) -> Result<Option<HttpRequest>, String> {
+    if !request.url.starts_with('/') {
+        return Ok(None);
+    }
+    // A child with no transport of its own uses its bridge's, because it is already using its
+    // bridge's address: a Hue bulb has no socket, no port and no scheme that are its own, and
+    // the alternative is the same three lines copied into all seven of that package's child
+    // manifests — where they would be a claim about the bulb rather than about the bridge it
+    // is reached through, and free to disagree with it.
+    let transport = transport_for(rt, device);
+    let transport = transport.as_ref();
+    let (scheme, fallback) = match transport {
+        Some(t) if t.kind == "hap" => ("hap", 80),
+        Some(t) if t.tls => ("https", 443),
+        _ => ("http", 80),
+    };
+    // Said rather than sent. Every driver that built its own URLs also had to check this, and
+    // returned a warning naming the property — losing that to a bare path on the wire would
+    // turn "nobody has set the address" into a parse error from an HTTP client, and would mark
+    // a device that was never configured as one that stopped answering.
+    let host = address_of(rt, device)
+        .filter(|h| !h.trim().is_empty())
+        .ok_or("no address set on this device")?;
+    // A port equal to the scheme's default is left off rather than spelled out, so that a
+    // resolved URL is the same string a driver would have written by hand. It matters beyond
+    // tidiness: Hue's write pacing buckets requests by URL prefix, and a bridge reached as
+    // `https://h` by its setup flow and `https://h:443` by everything else would get two
+    // budgets and twice the rate limit it is allowed.
+    let port = declared_port(rt, device).unwrap_or(fallback);
+    let authority = match (scheme, port) {
+        ("https", 443) | ("http", 80) => host.trim().to_string(),
+        _ => format!("{}:{port}", host.trim()),
+    };
+    let mut resolved = request.clone();
+    resolved.url = format!("{scheme}://{authority}{}", request.url);
+    Ok(Some(resolved))
+}
+
 impl Io {
     pub fn new() -> Io {
         Io::default()
@@ -218,24 +323,12 @@ impl Io {
         let inst = rt
             .instance(device)
             .ok_or_else(|| "device has no instance".to_string())?;
-        let host = inst
-            .property("Address")
-            .as_str()
-            .or_else(|| inst.property("Bridge address").as_str())
-            .ok_or("no address set on this device")?
-            .to_string();
+        let host = address_of(rt, device).ok_or("no address set on this device")?;
         let transport = rt.manifest_of(device).and_then(|m| m.transport.first());
-        // A device's own `Port` wins over the manifest's, for the same reason `Address` is a
-        // property rather than a manifest field: a port is per *device* whenever it came from
-        // mDNS. A Companion link and a HAP accessory both pick a port at boot and announce it
-        // in their SRV record, so the manifest cannot name one — and a manifest default of 23
-        // silently dialled telnet at whatever was listening there instead.
-        let port = inst
-            .property("Port")
-            .as_u64()
-            .and_then(|p| u16::try_from(p).ok())
-            .or_else(|| transport.and_then(|t| t.port))
-            .unwrap_or(23);
+        // Telnet, because this path is the line-oriented one and a device that declared no port
+        // is a device somebody expects to talk to over one. The HTTP path defaults differently —
+        // see `base_for`.
+        let port = declared_port(rt, device).unwrap_or(23);
         // Whether this driver does mutual TLS is read off its manifest rather than a second
         // transport flag: a driver that presents a client certificate has to have somewhere to
         // keep one, so declaring the property *is* the declaration. A Caséta bridge does and
@@ -743,6 +836,32 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
             }
         }
 
+        // Device-relative HTTP, resolved while the lock is here anyway — see `base_for`. Done
+        // before `fetch_all` so that everything downstream still sees one shape of URL: the Hue
+        // write pacing parses it, and so does the `hap://` routing in `super::http`.
+        let resolved: Vec<Result<Option<HttpRequest>, String>> = {
+            let rt = rt.lock();
+            requests
+                .iter()
+                .map(|(device, request)| base_for(&rt, *device, request))
+                .collect()
+        };
+        let requests: Vec<(DeviceId, &HttpRequest)> = requests
+            .iter()
+            .zip(&resolved)
+            .filter_map(|((device, request), outcome)| match outcome {
+                Ok(Some(rewritten)) => Some((*device, rewritten)),
+                Ok(None) => Some((*device, *request)),
+                // Not sent, and deliberately not counted as unreachable either: a device nobody
+                // has given an address is misconfigured rather than unplugged, and reporting it
+                // as offline is how a setup somebody never finished reads as hardware at fault.
+                Err(why) => {
+                    problems.push(format!("device {device}: {why} ({})", request.url));
+                    None
+                }
+            })
+            .collect();
+
         // Held connections need their address out of the project. Read it now, while the lock
         // is cheap to hold, so that opening the socket below does not need it.
         let specs: Vec<Result<Option<LineSpec>, String>> = {
@@ -950,7 +1069,7 @@ fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
             if let Ok(spec) = spec
                 && let Err(e) = io.mqtt_send(device, spec, &client_id, &topic, None)
             {
-                eprintln!("device {device}: reopening the MQTT connection: {e}");
+                tracing::warn!(device, "reopening the MQTT connection: {e}");
             }
         }
     }
@@ -975,7 +1094,7 @@ fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
             at,
         );
         if let Err(e) = issued.apply(&mut rt) {
-            eprintln!("device {device}: MQTT message: {e}");
+            tracing::warn!(device, "MQTT message: {e}");
         }
     }
 }
@@ -1147,7 +1266,7 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         let mut io = io.lock();
         for (device, spec) in specs {
             if let Err(e) = io.reopen_stream(device, spec) {
-                eprintln!("device {device}: reopening the event stream: {e}");
+                tracing::warn!(device, "reopening the event stream: {e}");
             }
         }
     }
@@ -1508,7 +1627,7 @@ fn deliver_stream_frame(rt: &mut Runtime, device: DeviceId, args: &Args, at: i64
             Ok(outcome) => claimed |= !outcome.events.is_empty(),
             // `pump` already reports these; there was no reason for the streaming path to be
             // quieter about the same failure.
-            Err(e) => eprintln!("device {target}: event stream frame: {e}"),
+            Err(e) => tracing::warn!(device = target, "event stream frame: {e}"),
         }
     }
     claimed
@@ -1687,6 +1806,79 @@ mod stream_tests {
             ])),
             "drivers receive the same resource list as the startup HTTP read"
         );
+    }
+
+    /// A relative URL is the driver saying "my own hardware", and core is the only thing that
+    /// knows where that is. Every HTTP driver used to rebuild this prefix itself and write the
+    /// port down a second time to do it.
+    #[test]
+    fn a_device_relative_url_is_resolved_against_the_project() {
+        let mut rt = Runtime::new(ProxyRegistry::bundled().expect("the standard contracts load"));
+        let manifest = |id: &str, extra: &str| {
+            crate::driver::manifest::Manifest::parse(&format!(
+                "[driver]\nid = \"{id}\"\nname = \"T\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\n\n\
+                 [[proxy]]\nid = 1\ntype = \"tv\"\nprimary = true\n{extra}"
+            ))
+            .expect("the fixture manifest parses")
+        };
+        let tv = rt.proxies.get("tv").expect("the tv contract is bundled").clone();
+        let spy = std::sync::Arc::new(crate::driver::dummy::Dummy::new("T".into(), tv, 1));
+        for (id, extra) in [
+            ("t.plain", "\n[[transport]]\nkind = \"network\"\nport = 8060\n"),
+            ("t.tls", "\n[[transport]]\nkind = \"network\"\nport = 7345\ntls = true\n"),
+            ("t.hap", "\n[[transport]]\nkind = \"hap\"\n"),
+            ("t.bare", "\n[[transport]]\nkind = \"network\"\ntls = true\n"),
+        ] {
+            rt.load_driver(manifest(id, extra), spy.clone()).expect("loads");
+        }
+
+        let device = |rt: &mut Runtime, driver: &str, props: &[(&str, Value)]| {
+            let d = rt.add_device(driver, "T").expect("installs");
+            for (k, v) in props {
+                rt.set_property(d, k, v.clone());
+            }
+            d
+        };
+        let url = |rt: &Runtime, d, path: &str| {
+            base_for(rt, d, &HttpRequest::new("GET", path)).ok().flatten().map(|r| r.url)
+        };
+
+        let plain = device(&mut rt, "t.plain", &[("Address", json!("10.0.0.4"))]);
+        assert_eq!(url(&rt, plain, "/query/apps").as_deref(), Some("http://10.0.0.4:8060/query/apps"));
+
+        // `tls` is what picks the scheme, so a driver stops spelling `https` in every format!.
+        let tls = device(&mut rt, "t.tls", &[("Address", json!("10.0.0.5"))]);
+        assert_eq!(url(&rt, tls, "/state/device").as_deref(), Some("https://10.0.0.5:7345/state/device"));
+
+        // The device's own `Port` beats the manifest's — a HAP accessory announces one at boot.
+        let hap = device(&mut rt, "t.hap", &[("Address", json!("10.0.0.6")), ("Port", json!(51826))]);
+        assert_eq!(url(&rt, hap, "/accessories").as_deref(), Some("hap://10.0.0.6:51826/accessories"));
+
+        // Nothing said a port, so the scheme's own default stands in rather than telnet's 23.
+        let bare = device(&mut rt, "t.bare", &[("Address", json!("10.0.0.7"))]);
+        // 443 is https's own default, so it is left off — the string a driver would have
+        // written, and the one Hue's per-bridge write pacing already buckets on.
+        assert_eq!(url(&rt, bare, "/clip/v2").as_deref(), Some("https://10.0.0.7/clip/v2"));
+
+        // A child with no transport of its own is reached over its bridge's — the same
+        // inheritance `Bridge address` already has. Without it a Hue bulb, whose own manifest
+        // declares no transport at all, resolved to `http://<bridge>:80`.
+        rt.load_driver(manifest("t.child", ""), spy.clone()).expect("loads");
+        let child = rt.add_device("t.child", "Bulb").expect("installs");
+        rt.project.device_mut(child).expect("the child exists").parent = Some(tls);
+        rt.set_property(child, "Bridge address", json!("10.0.0.5"));
+        assert_eq!(
+            url(&rt, child, "/clip/v2/resource/light").as_deref(),
+            Some("https://10.0.0.5:7345/clip/v2/resource/light"),
+        );
+
+        // Absolute stays absolute: a setup flow runs before any of this exists, and an artwork
+        // URL is dereferenced by a browser rather than by us.
+        assert!(base_for(&rt, plain, &HttpRequest::new("GET", "https://elsewhere/x")).unwrap().is_none());
+        // And a device with no address yet cannot be resolved against, rather than producing
+        // `http://:8060/…` and a connection refused nobody can explain.
+        let homeless = rt.add_device("t.plain", "T").expect("installs");
+        assert!(base_for(&rt, homeless, &HttpRequest::new("GET", "/x")).is_err());
     }
 
     #[test]

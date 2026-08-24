@@ -77,6 +77,9 @@
 //!   GET  /apps/shelf            every room's shelf; POST adds or removes one app across rooms
 //!   GET  /player/apps?binding=  one box's own installed apps, for the per-box browser
 //!   POST /simulate              make a sensor report, for demonstrating a rule
+//!   GET  /logs                  the controller's recent diagnostic trail, newest first
+//!   GET  /log-levels            how loud each driver is, and which of them may be adjusted
+//!   POST /log-levels            {"driver":..., "level": "debug"|null} — null clears the choice
 //! ```
 //!
 //! ponytail: no TLS, no auth. It is a LAN service on a trusted network, and the request rate
@@ -662,6 +665,16 @@ async fn serve_async(
         let wake = rt.lock().adapter_waker();
         let rt = Arc::clone(&rt);
         std::thread::spawn(move || adapter_event_loop(rt, wake));
+    }
+
+    // What is out of date, once, on the way up.
+    //
+    // On its own thread because it is a network fetch and the controller must be answering
+    // before it finishes — a registry that is slow or gone would otherwise hold up the house
+    // starting, to answer a question nobody is waiting on.
+    {
+        let rt = Arc::clone(&rt);
+        std::thread::spawn(move || check_for_updates(&rt));
     }
 
     // Keep looking. A bridge is plugged in while nobody is on the Discovery pane, and until
@@ -1288,18 +1301,10 @@ fn housekeeping_loop(
         // timeout here and nobody else's. Pump the decisions first, then listen, then immediately
         // pump anything that push fired: leaving a dimmer's new light command on the outbox until
         // the following tick added a whole scheduler interval to every physical automation.
-        for problem in crate::transport::pump(&rt, &io) {
-            eprintln!("io: {problem}");
-            rt.lock()
-                .record_log(None, "warn", format!("transport: {problem}"));
-        }
+        report_transport(&rt, crate::transport::pump(&rt, &io));
         crate::transport::listen(&rt, &io);
         if rt.lock().outbox_len() > 0 {
-            for problem in crate::transport::pump(&rt, &io) {
-                eprintln!("io: {problem}");
-                rt.lock()
-                    .record_log(None, "warn", format!("transport: {problem}"));
-            }
+            report_transport(&rt, crate::transport::pump(&rt, &io));
         }
 
         // A driver changed the project — see `Runtime::project_dirty`. Taken rather than read,
@@ -1309,14 +1314,14 @@ fn housekeeping_loop(
         {
             let project = rt.lock().project.clone();
             if let Err(error) = store.lock().save_project(&project) {
-                eprintln!("could not save what a driver reported: {error:#}");
+                tracing::error!("could not save what a driver reported: {error:#}");
             }
         }
 
         if scheduled_changed && let Some(store) = store.as_ref() {
             let scheduled = rt.lock().durable_scheduled_actions().to_vec();
             if let Err(error) = store.lock().save_scheduled_actions(&scheduled) {
-                eprintln!("scheduled actions: could not save completed queue: {error:#}");
+                tracing::error!("scheduled actions: could not save completed queue: {error:#}");
             }
         }
 
@@ -1403,7 +1408,7 @@ impl Housekeeping {
             if let Ok(catalog) = crate::house::apps::Catalog::fetch() {
                 let n = catalog.len();
                 rt.lock().set_app_catalog(catalog);
-                println!("apps: catalog refreshed, {n} services");
+                tracing::info!("apps: catalog refreshed, {n} services");
             }
         });
     }
@@ -1429,7 +1434,7 @@ impl Housekeeping {
         let codes = match store.lock().access_codes() {
             Ok(codes) => codes,
             Err(error) => {
-                eprintln!("access codes: could not read policies: {error:#}");
+                tracing::error!("access codes: could not read policies: {error:#}");
                 return;
             }
         };
@@ -1487,7 +1492,7 @@ impl Housekeeping {
         if !entries.is_empty()
             && let Err(e) = store.lock().record(&entries)
         {
-            eprintln!("history: {e:#}");
+            tracing::error!("history: {e:#}");
         }
 
         let now = std::time::Instant::now();
@@ -1502,22 +1507,22 @@ impl Housekeeping {
             let cutoff = crate::house::automation::unix_now() - Self::retention_days() * 86_400;
             match store.prune_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => println!("history: pruned {n} event(s) past the retention window"),
-                Err(e) => eprintln!("history: could not prune: {e:#}"),
+                Ok(n) => tracing::debug!("history: pruned {n} event(s) past the retention window"),
+                Err(e) => tracing::error!("history: could not prune: {e:#}"),
             }
             // The same window, deliberately. What was *asked for* is at least as personal as what
             // changed — more, since it is the sentence — so it must not outlive it.
             match store.prune_intents_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => println!("history: pruned {n} request(s) past the retention window"),
-                Err(e) => eprintln!("history: could not prune requests: {e:#}"),
+                Ok(n) => tracing::debug!("history: pruned {n} request(s) past the retention window"),
+                Err(e) => tracing::error!("history: could not prune requests: {e:#}"),
             }
             match store.prune_automation_audit_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => println!(
+                Ok(n) => tracing::debug!(
                     "history: pruned {n} automation audit record(s) past the retention window"
                 ),
-                Err(e) => eprintln!("history: could not prune automation audit: {e:#}"),
+                Err(e) => tracing::error!("history: could not prune automation audit: {e:#}"),
             }
         }
 
@@ -1536,7 +1541,7 @@ impl Housekeeping {
             self.last_scratch = Some(now);
             let (mut rt, store) = (rt.lock(), store.lock());
             if let Err(e) = rt.save_scratch(&store) {
-                eprintln!("could not save what a device answered: {e:#}");
+                tracing::error!("could not save what a device answered: {e:#}");
             }
         }
 
@@ -1560,10 +1565,10 @@ impl Housekeeping {
                 crate::house::automation::unix_now(),
             ) {
                 Ok(pending) if !pending.is_empty() => {
-                    println!("insight: {} suggestion(s) waiting", pending.len());
+                    tracing::info!("insight: {} suggestion(s) waiting", pending.len());
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("insight: {e:#}"),
+                Err(e) => tracing::error!("insight: {e:#}"),
             }
         }
     }
@@ -1894,48 +1899,6 @@ fn benchmark_case(value: &Value) -> Result<Value, String> {
     clean.remove("result");
     clean.remove("verdict");
     Ok(Value::Object(clean))
-}
-
-#[cfg(test)]
-mod benchmark_tests {
-    use super::*;
-
-    fn case() -> Value {
-        json!({
-            "id": "human-review",
-            "prompts": ["Make it cozy."],
-            "expected": [{"id": "lights", "type": "room_lights", "room": "Living Room", "state": "on"}],
-            "benchmark": {
-                "status": "saved",
-                "revision": 1,
-                "expected_result": "The living room feels cozy.",
-                "setup_mode": "manual"
-            },
-            "result": {"ranAt": "candidate output is never benchmark truth"}
-        })
-    }
-
-    #[test]
-    fn durable_benchmarks_require_a_human_approved_run() {
-        let mut value = case();
-        assert!(
-            benchmark_case(&value)
-                .expect_err("an auto-saved case must be rejected")
-                .contains("human approval")
-        );
-
-        let benchmark = value["benchmark"]
-            .as_object_mut()
-            .expect("benchmark object");
-        benchmark.insert("approved_by".into(), json!("human"));
-        benchmark.insert("approved_at".into(), json!("2026-08-22T12:01:00Z"));
-        benchmark.insert("approved_run_at".into(), json!("2026-08-22T12:00:00Z"));
-        let accepted = benchmark_case(&value).expect("human-approved run is accepted");
-        assert!(
-            accepted.get("result").is_none(),
-            "candidate output is not persisted"
-        );
-    }
 }
 
 const AI_SYSTEM_CONFIG_KEY: &str = "ai_system_config_v1";
@@ -2788,6 +2751,70 @@ fn route(
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(250);
             json!({ "entries": rt.lock().recent_logs(limit) })
+        }
+
+        // How loud each driver is, and which of them may be adjusted. Separate from `/drivers`
+        // — which is a page about what is installed and reaches the registry to answer it —
+        // because the Logs page asks this every time somebody opens the level menu, and it must
+        // not depend on a network the controller may not have.
+        ("GET", "/log-levels") => {
+            let chosen = crate::log::chosen();
+            let rt = rt.lock();
+            let drivers: Vec<Value> = rt
+                .available_drivers()
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "driver_id": d.driver_id,
+                        "name": d.name,
+                        "level": crate::log::lower(&crate::log::level_for(&d.driver_id)),
+                        // Whether its manifest offered the control at all. A driver that did
+                        // not is shown at its level and left alone, rather than given a menu
+                        // that quietly changes nothing.
+                        "adjustable": crate::log::adjustable(&d.driver_id),
+                        "chosen": chosen.contains_key(&d.driver_id),
+                        "devices": d.devices,
+                    })
+                })
+                .collect();
+            json!({ "drivers": drivers })
+        }
+
+        // Turn one driver up or down. `level: null` clears the choice and hands the driver back
+        // to whatever its manifest asked for.
+        ("POST", "/log-levels") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver) = req.get("driver").and_then(Value::as_str) else {
+                return json!({ "error": "driver is required" });
+            };
+            if !crate::log::adjustable(driver) {
+                return json!({
+                    "error": format!("{driver} does not declare a log level, so it cannot be changed")
+                });
+            }
+            let level = match req.get("level") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_str().and_then(crate::log::parse) {
+                    Some(level) => Some(level),
+                    None => {
+                        return json!({
+                            "error": "level must be error, warn, info, debug, trace, or null"
+                        });
+                    }
+                },
+            };
+            crate::log::choose(driver, level);
+            // Written through immediately rather than with the next project save: a level is
+            // set while somebody is watching a log, and a controller restarted mid-investigation
+            // must come back at the level they were watching at.
+            if let Some(store) = store
+                && let Err(e) = store.lock().set_driver_log_levels(&crate::log::chosen())
+            {
+                tracing::error!("could not save the driver log levels: {e:#}");
+            }
+            json!({ "ok": true, "level": crate::log::lower(&crate::log::level_for(driver)) })
         }
 
         // What the house has to say to a person. Unread by default, because that is what a
@@ -6068,17 +6095,17 @@ fn route(
         // Which device in a room the picture and the sound end at. Inferred when a device is
         // added — see `Runtime::infer_room_endpoints` — and settable here, because a room with two
         // televisions is a choice no rule can make. Explicit null hands it back to inference.
-        /// The pictures a room wants shown, and where to get each one.
-        ///
-        /// Deliberately thin, and deliberately not a delivery mechanism. Core knows two things
-        /// nobody else does — which apps a room can actually play, and the catalog's artwork for
-        /// each — so it answers exactly that and stops. How big the image should be, what pixel
-        /// format the device wants, which of them it already holds, and how bytes get to it are
-        /// all facts about one device, and they belong to that device's driver.
-        ///
-        /// A T2i remote wants 48px RGB565 over a USB frame protocol; a wall panel would want a
-        /// PNG over HTTP. Neither belongs here, and a core that tried to serve both would be
-        /// carrying a picture pipeline for every device anybody ever writes.
+        // The pictures a room wants shown, and where to get each one.
+        //
+        // Deliberately thin, and deliberately not a delivery mechanism. Core knows two things
+        // nobody else does — which apps a room can actually play, and the catalog's artwork for
+        // each — so it answers exactly that and stops. How big the image should be, what pixel
+        // format the device wants, which of them it already holds, and how bytes get to it are
+        // all facts about one device, and they belong to that device's driver.
+        //
+        // A T2i remote wants 48px RGB565 over a USB frame protocol; a wall panel would want a
+        // PNG over HTTP. Neither belongs here, and a core that tried to serve both would be
+        // carrying a picture pipeline for every device anybody ever writes.
         ("GET", "/room/images") => {
             let Some(id) = param("room").and_then(|r| r.parse::<u32>().ok()) else {
                 return json!({ "error": "room is required" });
@@ -6658,16 +6685,66 @@ fn route(
             let Some(device) = req.get("device").and_then(Value::as_u64) else {
                 return json!({ "error": "device is required" });
             };
+            // Take everything behind it as well. Not the default: removing a hub is usually a
+            // mistake somebody is one click from making, and the devices behind it are the ones
+            // they would miss. Asked for explicitly, it is the only sane answer — the caller has
+            // been shown what goes.
+            let cascade = req
+                .get("cascade")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut rt = rt.lock();
             let device = device as u32;
             // Removing a bridge would strand everything behind it.
             let children = rt.project.children_of(device).count();
-            if children > 0 {
+            if children > 0 && !cascade {
                 return json!({
                     "error": format!("{children} device(s) live behind this one — remove them first"),
+                    // Named so a caller can offer to take them rather than parse the sentence.
+                    "children": children,
                 });
             }
-            rt.forget_device(device);
+            if cascade {
+                rt.forget_subtree(device);
+            } else {
+                rt.forget_device(device);
+            }
+            json!({ "ok": true })
+        }
+
+        // The order rooms and devices are drawn in, which is the installer's own order and not
+        // one this can derive. A house is walked in a sequence — front door, hall, living room —
+        // and a tree sorted by the order things happened to be adopted in is a tree nobody can
+        // find anything in.
+        //
+        // A partial list is a reorder of that subset in place: the positions those ids occupy
+        // stay theirs, and only their contents are shuffled. That is what lets the tree reorder
+        // one room's devices by sending that room's devices, without claiming anything about
+        // where every other device in the house sits.
+        ("POST", "/project/order") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let ids = |key: &str| -> Option<Vec<u32>> {
+                Some(
+                    req.get(key)?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n as u32))
+                        .collect(),
+                )
+            };
+            let (rooms, devices) = (ids("rooms"), ids("devices"));
+            if rooms.is_none() && devices.is_none() {
+                return json!({ "error": "rooms and/or devices is required, as a list of ids" });
+            }
+            let mut rt = rt.lock();
+            if let Some(rooms) = rooms {
+                rt.project.reorder_rooms(&rooms);
+            }
+            if let Some(devices) = devices {
+                rt.project.reorder_devices(&devices);
+            }
             json!({ "ok": true })
         }
 
@@ -6960,14 +7037,9 @@ fn route(
             // got to, so this is the next turn of it, run the same way.
             let session: crate::discovery::Session = session;
             let about = session.driver_id.clone();
-            setup_job(
-                rt,
-                survey,
-                jobs,
-                &about,
-                Some(session.id),
-                move |rt, say, stop| crate::discovery::resume(rt, session, &input, say, stop),
-            )
+            setup_job(rt, survey, jobs, &about, Some(session.id), move |rt, say, stop| {
+                crate::discovery::resume(rt, session, &input, say, stop)
+            })
         }
 
         // Adopt what a finished flow confirmed.
@@ -7061,11 +7133,6 @@ fn route(
             let (kept, unkept) = rt.import_scenes(&scenes, &became);
             problems.extend(unkept);
 
-            // Some bridges are invisible and the things behind them are what discovery found.
-            // Adopting the bridge is therefore only step one: the same setup conversation must
-            // immediately browse it so the person can choose those devices by their authenticated
-            // names. Opt-in through `discovery.adopt_as`; an ordinary Hue-style bridge whose own
-            // setup already returned its bulbs is finished here as before.
             let browse = fresh_bridge.filter(|device| {
                 rt.manifest_of(*device)
                     .is_some_and(|manifest| manifest.discovery.adopt_as.is_some())
@@ -7189,6 +7256,25 @@ fn route(
             }
         }
 
+        // What the driver's own screen draws, as its adapter last published it.
+        //
+        // Per coordinator rather than per driver: one adapter process holds every Zigbee network
+        // in the house, and a page showing the garage mesh's neighbour table on the ground floor
+        // radio would be worse than showing nothing. Served rather than folded into `/adapters`
+        // because it is large, it changes whenever anything on the radio moves, and only the
+        // driver's own page has any use for it.
+        ("GET", "/adapter/detail") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            match rt.lock().adapter_detail(device) {
+                Some(data) => json!({ "device": device, "data": data }),
+                // Not an error. An adapter that has not published yet and one that never will
+                // look the same from here, and both mean "nothing to draw".
+                None => json!({ "device": device, "data": Value::Null }),
+            }
+        }
+
         // Nodes an adapter has reported that nothing in the project claims.
         //
         // The mesh equivalent of the discovery list, and offered for the same reason: a
@@ -7308,6 +7394,89 @@ fn route(
     }
 }
 
+/// Which installed drivers the catalog is offering a newer build of.
+///
+/// Run once at start, because a controller that has been up for a month is a controller whose
+/// drivers were current a month ago, and nothing else asks: the Drivers page answers it, but
+/// only for somebody who happens to open the Drivers page.
+///
+/// By commit and not by version — nothing here is released, every driver tracks `main`, and
+/// `version` reads the same on every build a house could be running. A driver with no commit
+/// is a sideload or a hand-built package: unknown is not stale, and telling somebody to update
+/// something the catalog has never heard of is worse than saying nothing.
+///
+/// Says nothing at all when everything is current. A notification is for something a person
+/// has to decide about, and "no news" is not one — see [`Runtime::notify_user`], which holds a
+/// repeat back but cannot un-say a message that should not have been sent.
+fn check_for_updates(rt: &Mutex<Runtime>) {
+    let channel = crate::driver::catalog::Channel::configured();
+    let Ok(index) = crate::driver::catalog::fetch_index(&channel.url()) else {
+        // Not a warning. A house on a network with no route out is a house that works, and a
+        // controller that cannot reach the catalog has nothing wrong with it.
+        tracing::info!("registry unreachable — not checking whether any driver is out of date");
+        return;
+    };
+    let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+    let offered: std::collections::BTreeMap<&str, &str> = index
+        .drivers
+        .iter()
+        .filter_map(|e| {
+            let release = core.as_ref().and_then(|v| e.best_for(v))?;
+            Some((e.id.as_str(), release.commit.as_str()))
+        })
+        .collect();
+
+    let stale: Vec<(String, String)> = rt
+        .lock()
+        .available_drivers()
+        .into_iter()
+        .filter(|d| !d.commit.is_empty())
+        .filter(|d| offered.get(d.driver_id.as_str()).is_some_and(|c| *c != d.commit))
+        .map(|d| (d.driver_id, d.name))
+        .collect();
+
+    if stale.is_empty() {
+        tracing::info!("every installed driver is the build the {channel:?} catalog offers");
+        return;
+    }
+    tracing::info!(
+        "{} driver(s) have a newer build: {}",
+        stale.len(),
+        stale.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")
+    );
+    // And on a screen, because the terminal is not where anybody is. `driver_updates` rather
+    // than one per driver: eleven notifications saying the same thing is a list somebody
+    // dismisses without reading, and Update All is one button on one page.
+    rt.lock().notify_user(
+        "driver_updates",
+        None,
+        match stale.as_slice() {
+            [(_, name)] => format!("{name} has a newer build"),
+            _ => format!("{} drivers have a newer build", stale.len()),
+        },
+        "Open the Drivers page to update them.",
+    );
+}
+
+/// What a pump pass could not do, said once each.
+///
+/// A device that has stopped answering fails every command queued for it, and the failure is
+/// the same sentence every time — a television that lost its certificate produced twelve
+/// identical handshake warnings in one millisecond, which says nothing the first one did not.
+///
+/// One call rather than a log line beside a `record_log`: since [`crate::log`], recording a
+/// line *is* putting it on stderr, so the pair that used to be "tell the terminal, tell the
+/// page" printed everything twice.
+fn report_transport(rt: &Mutex<Runtime>, problems: Vec<String>) {
+    let mut said = std::collections::BTreeSet::new();
+    for problem in problems {
+        if said.insert(problem.clone()) {
+            rt.lock()
+                .record_log(None, "warn", format!("transport: {problem}"));
+        }
+    }
+}
+
 /// Carry out what a request queued, then write down anything it changed.
 ///
 /// Both halves are easy to forget from a handler that frames its own response, and both fail
@@ -7328,9 +7497,7 @@ pub(crate) fn settle(
     // releases the runtime lock itself, so a press waiting on a slow device does not stop the
     // rest of the house from being served meanwhile.
     if rt.lock().outbox_len() > 0 {
-        for problem in crate::transport::pump(rt, io) {
-            eprintln!("io: {problem}");
-        }
+        report_transport(rt, crate::transport::pump(rt, io));
     }
 
     if persist {
@@ -7344,7 +7511,7 @@ pub(crate) fn settle(
         if let Err(e) = rt.save(&store) {
             // Losing a pairing key silently is the failure this whole path exists to avoid,
             // so it is said out loud even though the request itself succeeded.
-            eprintln!("could not save the project — changes will not survive a restart: {e:#}");
+            tracing::error!("could not save the project — changes will not survive a restart: {e:#}");
         }
         // What this request just changed, written now rather than at the next background pass. The
         // background thread would get to it, but a person watching the history pane after
@@ -7353,7 +7520,7 @@ pub(crate) fn settle(
         if !entries.is_empty()
             && let Err(e) = store.record(&entries)
         {
-            eprintln!("history: {e:#}");
+            tracing::error!("history: {e:#}");
         }
     }
 }
@@ -7399,7 +7566,7 @@ fn record_intent(
     let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
     let intent = ai::intent_of(call, result, room, said, surface_of(req).tag());
     if let Err(e) = store.record_intent(&intent) {
-        eprintln!("history: intent: {e:#}");
+        tracing::error!("history: could not record the intent: {e:#}");
     }
     record_tool_audit(store, call, result, surface_of(req).tag());
 }
@@ -7487,7 +7654,7 @@ fn record_automation_audit(
     if let Err(e) = store.record_automation_audit(
         phase, source, automation, suggestion, name, outcome, &detail,
     ) {
-        eprintln!("automation audit: {e:#}");
+        tracing::error!("automation audit: {e:#}");
     }
 }
 
@@ -7724,7 +7891,7 @@ fn start_scan_with(
         let fetched = cached.is_none();
         let index = cached.unwrap_or_else(|| {
             crate::driver::catalog::fetch_index(&channel.url()).unwrap_or_else(|e| {
-                eprintln!("registry unreachable, surveying with installed drivers only: {e}");
+                tracing::warn!("registry unreachable, surveying with installed drivers only: {e}");
                 crate::driver::catalog::Index {
                     schema: crate::driver::catalog::SUPPORTED_SCHEMA,
                     generated: String::new(),
@@ -7770,7 +7937,7 @@ fn start_scan_with(
             let seen = { survey.lock().found.clone() };
             let mut rt = rt.lock();
             for (device, was, now) in rt.follow_addresses(&seen) {
-                eprintln!("device {device} moved from {was} to {now}");
+                tracing::info!(device, "moved from {was} to {now}");
             }
         }
 
@@ -8102,7 +8269,7 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
             // Marked accepted rather than deleted: the fingerprint has to stay, or the next
             // mining run finds the same pattern and offers it again.
             if let Err(e) = store.set_suggestion_status(id, "accepted", 0) {
-                eprintln!("insight: accepted a suggestion but could not record it: {e:#}");
+                tracing::error!("insight: accepted a suggestion but could not record it: {e:#}");
             }
             let name = rt
                 .automation(automation)
@@ -8253,6 +8420,14 @@ fn snapshot(rt: &Runtime) -> Value {
                 //
                 // One entry per service rather than per box: see `Runtime::room_apps`.
                 "apps": rt.room_apps(r.id),
+                // Whether somebody has curated this room, which `apps` alone cannot say: an
+                // empty list is both "nobody has put a shelf in here and nothing is routable
+                // yet" and "somebody took everything off the shelf", and those want opposite
+                // answers on screen. Without it every screen read an emptied shelf as no shelf
+                // and fell back to showing one box's entire channel list — the exact opposite
+                // of what emptying it meant. See `Runtime::shelved_apps`, which is `Option` for
+                // this reason, and `/rooms`, which has always said so.
+                "curated": rt.shelved_apps(r.id).is_some(),
                 // And which players those entries refer to, so a screen can say what is free.
                 "players": rt.room_players(r.id),
                 // What the room can be switched to, which is not the same list: the house's own

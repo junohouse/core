@@ -165,10 +165,6 @@ fn named_well(name: &str) -> bool {
 }
 
 /// The JSON portion of a vendor discovery reply.
-///
-/// Several protocols put a fixed binary header in front of a JSON document. Searching for the
-/// braces instead of assuming byte zero keeps this generic and, for a reply that is not JSON at
-/// all, simply returns nothing.
 fn reply_json(reply: &[u8]) -> Option<Value> {
     let first = reply.iter().position(|b| *b == b'{')?;
     let last = reply.iter().rposition(|b| *b == b'}')?;
@@ -178,10 +174,6 @@ fn reply_json(reply: &[u8]) -> Option<Value> {
 }
 
 /// Pull printable scalar fields out of a discovery document.
-///
-/// The complete reply stays available under `reply`; these fields make stable identifiers such
-/// as `mac` useful to both the discovery identity and its display name without teaching core a
-/// vendor's envelope (`result`, `system`, and so on).
 fn announced_json(value: &Value, out: &mut BTreeMap<String, String>) {
     let Value::Object(fields) = value else { return };
     for (key, value) in fields {
@@ -200,10 +192,6 @@ fn announced_json(value: &Value, out: &mut BTreeMap<String, String>) {
 }
 
 /// A useful name for a reply that does not expose the name its owner chose.
-///
-/// The manufacturer comes from the manifest that claimed it and the suffix comes from the
-/// device itself. It is deliberately recognized as a weak name by [`named_well`], so a local
-/// driver that can authenticate and report `Hall Dimmer` wins later.
 fn manufacturer_mac_name(
     manufacturer: &str,
     announced: &BTreeMap<String, String>,
@@ -554,14 +542,6 @@ impl SurveyCache {
     }
 
     /// Replace an identifier-shaped survey label with the name an installed driver confirmed.
-    ///
-    /// Some hardware deliberately withholds its human name from unauthenticated discovery. The
-    /// survey still shows a stable manufacturer/MAC fallback, then a setup flow authenticates and
-    /// returns the real name in its candidate. Keep that better answer instead of making the card
-    /// forget it as soon as the wizard closes.
-    ///
-    /// Both the driver id and address must agree. A bridge setup can return children which all use
-    /// the bridge's address; those are not alternate names for the bridge itself.
     pub fn learn_names(&mut self, devices: &[crate::driver::host::Candidate]) -> bool {
         let mut changed = false;
         for candidate in devices {
@@ -569,7 +549,6 @@ impl SurveyCache {
             if candidate.driver_id.is_empty() || name.is_empty() || !named_well(name) {
                 continue;
             }
-
             let addresses = candidate.properties.iter().filter_map(|(key, value)| {
                 let key = key.to_ascii_lowercase();
                 (key == "address" || key.ends_with(" address"))
@@ -729,10 +708,7 @@ impl Runtime {
                 }
             }
         };
-        // A loaded manifest is the controller's source of truth for that driver id. This is
-        // especially important while developing or sideloading a driver: leaving the public
-        // entry active as well means its older discovery query still goes on the wire and can
-        // claim devices the local manifest deliberately stopped claiming.
+        // A loaded manifest is the controller's source of truth for that driver id.
         for entry in index
             .drivers
             .iter()
@@ -1065,10 +1041,7 @@ impl Runtime {
         seen: &Discovered,
         mut sighting: Sighting,
     ) -> Sighting {
-        // Installed manifests shadow the public entry with the same id. A locally configured
-        // driver must be able to narrow, replace, or remove its published discovery rules;
-        // otherwise the registry continues claiming on its behalf even when the code actually
-        // loaded on this controller says not to.
+        // Installed manifests shadow the public entry with the same id.
         let matches: Vec<_> = index
             .match_discovery(seen)
             .into_iter()
@@ -1122,9 +1095,7 @@ impl Runtime {
         sighting.installed = installed_match.map(|m| m.driver.id.clone());
 
         // Vendor broadcasts commonly expose a model and MAC but withhold the human name until
-        // authentication. An address-only row makes identical switches impossible to tell
-        // apart, so use a stable, explicitly weak fallback until a configured driver can say
-        // what its owner called it.
+        // authentication. Use a stable, explicitly weak fallback until the driver can name it.
         if sighting.via == "udp" && sighting.name == sighting.address {
             let manufacturer = installed_match
                 .map(|manifest| manifest.driver.manufacturer.as_str())

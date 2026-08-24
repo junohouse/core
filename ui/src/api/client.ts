@@ -10,7 +10,7 @@ import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
   DeviceWiring, Driver, DriverAction, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
-  AutomationVerification, LogEntry, Notification, Floorplan,
+  AutomationVerification, LogEntry, DriverLogLevel, Notification, Floorplan,
   AiTurn, AiConversation, AiSystemDocument, AiSystemTool, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
@@ -521,6 +521,9 @@ export const api = {
     reset_all?: boolean }) => post<{ ok?: boolean; updated_at?: number; error?: string }>(
     "/ai-system", configuration,
   ),
+  beginAiTestProject: () => post<{ ok?: boolean; token?: string; testing_mode?: boolean; error?: string }>(
+    "/tests/project/begin", {},
+  ),
   beginAiTestSession: () => post<{ ok?: boolean; session_id?: string; testing_mode?: boolean;
     live_testing_mode?: boolean; expires_in_seconds?: number; error?: string }>("/tests/sessions", {}),
   endAiTestSession: (testSession: string) => json<{ ok?: boolean; ended?: boolean; error?: string }>(
@@ -561,6 +564,17 @@ export const api = {
   generateAiTestScenario,
 
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
+
+  logLevels: () => json<{ drivers: DriverLogLevel[]; error?: string }>("/log-levels"),
+
+  /** `null` hands the driver back to whatever its manifest asked for, rather than pinning
+   *  that value as though somebody had chosen it. */
+  setLogLevel: (driver: string, level: string | null) =>
+    json<{ ok?: boolean; level?: string; error?: string }>("/log-levels", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ driver, level }),
+    }),
 
   /** Unread by default: that is what the count on the bell means. */
   notifications: (all = false) =>
@@ -686,8 +700,6 @@ export const api = {
     post<{
       ok?: boolean;
       added?: { device: number; name: string; verified: string; room?: string }[];
-      /** A newly adopted invisible bridge that must immediately be browsed for the devices
-       *  whose network replies led to it. */
       browse?: number;
       imported?: string[];
       scenes?: string[];
@@ -720,8 +732,18 @@ export const api = {
   setParent: (device: number, parent: number) =>
     post<{ ok?: boolean; error?: string }>("/device/parent", { device, parent }),
 
-  removeDevice: (device: number) =>
-    post<{ ok?: boolean; error?: string }>("/device/remove", { device }),
+  /** `cascade` takes everything behind it as well, deepest first. Without it a bridge is
+   *  refused — its children would be left pointing at a parent that is gone — and the error
+   *  carries `children` so the caller can offer to take them rather than parse the sentence. */
+  removeDevice: (device: number, cascade = false) =>
+    post<{ ok?: boolean; error?: string; children?: number }>(
+      "/device/remove", cascade ? { device, cascade } : { device }),
+
+  /** The order rooms and devices are drawn in. A partial list reorders that subset among the
+   *  positions it already occupies, so one room's devices can be reordered without saying
+   *  anything about where the rest of the house sits. */
+  reorder: (order: { rooms?: number[]; devices?: number[] }) =>
+    post<{ ok?: boolean; error?: string }>("/project/order", order),
 
   setProperty: (device: number, name: string, value: unknown) =>
     post<{ ok?: boolean; error?: string }>("/device/property", { device, name, value }),

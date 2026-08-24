@@ -29,3 +29,31 @@ export function draggedDevices(payload: string): number[] | null {
     .filter((n) => Number.isInteger(n));
   return ids.length ? ids : null;
 }
+
+/** Marks put on the drag itself, so a row can tell during `dragover` what is coming.
+ *
+ *  The browser hides `getData` until the drop — deliberately, so a page cannot read what is
+ *  merely passing over it — but it does expose `types`. That is enough to tell a row being
+ *  reordered from a driver dragged in out of the catalog, which is the difference between
+ *  drawing an insertion line and lighting up a whole room as the target. Without it every row
+ *  would have to guess, and guessing wrong means the gesture does something other than what it
+ *  looked like it was going to do.
+ */
+export const DEVICE_DRAG = "application/x-juno-device";
+export const ROOM_DRAG = "application/x-juno-room";
+
+const ROOM_PREFIX = "room:";
+
+export const roomPayload = (roomId: number): string => ROOM_PREFIX + roomId;
+
+/** The room a drop should move, or `null` when the payload is anything else.
+ *
+ *  Malformed rather than zero when the id is missing: `Number("")` is 0, which is a room id,
+ *  and a dropped `room:` with nothing after it would reorder whichever room happened to be
+ *  issued that number. */
+export function draggedRoom(payload: string): number | null {
+  if (!payload.startsWith(ROOM_PREFIX)) return null;
+  const text = payload.slice(ROOM_PREFIX.length);
+  const id = Number(text);
+  return text !== "" && Number.isInteger(id) ? id : null;
+}
