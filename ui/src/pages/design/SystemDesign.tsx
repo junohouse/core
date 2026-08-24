@@ -138,7 +138,10 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
       : found
         ? found[0]
         : rawDriverId;
-    let driver = project.drivers.find((d) => d.driver_id === driverId);
+    // The whole installed list, not just the one driver: a product with more than one way in
+    // is several drivers, and after a fetch none of them are in this render's copy.
+    let installed = project.drivers;
+    let driver = installed.find((d) => d.driver_id === driverId);
 
     // Dragged from the registry rather than from what is installed. Dropping it is the
     // decision, so the download happens here rather than behind a button that has to be
@@ -155,7 +158,8 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         // The wizard needs the driver as the controller now describes it, not as the
         // catalog did.
         const fresh = await api.project();
-        driver = fresh.drivers.find((d) => d.driver_id === driverId);
+        installed = fresh.drivers;
+        driver = installed.find((d) => d.driver_id === driverId);
         refresh();
       } catch (e) {
         toast.error(String(e), { id: t });
@@ -168,6 +172,33 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         return;
       }
     }
+    // The same hardware reached more than one way — an Apple TV over its Companion link or
+    // over an IR emitter. One product, and a question, because the answer changes the whole
+    // setup that follows: the network flow pairs and shows a code on the television, the IR
+    // flow asks which emitter port is pointed at the box.
+    //
+    // Not asked when Discovery sent this: something heard on the network was heard *as* one of
+    // them, and asking would be offering to disbelieve what was just found. Not asked either
+    // when a variant's own row was the thing dragged — that row *is* the answer.
+    const ways = installed.filter((d) => d.variant_of === driver!.driver_id);
+    if (ways.length > 0 && !found) {
+      const chosen = await dialog.choose({
+        title: `How is ${driver.product ?? driver.name} connected?`,
+        description: "This changes the setup that follows.",
+        options: [driver, ...ways].map((d) => ({
+          id: d.driver_id,
+          label: d.name,
+          detail: d.driver_id,
+        })),
+      });
+      if (!chosen) return;
+      driver = installed.find((d) => d.driver_id === chosen);
+      if (!driver) {
+        setErr(`${chosen} is not installed on this controller.`);
+        return;
+      }
+    }
+
     if (driver.parent) {
       const parents = project.devices.filter((device) => device.driver_id === driver!.parent);
       if (parents.length === 0) {

@@ -2090,6 +2090,11 @@ impl Runtime {
                 proxies: d.manifest.proxy.iter().map(|p| p.ty.clone()).collect(),
                 origin: d.origin.clone(),
                 parent: d.manifest.driver.parent.clone(),
+                product: d.manifest.driver.product.clone(),
+                // Resolved here rather than passed through, so a driver written before `kind`
+                // existed still lands in a group instead of nowhere.
+                kind: d.manifest.kind().map(str::to_string),
+                variant_of: d.manifest.driver.variant_of.clone(),
                 devices: self
                     .project
                     .devices

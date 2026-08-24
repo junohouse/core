@@ -1,12 +1,14 @@
-/** Grouping the driver catalog by who makes it.
+/** Naming a family of drivers, and stopping its members from repeating that name.
  *
- *  A Hue bridge brings eleven drivers — a bridge, five kinds of bulb, three controls, a sensor —
- *  and they arrived as eleven rows between the Ecobee ones and the Lutron ones. The list read
- *  as a flat inventory of a warehouse rather than as the handful of *products* it actually is.
+ *  A package declares what it is called — see `DriverMeta::product` — and most do not need to,
+ *  because the drivers in one already agree: `Philips Hue Bridge` beside six `Philips Hue …`
+ *  rows agree on `Philips Hue`. That agreement is what `sharedName` finds and `withoutPrefix`
+ *  removes.
  *
- *  The vendor is the first segment of a driver id, which the registry's schema already
- *  guarantees exists: an id is `vendor.product`, and a bare one is refused. So the grouping is
- *  read off a thing that is enforced rather than guessed from names.
+ *  It is a fallback, not the answer. Where the names genuinely disagree — a `TP-Link Account`
+ *  shipping a `Tapo Dimmer Switch` — it produces one product's name for the whole family, which
+ *  is why a package can say instead. See `lib/items`, which is what the Items list groups by
+ *  now; `byVendor` below is the Drivers page's, where the subject really is who made a thing.
  */
 
 /** The words the names agree on, which for one vendor's family is its product.
@@ -99,5 +101,9 @@ export function withoutPrefix(name: string, prefix: string): string {
   for (let i = 0; i < words.length; i++) {
     if (parts[i] !== words[i]) return name;
   }
-  return parts.slice(words.length).join(" ");
+  const rest = parts.slice(words.length).join(" ");
+  // What is left of `Apple TV (IR)` under a heading reading `Apple TV` is `(IR)`, and a row
+  // labelled with a bracket is a parenthetical about a name that is no longer on screen. The
+  // brackets were doing the work the heading now does.
+  return /^\(.*\)$/.test(rest) ? rest.slice(1, -1) : rest;
 }

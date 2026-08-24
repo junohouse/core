@@ -166,6 +166,12 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
             api: 1,
             min_core: None,
             primary: false,
+            // A simulator is one contract standing in for a device, not a product on a shelf:
+            // it never reaches the catalog (see `Runtime::available_drivers`), so there is no
+            // product to name, no group to file it under and no other way in.
+            product: None,
+            kind: None,
+            variant_of: None,
             group_control: false,
             scene_control: false,
             parent: None,

@@ -470,6 +470,11 @@ fn main() -> Result<()> {
                     name: m.driver.name.clone(),
                     manufacturer: m.driver.manufacturer.clone(),
                     parent: m.driver.parent.clone(),
+                    product: m.driver.product.clone(),
+                    // Resolved, not copied — the far end must never have to guess a group out
+                    // of `proxies`, which gets every hub wrong.
+                    kind: m.kind().map(str::to_string),
+                    variant_of: m.driver.variant_of.clone(),
                     repo: repo.clone(),
                     source,
                     proxies: m.proxy.iter().map(|p| p.ty.clone()).collect(),

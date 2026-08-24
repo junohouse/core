@@ -4463,6 +4463,15 @@ fn route(
             let rt = rt.lock();
             let core_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
 
+            // Which shelf a product sits on. The proxy contracts already carry a category —
+            // `light` is lighting, `media_player` is av, `bridge` is system — so the catalog
+            // groups by a taxonomy that is declared and validated rather than by one invented
+            // here, and a new proxy joins a group without this code changing.
+            let group_of = |kind: Option<&str>| -> Option<String> {
+                let proxy = rt.proxies.get(kind?)?;
+                (!proxy.category.is_empty()).then(|| proxy.category.clone())
+            };
+
             let mut out: Vec<Value> = rt
                 .available_drivers()
                 .into_iter()
@@ -4472,6 +4481,15 @@ fn route(
                         "manufacturer": d.manufacturer, "proxies": d.proxies,
                         "version": d.version, "parent": d.parent, "devices": d.devices,
                         "where": "local", "origin": d.origin,
+                        // What product this is, what it is, and which shelf it goes on. See
+                        // `DriverMeta::product` — a catalog lists products, and neither the
+                        // name nor the class of one is readable off the driver that leads it.
+                        "product": d.product, "kind": d.kind,
+                        "group": group_of(d.kind.as_deref()),
+                        "variant_of": d.variant_of,
+                        // So the browser can keep core's own drivers out of a list of things
+                        // to buy without keeping a list of their ids.
+                        "runtime": d.runtime,
                     })
                 })
                 .collect();
@@ -4486,6 +4504,7 @@ fn route(
                     let Some(release) = core_version.as_ref().and_then(|v| e.best_for(v)) else {
                         continue;
                     };
+                    let kind = e.kind.clone().or_else(|| e.proxies.first().cloned());
                     out.push(json!({
                         "driver_id": e.id, "name": e.name, "manufacturer": e.manufacturer,
                         // The index carries this exactly so a catalog can show a product the
@@ -4496,6 +4515,16 @@ fn route(
                         "proxies": e.proxies, "version": release.version, "parent": e.parent,
                         "devices": 0, "where": "remote", "repo": e.repo,
                         "size": release.size,
+                        // The index carries these for the same reason it carries `parent`: half
+                        // of what a catalog lists is not installed, and there is no manifest
+                        // here to read them off. `kind` falls back to the first proxy for a row
+                        // published before the field existed — the same fallback the manifest
+                        // makes, made here so the browser never has to guess and never has to
+                        // know how.
+                        "product": e.product,
+                        "kind": kind, "group": group_of(kind.as_deref()),
+                        "variant_of": e.variant_of,
+                        "runtime": e.runtime,
                     }));
                 }
             }

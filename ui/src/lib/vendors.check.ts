@@ -36,17 +36,19 @@ assert.equal(withoutPrefix("Roku", "Roku"), "Roku");
 assert.equal(withoutPrefix("Ecobee Thermostat", "Philips Hue"), "Ecobee Thermostat");
 assert.equal(withoutPrefix("Screenshot", "Screen"), "Screenshot");
 assert.equal(withoutPrefix("Denon AVR", ""), "Denon AVR");
+// A parenthetical about a name that is no longer on screen loses its brackets: under `Apple
+// TV`, the row that says how this one is reached is `IR`, not `(IR)`.
+assert.equal(withoutPrefix("Apple TV (IR)", "Apple TV"), "IR");
+assert.equal(withoutPrefix("Qolsys IQ Panel (security only)", "Qolsys IQ Panel"),
+             "security only");
+// Only when the whole remainder is bracketed. A name that merely ends in one keeps them.
+assert.equal(withoutPrefix("Sony Bravia (IP) 2024", "Sony Bravia"), "(IP) 2024");
 
-// A vendor whose single root brings its family with it: the label is what the whole family
-// agrees on, not the root's own name — the bulbs under a bridge should not repeat `Philips
-// Hue`, and they cannot be asked to drop `Philips Hue Bridge` because that is not their prefix.
-const withKids = byVendor(
-  [{ id: "signify.hue.bridge", names: ["Philips Hue Bridge", "Philips Hue Color Bulb",
-                                       "Philips Hue Motion Sensor"] }],
-  (d) => d.id,
-  (d) => d.names,
-);
-assert.equal(withKids[0].label, "Philips Hue");
-assert.equal(withoutPrefix("Philips Hue Color Bulb", withKids[0].label), "Color Bulb");
+// The case the fallback is for: a bridge that brings its family with it. What they agree on is
+// the family name, not the bridge's own — and the bulbs cannot be asked to drop `Philips Hue
+// Bridge`, because that is not their prefix.
+const family = ["Philips Hue Bridge", "Philips Hue Color Bulb", "Philips Hue Motion Sensor"];
+assert.equal(sharedName(family), "Philips Hue");
+assert.equal(withoutPrefix("Philips Hue Color Bulb", sharedName(family)), "Color Bulb");
 
-console.log("vendor grouping ok");
+console.log("vendor naming ok");

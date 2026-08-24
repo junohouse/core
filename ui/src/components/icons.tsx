@@ -1,8 +1,8 @@
 import {
-  Armchair, Bath, BedDouble, Briefcase, Car, ChefHat, ChevronDown, ChevronRight, CircleDot,
-  Compass, Cpu, Dumbbell, Gamepad, Gamepad2,
-  Gauge, Lamp, Lightbulb, Link2, MonitorSpeaker, PanelsTopLeft, RadioTower, Router, Sofa,
-  ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine,
+  Armchair, Bath, BedDouble, Blinds, Briefcase, Car, ChefHat, ChevronDown, ChevronRight,
+  CircleDot, Compass, Cpu, Dumbbell, Gamepad, Gamepad2,
+  Gauge, Lamp, Lightbulb, Link2, Lock, Mic, MonitorSpeaker, PanelsTopLeft, RadioTower, Router,
+  Sofa, ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine,
   Warehouse,
 } from "lucide-react";
 import type { MouseEvent } from "react";
@@ -37,6 +37,11 @@ export function classIcon(kind: string, size = 14) {
     case "receiver": return <Volume2 {...p} />;
     case "relay": case "contact": return <Link2 {...p} />;
     case "ir_out": return <RadioTower {...p} />;
+    // Products, not just bindings: a lock and a blind lead their own packages, and without a
+    // case here they fell to the default and were drawn as speakers on the shelf.
+    case "lock": return <Lock {...p} />;
+    case "blind": return <Blinds {...p} />;
+    case "voice_speaker": return <Mic {...p} />;
     case "serial_port": return <Cpu {...p} />;
     default: return <Speaker {...p} />;
   }

@@ -69,6 +69,12 @@ type ConfirmOpts = {
  *  Here rather than built where it is needed, because a popup somebody assembles locally is
  *  a popup that looks like itself — which is how there came to be two dialog surfaces before
  *  this was one API. */
+type ChooseOpts = {
+  title: string;
+  description?: string;
+  options: { id: string; label: string; detail?: string }[];
+};
+
 type InfoOpts = {
   title: string;
   /** One line under the title. The plain-language part. */
@@ -80,12 +86,20 @@ type InfoOpts = {
 type Api = {
   ask: (o: AskOpts) => Promise<string | null>;
   confirm: (o: ConfirmOpts) => Promise<boolean>;
+  /** One of a short, known set — resolves to the chosen `id`, or `null` if it was dismissed.
+   *
+   *  Not `ask` with `options`: that is a text field that suggests, and what it returns is
+   *  whatever was typed. This is a real fork with consequences on both sides — which way a
+   *  device is reached, say — so each answer is a button carrying its own line of what it
+   *  means, and there is nothing to type. */
+  choose: (o: ChooseOpts) => Promise<string | null>;
   info: (o: InfoOpts) => void;
 };
 
 const Ctx = createContext<Api>({
   ask: async () => null,
   confirm: async () => false,
+  choose: async () => null,
   info: () => {},
 });
 
@@ -94,11 +108,13 @@ export function useDialog() {
 }
 
 type AskState = AskOpts & { resolve: (v: string | null) => void };
+type ChooseState = ChooseOpts & { resolve: (v: string | null) => void };
 type ConfirmState = ConfirmOpts & { resolve: (v: boolean) => void };
 
 export function Dialogs({ children }: { children: React.ReactNode }) {
   const [ask, setAsk] = useState<AskState | null>(null);
   const [confirmState, setConfirm] = useState<ConfirmState | null>(null);
+  const [chooseState, setChoose] = useState<ChooseState | null>(null);
   const [infoState, setInfo] = useState<InfoOpts | null>(null);
   const [value, setValue] = useState("");
   // Which suggestion the arrow keys are on; -1 is the text field itself.
@@ -119,6 +135,11 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
       new Promise((resolve) => {
         pending.current = () => resolve(false);
         setConfirm({ ...o, resolve });
+      }),
+    choose: (o) =>
+      new Promise((resolve) => {
+        pending.current = () => resolve(null);
+        setChoose({ ...o, resolve });
       }),
     // Nothing to resolve: there is no answer, only a Close.
     info: (o) => setInfo(o),
@@ -269,6 +290,41 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog.Root>
+
+      {/* A fork. Every answer is on screen at once with its consequence beside it, because
+          the point of asking is that the two are not interchangeable. */}
+      <Dialog.Root
+        open={!!chooseState}
+        onOpenChange={(open) => {
+          if (!open) {
+            pending.current?.();
+            pending.current = null;
+            setChoose(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="dlg-overlay" />
+          <Dialog.Content className="dlg">
+            <Dialog.Title className="dlg-title">{chooseState?.title}</Dialog.Title>
+            <Dialog.Description className={chooseState?.description ? "dlg-desc" : "sr-only"}>
+              {chooseState?.description ?? chooseState?.title}
+            </Dialog.Description>
+            <div className="dlg-choices">
+              {chooseState?.options.map((o) => (
+                <button key={o.id} className="dlg-choice" onClick={() => {
+                  pending.current = null;
+                  chooseState.resolve(o.id);
+                  setChoose(null);
+                }}>
+                  <span className="label">{o.label}</span>
+                  {o.detail && <span className="sub">{o.detail}</span>}
+                </button>
+              ))}
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* A dialog with nothing to decide. `AlertDialog` is the wrong primitive for that — it
           exists to interrupt — so this is the ordinary one, with the same head bar the setup

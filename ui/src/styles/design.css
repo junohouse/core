@@ -53,6 +53,11 @@
    pane is showing — otherwise there is no way to tell which of eight is being described. */
 .tw-row.marked { background:#2a4d8066; }
 .tw-row.marked.sel { background:#2a4d80; }
+/* A shelf heading in the Items list — Lighting, Audio & Video. Uppercase and small, the same
+   mark webui uses for a section, so a heading never reads as one more thing to add. */
+.tw-row.shelf { font-size:10.5px; letter-spacing:.09em; text-transform:uppercase;
+                color:var(--dim); padding-top:9px; }
+.tw-row.shelf:first-child { padding-top:4px; }
 /* The drag image for a multi-row drag. Parked off-screen: the browser snapshots it during
    `dragstart` and never shows the element itself. */
 .tw-ghost { position:fixed; top:-1000px; left:-1000px; padding:4px 9px; border-radius:5px;

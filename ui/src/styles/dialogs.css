@@ -108,6 +108,19 @@
 .dlg-opts li:hover, .dlg-opts li.on { background: var(--accent); color: #fff; }
 .dlg-row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
 
+/* A fork, one button per answer. Stacked and full width rather than side by side: each carries
+   a line saying what it means, and two of those beside each other read as a paragraph cut in
+   half. */
+.dlg-choices { display: flex; flex-direction: column; gap: 8px; padding: 14px 20px 18px; }
+.dlg-choice {
+  display: flex; flex-direction: column; gap: 3px; align-items: flex-start; text-align: left;
+  padding: 10px 12px; background: var(--bg); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 8px; cursor: pointer; font: inherit;
+}
+.dlg-choice:hover { border-color: var(--accent); }
+.dlg-choice .label { font-weight: 600; }
+.dlg-choice .sub { color: var(--dim); font-size: 0.85em; line-height: 1.4; }
+
 /* Wider than a word and narrower than the pane: these say what a drag does, not what a thing
    is called. z-index above the dialog, because a hint inside one still has to be readable. */
 .tip { z-index: 99; max-width: 260px; background: #0d0e11; color: var(--text);

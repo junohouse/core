@@ -650,6 +650,13 @@ export type Driver = {
   origin: string;
   /** Driver id of the bridge this driver's devices live behind, if any. */
   parent: string | null;
+  /** What a catalog calls the product this driver leads — see `CatalogDriver.product`. */
+  product?: string;
+  /** What that product is, as a device class — see `CatalogDriver.kind`. */
+  kind?: string;
+  /** Another way into the same hardware — see `CatalogDriver.variant_of`. Read when adding:
+   *  a product with more than one way in is a question, not a default. */
+  variant_of?: string;
   devices: number;
   readme: string | null;
   /** The driver repository's commit this build came from, when it is known. Empty for a
@@ -946,6 +953,24 @@ export type CatalogDriver = {
   origin?: string;
   repo?: string;
   size?: number;
+  /** What a catalog calls the whole product this driver leads, when that is not its own name.
+   *  A Hue package leads with a driver called `Philips Hue Bridge`; the product is Philips
+   *  Hue. Absent means the driver's name is the product's. */
+  product?: string;
+  /** What the product *is*, as a device class — the proxy the shelf should draw it as.
+   *  Resolved by core: what the manifest declared, else the proxy the driver leads with. Not
+   *  the same as `proxies[0]` for a hub, which is the whole reason it is sent. */
+  kind?: string;
+  /** Which shelf `kind` belongs on — the proxy contract's own `category`. Sent rather than
+   *  worked out here, because the contracts are core's and a new proxy must not need a change
+   *  in the browser to be filed somewhere. */
+  group?: string;
+  /** Another way into the same hardware: this driver reaches what `variant_of` reaches, over
+   *  a different wire. One product, not two rows. */
+  variant_of?: string;
+  /** How core runs it. `builtin` is core's own — a light group, the voice endpoint — which
+   *  is not something anybody adds to a house from a catalog. */
+  runtime?: string;
 };
 
 /** What is inside a package someone dropped, so they can be told before it is installed. */

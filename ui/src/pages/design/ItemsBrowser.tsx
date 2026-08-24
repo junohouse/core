@@ -5,17 +5,25 @@ import { activate, toggleIn } from "../../lib/ui";
 import { Tip, useDialog } from "../../components/Dialogs";
 import { Tabs } from "../../components/Tabs";
 import { classIcon, Twisty } from "../../components/icons";
-import { byVendor, withoutPrefix } from "../../lib/vendors";
+import { byGroup, driversOf, products, type Product } from "../../lib/items";
+import { withoutPrefix } from "../../lib/vendors";
 import { DiscoveryPanel } from "./Discovery";
 
-/** One driver in the catalog: a top-level one, or a child that comes with its parent.
+/** One driver's row.
  *
- *  A child is not draggable and cannot be picked, because it is not something anybody adds —
- *  adding the bridge is what brings it. It is listed so that searching for "bulb" finds the
- *  bridge that has them. */
-function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids, depth, under,
-                     onPlus }: {
+ *  Three kinds sit on the same rails. A **product** is the thing somebody adds. A **variant**
+ *  is the same hardware over a different wire — draggable in its own right, because an
+ *  installer who already knows they are wiring an emitter should not have to answer a question
+ *  about it. A **child** is neither: it arrives with its product, so it cannot be picked and
+ *  has no Add. It is listed so that searching for "bulb" finds the bridge that has them.
+ */
+function DriverRow({ d, name, kind, picked, setPicked, project, onMenu, child, twisty, kids,
+                     depth, onPlus, about }: {
   d: CatalogDriver;
+  /** What this row is called here, which is not always the driver's own name. */
+  name: string;
+  /** What to draw it as. A product's kind is the product's, not the lead driver's. */
+  kind: string;
   picked: string | null;
   setPicked: (id: string | null) => void;
   project: Project;
@@ -23,12 +31,12 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
   child?: boolean;
   twisty?: { open: boolean; toggle: () => void };
   kids?: number;
-  /** How deep the row sits: inside a vendor group, and again under a parent driver. */
+  /** How deep the row sits: under a shelf, and again under a product. */
   depth?: number;
-  /** The group's heading, taken off the front of the name — see `withoutPrefix`. */
-  under?: string;
   /** Add this one, exactly as the button at the foot of the panel does. */
   onPlus?: (driverId: string) => void;
+  /** Extra lines for the About dialog, over the ones every row has. */
+  about?: [string, string][];
 }) {
   const remote = d.where === "remote";
   const { info } = useDialog();
@@ -62,8 +70,8 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
         {/* What it is, from the contract it declares — the same icon the tree will draw once
             it has been added. It used to be a list of proxy names in a right-hand column,
             which is a word for a thing that has a picture. */}
-        <span className="tw-ic">{classIcon(d.proxies[0] ?? "")}</span>
-        <span className="tw-label">{withoutPrefix(d.name, under ?? "")}</span>
+        <span className="tw-ic">{classIcon(kind)}</span>
+        <span className="tw-label">{name}</span>
         {/* One dot, not a word. Whether this is already here is worth knowing at a glance and
             not worth a label on every row. */}
         {!child && <i className={"dot " + (remote ? "far" : "near")}
@@ -75,18 +83,18 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
           {!(!child && onPlus) && <span className="tw-slot" aria-hidden />}
           {!child && onPlus && (
             <Tip text={remote ? "Fetch and add to the selected room" : "Add to the selected room"}>
-              <button className="icon-btn" aria-label={`Add ${d.name}`}
+              <button className="icon-btn" aria-label={`Add ${name}`}
                       onClick={(e) => { e.stopPropagation(); onPlus(d.driver_id); }}>
                 <Plus size={14} strokeWidth={2} />
               </button>
             </Tip>
           )}
           <Tip text="What this driver is">
-            <button className="icon-btn" aria-label={`About ${d.name}`}
+            <button className="icon-btn" aria-label={`About ${name}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       info({
-                        title: d.name,
+                        title: name,
                         summary: remote
                           ? `In the registry — adding it fetches ${d.driver_id}.`
                           : `Installed${d.devices ? ` · ${d.devices} in the project` : ""}.`,
@@ -97,6 +105,7 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
                           ["Provides", d.proxies.join(", ") || "—"],
                           ...(d.parent ? [["Behind", d.parent] as [string, string]] : []),
                           ...(kids ? [["Comes with", `${kids}`] as [string, string]] : []),
+                          ...(about ?? []),
                         ],
                       });
                     }}>
@@ -109,21 +118,24 @@ function DriverRow({ d, picked, setPicked, project, onMenu, child, twisty, kids,
   );
 }
 
-/** The chips over the driver list. Any number can be on at once — see `matches`. */
-type Filter = "used" | "registry";
+/** The chips over the list. Any number can be on at once — see `matches`. */
+type Filter = "used" | "registry" | "internal";
 
 const FILTERS: { id: Filter; label: string }[] = [
   { id: "used", label: "In project" },
   { id: "registry", label: "Registry" },
+  { id: "internal", label: "Internal" },
 ];
 
-/** True when a driver satisfies *any* chip that is on — union, not intersection.
+/** True when a product satisfies *any* chip that is on — union, not intersection.
  *
  *  Intersection reads better on paper and is wrong in the hand: somebody who ticks two filters
- *  plainly means "show me both". */
-function matches(d: CatalogDriver, on: Set<Filter>): boolean {
-  return (on.has("used") && d.devices > 0)
-    || (on.has("registry") && d.where === "remote");
+ *  plainly means "show me both".
+ *
+ *  `internal` is not in here, and deliberately. The other two narrow a list of things to buy;
+ *  that one admits a different kind of thing to it — see where it is applied. */
+function matches(p: Product, on: Set<Filter>): boolean {
+  return (on.has("used") && p.devices > 0) || (on.has("registry") && p.remote);
 }
 
 export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAdd, onAdoptFound,
@@ -179,6 +191,7 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
         driver_id: d.driver_id, name: d.name, manufacturer: d.manufacturer,
         proxies: d.proxies, version: d.version, parent: d.parent,
         devices: d.devices, where: "local" as const, origin: d.origin,
+        product: d.product, kind: d.kind, variant_of: d.variant_of, runtime: d.runtime,
       })));
     }
   }, [project.drivers]);
@@ -190,56 +203,41 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
   const [filters, setFilters] = useState<Set<Filter>>(new Set());
   const toggleFilter = (f: Filter) => setFilters((prev) => toggleIn(prev, f));
 
-  const counts = useMemo(() => {
-    const all = catalog ?? [];
-    return {
-      used: all.filter((d) => d.devices > 0).length,
-      registry: all.filter((d) => d.where === "remote").length,
-    };
-  }, [catalog]);
+  // Products, not drivers. A Hue package is seven drivers and one thing to buy; an Apple TV is
+  // two drivers and one thing to buy. See `lib/items`.
+  const all = useMemo(() => products(catalog ?? []), [catalog]);
 
-  const shown = useMemo(() => {
+  const counts = useMemo(() => ({
+    used: all.filter((p) => !p.internal && p.devices > 0).length,
+    registry: all.filter((p) => !p.internal && p.remote).length,
+    internal: all.filter((p) => p.internal).length,
+  }), [all]);
+
+  const shelves = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return (catalog ?? []).filter((d) => {
-      if (filters.size > 0 && !matches(d, filters)) return false;
-      return !needle
-        || `${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`.toLowerCase().includes(needle);
+    const shown = all.filter((p) => {
+      // Core's own — a light group, the voice endpoint — are not things anybody buys, and a
+      // catalog that lists them beside Philips Hue is describing two different kinds of thing
+      // in one list. Still reachable, because they are still drivers and somebody debugging a
+      // house needs to see them.
+      if (p.internal !== filters.has("internal")) return false;
+      if (filters.size > 0 && !p.internal && !matches(p, filters)) return false;
+      // The whole product, not just its lead: searching for "bulb" has to find the bridge that
+      // brings them, and searching for "IR" has to find the Apple TV that can be reached that
+      // way. A match anywhere shows the product; the row that matched is underneath it.
+      return !needle || driversOf(p).some((d) =>
+        `${p.name} ${d.name} ${d.manufacturer} ${d.proxies.join(" ")}`
+          .toLowerCase().includes(needle));
     });
-  }, [catalog, q, filters]);
+    return byGroup(shown);
+  }, [all, q, filters]);
 
   // A Hue bulb is not a thing you add — it arrives with the bridge. Flat, the list said that
-  // in gray text on nine rows; nested, the shape says it. A driver whose parent is not in the
-  // catalog stands on its own rather than disappearing under a heading that is not there.
-  const [openDrivers, setOpenDrivers] = useState<Set<string>>(new Set());
+  // in gray text on nine rows; nested, the shape says it.
+  const [open, setOpen] = useState<Set<string>>(new Set());
   const expandAll = q.trim().length > 0;
-
-  const tree = useMemo(() => {
-    const byId = new Map((catalog ?? []).map((d) => [d.driver_id, d]));
-    const out = new Map<string, { driver: CatalogDriver; children: CatalogDriver[] }>();
-    const node = (d: CatalogDriver) => {
-      let n = out.get(d.driver_id);
-      if (!n) out.set(d.driver_id, (n = { driver: d, children: [] }));
-      return n;
-    };
-    for (const d of shown) {
-      const parent = d.parent ? byId.get(d.parent) : undefined;
-      // The parent is shown even when the search only matched the child — otherwise a hit
-      // appears under nothing, or not at all.
-      if (parent) node(parent).children.push(d); else node(d);
-    }
-    const entries = [...out.values()]
-      .map((entry) => ({ key: entry.driver.driver_id, ...entry }))
-      .sort((a, b) => a.driver.name.localeCompare(b.driver.name));
-    // One row per vendor rather than per driver. A Hue bridge brings eleven of them, and they
-    // sat between the Ecobee ones and the Lutron ones as eleven equal rows — a flat inventory
-    // where the list is really a handful of products.
-    return byVendor(
-      entries,
-      (e) => e.driver.driver_id,
-      (e) => [e.driver.name, ...e.children.map((c) => c.name)],
-    );
-  }, [shown, catalog]);
-
+  const isOpen = (key: string) => expandAll || open.has(key);
+  const toggle = (key: string) => setOpen((prev) => toggleIn(prev, key));
 
   return (
     <>
@@ -264,7 +262,8 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
       ) : (
         <>
           <div className="items-search">
-            <input placeholder="Search drivers" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input placeholder="Search products" value={q}
+                   onChange={(e) => setQ(e.target.value)} />
             {catalog && (
               <div className="chips">
                 {FILTERS.filter((f) => counts[f.id] > 0).map((f) => (
@@ -283,36 +282,27 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
             )}
           </div>
           <div className="panel-body">
-            {tree.map((group) => {
-              // A vendor with one product is left where it is: a heading over a single row is
-              // a level of nesting that hides something rather than organising it.
-              // One product: no heading, and the row keeps its whole name because nothing
-              // above it is saying half of it. Its children still lose the family prefix.
-              if (group.entries.length === 1) {
-                return driverRow(group.entries[0], 0, undefined, group.label);
-              }
-              const open = expandAll || openDrivers.has(`vendor:${group.vendor}`);
+            {shelves.map((shelf) => {
+              const key = `shelf:${shelf.group}`;
+              // Shelves start open. There are a handful of them and the whole point is to be
+              // able to see, without doing anything, that this house's lighting is two
+              // products and its AV is five.
+              const shown = !open.has(key);
               return (
-                <div key={`vendor:${group.vendor}`}>
-                  <div className="tw-row" role="treeitem" tabIndex={0} aria-expanded={open}
-                       onKeyDown={(e) => activate(e, () =>
-                         setOpenDrivers((prev) => toggleIn(prev, `vendor:${group.vendor}`)))}
-                       onClick={() =>
-                         setOpenDrivers((prev) => toggleIn(prev, `vendor:${group.vendor}`))}>
-                    <Twisty open={open} />
-                    <span className="tw-ic">
-                      {classIcon(group.entries[0].driver.proxies[0] ?? "")}
-                    </span>
-                    <span className="tw-label">{group.label}</span>
-                    <span className="tw-meta">{group.entries.length}</span>
+                <div key={key}>
+                  <div className="tw-row shelf" role="treeitem" tabIndex={0} aria-expanded={shown}
+                       onKeyDown={(e) => activate(e, () => toggle(key))}
+                       onClick={() => toggle(key)}>
+                    <Twisty open={shown} />
+                    <span className="tw-label">{shelf.title}</span>
+                    <span className="tw-meta">{shelf.items.length}</span>
                   </div>
-                  {open && group.entries.map((entry) =>
-                    driverRow(entry, 1, group.label, group.label))}
+                  {shown && shelf.items.map((p) => productRow(p))}
                 </div>
               );
             })}
             {catalog === null && <p className="hint" style={{ paddingTop: 12 }}>Loading…</p>}
-            {catalog !== null && shown.length === 0 &&
+            {catalog !== null && shelves.length === 0 &&
               <p className="hint" style={{ paddingTop: 12 }}>Nothing matches.</p>}
           </div>
         </>
@@ -320,35 +310,33 @@ export function ItemsBrowser({ project, picked, setPicked, onMenu, refresh, onAd
     </>
   );
 
-  /** One driver and whatever comes with it, at `depth` inside its vendor's group. */
-  /** `under` is the heading this row sits beneath, if any; `family` is the product name its
-   *  children sit beneath, which is the heading when there is one and this row's own name when
-   *  it is the root — a bridge at the top level still says "Philips Hue" for the bulbs under
-   *  it, and they should not repeat it. */
-  function driverRow(
-    entry: { key: string; driver: CatalogDriver; children: CatalogDriver[] },
-    depth: number,
-    under?: string,
-    family?: string,
-  ) {
-              const open = expandAll || openDrivers.has(entry.key);
-              const { driver: d, children } = entry;
-              return (
-                <div key={d.driver_id}>
-                  <DriverRow d={d} picked={picked} setPicked={setPicked} project={project}
-                             onMenu={onMenu} onPlus={onPlus} depth={depth} under={under}
-                             twisty={children.length > 0
-                               ? { open,
-                                   toggle: () =>
-                                     setOpenDrivers((prev) => toggleIn(prev, d.driver_id)) }
-                               : undefined}
-                             kids={children.length} />
-                  {open && children.map((c) => (
-                    <DriverRow key={c.driver_id} d={c} picked={picked} setPicked={setPicked}
-                               project={project} onMenu={onMenu} child depth={depth + 1}
-                               under={family ?? under} />
-                  ))}
-                </div>
-              );
+  /** One product, and underneath it the other ways in and whatever comes with it. */
+  function productRow(p: Product) {
+    const under = [...p.variants, ...p.children];
+    const shown = isOpen(p.lead.driver_id);
+    return (
+      <div key={p.lead.driver_id}>
+        <DriverRow d={p.lead} name={p.name} kind={p.kind} picked={picked} setPicked={setPicked}
+                   project={project} onMenu={onMenu} onPlus={onPlus} depth={1}
+                   twisty={under.length > 0
+                     ? { open: shown, toggle: () => toggle(p.lead.driver_id) }
+                     : undefined}
+                   kids={p.children.length}
+                   about={p.variants.length
+                     ? [["Also reachable", p.variants.map((v) => v.name).join(", ")]]
+                     : undefined} />
+        {shown && p.variants.map((v) => (
+          <DriverRow key={v.driver_id} d={v} kind={v.kind || v.proxies[0] || p.kind}
+                     name={withoutPrefix(v.name, p.name)} picked={picked} setPicked={setPicked}
+                     project={project} onMenu={onMenu} onPlus={onPlus} depth={2}
+                     about={[["Another way into", p.name]]} />
+        ))}
+        {shown && p.children.map((c) => (
+          <DriverRow key={c.driver_id} d={c} kind={c.kind || c.proxies[0] || ""}
+                     name={withoutPrefix(c.name, p.name)} picked={picked} setPicked={setPicked}
+                     project={project} onMenu={onMenu} child depth={2} />
+        ))}
+      </div>
+    );
   }
 }
