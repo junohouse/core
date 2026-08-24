@@ -456,6 +456,66 @@ fn ai_can_compose_and_edit_scene_levels_without_moving_the_light() {
 }
 
 #[test]
+fn ai_adjusting_a_borrowed_scene_builds_a_local_override() {
+    use junod::house::scene::{BorrowedScene, SceneAuthority};
+
+    let mut rt = house();
+    let light = rt.project.bindings[0].id;
+    let room = rt.project.add_room("den", "Den");
+    rt.project.assign(room, light);
+    let borrowed = rt.project.put_borrowed_scene(
+        "Tabletop",
+        vec![room],
+        Vec::new(),
+        BorrowedScene {
+            controller: 41,
+            resource: "bridge-scene-7".into(),
+            dynamic_palette: false,
+        },
+    );
+
+    let saved = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "save_scene".into(),
+            arguments: serde_json::json!({
+                "scene": "Tabletop", "name": "Tabletop", "room": "Den",
+                "lights": [{ "device": "Hall Light", "level": 27 }],
+            }),
+        },
+        &ai::Ctx::room_only(Some(room)),
+    );
+
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["forked_from_provider"], true, "{saved}");
+    assert_eq!(rt.project.scenes.len(), 2, "the provider scene is retained");
+    assert_eq!(
+        rt.project.scene(borrowed).unwrap().authority,
+        SceneAuthority::Borrowed
+    );
+    let local = rt.project.scene_named(Some(room), "Tabletop").unwrap();
+    assert_ne!(local, borrowed);
+    assert_eq!(rt.project.scene(local).unwrap().authority, SceneAuthority::Juno);
+
+    let activated = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "room_command".into(),
+            arguments: serde_json::json!({
+                "room": "Den", "command": "activate_scene",
+                "args": { "scene": "Tabletop" },
+            }),
+        },
+        &ai::Ctx::room_only(Some(room)),
+    );
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(
+        rt.state_of(light).and_then(|state| state.get("level")),
+        Some(&Value::from(27))
+    );
+}
+
+#[test]
 fn room_scene_activation_accepts_the_scene_noun_returned_by_scene_tools() {
     let mut rt = house();
     let room = rt.project.add_room("living_room", "Living Room");
