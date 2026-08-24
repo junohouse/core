@@ -478,7 +478,7 @@ fn main() -> Result<()> {
                     connections: m
                         .control
                         .iter()
-                        .map(|c| format!("{:?}", c.kind).to_lowercase())
+                        .map(|c| c.kind.as_str().to_string())
                         .collect(),
                     repo: repo.clone(),
                     source,

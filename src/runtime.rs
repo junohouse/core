@@ -2150,7 +2150,7 @@ impl Runtime {
                     .iter()
                     .map(|c| crate::driver::Connection {
                         id: c.id,
-                        kind: format!("{:?}", c.kind).to_lowercase(),
+                        kind: c.kind.as_str().to_string(),
                         name: c.name.clone(),
                         patched: c.kind.is_patched(),
                     })
