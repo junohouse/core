@@ -1,14 +1,26 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Bug, Info, ListRestart, SlidersHorizontal, XCircle } from "lucide-react";
+import { ListRestart, SlidersHorizontal } from "lucide-react";
 import { api, type DriverLogLevel, type LogEntry, type Project } from "../../api";
+import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
 import { useHouseEvents } from "../../lib/ui";
 
 type Filter = "all" | "error" | "warn" | "info" | "debug" | "trace" | "raw";
 
 const LEVELS = ["error", "warn", "info", "debug", "trace"] as const;
 
+/** One log line as the sheet holds it: the entry, plus the two things that take the whole
+ *  project to work out and would otherwise be recomputed per cell, per render, per row. */
+type Line = LogEntry & { source: string; driverName: string; time: string };
+
+const column = gridColumns<Line>();
+
 /** A compact, live operational trail. Core owns the buffer; this view only filters and renders
  * it, so a controller restart or a second browser never makes a device look quieter than it is.
+ *
+ * A spreadsheet, because that is what it is: a thousand rows of the same six fields, and the
+ * questions asked of it are spreadsheet questions — everything from this driver, everything in
+ * the last minute, sorted by level. It was a list of stacked cards that could only be read top
+ * to bottom, and a line long enough to wrap pushed the next timestamp off the fold.
  *
  * State changes are not here and are not meant to be. The house keeps a timestamped history of
  * every one of those, durably, and it answers a different question — what happened — where this
@@ -37,26 +49,59 @@ export function LogsPage({ project }: { project: Project }) {
   }, []);
   useEffect(() => { void readLevels(); }, [readLevels]);
 
-  const names = useMemo(() => new Map(project.devices.map((device) => [device.id, device.name])), [project.devices]);
-  // Which driver a line belongs to. Core attributes what it can — a driver's own lines carry
-  // the id — and the rest is the device's driver, because "everything the Hue bridge said" has
-  // to include core's own account of that bridge going quiet.
-  const driverOf = useMemo(() => {
+  const driverNames = useMemo(
+    () => new Map(drivers.map((driver) => [driver.driver_id, driver.name])), [drivers]);
+
+  // Widened once per refresh rather than per cell. Which driver a line belongs to is core's
+  // attribution where it has one — a driver's own lines carry the id — and the device's driver
+  // otherwise, because "everything the Hue bridge said" has to include core's own account of
+  // that bridge going quiet.
+  const lines = useMemo<Line[]>(() => {
+    const names = new Map(project.devices.map((device) => [device.id, device.name]));
     const byDevice = new Map(project.devices.map((device) => [device.id, device.driver_id]));
-    return (entry: LogEntry) => entry.driver ?? (entry.device === undefined ? undefined : byDevice.get(entry.device));
-  }, [project.devices]);
+    return entries.map((entry) => {
+      const driver = entry.driver ?? (entry.device === undefined ? undefined : byDevice.get(entry.device));
+      const device = entry.device === undefined ? undefined : names.get(entry.device) ?? `Device #${entry.device}`;
+      return {
+        ...entry,
+        level: normalLevel(entry.level),
+        // The device if this was about one, else the driver that said it, else core. Named in
+        // that order because "Kitchen Lamp" is what somebody is looking for, and the driver
+        // behind it is only useful when there is no device to name.
+        source: device ?? (driver ? driverNames.get(driver) ?? driver : "Core"),
+        driverName: driver ? driverNames.get(driver) ?? driver : "core",
+        time: new Date(entry.at * 1000).toLocaleTimeString([], {
+          hour: "2-digit", minute: "2-digit", second: "2-digit",
+        }),
+        // Kept on the row so the source filter below does not have to redo the attribution.
+        driver,
+      };
+    });
+  }, [driverNames, entries, project.devices]);
 
-  const shown = entries.filter((entry) => {
-    const level = normalLevel(entry.level);
-    const driver = driverOf(entry);
-    const text = `${entry.message} ${entry.target} ${entry.device === undefined ? "core" : names.get(entry.device) ?? `Device #${entry.device}`}`.toLowerCase();
-    const isRaw = entry.message.startsWith("raw ");
-    return (filter === "all" || (filter === "raw" ? isRaw : level === filter))
-      && (source === "all" || (source === "core" ? driver === undefined : driver === source))
-      && text.includes(query.toLowerCase());
-  });
+  // The pills and the source menu, which are exact choices. The search box is the grid's own
+  // free-text filter and is not repeated here.
+  const rows = useMemo(() => lines.filter((line) => {
+    const isRaw = line.message.startsWith("raw ");
+    return (filter === "all" || (filter === "raw" ? isRaw : line.level === filter))
+      && (source === "all" || (source === "core" ? line.driver === undefined : line.driver === source));
+  }), [filter, lines, source]);
 
-  return <div className="logs-page pane">
+  const columns = useMemo<GridColumns<Line>>(() => [
+    column.accessor("time", { header: "Time", size: 92, sortFn: "text" }),
+    column.accessor("level", {
+      header: "Level", size: 68,
+      cell: (info) => <b className={`log-level ${info.getValue()}`}>{info.getValue()}</b>,
+    }),
+    column.accessor("source", { header: "Source", size: 168 }),
+    column.accessor("driverName", { header: "Driver", size: 128 }),
+    // What `JUNO_LOG` filters on, which is the reason it is worth a column at all — it is the
+    // string somebody copies into an environment variable to see more of this.
+    column.accessor("target", { header: "Module", size: 176 }),
+    column.accessor("message", { header: "Message", size: 640 }),
+  ], []);
+
+  return <div className="logs-page">
     <div className="logs-head">
       <div><h2>Live logs</h2><p>Recent core, driver, and device events. New entries appear as they happen.</p></div>
       <div className="logs-head-acts">
@@ -75,13 +120,23 @@ export function LogsPage({ project }: { project: Project }) {
         <option value="core">Core only</option>
         {drivers.map((driver) => <option key={driver.driver_id} value={driver.driver_id}>{driver.name}</option>)}
       </select>
-      <input aria-label="Filter logs" placeholder="Filter messages or devices" value={query} onChange={(event) => setQuery(event.target.value)} />
+      <input aria-label="Filter logs" placeholder="Find in any column" value={query}
+             onChange={(event) => setQuery(event.target.value)} />
     </div>
-    <div className="logs-list" aria-live="polite">
-      {shown.map((entry, index) => <LogRow key={`${entry.at}-${index}-${entry.message}`} entry={entry}
-        device={entry.device === undefined ? undefined : names.get(entry.device) ?? `Device #${entry.device}`} />)}
-      {shown.length === 0 && <p className="empty">No matching recent logs.</p>}
-    </div>
+
+    <DataGrid rows={rows} columns={columns} query={query}
+      empty="No matching recent logs."
+      rowClass={(line) => `log-${line.level}${line.message.startsWith("raw ") ? " log-raw" : ""}`}
+      // The buffer is newest-first and lines arrive in bursts, so neither the timestamp nor the
+      // index is unique on its own. Both, plus the text, is — and a stable id is what keeps the
+      // selected row selected across a refresh.
+      getRowId={(line, index) => `${line.at}-${index}-${line.message}`}
+      // A message is one line in its cell, the way a spreadsheet shows one. The whole of it,
+      // wrapped, goes here — including the raw ingress frames, which are a screenful of JSON.
+      detail={(line) => <>
+        <span className="grid-formula-key">{line.time} · {line.source} · {line.target}</span>
+        <pre>{line.message}</pre>
+      </>} />
   </div>;
 }
 
@@ -141,25 +196,6 @@ function DriverLevels({ drivers, onChange }: { drivers: DriverLogLevel[]; onChan
       </div>)}
     </div>
   </div>;
-}
-
-function LogRow({ entry, device }: { entry: LogEntry; device?: string }) {
-  const level = normalLevel(entry.level);
-  const Icon = level === "error" ? XCircle : level === "warn" ? AlertTriangle
-    : level === "debug" || level === "trace" ? Bug : Info;
-  const raw = entry.message.startsWith("raw ");
-  // The device if this was about one, else the driver that said it, else core. Named in that
-  // order because "Kitchen Lamp" is what somebody is looking for and the driver behind it is
-  // only useful when there is no device to name.
-  const source = device ?? entry.driver ?? "Core";
-  return <article className={`log-row ${level} ${raw ? "raw" : ""}`}>
-    <Icon size={16} aria-hidden="true" />
-    <time>{new Date(entry.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
-    {/* The module is the title rather than a column: it is what `JUNO_LOG` filters on, so it
-        is worth being able to find, and it is not worth a column of `junod::` on every row. */}
-    <span className="log-source" title={entry.target}>{source}</span>
-    {raw ? <pre>{entry.message}</pre> : <p>{entry.message}</p>}
-  </article>;
 }
 
 function normalLevel(level: string): Exclude<Filter, "all" | "raw"> {

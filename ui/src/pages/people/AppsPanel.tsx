@@ -13,14 +13,14 @@ import { useDialog } from "../../components/Dialogs";
  *  and then had no way to get their app onto the house. */
 export function AppsPanel({ person, refresh }: {
   person: Person | null;
-  /** Re-read the household after a role or remote-access change; the page owns that list. */
+  /** Re-read the household after a remote-access change; the page owns that list. */
   refresh: () => Promise<void>;
 }) {
   const dialog = useDialog();
   const [peers, setPeers] = useState<Peer[]>([]);
   const [problem, setProblem] = useState("");
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<string | "pair" | "role" | "remote" | null>(null);
+  const [busy, setBusy] = useState<string | "pair" | "remote" | null>(null);
   const [label, setLabel] = useState("");
   const [pairing, setPairing] = useState<{ pin: string; expires: number } | null>(null);
   // Ticks the countdown below. The expiry is Core's; this only decides how it reads.
@@ -96,21 +96,6 @@ export function AppsPanel({ person, refresh }: {
     }
   }
 
-  async function setRole(role: Person["role"]) {
-    if (!person) return;
-    setBusy("role");
-    try {
-      const answer = await api.updatePerson({ ...person, role });
-      if (answer.error) throw new Error(answer.error);
-      await refresh();
-      toast.success(`${person.name} is now ${role === "owner" ? "an" : "a"} ${role}`);
-    } catch (error) {
-      toast.error(String(error));
-    } finally {
-      setBusy(null);
-    }
-  }
-
   async function setRemote(allowed: boolean) {
     if (!person) return;
     setBusy("remote");
@@ -141,13 +126,10 @@ export function AppsPanel({ person, refresh }: {
 
     {person && <>
       <div className="apps-permissions">
-        <label><span>Role</span>
-          <select value={person.role} disabled={busy !== null}
-            onChange={(event) => void setRole(event.target.value as Person["role"])}>
-            <option value="owner">Owner</option>
-            <option value="resident">Resident</option>
-            <option value="guest">Guest</option>
-          </select>
+        {/* What the role above the card already chose, said in full. Not a second control:
+            one field, one place — it is set on the identity card at the top of this person. */}
+        <label><span>What {person.role} means</span>
+          <div className="apps-role"><b>{person.role}</b></div>
           <small>{person.role === "owner"
             ? "May pair devices, manage people, and let dealers in."
             : person.role === "resident"
@@ -205,11 +187,11 @@ export function AppsPanel({ person, refresh }: {
 
       {/* Not a control, because there is nothing behind it yet: Core has no per-person
           "ask for a PIN before this" flag, and a switch that stores a preference nothing
-          enforces is worse than no switch. The codes themselves are real and live one tab
-          across. */}
-      <p className="apps-note"><KeyRound size={14} /> Requiring a PIN for individual actions is
-        not something the controller enforces yet. Codes on the Security tab are what a panel
-        checks.</p>
+          enforces is worse than no switch. The codes themselves are real, and are the next
+          panel down. */}
+      <p className="apps-note"><KeyRound size={14} /> Requiring a PIN before individual actions
+        is not something the controller enforces yet. Access codes, below, are what a security
+        panel checks.</p>
     </>}
   </section>;
 }

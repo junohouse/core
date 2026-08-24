@@ -6,6 +6,7 @@ import App from "./App";
 // named the same way its components are.
 import "./styles/base.css";
 import "./styles/dialogs.css";
+import "./styles/grid.css";
 import "./styles/design.css";
 import "./styles/graph.css";
 import "./styles/rules.css";

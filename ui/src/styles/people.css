@@ -1,4 +1,71 @@
-.people-page { max-width:1240px; margin:0 auto; }
+/* An address book: the directory down the left, whoever is picked in it filling the right.
+   Both scroll on their own — the list is a household and the card beside it is four panels. */
+.people-page { display:grid; grid-template-columns:302px minmax(0,1fr); height:100%;
+  min-height:0; overflow:hidden; }
+.contacts { display:flex; min-height:0; flex-direction:column; overflow:hidden;
+  border-right:1px solid var(--line); background:var(--side); }
+.contacts-head { display:flex; align-items:center; gap:6px; flex:none; padding:11px 11px 8px; }
+.contacts-find { display:flex; align-items:center; flex:1; gap:6px; min-width:0; margin:0;
+  padding:0 8px; border:1px solid var(--line); border-radius:7px; background:var(--bg);
+  color:var(--dim); }
+.contacts-find input { min-width:0; flex:1; height:28px; padding:0; border:0;
+  background:transparent; color:var(--text); font:inherit; font-size:11.5px;
+  text-transform:none; letter-spacing:0; }
+.contacts-find input:focus { outline:0; }
+.contacts-head .act.icon { display:grid; width:28px; height:28px; flex:none; padding:0;
+  place-items:center; }
+.contacts-sort { display:flex; align-items:center; gap:4px; flex:none; padding:0 11px 9px;
+  border-bottom:1px solid var(--line); }
+.contacts-sort > span { margin-right:2px; color:var(--dim); font-size:9px;
+  text-transform:uppercase; letter-spacing:.06em; }
+.contacts-sort button { padding:2px 9px; border:1px solid var(--line); border-radius:99px;
+  background:transparent; color:var(--dim); font:inherit; font-size:10.5px; cursor:pointer; }
+.contacts-sort button.on { color:var(--text); border-color:var(--accent); background:#6ea8ff19; }
+.contacts-list { flex:1; min-height:0; padding:5px 7px 12px; overflow:auto; }
+.contacts-list > .empty { padding:28px 10px; text-align:center; }
+/* The letter, or the role. Sticky, so the heading for the group you are scrolled into stays
+   where an address book keeps it. */
+.contacts-list h3 { position:sticky; top:0; z-index:1; margin:0; padding:7px 5px 4px;
+  background:var(--side); color:var(--dim); font-size:9.5px; font-weight:600;
+  text-transform:uppercase; letter-spacing:.08em; }
+.contact { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center;
+  gap:9px; width:100%; padding:7px 8px; border:1px solid transparent; border-radius:8px;
+  color:var(--text); background:transparent; text-align:left; cursor:pointer; }
+.contact:hover { border-color:var(--line); background:#ffffff07; }
+.contact.on { border-color:#6ea8ff66; background:#6ea8ff0c; }
+.contacts-foot { display:flex; align-items:center; gap:10px; flex:none; min-height:26px;
+  padding:0 12px; border-top:1px solid var(--line); background:var(--bar); color:var(--dim);
+  font-size:9.5px; }
+.contacts-foot .ready { color:var(--on); }
+.contacts-foot .warn { color:var(--warn); }
+
+/* One person, in full: identity, then their phones, their codes and their voice.
+   Flex rather than grid: auto grid rows inside a definite-height scroller were being sized to
+   the space available instead of to their content, which clipped every panel to the same
+   height and drew the next one over it. A column of `flex:none` children cannot do that. */
+.contact-detail { display:flex; min-height:0; flex-direction:column; gap:13px; padding:16px;
+  overflow:auto; }
+.contact-detail > * { flex:none; }
+.contact-empty { display:grid; place-items:center; align-content:center; gap:11px;
+  min-height:60vh; color:var(--dim); }
+.contact-empty p { margin:0; }
+.contact-head { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto;
+  align-items:center; gap:13px; padding:15px 17px; border:1px solid var(--line);
+  border-radius:10px; background:var(--side); }
+.contact-fields { display:grid; min-width:0; gap:2px; }
+.contact-fields input { width:100%; padding:2px 6px; border:1px solid transparent;
+  border-radius:6px; background:transparent; color:var(--text); font:inherit;
+  text-transform:none; letter-spacing:0; }
+.contact-fields input:hover:not(:disabled) { border-color:var(--line); }
+.contact-fields input:focus { border-color:var(--accent); background:var(--bg); outline:0; }
+.contact-name { font-size:17px; font-weight:600; }
+.contact-email { color:var(--dim); font-size:11.5px; }
+.contact-head .act.icon { display:grid; width:30px; height:29px; padding:0; place-items:center; }
+.contact-head .remove { color:var(--bad); }
+.contact-new .contact-new-acts { display:flex; grid-column:1/-1; gap:7px; }
+
+.person-avatar.big { width:52px; height:52px; font-size:21px; }
+
 .people-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); overflow:hidden;
   margin-bottom:13px; border:1px solid var(--line); border-radius:10px; background:var(--side); }
 .people-metrics > div { display:grid; grid-template-columns:auto 1fr auto; align-items:center; gap:8px;
@@ -11,7 +78,6 @@
 .people-metrics .warn svg,.people-metrics .warn b { color:var(--warn); }
 .people-problem { padding:9px 12px; border:1px solid #ff6b6b55; border-radius:8px;
   color:var(--bad); background:#ff6b6b0b; }
-.people-grid { display:grid; grid-template-columns:minmax(360px,.85fr) minmax(480px,1.15fr); gap:13px; }
 .people-panel { min-width:0; overflow:hidden; border:1px solid var(--line); border-radius:10px;
   background:var(--side); }
 .people-panel-title { display:flex; align-items:flex-start; justify-content:space-between; gap:12px;
@@ -116,10 +182,6 @@
 .access-create > .act { white-space:nowrap; }
 .access-days { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:5px; }
 .access-days > span { color:var(--dim); font-size:10px; }
-/* Whichever of Security, Apps and Voice is open. One column beside the household list, so a
-   tab swaps the panel rather than the page — the selected person has to stay selected. */
-.people-tab-panel { min-width:0; display:grid; align-content:start; gap:13px; }
-
 /* ---- apps: the phones signed in as this person, and what they may reach ---- */
 .apps-permissions { display:grid; grid-template-columns:1fr 1fr; gap:13px; padding:14px 17px;
   border-bottom:1px solid var(--line); }
@@ -128,9 +190,12 @@
   letter-spacing:.05em; }
 .apps-permissions small { color:var(--dim); font-size:10px; line-height:1.45;
   text-transform:none; letter-spacing:0; }
+.apps-role,
 .apps-remote > div { display:flex; align-items:center; gap:7px; min-height:29px; padding:0 9px;
   border:1px solid var(--line); border-radius:6px; background:var(--bg); }
 .apps-remote svg { flex:none; color:var(--dim); }
+.apps-role b { color:var(--text); font-size:11px; font-weight:500; text-transform:capitalize;
+  letter-spacing:0; }
 .apps-remote b { overflow:hidden; color:var(--text); font-size:11px; font-weight:500;
   text-transform:none; letter-spacing:0; text-overflow:ellipsis; white-space:nowrap; }
 .apps-pair { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:9px;
@@ -177,8 +242,12 @@
 .access-panels i.failed { color:var(--bad); }
 .access-panels i.unsupported { color:var(--warn); }
 @keyframes voice-pulse { 50% { box-shadow:0 0 0 5px #ff6b6b1a; } }
+@media(max-width:900px){
+  .people-page{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
+  .contacts{max-height:230px;border-right:0;border-bottom:1px solid var(--line)}
+}
 @media(max-width:950px){
-  .people-grid{grid-template-columns:1fr}.access-create{grid-template-columns:repeat(3,1fr)}
+  .access-create{grid-template-columns:repeat(3,1fr)}
   .apps-permissions{grid-template-columns:1fr}
 }
 @media(max-width:650px){

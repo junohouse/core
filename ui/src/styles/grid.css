@@ -1,0 +1,79 @@
+/* The spreadsheet. `DataGrid` in `components/DataGrid.tsx` — one look for every grid in the
+   app, so the next page that needs a sortable table does not invent a second one.
+
+   Gridlines on every cell rather than a rule between rows, a frozen header, a frozen numbered
+   gutter, and single-line cells. All four are what makes a dense table scannable across as
+   well as down: an eye follows a column when there is a line holding it. */
+
+.grid { display:flex; min-height:0; flex:1; flex-direction:column; overflow:hidden;
+        background:var(--bg); }
+
+/* Excel's formula bar: the selected row, in full, above the sheet. A cell shows one line of a
+   message so the rows stay a fixed height — this is where the rest of it goes, and it is the
+   only thing that makes a raw ingress frame readable in a grid at all. */
+.grid-formula { display:flex; min-height:46px; max-height:168px; flex:none; gap:10px;
+                padding:7px 12px; overflow:auto; border-bottom:1px solid var(--line);
+                background:var(--bar); }
+.grid-formula-none { color:var(--dim); font-size:11px; align-self:center; }
+.grid-formula-key { flex:none; max-width:280px; color:var(--dim); font-size:10px;
+                    line-height:1.5; overflow-wrap:anywhere; }
+.grid-formula pre { margin:0; min-width:0; flex:1; color:#dce2ed;
+                    font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
+                    white-space:pre-wrap; overflow-wrap:anywhere; }
+
+.grid-scroll { position:relative; flex:1; min-height:0; overflow:auto; }
+.grid-scroll:focus-visible { outline:1px solid var(--accent); outline-offset:-1px; }
+.grid-sheet { position:relative; min-width:100%; }
+
+.grid-head { position:sticky; top:0; z-index:3; display:flex; background:var(--bar);
+             border-bottom:1px solid var(--line); }
+.grid-cell { display:flex; align-items:center; flex:none; min-width:0; height:100%;
+             padding:0 8px; border-right:1px solid #ffffff0d;
+             font:11.5px/1 ui-monospace,SFMono-Regular,Menlo,monospace;
+             white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.grid-row .grid-cell { color:#dce2ed; }
+
+/* Column headers: the whole width is the sort button, so clicking anywhere on one sorts —
+   except the last four pixels, which are the resize strip. */
+/* `overflow:visible` against `.grid-cell`'s clip: the resize strip deliberately overhangs the
+   column boundary by half its width, and a clipped strip is a two-pixel target that a drag
+   misses and lands on the sort button instead. The button below it does its own ellipsis. */
+.grid-th { position:relative; height:29px; padding:0; overflow:visible; }
+.grid-th > button { display:flex; align-items:center; gap:5px; width:100%; height:100%;
+                    padding:0 8px; border:0; background:transparent; color:var(--dim);
+                    font:inherit; font-size:10px; text-transform:uppercase;
+                    letter-spacing:.06em; cursor:pointer; }
+.grid-th > button:hover { color:var(--text); background:#ffffff08; }
+.grid-th > button > span { overflow:hidden; text-overflow:ellipsis; }
+.grid-th > button > svg { flex:none; color:var(--accent); }
+.grid-th[aria-sort="ascending"] > button,.grid-th[aria-sort="descending"] > button { color:var(--text); }
+.grid-resize { position:absolute; top:0; right:-5px; z-index:5; width:11px; height:100%;
+               cursor:col-resize; user-select:none; }
+.grid-resize:hover,.grid-resize:active { background:var(--accent); }
+
+/* The numbered column. Frozen, like Excel's — it is what tells you where you are once the
+   sheet is scrolled sideways and the timestamp has gone off the left edge. */
+.grid-gutter { position:sticky; left:0; z-index:2; width:46px; justify-content:flex-end;
+               border-right:1px solid var(--line); background:var(--bar); color:var(--dim);
+               font-size:10px; }
+.grid-head .grid-gutter { z-index:4; }
+
+.grid-body { position:relative; width:100%; }
+.grid-row { position:absolute; top:0; left:0; display:flex; width:100%;
+            border-bottom:1px solid #ffffff08; cursor:default; }
+.grid-row:nth-child(even) { background:#ffffff03; }
+.grid-row:hover { background:#ffffff09; }
+.grid-row:hover .grid-gutter { color:var(--text); }
+/* The selected row, and its number, the way a spreadsheet marks one. */
+.grid-row.on { background:#6ea8ff16; box-shadow:inset 0 0 0 1px #6ea8ff55; }
+.grid-row.on .grid-gutter { color:#0d1420; background:var(--accent); font-weight:700; }
+
+.grid-scroll > .empty { position:sticky; left:0; padding:34px 20px; text-align:center; }
+
+.grid-status { display:flex; align-items:center; gap:14px; min-height:27px; flex:none;
+               padding:0 12px; border-top:1px solid var(--line); background:var(--bar);
+               color:var(--dim); font-size:10.5px; }
+.grid-status .link { display:inline-flex; align-items:center; gap:5px; margin-left:auto;
+                     padding:0; border:0; background:none; color:var(--dim); font:inherit;
+                     font-size:10.5px; cursor:pointer; }
+.grid-status .link:hover { color:var(--accent); }
