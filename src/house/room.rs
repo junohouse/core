@@ -758,13 +758,16 @@ impl Runtime {
             .find_map(|link| self.cec_link_of(link.from_device))
     }
 
-    /// The CEC link hanging under a screen, if it has one.
+    /// This screen's CEC line, if it has one.
+    ///
+    /// A binding on the screen itself, beside the picture and the sound — one box, one cable,
+    /// three things travelling on it. It was a child device for a day, which made a wire look
+    /// like a machine.
     pub fn cec_link_of(&self, screen: DeviceId) -> Option<BindingId> {
-        let child = self
-            .project
-            .children_of(screen)
-            .find(|d| d.driver_id == crate::builtin_drivers::cec::DRIVER_ID)?;
-        self.project.bindings_of(child.id).next().map(|b| b.id)
+        self.project
+            .bindings_of(screen)
+            .find(|b| b.proxy_type == "cec_link")
+            .map(|b| b.id)
     }
 
     /// Whether a CEC link is what drives its television, and if not, why not.
@@ -794,8 +797,7 @@ impl Runtime {
         let device = self.project.binding(binding)?.device;
 
         // Absent means on: a screen wired into a set is the common case, and a property nobody
-        // has touched should behave the way its tooltip says. Resolved through the parent, so the
-        // switch on the screen is the switch on the link.
+        // has touched should behave the way its tooltip says.
         let wanted = self.instance(device).is_none_or(|inst| {
             inst.property("Control the television over CEC")
                 .as_bool()
@@ -804,16 +806,15 @@ impl Runtime {
         if !wanted {
             return Some(CecStatus {
                 in_use: false,
-                why: "Switched off on the screen this belongs to — the television is driven some \
-                      other way."
+                why: "Switched off on this screen — the television is driven some other way."
                     .to_string(),
             });
         }
 
-        // Which set this link can actually reach: the one at the far end of its screen's lead.
-        // A link plugged into nothing drives nothing, and saying so is more use than leaving it
+        // Which set this line can actually reach: the one at the far end of this screen's lead.
+        // Plugged into nothing it drives nothing, and saying so is more use than leaving it
         // looking ready — the fix is a cable on the connections canvas, and nothing else says so.
-        let screen = self.project.device(device).and_then(|d| d.parent)?;
+        let screen = device;
         let Some(television) = self.television_at_the_end_of(screen) else {
             return Some(CecStatus {
                 in_use: false,

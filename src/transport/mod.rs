@@ -915,7 +915,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
             replies.push((device, "image_response", args));
         }
 
-        for (device, result, url, method) in fetch_all(&requests) {
+        for (device, result, url, method, health) in fetch_all(&requests) {
             match result {
                 Ok(response) => {
                     if response.status >= 400 {
@@ -942,14 +942,22 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     args.insert("url".into(), json!(url));
                     args.insert("method".into(), json!(method));
                     replies.push((device, "http_response", args));
-                    reached.push((device, true));
+                    if health {
+                        reached.push((device, true));
+                    }
                 }
                 Err(e) => {
                     problems.push(format!("{url}: {e}"));
                     // Refused, timed out, no route: the device is not there. Most drivers have
                     // no `online` key of their own, so without this a television unplugged at
                     // the wall goes on reading exactly like one that is switched off.
-                    reached.push((device, false));
+                    //
+                    // Unless the request was never about the device. A screen's audio player is
+                    // a second daemon on the same box, and with it stopped the only request core
+                    // made failed — which reported a working screen as one it could not reach.
+                    if health {
+                        reached.push((device, false));
+                    }
                 }
             }
         }
@@ -1159,7 +1167,7 @@ fn hue_write_wait(last_started: Option<std::time::Instant>, now: std::time::Inst
 
 fn fetch_all(
     requests: &[(DeviceId, &crate::driver::host::HttpRequest)],
-) -> Vec<(DeviceId, Result<HttpResponse, String>, String, String)> {
+) -> Vec<(DeviceId, Result<HttpResponse, String>, String, String, bool)> {
     // One request is the common case by far — a keypad turning on one light. Not worth a
     // thread, a spawn and a join.
     if requests.len() == 1 {
@@ -1226,7 +1234,7 @@ fn hue_write_bridge(request: &crate::driver::host::HttpRequest) -> Option<String
 fn fetch_one(
     device: DeviceId,
     request: &crate::driver::host::HttpRequest,
-) -> (DeviceId, Result<HttpResponse, String>, String, String) {
+) -> (DeviceId, Result<HttpResponse, String>, String, String, bool) {
     let hue_write = hue_write_bridge(request).is_some();
     let mut answer = Http::request(request);
     if hue_write {
@@ -1241,7 +1249,15 @@ fn fetch_one(
             answer = Http::request(request);
         }
     }
-    (device, answer, request.url.clone(), request.method.clone())
+    (
+        device,
+        answer,
+        request.url.clone(),
+        request.method.clone(),
+        // Whether this request answering says anything about the device — see
+        // `HttpRequest::reachability`. Carried out here because only the request knows.
+        request.reachability,
+    )
 }
 
 /// Hear whatever the open connections have pushed, and feed it in.

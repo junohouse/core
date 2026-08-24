@@ -6,9 +6,6 @@
 //!
 //! - [`group`] — a light group has no hardware at all. It exists because core fans a command out
 //!   to members, and a device with no driver behind it has no contract.
-//! - [`cec`] — the line from a screen to the television it is plugged into. Behind the navigator
-//!   rather than part of it: it is neither the screen nor the set, and filed as either one it
-//!   made that one read wrong.
 //! - [`navigator`] — a screen is placed, not driven. It finds core and draws the house by itself;
 //!   what it cannot know is *which room it is in*, and putting a device in a room is how that is
 //!   said everywhere else in Juno. Built in because a fresh house should not have to download a
@@ -29,7 +26,6 @@
 //! trait a plugin implements, the same contract validation, and the same discovery: a manifest
 //! here declaring `mdns` is scanned for exactly as a package's would be.
 
-pub mod cec;
 pub mod group;
 pub mod navigator;
 pub mod service;
@@ -41,7 +37,6 @@ pub mod voice;
 /// missing, and a saved house names these, so they have to be in place first.
 pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
     group::load(rt)?;
-    cec::load(rt)?;
     navigator::load(rt)?;
     service::load(rt)?;
     voice::load(rt)?;
