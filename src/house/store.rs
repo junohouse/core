@@ -2522,74 +2522,24 @@ impl Runtime {
         scratch: BTreeMap<DeviceId, BTreeMap<String, Value>>,
     ) -> Vec<String> {
         let mut problems = Vec::new();
+
+        // The one thing dropped on the way in, and it is a refusal rather than a migration: an
+        // executable memory is one `upsert_memory` will not accept — a stored "plan" the
+        // assistant would later run as commands. A build that let one through is not a reason to
+        // honour it now. See CLAUDE.md, "No migrations in the code", for why nothing else here
+        // reshapes a project, and `is_executable_memory` for what this refuses.
         let discarded_memories = project.discard_executable_memories();
         if discarded_memories > 0 {
             problems.push(format!(
-                "discarded {discarded_memories} legacy executable memor{}",
+                "discarded {discarded_memories} executable memor{}",
                 if discarded_memories == 1 { "y" } else { "ies" }
             ));
         }
-        // A shelf used to be a device with an `Apps` property, adopted into a room. It is a field
-        // on the room now — see `project::Room::shelf` — so a house set up in the day that shape
-        // existed is moved across here rather than losing its list and keeping a device whose
-        // driver is no longer installed.
-        let moved = project.absorb_shelf_devices();
-        if moved > 0 {
-            problems.push(format!(
-                "moved {moved} app shelf{} onto the room{}",
-                if moved == 1 { "" } else { "s" },
-                if moved == 1 { "" } else { "s" }
-            ));
-        }
-        // A screen's CEC line is part of the screen, not a device of its own.
-        let folded = project.fold_cec_into_screens();
-        if folded > 0 {
-            problems.push(format!(
-                "folded the CEC line into {folded} screen{}",
-                if folded == 1 { "" } else { "s" }
-            ));
-        }
 
-        // The proxy names each driver declared, so a binding built from the old device name goes
-        // back to the name its manifest gave rather than to another composed one.
-        let proxy_names: BTreeMap<String, Vec<Option<String>>> = self
-            .drivers
-            .iter()
-            .map(|(id, d)| {
-                (
-                    id.clone(),
-                    d.manifest.proxy.iter().map(|p| p.name.clone()).collect(),
-                )
-            })
-            .collect();
-        let renamed = project.rename_machine_named_navigators(&proxy_names);
-        // And the bindings of the screens themselves, which carried the device's name whether or
-        // not that name needed changing.
-        project.tidy_binding_names(
-            &proxy_names,
-            &[crate::builtin_drivers::navigator::DRIVER_ID],
-        );
-        if renamed > 0 {
-            problems.push(format!(
-                "renamed {renamed} navigator{} after the last four of its MAC",
-                if renamed == 1 { "" } else { "s" }
-            ));
-        }
         if project.settings.timezone.trim().is_empty() {
             crate::house::clock::reset();
         } else if let Err(error) = crate::house::clock::configure(&project.settings.timezone) {
             problems.push(format!("house timezone: {error}"));
-        }
-        // Early persistent simulations used the internal `dummy.device` placeholder as their
-        // driver id. Keep their exact contracts, but make the selected real driver their public
-        // identity now that simulation is a driver mode rather than a driver of its own.
-        for device in &mut project.devices {
-            if device.driver_id == crate::driver::dummy::DEVICE_DRIVER
-                && let Some(simulation) = &device.simulation
-                && self.driver_loaded(&simulation.source_driver)
-            {
-                device.driver_id = simulation.source_driver.clone();
-            }
         }
         for device in &project.devices {
             if !self.driver_loaded(&device.driver_id) {

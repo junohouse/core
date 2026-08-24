@@ -48,6 +48,26 @@ lockfile still records the exact commit, so a checked-in `Cargo.lock` pins it un
 updates deliberately. That is the right trade while the contracts are still moving. Revisit it
 when there is something to release.
 
+## No migrations in the code
+
+A project is read back as it was saved. Nothing on the load path rewrites it — no moving devices
+to a parent they should have had, no folding one device into another, no renaming what an older
+build named badly.
+
+**Why:** a house that comes back different from how it was saved is a house nobody can reason
+about. The installer who left it working sees something else on Monday, and the difference is
+attributable to no action anybody took. It is worse over time, not better: migrations are written
+for the shape of the project on the day the bug is found, they run for ever against projects
+nobody has seen, and nothing can ever prove one has finished its work — so no migration is ever
+deleted, and every future load path carries all of them.
+
+**How to apply:** fix the code that produced the bad shape so it cannot produce it again, and fix
+the houses already in it by hand, once, on the controller. If a bad shape is common enough that
+hand-fixing does not scale, that is an argument for a tool somebody runs deliberately and reads
+the output of — not for something that happens silently at every start.
+
+Loading may still *refuse* a project it cannot honour, and say why. Refusing is not rewriting.
+
 ## Before you say it works
 
 Run it. `cargo test` is the floor, not the ceiling:
