@@ -1739,7 +1739,8 @@ pub const TOOLS: &[Tool] = &[
         name: "save_scene",
         description: "Create or edit a Core scene. With no lights, captures current room state. \
                       With lights, set exact levels from 0 to 100 without changing the house. \
-                      Give scene when editing so renames preserve the same scene id.",
+                      Give scene when editing so renames preserve the same scene id. Editing a \
+                      borrowed provider scene safely creates a Core-owned local override.",
         schema: || {
             json!({ "type": "object", "properties": {
                 "scene": { "type": "string", "description": "Existing scene name or id to edit" },
@@ -2961,7 +2962,10 @@ fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             rooms.dedup();
             rooms
         });
-    let id = match existing_id {
+    let borrowed_override = existing
+        .as_ref()
+        .is_some_and(|scene| scene.authority == crate::house::scene::SceneAuthority::Borrowed);
+    let id = match existing_id.filter(|_| !borrowed_override) {
         Some(id) => match rt.project.update_scene(id, &name, rooms, steps) {
             Ok(id) => id,
             Err(error) => return json!({ "error": error }),
@@ -2969,7 +2973,11 @@ fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         None => rt.project.put_scene(&name, rooms, steps),
     };
     let scene = rt.project.scene(id).expect("a saved scene exists");
-    json!({ "ok": true, "scene": scene_result(rt, scene) })
+    json!({
+        "ok": true,
+        "scene": scene_result(rt, scene),
+        "forked_from_provider": borrowed_override,
+    })
 }
 
 fn delete_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
@@ -4638,10 +4646,12 @@ const LOCAL_COMPACT_BODY: &str = "OPERATING RULES\n\
          A corrected canonical name or alias uses a correction tool, not memory. A lasting \
          schedule stated as a household fact is memory; only a request that the house perform a \
          recurring or event-based action is an automation. A named reusable state is a scene. A \
-         one-time future change is a scheduled action. For an activity phrase such as 'Movie \
-         time', list scenes; activate a match, or save a sensible scene for that activity and then \
-         activate it. Later activity adjustments save and reactivate that same scene instead of \
-         improvising unrelated individual device changes or memory.\n\
+         one-time future change is a scheduled action. For a short named activity or mode, list \
+         scenes; activate a match, or make a conservative current-room arrangement from live \
+         capabilities, save it under that activity name, and activate it. For screen activities, \
+         dim useful lighting rather than blacking out the room, and never invent an app or source. \
+         Later adjustments save that same scene instead of becoming unrelated device changes or \
+         memory.\n\
          For a successful visual change, silence is valid when the caller requests minimal output.\n\
          \n";
 
@@ -4823,15 +4833,19 @@ const AUTOMATION_GUARDRAIL: &str = "AUTOMATION PROPOSALS\n\
          \n";
 
 const SCENE_GUIDANCE: &str = "SCENES\n\
-         Short household moments such as 'movie time', 'dinner time', 'reading time', or 'wind \
-         down' are scene intent, not requests for people to configure individual fixtures. Read \
-         list_scenes first. If a matching scene exists, activate it. If none exists, create a \
-         sensibly named scene with save_scene from the current room, activity, time, recognized \
-         speaker and house context, then activate it immediately. The person should never have \
-         to choose percentages or explain that this is a scene.\n\
+         A short named household activity, mode, mood, or reusable multi-device state is scene \
+         intent, not a request for people to configure fixtures. This is a structural rule, not a \
+         list of special activity names. Read list_scenes first. If a matching scene exists, \
+         activate it. If none exists, make a conservative arrangement from live capabilities and \
+         context, save it under the person's activity name, and activate it immediately. For a \
+         screen activity, dim useful lighting rather than making the room completely dark; do not \
+         invent an app, input, or device. The person should not have to choose percentages or say \
+         the word scene.\n\
          If they adjust the result — 'cozier', 'leave the hall dark', 'more light by the sofa' — \
-         update that same scene with save_scene and apply the revised scene. This is a canonical \
-         scene edit, not a one-off workaround and not a memory. Preserve unrelated scene steps.\n\
+         update that same scene with save_scene and apply the revised scene. A borrowed provider \
+         scene is recalled as-is; an adjustment forks it into a Core-owned override without \
+         writing back to the provider. This is a canonical edit, not a one-off workaround or \
+         memory. Preserve unrelated scene steps.\n\
          \n";
 
 const MEMORY_GUIDANCE: &str = "MEMORY\n\

@@ -199,18 +199,25 @@ impl Project {
         let wanted = name.trim().to_lowercase();
         let matches =
             |s: &&Scene| s.title.to_lowercase() == wanted || s.key.to_lowercase() == wanted;
-        // One naming this room wins a tie. Two scenes called "Bright" — one covering here, one
-        // covering the house — is not a mistake, and the nearer one is what somebody standing in
-        // the room meant.
+        // One naming this room wins a tie. Within the same scope, a Juno-owned scene wins over a
+        // borrowed provider scene of the same spoken name. That is the portable override path:
+        // adjusting a Hue/Lutron/etc. scene creates a Core scene without mutating the provider,
+        // and subsequent spoken activation must recall the adjusted local version.
         room.and_then(|r| {
             self.scenes
                 .iter()
-                .find(|s| s.rooms.contains(&r) && matches(s))
+                .find(|s| {
+                    s.rooms.contains(&r) && matches(s) && s.authority == SceneAuthority::Juno
+                })
+                .or_else(|| self.scenes.iter().find(|s| s.rooms.contains(&r) && matches(s)))
         })
         .or_else(|| {
             self.scenes
                 .iter()
-                .find(|s| s.rooms.is_empty() && matches(s))
+                .find(|s| {
+                    s.rooms.is_empty() && matches(s) && s.authority == SceneAuthority::Juno
+                })
+                .or_else(|| self.scenes.iter().find(|s| s.rooms.is_empty() && matches(s)))
         })
         .map(|s| s.id)
     }
@@ -540,4 +547,30 @@ pub fn to_json(scene: &Scene) -> Value {
             "args": s.args,
         })).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_adjustment_overrides_a_same_named_provider_scene() {
+        let mut project = Project::default();
+        let borrowed = project.put_borrowed_scene(
+            "Tabletop",
+            vec![7],
+            Vec::new(),
+            BorrowedScene {
+                controller: 11,
+                resource: "provider-scene".into(),
+                dynamic_palette: false,
+            },
+        );
+        let local = project.put_scene("Tabletop", vec![7], Vec::new());
+
+        assert_ne!(borrowed, local);
+        assert_eq!(project.scene_named(Some(7), "Tabletop"), Some(local));
+        assert_eq!(project.scene(local).unwrap().authority, SceneAuthority::Juno);
+        assert_eq!(project.scene(borrowed).unwrap().authority, SceneAuthority::Borrowed);
+    }
 }
