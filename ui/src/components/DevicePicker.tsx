@@ -2,7 +2,11 @@ import { useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import type { Binding, Device, Project } from "../api";
 import { classIcon } from "./icons";
+import { titled } from "./Tabs";
 import { roomOf } from "../lib/project";
+
+/** "media_player" read out loud, matching how everything else in this picker is said. */
+const kindTitle = (kind: string) => titled(kind.replace(/_/g, " "));
 
 /** What one row says.
  *
@@ -66,6 +70,9 @@ export function DevicePicker({
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
+  // Which row arrow keys are on, into the flat list built below — reset whenever the list
+  // itself changes shape, so a stale index from a wider search doesn't land on the wrong row.
+  const [focus, setFocus] = useState(0);
 
   // Every binding worth offering, with the device and room it belongs to. Built once per open
   // rather than per row: a house with four hundred bindings is a list a filter runs over, not a
@@ -97,6 +104,19 @@ export function DevicePicker({
 
   const chosen = rows.find((r) => r.binding.id === value);
 
+  // Arrow keys move over this, Enter picks whatever it lands on — the same flattening the
+  // room headings already do, plus the clear row at the front when there is one. Built fresh
+  // each render rather than memoized: a house big enough for this to matter is a house big
+  // enough that `rows` above already recomputed too.
+  const flat = [...(clearable ? [null] : []), ...grouped.flatMap((g) => g.rows)];
+  const focusedIndex = Math.min(focus, Math.max(flat.length - 1, 0));
+  const isFocused = (entry: (typeof flat)[number]) => flat[focusedIndex] === entry;
+
+  const pick = (entry: (typeof flat)[number]) => {
+    onPick(entry ? entry.binding.id : null);
+    setOpen(false);
+  };
+
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Trigger asChild>
@@ -114,15 +134,30 @@ export function DevicePicker({
           // somebody starts typing.
           e.preventDefault();
           (e.currentTarget as HTMLElement).querySelector("input")?.focus();
+          setFocus(0);
         }}>
           <Dialog.Title className="dlg-title">{label ?? "Choose a device"}</Dialog.Title>
           <input className="picker-search" type="search" value={q} spellCheck={false}
-                 placeholder="Search devices…" onChange={(e) => setQ(e.target.value)} />
+                 placeholder="Search devices…"
+                 onChange={(e) => { setQ(e.target.value); setFocus(0); }}
+                 onKeyDown={(e) => {
+                   if (e.key === "ArrowDown") {
+                     e.preventDefault();
+                     setFocus((f) => Math.min(f + 1, flat.length - 1));
+                   } else if (e.key === "ArrowUp") {
+                     e.preventDefault();
+                     setFocus((f) => Math.max(f - 1, 0));
+                   } else if (e.key === "Enter" && flat.length > 0) {
+                     e.preventDefault();
+                     pick(flat[focusedIndex]);
+                   }
+                 }} />
 
           <div className="picker-list">
             {clearable && (
-              <button className={`picker-row${value === null ? " on" : ""}`}
-                      onClick={() => { onPick(null); setOpen(false); }}>
+              <button className={`picker-row${value === null ? " on" : ""}${isFocused(null) ? " focused" : ""}`}
+                      ref={(el) => { if (isFocused(null)) el?.scrollIntoView({ block: "nearest" }); }}
+                      onClick={() => pick(null)}>
                 <span className="picker-name dim">{clearLabel}</span>
               </button>
             )}
@@ -131,15 +166,17 @@ export function DevicePicker({
                 <div className="picker-room">{g.room}</div>
                 {g.rows.map((r) => (
                   <button key={r.binding.id}
-                          className={`picker-row${r.binding.id === value ? " on" : ""}`}
-                          onClick={() => { onPick(r.binding.id); setOpen(false); }}>
+                          className={`picker-row${r.binding.id === value ? " on" : ""}${isFocused(r) ? " focused" : ""}`}
+                          ref={(el) => { if (isFocused(r)) el?.scrollIntoView({ block: "nearest" }); }}
+                          onClick={() => pick(r)}>
                     <span className="picker-ic">{classIcon(r.binding.kind, 13)}</span>
                     <span className="picker-name">{r.name}</span>
-                    {/* What it is, and what it last said. The kind is why it is in this list at
-                        all, and the state is how somebody tells two identical televisions apart
-                        without walking into the room. */}
-                    <span className="tag">{r.binding.kind}</span>
-                    <span className="picker-state">{r.binding.state}</span>
+                    {/* What it is, and what it last said, together — the kind is why it is in
+                        this list at all, and the state is how somebody tells two identical
+                        televisions apart without walking into the room. */}
+                    <span className="picker-meta">
+                      {kindTitle(r.binding.kind)}{r.binding.state ? ` · ${r.binding.state}` : ""}
+                    </span>
                   </button>
                 ))}
               </div>
