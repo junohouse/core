@@ -43,6 +43,23 @@ has --data    || args+=(--data data)
 has --drivers || args+=(--drivers drivers)
 has --demo || has --channel || args+=(--channel beta)
 
+# A developer's checkout, or a copy of the source that happens to be on disk?
+#
+# `git ls-remote` is the question actually worth asking: this is a repository *and* its remote
+# answers us. A tarball, a container build context, or a checkout on a box with no credentials
+# all fail it, and all three are cases where offering to pull would be a button that only ever
+# reports an error.
+#
+# What it buys is `--features devtools` — see `src/dev.rs`: /dev/status and /dev/update, and the
+# badge beside the notification bell that reads them. A controller in a house is built without
+# it and does not contain any of it.
+dev=()
+if git rev-parse --git-dir >/dev/null 2>&1 && git ls-remote --quiet origin HEAD >/dev/null 2>&1
+then
+    dev=(--features devtools)
+    echo "dev tools on — the configurator can pull and restart this checkout"
+fi
+
 # `juno-ui` is built, not run: `junod` starts it itself, from beside its own binary. Building
 # it first is what stops the controller coming up next to a configurator from last week — or
 # printing "no configurator beside this binary" on a fresh checkout.
@@ -94,4 +111,29 @@ done
 # `junod` shuts down gracefully on SIGINT and SIGTERM, which runs the guard that kills the
 # configurator, and the configurator exits by itself if it is ever orphaned anyway. Nothing
 # here has to know their pids, and none of it depends on being run from a terminal.
-exec cargo run --bin junod -- run "${args[@]}"
+if [ ${#dev[@]} -eq 0 ]; then
+    exec cargo run --bin junod -- run "${args[@]}"
+fi
+
+# A dev checkout, where the configurator's Update button pulls and then asks the controller to
+# exit 75 — "the pull landed, build it and come back up". `exec` cannot come back, so this waits
+# instead, and rebuilds everything a pull could have changed before starting again: the bundle,
+# the configurator, and the controller itself.
+#
+# The `exec` above is still the right thing when there is nothing that can ask for this. What it
+# was for is signals, and that survives: a terminal signals its whole foreground process group,
+# so a Ctrl-C reaches the controller directly with this script beside it rather than in front of
+# it. The controller shuts down gracefully on it and exits non-75, which ends the loop.
+while :; do
+    # `set +e` around it because a non-zero exit is the thing being read, and under `set -e` the
+    # script would end on the line before the one that decides what it meant.
+    set +e
+    cargo run --bin junod "${dev[@]}" -- run "${args[@]}"
+    code=$?
+    set -e
+    [ "$code" = 75 ] || exit "$code"
+
+    echo "rebuilding on what was just pulled…"
+    npm --prefix ui run build --silent
+    cargo build --bin juno-ui
+done

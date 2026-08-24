@@ -5,6 +5,10 @@ import { useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
 import { Notifications, ADOPT_FROM_HUB_EVENT, SHOW_DISCOVERY_EVENT } from "./components/Notifications";
+// The developer badge: whether this checkout is behind, and the button that pulls. Everything it
+// is lives in `dev/`, and it draws nothing unless the controller was built with `--features
+// devtools` — see `dev/DevUpdate.tsx`. This line is its only tie to the app.
+import { DevUpdate } from "./dev/DevUpdate";
 import type { AiConfigurationView } from "./pages/ai/AiConfigurationPage";
 import logo from "./juno-logo.svg";
 
@@ -130,6 +134,7 @@ export default function App() {
           </button>
         ))}
         <span className="grow" />
+        <DevUpdate />
         <Notifications />
       </div>
 

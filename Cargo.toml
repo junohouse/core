@@ -23,6 +23,14 @@ edition = "2024"
 description = "Juno automation core"
 publish = false
 
+[features]
+# Pull-and-restart from the configurator: `src/dev.rs`, and the badge beside the notification
+# bell that reads it. Off by default and never enabled for a container or a house — `run.sh`
+# turns it on when, and only when, the checkout it is starting is a git repository whose remote
+# answers. The feature is the boundary: without it those routes are not compiled, so there is no
+# git command in a controller in somebody's home to be wrong about.
+devtools = []
+
 [dependencies]
 # Core and its contracts are one coordinated workspace change. The container build takes the
 # Juno workspace root as its context so it compiles these exact local contracts too; otherwise a

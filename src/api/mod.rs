@@ -2415,6 +2415,14 @@ fn route(
         return answer;
     }
 
+    // A developer's checkout, asked whether it is behind and told to pull. Not compiled into a
+    // controller in a house — see `crate::dev`, which is the only place any of it lives. This
+    // is the whole of its contact with the rest of core, and it is deliberately three lines.
+    #[cfg(feature = "devtools")]
+    if let Some(answer) = crate::dev::route(rt, method, path) {
+        return answer;
+    }
+
     match (method, path) {
         ("GET", "/health") => json!({ "ok": true }),
 

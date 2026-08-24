@@ -53,6 +53,11 @@ pub mod api;
 #[path = "builtin-drivers/mod.rs"]
 pub mod builtin_drivers;
 pub mod demo;
+// A developer's checkout, pulling and restarting itself from the configurator. Compiled only
+// when `run.sh` finds a git repository with a remote that answers, so a controller in a house
+// does not contain it at all — see `dev`.
+#[cfg(feature = "devtools")]
+pub mod dev;
 pub mod discovery;
 pub mod driver;
 pub mod floorplan;

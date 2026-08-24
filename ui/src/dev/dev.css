@@ -1,0 +1,17 @@
+/* The developer badge. Imported by the component itself rather than from `main.tsx`, so that
+   nothing in the app's own stylesheet list has to know this folder exists.
+
+   Almost everything is borrowed from `.notify-*` in base.css — same bar, same dropdown, same
+   surface. What is here is only what differs. */
+
+/* Amber when there is uncommitted work: nothing is wrong, but the Update button is not coming
+   until somebody deals with it, and that is worth seeing without opening the panel. */
+.tabs button.dev-badge.dirty { color: var(--warn); }
+
+.dev-panel .notify-item p { margin: 3px 0 7px; }
+.dev-files { margin: 0 0 8px; padding: 0; list-style: none; max-height: 40vh; overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+  color: var(--dim); }
+.dev-files li { padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dev-busy { color: var(--accent); }
+.dev-error { color: var(--bad); white-space: pre-wrap; }
