@@ -197,7 +197,8 @@ impl DriverModule for Navigator {
             .and_then(Value::as_str)
             .unwrap_or("start")
         {
-            "adopt" => adopt(state, input),
+            "adopt" => probe(state, input),
+            "probed" => adopt(state, input),
             _ => offer_screens(state),
         }
     }
@@ -629,6 +630,64 @@ pub fn short_id(mac: &str) -> Option<String> {
     (hex.len() >= 4).then(|| hex[hex.len() - 4..].to_uppercase())
 }
 
+/// Ask the screen whether it is there, before offering to add it.
+///
+/// This flow had no probe, on the reasoning that `_junoui._tcp` is Juno's own service type and
+/// the advert had already said everything adoption needed. Which was true of the *advert* and not
+/// of the screen: mDNS caches, a record outlives the Pi that published it by minutes, and an
+/// address typed by hand has no advert behind it at all. So a screen that was off, or never
+/// there, was added anyway — a device in the tree that has never worked and says nothing about
+/// why.
+///
+/// Its own web server, because that is the half a screen cannot do without: `juno-osd` serves the
+/// bundle on this port, and a Pi answering here is a Pi with a screen on it. The CEC agent and
+/// the audio player are separate daemons that can each be stopped without the screen being gone,
+/// which is the whole reason this is not either of them.
+fn probe(state: &Value, input: &Args) -> (SetupStep, Value) {
+    let address = chosen_address(state, input);
+    if address.is_empty() {
+        return (
+            SetupStep::Failed {
+                reason: "no address for the screen".into(),
+            },
+            Value::Null,
+        );
+    }
+    let host = address.split(':').next().unwrap_or(&address).to_string();
+    let mut next = state.clone();
+    if let Some(map) = next.as_object_mut() {
+        map.insert("phase".into(), json!("probed"));
+        // Carried, because the answer comes back as a fetch result and the address is not in it.
+        map.insert("address".into(), json!(address));
+    }
+    (
+        SetupStep::Fetch {
+            request: driver_sdk::HttpRequest::new("GET", format!("http://{host}:{SCREEN_PORT}/")),
+            note: format!("asking {host} whether it is a screen"),
+        },
+        next,
+    )
+}
+
+/// Where `juno-osd` serves the bundle. The screen's own web server, on the port its manifest
+/// already declares as the transport.
+const SCREEN_PORT: u16 = 8080;
+
+/// The address chosen at the picker, or typed into it.
+fn chosen_address(state: &Value, input: &Args) -> String {
+    input
+        .get("address")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .get("address")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
 fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
     let address = input
         .get("address")
@@ -646,6 +705,30 @@ fn adopt(state: &Value, input: &Args) -> (SetupStep, Value) {
         return (
             SetupStep::Failed {
                 reason: "no address for the screen".into(),
+            },
+            Value::Null,
+        );
+    }
+
+    // What the probe found. Nothing on the port is the answer that matters — a screen that is off
+    // or was never there — and it is refused rather than added, because a device in the tree that
+    // has never worked and says nothing about why is worse than not having added it.
+    //
+    // Any answer at all counts. A 404 is a web server saying it has no `/`, which is a Pi with
+    // `juno-osd` running on it; what a screen that is not there gives is a refused connection.
+    let status = input.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status == 0 {
+        let why = input
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("nothing answered");
+        return (
+            SetupStep::Failed {
+                reason: format!(
+                    "{address} did not answer on port {SCREEN_PORT}: {why}. That is where a Juno \
+                     screen serves its own page, so either it is switched off, `juno-osd` is not \
+                     running on it, or this is not a screen."
+                ),
             },
             Value::Null,
         );
@@ -789,7 +872,14 @@ mod tests {
         let mut input = Args::new();
         input.insert("address".into(), json!("junoui-b827eba77295.local"));
 
-        let (step, _) = adopt(&state, &input);
+        // The screen is asked whether it is there before it is offered.
+        let (step, state) = probe(&state, &input);
+        assert!(
+            matches!(&step, SetupStep::Fetch { request, .. } if request.url.ends_with(":8080/")),
+            "expected a probe of the screen's own web server, got {step:?}"
+        );
+
+        let (step, _) = adopt(&state, &answered(200));
         let SetupStep::Done { devices, .. } = step else {
             panic!("expected Done, got {step:?}");
         };
@@ -812,12 +902,48 @@ mod tests {
         let mut input = Args::new();
         input.insert("address".into(), json!("10.0.0.44"));
 
-        let (step, _) = adopt(&state, &input);
+        let (_, state) = probe(&state, &input);
+        // A 404 is a web server saying it has no `/`, which is a Pi with `juno-osd` on it.
+        let (step, _) = adopt(&state, &answered(404));
         let SetupStep::Done { devices, .. } = step else {
             panic!("expected Done, got {step:?}");
         };
         assert_eq!(devices[0].properties["MAC"], json!(""));
         assert_eq!(devices[0].verified, "announced itself at 10.0.0.44");
+    }
+
+    /// A screen that does not answer is refused rather than added.
+    ///
+    /// mDNS caches: a record outlives the Pi that published it by minutes, and an address typed
+    /// by hand has no advert behind it at all. Adding one anyway put a device in the tree that
+    /// had never worked and said nothing about why.
+    #[test]
+    fn a_screen_that_does_not_answer_is_not_adopted() {
+        let state = json!({ "phase": "adopt" });
+        let mut input = Args::new();
+        input.insert("address".into(), json!("10.0.0.44"));
+        let (_, state) = probe(&state, &input);
+
+        let mut refused = Args::new();
+        refused.insert("status".into(), json!(0));
+        refused.insert("error".into(), json!("io: Connection refused"));
+        let (step, _) = adopt(&state, &refused);
+
+        let SetupStep::Failed { reason } = step else {
+            panic!("expected Failed, got {step:?}");
+        };
+        assert!(reason.contains("10.0.0.44"), "the reason names the address: {reason}");
+        assert!(
+            reason.contains("Connection refused"),
+            "and says what happened rather than only that something did: {reason}"
+        );
+    }
+
+    /// What core hands back after a `Fetch`.
+    fn answered(status: u64) -> Args {
+        let mut input = Args::new();
+        input.insert("status".into(), json!(status));
+        input
     }
 
     #[test]
