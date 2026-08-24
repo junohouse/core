@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Toaster } from "sonner";
 import { api, type LogEntry, type Project, type SpatialPreview } from "./api";
-import { useHouseEvents } from "./lib/ui";
+import { useControllerDown, useHouseEvents } from "./lib/ui";
 import { Dialogs } from "./components/Dialogs";
 import { PackageDropZone } from "./components/PackageDropZone";
 import { Notifications, ADOPT_FROM_HUB_EVENT, SHOW_DISCOVERY_EVENT } from "./components/Notifications";
@@ -25,7 +25,6 @@ const SystemDesign = lazy(() => import("./pages/design/SystemDesign").then((m) =
 const DriversPage = lazy(() => import("./pages/drivers/DriversPage").then((m) => ({ default: m.DriversPage })));
 const AutomationsPage = lazy(() => import("./pages/automations/AutomationsPage").then((m) => ({ default: m.AutomationsPage })));
 const LogsPage = lazy(() => import("./pages/logs/LogsPage").then((m) => ({ default: m.LogsPage })));
-const HouseSettingsPage = lazy(() => import("./pages/settings/HouseSettingsPage").then((m) => ({ default: m.HouseSettingsPage })));
 const WorldModelPage = lazy(() => import("./pages/world/WorldModelPage").then((m) => ({ default: m.WorldModelPage })));
 const NetworkPage = lazy(() => import("./pages/network/NetworkPage").then((m) => ({ default: m.NetworkPage })));
 const PeoplePage = lazy(() => import("./pages/people/PeoplePage").then((m) => ({ default: m.PeoplePage })));
@@ -36,8 +35,10 @@ import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simul
 // Drivers and Discovery both live in the System Design panel now: choosing a driver
 // and finding the hardware it drives are the same job, and were two tabs away from
 // each other and from the room you were putting it in.
+// House Settings is not here: a house's name, position, clock and backup are properties of the
+// project, and they live on the Project selection in System Design — see `ProjectProperties`.
 type View = "design" | "world" | "scenes" | "automations" | "ai" | "people" | "network"
-  | "drivers" | "logs" | "settings";
+  | "drivers" | "logs";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
@@ -54,7 +55,6 @@ const VIEWS: { id: View; label: string }[] = [
   // are about the machinery rather than about the house.
   { id: "drivers", label: "Drivers" },
   { id: "logs", label: "Logs" },
-  { id: "settings", label: "House Settings" },
 ];
 
 export default function App() {
@@ -71,6 +71,13 @@ export default function App() {
   // Bumped rather than set true: pressing Show on a second notification while the pane is
   // already open still has to be a request, and a boolean that is already true is not one.
   const [showDiscovery, setShowDiscovery] = useState(0);
+  // The controller stopped answering *after* this page loaded — the case `Unreachable` below
+  // never saw, because it only ever drew when the very first read failed.
+  const down = useControllerDown();
+  const [ignoreDown, setIgnoreDown] = useState(false);
+  // Dismissing is for this outage only. When the stream comes back the card is armed again, so
+  // "I know, I am restarting it" does not turn into silence the next time it matters.
+  useEffect(() => { if (!down) setIgnoreDown(false); }, [down]);
 
   const refresh = useCallback(async () => {
     try {
@@ -167,9 +174,7 @@ export default function App() {
             ? <NetworkPage />
             : view === "drivers"
             ? <DriversPage />
-            : view === "logs"
-            ? <LogsPage project={project} />
-            : <HouseSettingsPage project={project} refresh={refresh} />}
+            : <LogsPage project={project} />}
         </Suspense>
       </div>
 
@@ -181,6 +186,11 @@ export default function App() {
         <LatestEvent project={project} />
         <span style={{ marginLeft: "auto" }}>{error ? "reconnecting…" : "connected"}</span>
       </footer>
+      {down && !ignoreDown && <Unreachable overlay retry={refresh}
+        title="Lost the controller"
+        lede="This page is still showing what the house looked like when the connection dropped. Nothing on it is live."
+        says="The house event stream stopped answering."
+        onDismiss={() => setIgnoreDown(true)} />}
       <PackageDropZone refresh={refresh} />
       {/* Dark to match the configurator; rich colors so a failure reads as one at a glance. */}
       <Toaster theme="dark" richColors position="bottom-right" closeButton />
@@ -200,7 +210,20 @@ export default function App() {
  *  until somebody thought to reload the page. Now the page that says it cannot reach the
  *  controller is the page that notices when it can.
  */
-function Unreachable({ says, retry }: { says: string; retry: () => Promise<void> }) {
+function Unreachable({ says, retry, overlay = false, title = "No controller behind this page",
+                      lede = "The configurator is running — it is what drew this. What it forwards to did not answer.",
+                      onDismiss }: {
+  says: string;
+  retry: () => Promise<void>;
+  /** Over a page that already loaded, rather than instead of one that never did. */
+  overlay?: boolean;
+  title?: string;
+  lede?: string;
+  /** Offered only on the overlay: a controller being restarted deliberately — a driver
+   *  install, a dev rebuild — should not lock somebody out of reading the tree in front of
+   *  them for a minute. */
+  onDismiss?: () => void;
+}) {
   const [tries, setTries] = useState(0);
   useEffect(() => {
     // Every two seconds. A controller comes back in the time a build takes, and nothing here
@@ -210,25 +233,27 @@ function Unreachable({ says, retry }: { says: string; retry: () => Promise<void>
   }, [retry]);
 
   return (
-    <div className="downed">
+    <div className={overlay ? "downed overlay" : "downed"} role={overlay ? "alertdialog" : undefined}>
       <div className="downed-card">
         <img className="downed-logo" src={logo} alt="Juno" />
-        <h1>No controller behind this page</h1>
-        <p className="lede">
-          The configurator is running — it is what drew this. What it forwards to did not
-          answer.
-        </p>
+        <h1>{title}</h1>
+        <p className="lede">{lede}</p>
         <p className="downed-said">{says}</p>
-        <p className="downed-how">Start one from the repository:</p>
-        <pre className="downed-cmd">./run.sh</pre>
-        <p className="downed-how">
-          or, if this house runs in Docker: <code>docker compose up -d core</code>
-        </p>
+        {/* Only when there was never one. Over a page that has been working all afternoon,
+            "start a controller from the repository" is advice about a different problem. */}
+        {!overlay && <>
+          <p className="downed-how">Start one from the repository:</p>
+          <pre className="downed-cmd">./run.sh</pre>
+          <p className="downed-how">
+            or, if this house runs in Docker: <code>docker compose up -d core</code>
+          </p>
+        </>}
         <div className="downed-foot">
           <span className="downed-spin"><i className="spin" />Retrying…</span>
           <button className="act" onClick={() => { setTries((n) => n + 1); void retry(); }}>
             Try now
           </button>
+          {onDismiss && <button className="act" onClick={onDismiss}>Dismiss</button>}
         </div>
         {/* Counted, because "retrying" that has been saying so for five minutes is a different
             situation from one that started ten seconds ago, and only the number says which. */}

@@ -1,4 +1,5 @@
 import type { Project } from "../../api";
+import { SubNav } from "../../components/Tabs";
 import { CommandTesterPage } from "../commands/CommandTesterPage";
 import { AiTestsPage } from "../ai-tests/AiTestsPage";
 import { MemoryPage } from "../memory/MemoryPage";
@@ -19,23 +20,13 @@ export function AiConfigurationPage({
   page: AiConfigurationView;
   setPage: (page: AiConfigurationView) => void;
 }) {
-  return <section className="ai-configuration">
-    <nav className="ai-configuration-nav" aria-label="AI configuration pages">
-      <div className="ai-configuration-title">
-        <b>AI Configuration</b>
-        <span>Inspect commands, validate behavior, and manage durable knowledge.</span>
-      </div>
-      <div className="ai-configuration-pages">
-        {AI_CONFIGURATION_PAGES.map((item) => <button
-          key={item.id}
-          className={page === item.id ? "on" : ""}
-          aria-current={page === item.id ? "page" : undefined}
-          onClick={() => setPage(item.id)}
-        >{item.label}</button>)}
-      </div>
+  return <section className="subpage">
+    <SubNav title="AI Configuration"
+      detail="Inspect commands, validate behavior, and manage durable knowledge."
+      tabs={AI_CONFIGURATION_PAGES} value={page} onChange={setPage}>
       <ApiKeySubmit />
-    </nav>
-    <div className="ai-configuration-content">
+    </SubNav>
+    <div className="subpage-body">
       {page === "system"
         ? <SystemPromptPage project={project} />
         : page === "commands"

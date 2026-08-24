@@ -14,7 +14,7 @@ import type {
   AiTurn, AiConversation, AiSystemDocument, AiSystemTool, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
-  Sighted, SystemStats, Agents, Person, AccessCode, AccessCodes, AiHealth, ReasoningHealth, VoicePosition,
+  Sighted, SystemStats, Agents, Person, Peer, AccessCode, AccessCodes, AiHealth, ReasoningHealth, VoicePosition,
   NativeGroupResponse,
 } from "./types";
 import { enrolmentForm } from "../lib/people";
@@ -416,6 +416,29 @@ export const api = {
 
   addPerson: (person: Pick<Person, "name" | "email" | "role">) =>
     post<{ ok?: boolean; person?: Person; error?: string }>("/people", person),
+
+  updatePerson: (person: Pick<Person, "id" | "name" | "email" | "role">) =>
+    post<{ ok?: boolean; person?: Person; error?: string }>("/people/update", person),
+
+  removePerson: (id: number) =>
+    post<{ ok?: boolean; error?: string }>("/people/remove", { id }),
+
+  /** Whether this person may reach the house from outside it. Absent reads as revoke on the
+   *  controller, so the flag is always sent. */
+  setRemoteAccess: (id: number, allowed: boolean) =>
+    post<{ ok?: boolean; person?: Person; error?: string }>("/people/remote", { id, allowed }),
+
+  /** Every phone and panel paired with this controller, whoever holds it. */
+  peers: () => json<{ peers: Peer[]; error?: string }>("/peers"),
+
+  /** Open a pairing window and get the number to read out. The app on the phone completes it
+   *  itself against `/pair/complete` — the configurator never sees the phone's key. */
+  beginPairing: (person: number, label: string) =>
+    post<{ pin?: string; expires?: number; error?: string }>("/pair/begin", { person, label }),
+
+  /** Unpair. Takes effect immediately rather than at the next ticket expiry. */
+  forgetPeer: (fingerprint: string) =>
+    post<{ ok?: boolean; error?: string }>("/peers/forget", { fingerprint }),
 
   /** Credentials are readable as policy and assignment metadata, never as their digits. */
   accessCodes: () => json<AccessCodes>("/access-codes"),

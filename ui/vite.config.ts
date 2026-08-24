@@ -31,7 +31,11 @@ export default defineConfig({
        "/export", "/import", "/job", "/artwork", "/apps", "/connections", "/floorplan",
        "/world-model", "/house-settings", "/testing-mode", "/geocode", "/events", "/logs",
        "/log-levels",
-       "/memory", "/memories", "/people", "/notifications",
+       "/memory", "/memories", "/notifications",
+       // The People page: the household, its credentials, and the phones paired to it.
+       // `/access-codes` was missing until the page was split into tabs and somebody looked
+       // at Security in dev — exactly the 404-that-works-in-the-container above.
+       "/people", "/access-codes", "/peers", "/pair",
        // The Network panel. `netmon` and `sysmon` answer through core, so these are ordinary
        // controller paths — but a prefix missing from this list is a 404 in a panel that works
        // perfectly in the container, which is exactly what the note above is about.

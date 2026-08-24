@@ -18,6 +18,17 @@ export type Person = {
   remote_at: number;
 };
 
+/** One device paired with this controller: a phone with the Juno app on it, or a wall panel.
+ *  `person` is null for a shared panel, which belongs to the house rather than to anybody. */
+export type Peer = {
+  fingerprint: string;
+  pubkey: string;
+  label: string;
+  person: number | null;
+  paired: number;
+  last_seen: number;
+};
+
 /** A write-only household credential. The digits are deliberately absent from every read. */
 export type AccessCode = {
   id: number;

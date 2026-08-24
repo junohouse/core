@@ -14,7 +14,6 @@ import "./styles/world.css";
 import "./styles/logs.css";
 import "./styles/commands.css";
 import "./styles/plan.css";
-import "./styles/settings.css";
 import "./styles/memory.css";
 import "./styles/people.css";
 import "./styles/network.css";

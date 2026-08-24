@@ -201,8 +201,44 @@ code { background: #ffffff0f; padding: 1px 5px; border-radius: 4px; font-size: 1
 .downed-spin .spin { flex:none; }
 .downed-tries { color:var(--dim); font-size:11px; margin:12px 0 0; opacity:.7; }
 
+/* The same card, over a page that was working a moment ago rather than instead of one that
+   never loaded. Fixed and dimmed because nothing underneath it is live any more — every panel
+   in here is frozen on its last read — and a strip along an edge is the wrong weight for
+   "none of this is true". */
+.downed.overlay { position:fixed; inset:0; height:auto; z-index:120;
+                  background:#0a0b0ee0; backdrop-filter:blur(3px); }
+.downed.overlay .downed-card { border:1px solid var(--line); border-radius:12px;
+                               padding:26px 28px; background:var(--bar);
+                               box-shadow:0 18px 50px #0009; }
+
 /* Cannot be reached. Amber and beside the name rather than in place of the state, because
    "unreachable" and "off" are different facts and a device can be both. */
 .tw-off { display:inline-flex; align-items:center; color:var(--warn); margin-left:5px;
           flex:none; }
 .tw-label.dim { color:var(--dim); }
+
+/* ---- a top-level tab that is several pages -----------------------------------------------
+   `.subnav` is the second strip, under `.tabs`: the section's name, its pages, and whatever
+   the page puts on the right of it. `.subpage` is the frame around it — the strip stays put
+   and the body below scrolls, which is the whole reason this is not just a row of buttons
+   inside the scrolling pane. See `SubNav` in `components/Tabs.tsx`. */
+.subpage { height:100%; min-height:0; display:flex; flex-direction:column; overflow:hidden; }
+.subpage-body { flex:1; min-height:0; overflow:hidden; }
+.subnav { flex:none; min-height:56px; display:flex; align-items:center; gap:24px;
+  padding:7px 18px; border-bottom:1px solid var(--line); background:var(--bar); }
+.subnav-title { min-width:245px; display:flex; flex-direction:column; }
+.subnav-title b { font-size:13px; font-weight:600; }
+.subnav-title span { color:var(--dim); font-size:10.5px; }
+.subnav-tabs { align-self:stretch; display:flex; align-items:stretch; gap:2px; }
+.subnav-tabs button { min-width:112px; padding:0 15px; border:0;
+  border-bottom:2px solid transparent; background:transparent; color:var(--dim); font:inherit;
+  cursor:pointer; }
+.subnav-tabs button:hover { color:var(--text); }
+.subnav-tabs button.on { color:var(--text); border-bottom-color:var(--accent); }
+.subnav-tabs button:focus-visible { outline:1px solid var(--accent); outline-offset:-3px; }
+@media (max-width:760px) {
+  .subnav { min-height:0; align-items:stretch; flex-direction:column; gap:5px; padding:9px 10px 0; }
+  .subnav-title { min-width:0; padding:0 4px; }
+  .subnav-tabs { min-height:38px; overflow-x:auto; }
+  .subnav-tabs button { min-width:max-content; }
+}

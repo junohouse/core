@@ -1,16 +1,3 @@
-.ai-configuration { height:100%; min-height:0; display:flex; flex-direction:column; overflow:hidden; }
-.ai-configuration-nav { flex:none; min-height:56px; display:flex; align-items:center; gap:24px;
-  padding:7px 18px; border-bottom:1px solid var(--line); background:var(--bar); }
-.ai-configuration-title { min-width:245px; display:flex; flex-direction:column; }
-.ai-configuration-title b { font-size:13px; font-weight:600; }
-.ai-configuration-title span { color:var(--dim); font-size:10.5px; }
-.ai-configuration-pages { align-self:stretch; display:flex; align-items:stretch; gap:2px; }
-.ai-configuration-pages button { min-width:112px; padding:0 15px; border:0;
-  border-bottom:2px solid transparent; background:transparent; color:var(--dim); font:inherit;
-  cursor:pointer; }
-.ai-configuration-pages button:hover { color:var(--text); }
-.ai-configuration-pages button.on { color:var(--text); border-bottom-color:var(--accent); }
-.ai-configuration-pages button:focus-visible { outline:1px solid var(--accent); outline-offset:-3px; }
 .ai-api-key { margin-left:auto; display:grid; grid-template-columns:minmax(130px,190px) auto;
   align-items:center; gap:3px 6px; }
 .ai-api-key input { min-width:0; height:30px; padding:0 9px; border:1px solid var(--line);
@@ -23,7 +10,6 @@
 .ai-api-key span { grid-column:1 / -1; min-height:11px; color:var(--dim); font-size:9.5px;
   line-height:11px; text-align:right; }
 .ai-api-key span.error { color:var(--bad); }
-.ai-configuration-content { flex:1; min-height:0; overflow:hidden; }
 
 .ai-system-page { height:100%; min-height:0; display:grid; grid-template-rows:auto auto auto minmax(0,1fr); background:var(--bg); overflow:hidden; }
 .ai-system-head { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:18px 22px 14px; border-bottom:1px solid var(--line); background:linear-gradient(110deg,#151920,#111318); }
@@ -55,11 +41,6 @@
 .ai-system-tool-editor > label:not(.ai-system-tool-toggle) { display:flex; flex-direction:column; gap:4px; margin:13px 16px 0; color:var(--dim); font-size:9.5px; text-transform:uppercase; letter-spacing:.04em; }.ai-system-tool-editor textarea { width:100%; resize:vertical; color:var(--text); text-transform:none; letter-spacing:0; }.ai-system-tool-toggle { display:flex; align-items:flex-start; gap:9px; margin:14px 16px 4px; padding:11px; border:1px solid var(--line); border-radius:7px; background:#ffffff03; }.ai-system-tool-toggle input { margin-top:2px; }.ai-system-tool-toggle span { display:flex; flex-direction:column; }.ai-system-tool-toggle b { font-size:11px; }.ai-system-tool-toggle small { color:var(--dim); font-size:9.5px; line-height:1.4; }.ai-system-schema-label { flex:1; min-height:330px; }.ai-system-schema-label > span { display:flex; align-items:center; justify-content:space-between; }.ai-system-schema-label > span small { color:var(--dim); font-size:8.5px; text-transform:none; }.ai-system-schema-label textarea { flex:1; min-height:280px; resize:none; background:#0d0f13; font:10.5px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
 
 @media (max-width:760px) {
-  .ai-configuration-nav { min-height:0; align-items:stretch; flex-direction:column; gap:5px;
-    padding:9px 10px 0; }
-  .ai-configuration-title { min-width:0; padding:0 4px; }
-  .ai-configuration-pages { min-height:38px; overflow-x:auto; }
-  .ai-configuration-pages button { min-width:max-content; }
   .ai-api-key { width:100%; margin:2px 0 8px; grid-template-columns:minmax(140px,1fr) auto; }
   .ai-system-page { overflow:auto; grid-template-rows:auto auto auto minmax(600px,1fr); }.ai-system-head { align-items:flex-start; padding:14px; }.ai-system-context { grid-template-columns:1fr 1fr; }.ai-system-scope { grid-column:1 / -1; }.ai-system-metrics { grid-column:1 / -1; padding:3px 0; }.ai-system-tabs { overflow-x:auto; padding:0 8px; }.ai-system-tabs button { flex:none; }.ai-system-tabs > span { display:none; }
   .ai-system-active-layout,.ai-system-template-layout { grid-template-columns:1fr; grid-template-rows:minmax(420px,1fr) auto; }.ai-system-overview,.ai-system-outline { max-height:300px; border-top:1px solid var(--line); border-left:0; }.ai-system-tools-layout { grid-template-columns:220px minmax(430px,1fr); overflow:auto; }.ai-system-field-grid { grid-template-columns:1fr; }
