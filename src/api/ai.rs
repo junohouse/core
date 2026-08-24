@@ -3038,6 +3038,28 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
 
     let mut call_args = nested_args(a);
 
+    // In ordinary speech “watch TV” names the display, not an originating HDMI/network source.
+    // A small tool caller often preserves that noun as args.source. Routing from a display can
+    // never work, but the low-risk intent is still unambiguous: power on this room's one video
+    // sink. Keep real source names (Roku, Player, console, app) on the normal path below.
+    let display_as_source = call_args
+        .get("source")
+        .and_then(Value::as_str)
+        .map(|source| source.trim().to_ascii_lowercase())
+        .is_some_and(|source| {
+            matches!(source.as_str(), "tv" | "television" | "screen" | "screen (tv)")
+        });
+    if command == "watch"
+        && display_as_source
+        && let Some(display) = rt.room_video_sink(room)
+    {
+        return device_command(
+            rt,
+            &json!({ "device": display.to_string(), "command": "on" }),
+            cx,
+        );
+    }
+
     // Scene ids/names are called `scene` everywhere else on the AI surface (`save_scene`,
     // `delete_scene`, scene results). Models therefore occasionally carry that same noun into
     // room_command even though the underlying room command predates those tools and calls it

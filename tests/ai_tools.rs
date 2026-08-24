@@ -1312,6 +1312,36 @@ fn direct_device_tool_explains_simple_music_and_color_commands() {
 }
 
 #[test]
+fn watching_tv_powers_the_display_instead_of_routing_from_it() {
+    let mut rt = junod::demo::house(ProxyRegistry::bundled().unwrap()).unwrap();
+    let living = rt
+        .project
+        .rooms
+        .iter()
+        .find(|room| room.title == "Living Room")
+        .unwrap()
+        .id;
+    let display = rt.room_video_sink(living).unwrap();
+    assert_eq!(rt.state_of(display).unwrap()["on"], false);
+
+    let result = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "room_command".into(),
+            arguments: serde_json::json!({
+                "room": "Living Room",
+                "command": "watch",
+                "args": { "source": "TV" },
+            }),
+        },
+        &ai::Ctx::room_only(Some(living)),
+    );
+
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(rt.state_of(display).unwrap()["on"], true);
+}
+
+#[test]
 fn item_context_is_shown_beside_its_live_state_in_the_room_card() {
     let mut rt = house();
     let room = rt.project.add_room("study", "Study");
