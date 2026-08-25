@@ -28,6 +28,7 @@ pub mod command;
 pub mod context_graph;
 pub mod conversation;
 pub mod insight;
+pub mod learned_intent;
 pub mod media;
 pub mod memory;
 pub mod moment;
