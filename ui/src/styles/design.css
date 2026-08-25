@@ -472,3 +472,28 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
 .drv-build { display: inline-flex; align-items: center; gap: 6px; }
 .drv-build em { display: inline-flex; align-items: center; gap: 3px; font-style: normal;
   font-size: 10px; text-transform: uppercase; color: var(--dim); }
+
+/* ---- the navigator pane ------------------------------------------------------------------
+   The whole pane is the on-screen display: no heading, no instructions, no controls down the
+   side. It is framed at the size a television really is and scaled to fit, rather than resized —
+   the OSD is drawn in fixed pixels for two metres away, and a 700px-wide one would be a screen
+   nobody will ever see. */
+.osd-body { overflow:hidden; padding:0; }
+.osd-pane { display:flex; align-items:center; justify-content:center; height:100%;
+            background:var(--bg); }
+.osd-pane:fullscreen { background:#0b0d10; }
+/* Exactly the television, scaled. The frame hugging it is what lets the full-screen control sit
+   on its corner rather than floating in the black beside it. */
+.osd-frame { position:relative; overflow:hidden; background:#0b0d10; }
+.osd-frame iframe { position:absolute; top:0; left:0; border:0; transform-origin:top left; }
+/* Quiet until it is wanted. It sits over a television's top-right corner, which on this screen
+   is the room-off button, so it stays faint until the pointer is in the pane. */
+.osd-full { position:absolute; top:10px; right:12px; z-index:1; opacity:0; transition:opacity .15s;
+            width:28px; height:28px; border:1px solid var(--line); border-radius:6px;
+            background:rgba(11,13,16,.75); color:var(--dim); font-size:14px; line-height:1;
+            cursor:pointer; }
+.osd-frame:hover .osd-full { opacity:1; }
+.osd-full:hover { color:var(--text); border-color:var(--dim); }
+/* Full screen: the frame is the whole display, and centring is measured from it rather than
+   from the panel it came out of. */
+.osd-frame:fullscreen { background:#0b0d10; display:block; }

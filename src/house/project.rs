@@ -348,6 +348,35 @@ pub struct Room {
     /// leaves only the list a resident scrolls, which is the one place it is noise.
     #[serde(default)]
     pub hidden: bool,
+    /// What the navigators draw for this room, in the order they draw it.
+    ///
+    /// A room screen is a launcher: one tile per thing the room can do, all the same size, in
+    /// whatever order suits the household. This is that order — a list of tile ids, spelled by
+    /// [`crate::house::room`]'s own vocabulary (`lights`, `climate`, `source:<binding>`,
+    /// `app:<name>`, …) and read by every screen that draws the room.
+    ///
+    /// `None` is a room nobody has arranged: it draws everything it has, in the default order,
+    /// which is the right answer until somebody says otherwise. `Some` is a decision, and an
+    /// empty one is still a decision. Exactly the shape [`Self::shelf`] has, for the same
+    /// reasons — including that a tile listed here and no longer possible is simply dropped by
+    /// whoever draws it, rather than becoming a tile that does nothing.
+    ///
+    /// On the room rather than on a navigator: two screens in one house showing the same room
+    /// two different ways is a house that disagrees with itself about what the room is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiles: Option<Vec<String>>,
+    /// Which on-screen display draws this room, when it is not the one standing in it.
+    ///
+    /// A navigator is usually a Pi behind the television, bound to the room it is in, and this
+    /// stays `None`. It stops being true the moment a house has a matrix: one Pi in the rack,
+    /// its picture routed to four rooms, and every one of those rooms has a navigator without
+    /// having a navigator *in* it. So a room may name one.
+    ///
+    /// Only ever a hint about which screen this room is seen on — the arrangement it draws is
+    /// [`Self::tiles`], which is the room's, not the screen's. Two rooms sharing a Pi still get
+    /// their own launchers; they are the same box showing different rooms at different times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigator: Option<BindingId>,
     /// Bumped every time this room's photograph is replaced or cleared.
     ///
     /// Not a claim that a picture exists — `room_background` remains the only answer to that,
@@ -751,6 +780,8 @@ impl Project {
             av_zone: None,
             voice_wake: false,
             hidden: false,
+            tiles: None,
+            navigator: None,
             background: 0,
         });
         id

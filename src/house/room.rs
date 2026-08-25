@@ -2116,6 +2116,30 @@ impl Runtime {
             .collect()
     }
 
+    /// Which on-screen display *draws* this room, which is a different question from which one
+    /// is standing in it.
+    ///
+    /// [`Self::room_navigator`] answers the second and is what the pathfinder wants: a screen in
+    /// here, wired so the picture reaches the television. This one answers "whose launcher shows
+    /// this room", and a house with a matrix separates the two — one Pi in a rack, its picture
+    /// routed to four rooms, and every one of those has a navigator without having one in it. So
+    /// the room's own choice wins, then the wired screen in the room, then an unwired one, which
+    /// is a Pi somebody has adopted and not finished plugging in.
+    ///
+    /// A choice that is no longer a navigator is ignored rather than returned: somebody deleted
+    /// the screen, and answering with a dead binding puts a frame in the configurator that can
+    /// never load.
+    pub fn navigator_of(&self, room: RoomId) -> Option<BindingId> {
+        let is_navigator =
+            |b: BindingId| self.project.binding(b).is_some_and(|x| x.proxy_type == "navigator");
+        let here = self.project.room(room)?;
+        if let Some(chosen) = here.navigator.filter(|b| is_navigator(*b)) {
+            return Some(chosen);
+        }
+        self.room_navigator(room)
+            .or_else(|| here.bindings.iter().copied().find(|b| is_navigator(*b)))
+    }
+
     /// Everything this room can be switched to, in the order somebody would be offered them.
     ///
     /// The screen in the room first, because the house's own is what a Juno remote is for, then

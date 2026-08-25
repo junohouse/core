@@ -328,6 +328,14 @@ export type Room = {
   /** Kept off the room lists in the apps people live with — webui, the OSD, mobile. Everywhere
    *  else, including this screen, a hidden room is an ordinary one. */
   hidden?: boolean;
+  /** What the navigators draw for this room, in the order they draw it. `null` or absent is a
+   *  room nobody has arranged, which draws everything it has. */
+  tiles?: string[] | null;
+  /** Which on-screen display draws this room, resolved: the room's own choice, or the screen
+   *  standing in it. `null` means the room has no navigator, and there is nothing to arrange. */
+  navigator?: number | null;
+  /** The room's own choice, unresolved — `null` is "whichever one is in here". */
+  navigator_choice?: number | null;
   floor: string;
   aliases: string[];
   labels: string[];

@@ -9,6 +9,7 @@ import { Channels, DPad, Transport } from "../../../components/blocks";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
 import { IconPicker } from "./NewRoom";
+import { NavigatorTab } from "./NavigatorTab";
 import { Field, Row, SelectRow, SwitchRow } from "./PropertyRow";
 
 export function RoomProperties({ room, project, refresh, onAddDriver }: {
@@ -16,7 +17,11 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
   onAddDriver: (driverId: string, room: Room | null) => void;
 }) {
   const dialog = useDialog();
-  const [tab, setTab] = useState<"properties" | "controls" | "apps" | "connections">("properties");
+  const [tab, setTab] =
+    useState<"properties" | "controls" | "apps" | "navigator" | "connections">("properties");
+  // Only where there is a screen to arrange. A tab that opens an empty frame is a tab that
+  // looks broken, and most rooms in most houses have no on-screen display at all.
+  const hasNavigator = typeof room.navigator === "number";
   const devices = project.devices.filter((d) =>
     d.bindings.some((b) => room.bindings.includes(b.id)));
 
@@ -29,7 +34,8 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
     <>
       <div className="crumbs">Project <span>›</span> <b>{room.title}</b></div>
       <Tabs value={tab} onChange={setTab}
-            tabs={(["properties", "controls", "apps", "connections"] as const)
+            tabs={(["properties", "controls", "apps", "navigator", "connections"] as const)
+              .filter((t) => t !== "navigator" || hasNavigator)
               .map((t) => ({ id: t, label: titled(t) }))} />
       {/* Driving the room, rather than describing it. A room has had a command surface for as
           long as keypads have — `Runtime::COMMANDS` — and the only ways to reach it were a rule,
@@ -45,6 +51,14 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
       {tab === "apps" && (
         <div className="panel-body">
           <AppShelf room={room} />
+        </div>
+      )}
+      {/* The room as it appears on the television in it, and arrangeable there — see
+          `NavigatorTab`, which frames the on-screen display's own build rather than drawing a
+          second copy of it here. */}
+      {tab === "navigator" && hasNavigator && (
+        <div className="panel-body osd-body">
+          <NavigatorTab room={room.id} />
         </div>
       )}
       {/* A room is the other question the wiring answers: not "what can this reach" but
@@ -73,6 +87,11 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
                 the answer changes with whether anybody is in the room and whether anything is
                 already on. */}
             <VoiceRows room={room} project={project} refresh={refresh} />
+            {/* Which screen draws this room, which is not always one in it: a matrix feeds one
+                Pi to four rooms, and then every one of them has a navigator without having one
+                standing in it. Beside the other two ends of the room's AV, because it is the
+                same kind of fact — where something of this room's ends up. */}
+            <NavigatorRow room={room} project={project} refresh={refresh} />
             <BackgroundRow room={room} />
             <Field label="Icon">
               <IconPicker title={room.title} icon={room.icon ?? ""}
@@ -383,6 +402,43 @@ interface CatalogApp {
   name: string;
   aliases?: string[];
   icon: boolean;
+}
+
+/** Which on-screen display draws this room.
+ *
+ *  Every navigator in the house is offered, not only the ones in this room: the whole reason a
+ *  room can name one is that it is somewhere else — one Pi in a rack, its picture routed to four
+ *  rooms through a matrix. Empty hands it back to "whichever one is in here", which is every
+ *  house with a screen behind the television and is what this said before it said anything. */
+function NavigatorRow({ room, project, refresh }: {
+  room: Room; project: Project; refresh: () => void;
+}) {
+  const navigators = project.devices.flatMap((d) =>
+    d.bindings.filter((b) => b.kind === "navigator").map((b) => ({ device: d, binding: b })));
+  if (navigators.length === 0) return null;
+  const worked = navigators.find(({ binding }) => binding.id === room.navigator);
+
+  const choose = async (value: string) => {
+    const r = await api.updateRoom(room.id, { navigator: value ? Number(value) : null });
+    if (r.error) toast.error(r.error); else refresh();
+  };
+
+  return (
+    <SelectRow
+      label="Screen"
+      value={String(room.navigator_choice ?? "")}
+      options={[
+        { value: "", label: worked && !room.navigator_choice
+          ? `Work it out — ${worked.device.name}`
+          : "Work it out" },
+        ...navigators.map(({ device, binding }) => ({
+          value: String(binding.id),
+          label: `${device.name}${binding.name === "Navigator" ? "" : ` — ${binding.name}`}`,
+        })),
+      ]}
+      onSave={(v) => void choose(v)}
+    />
+  );
 }
 
 /* ------------------------------------------------------------------------- the background */

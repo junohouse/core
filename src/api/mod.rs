@@ -6519,6 +6519,37 @@ fn route(
             if let Some(v) = req.get("hidden").and_then(Value::as_bool) {
                 room.hidden = v;
             }
+            // Which on-screen display draws this room, for the house whose navigator is in a
+            // rack feeding several. Explicit null hands it back to "whichever one is in here".
+            match req.get("navigator") {
+                Some(Value::Null) => room.navigator = None,
+                Some(v) => match v.as_u64() {
+                    Some(b) => room.navigator = Some(b as u32),
+                    None => return json!({ "error": "navigator must be a binding id or null" }),
+                },
+                None => {}
+            }
+            // What the navigators draw for this room, in the order they draw it. Same three-way
+            // as `shelf` above and for the same reasons: an array is an arrangement, an explicit
+            // `null` puts the room back on automatic, and leaving the key out changes neither.
+            match req.get("tiles") {
+                Some(Value::Null) => room.tiles = None,
+                Some(Value::Array(v)) => {
+                    let mut tiles: Vec<String> = v
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    // One tile can only be in one place. Two of the same id is a drag that was
+                    // dropped twice, and it draws two tiles that do the same thing.
+                    let mut seen = std::collections::HashSet::new();
+                    tiles.retain(|t| seen.insert(t.clone()));
+                    room.tiles = Some(tiles);
+                }
+                _ => {}
+            }
             if let Some(v) = req.get("facts").and_then(Value::as_object) {
                 room.context.facts = v
                     .iter()
@@ -9050,6 +9081,12 @@ fn snapshot(rt: &Runtime) -> Value {
                 // What the room can be switched to, which is not the same list: the house's own
                 // screen is one of the two things somebody chooses between and is not a player.
                 "inputs": rt.room_inputs(r.id),
+                // What the navigators draw, in the order they draw it. `null` is a room nobody
+                // has arranged, which draws everything it has — see `Room::tiles`.
+                "tiles": r.tiles,
+                // And which screen draws it, which is not always one in the room: a matrix feeds
+                // one Pi to four of them. See `Runtime::room_navigator`.
+                "navigator": rt.navigator_of(r.id),
                 // Off the resident room lists. Sent rather than filtered out here, because this
                 // is also the feed a screen finds the room it is standing in from — a hidden
                 // room that vanished from the snapshot would take its devices with it.
@@ -9334,6 +9371,15 @@ fn project_json(rt: &Runtime) -> Value {
                 // Whether a spoken reply may wake this room's audio, or should come out of the
                 // endpoint that heard it.
                 "voice_wake": r.voice_wake,
+                // What the navigators draw for this room, in the order they draw it. Sent here
+                // because the configurator is where it is arranged.
+                "tiles": r.tiles,
+                // Which screen draws it — resolved, so the configurator can decide whether this
+                // room has a navigator at all without repeating the rule.
+                "navigator": rt.navigator_of(r.id),
+                // And the room's own choice, unresolved, so the picker can tell "the one in
+                // here" from "this one, deliberately".
+                "navigator_choice": r.navigator,
                 // Off the room lists in the apps people live with, and nowhere else. Sent here
                 // because the configurator is where it is set, and is the one screen a hidden
                 // room must always be visible on.

@@ -1,5 +1,48 @@
-import { defineConfig } from "vite";
+import { readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+
+/**
+ * The on-screen display, served here the way `juno-ui` serves it in production.
+ *
+ * The Navigator pane frames the OSD so a room's launcher can be arranged in front of the screen
+ * it will appear on, and the frame asks for `/osd/…`. In a container that is a directory
+ * `juno-ui` has; in development this stands in for it, out of the sibling checkout's build.
+ *
+ * Its *build*, not its dev server. A dev server cannot be proxied under a path — vite injects
+ * its client and module graph at root-absolute URLs, so `/osd/index.html` comes back asking this
+ * server for `/src/main.tsx` and gets the configurator's. Serving the bundle is also what
+ * production does, so the pane is the same thing in both places. Run `npm run build` in `osd/`
+ * to see a change to it here.
+ */
+function osd(): Plugin {
+  const root = resolve(process.env.JUNO_OSD ?? "../../osd/dist");
+  const types: Record<string, string> = {
+    html: "text/html", js: "text/javascript", css: "text/css", svg: "image/svg+xml",
+    json: "application/json", png: "image/png", woff2: "font/woff2",
+  };
+  return {
+    name: "juno-osd",
+    configureServer(server) {
+      server.middlewares.use("/osd", (request, response, next) => {
+        // Only ever inside the build directory, whatever the URL says.
+        const asked = decodeURIComponent((request.url ?? "/").split("?")[0]);
+        const file = resolve(join(root, asked));
+        const path = file.startsWith(root) && statSync(file, { throwIfNoEntry: false })?.isFile()
+          ? file
+          : join(root, "index.html");
+        try {
+          const body = readFileSync(path);
+          response.setHeader("content-type", types[path.split(".").pop() ?? ""] ?? "text/plain");
+          response.end(body);
+        } catch {
+          next();
+        }
+      });
+    },
+  };
+}
 
 // Built to a flat `dist` that the `juno-ui` binary serves in production. In development this
 // dev server takes its place and proxies to a running controller itself.
@@ -7,7 +50,7 @@ export default defineConfig({
   // Served under /ui, so assets must be requested from there too — otherwise index.html asks
   // for /assets/… and gets whatever answers at the root instead.
   base: "/ui/",
-  plugins: [react()],
+  plugins: [react(), osd()],
   build: {
     outDir: "dist",
     emptyOutDir: true,

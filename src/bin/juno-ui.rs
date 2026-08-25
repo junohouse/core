@@ -40,6 +40,7 @@
 //!   JUNO_LISTEN   where to listen             (default 127.0.0.1:7421)
 //!   JUNO_CORE     the controller              (default http://127.0.0.1:7420)
 //!   JUNO_UI       the configurator build dir  (default ui/dist, like junod's own defaults)
+//!   JUNO_OSD      the on-screen display build   (default ../osd/dist — the sibling checkout)
 //!   JUNO_CONTROL  where `/` and the app's "Control →" link go — point it at webui
 //!                 (default /ui/, which is not a dead end but is not the resident screen)
 //! ```
@@ -83,6 +84,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // business — so `/` is a redirect, and this is what it points at. Unset, it goes back to
     // the configurator, which is at least not a dead end.
     let control = env_or("JUNO_CONTROL", "/ui/");
+    // The 10ft screen, served here so the configurator can show the real one rather than a
+    // drawing of it — see the `/osd` route below.
+    let osd = PathBuf::from(env_or("JUNO_OSD", "../osd/dist"));
 
     tracing::info!("configurator on http://{listen}/ui  —  forwarding to {core}");
     tracing::info!("\"Control →\" and / go to {control}");
@@ -120,8 +124,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    if !osd.is_dir() {
+        // Not a warning: an installation that ships no on-screen display is an ordinary one,
+        // and the configurator hides the pane rather than drawing a broken frame.
+        tracing::info!("no on-screen display build at {}", osd.display());
+    }
+
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    axum::serve(listener, router(&configurator, core, control)).await?;
+    axum::serve(listener, router(&configurator, &osd, core, control)).await?;
     Ok(())
 }
 
@@ -172,7 +182,12 @@ fn newest_under(dir: &std::path::Path) -> Option<std::time::SystemTime> {
 }
 
 /// Everything this serves, in one place so it can be exercised without a socket.
-fn router(configurator: &std::path::Path, core: String, control: String) -> axum::Router {
+fn router(
+    configurator: &std::path::Path,
+    osd: &std::path::Path,
+    core: String,
+    control: String,
+) -> axum::Router {
     // Anything under `/ui` that is not a file is the app itself: its router owns those paths,
     // not the disk. `ServeDir` refuses to serve outside the root whatever the URL says, so the
     // traversal guard is its rather than ours.
@@ -186,12 +201,29 @@ fn router(configurator: &std::path::Path, core: String, control: String) -> axum
             .build_http(),
     };
 
+    // The on-screen display, as itself.
+    //
+    // The configurator needs a way to arrange a room's tiles that looks like the screen they
+    // will appear on, and the only thing that looks like that screen is that screen: a second
+    // drawing of it in the configurator would be a second implementation of every tile, and the
+    // two would disagree the first time either changed. So it is served here and shown in a
+    // frame — same origin, so its own relative `/snapshot` reaches the controller through the
+    // forwarder below exactly as the configurator's does.
+    //
+    // A separate build from a separate repo, because it ships separately: onto a Pi, in an
+    // image, not into this container. `JUNO_OSD` is how a deployment says where it put one, and
+    // a missing one is an ordinary installation rather than an error.
+    let osd_index = osd.join("index.html");
+    let osd_files = tower_http::services::ServeDir::new(osd)
+        .fallback(tower_http::services::ServeFile::new(osd_index));
+
     axum::Router::new()
         .route(
             "/",
             axum::routing::get(|| async move { Redirect::temporary(&control) }),
         )
         .nest_service("/ui", app_files)
+        .nest_service("/osd", osd_files)
         // Everything else belongs to the controller.
         .fallback(forward)
         .with_state(host)
@@ -363,8 +395,11 @@ mod tests {
         std::fs::write(root.join("assets/app.js"), "console.log(1)").unwrap();
         // Something real outside the build, which a traversal would be trying to reach.
         std::fs::write(root.parent().unwrap().join("juno-ui-secret"), "sk-1").unwrap();
+        // The on-screen display's own build, which a deployment may not have. Pointed at a
+        // directory that is not there on purpose: a missing one must not be an error.
+        let osd = root.join("no-osd-here");
         (
-            router(&root, "http://127.0.0.1:1".into(), "/ui/".into()),
+            router(&root, &osd, "http://127.0.0.1:1".into(), "/ui/".into()),
             root,
         )
     }
