@@ -1,7 +1,9 @@
 /** The three things every pane in here was writing out for itself. */
 
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { revisionOfSse } from "./sse";
+import { useEffect, useState, type KeyboardEvent } from "react";
+// By filename: `ui.check.ts` runs this under node, which needs the extension. See
+// `allowImportingTsExtensions` in `tsconfig.json`.
+import { revisionOfSse } from "./sse.ts";
 
 /** Class names, skipping the ones that are off. `cx("tw-row", sel && "sel")` rather than
  *  `"tw-row" + (sel ? " sel" : "")` three times in one JSX attribute. */
@@ -17,9 +19,9 @@ export function toggleIn<T>(set: Set<T>, value: T): Set<T> {
   return next;
 }
 
-/** Fired by every `useHouseEvents` subscriber as its stream drops and comes back. `detail` is
- *  true when that stream is down. Not a module-level variable: the panes are code-split, so two
- *  of them can be holding two copies of this module, and a window event is one bus either way. */
+/** Fired as the house stream drops and comes back. `detail` is true when it is down. Not a
+ *  module-level variable: the panes are code-split, so two of them can be holding two copies of
+ *  this module, and a window event is one bus either way. */
 export const HOUSE_STREAM_EVENT = "juno:house-stream";
 
 /** Whether the controller's event stream has stopped answering.
@@ -61,66 +63,90 @@ export function useControllerDown(grace = 3_000): boolean {
 const report = (down: boolean) =>
   window.dispatchEvent(new CustomEvent(HOUSE_STREAM_EVENT, { detail: down }));
 
+/** The one `/events` stream the page has, and everybody waiting on it.
+ *
+ *  Every pane used to open its own `EventSource`. A browser allows **six** connections per
+ *  origin over HTTP/1.1, which is what both `juno-ui` and the dev server speak, and a stream
+ *  never ends — so the Design page with Discovery open in the side panel and a device's
+ *  Connections tab on screen held all six: the shell, the footer's last line, notifications,
+ *  Discovery's two, and the canvas. From then on nothing could `fetch` at all. The connections
+ *  canvas is where that surfaced, because it dims itself and stops taking the pointer while a
+ *  write is in flight — so a cable drawn onto a wedged page greyed the canvas out, never sent
+ *  the write, and stayed that way until a reload.
+ *
+ *  On the window rather than in this module: the panes are code-split, so two of them can be
+ *  holding two copies of this file — and two streams is the bug in miniature.
+ */
+const BUS = "__junoHouseStream";
+
+type Bus = { subs: Set<() => void> };
+
+/** Exported for `ui.check.ts` alone — "six panes, one socket" is the whole point of this and
+ *  is not observable from the hook. Panes use `useHouseEvents`. */
+export function houseStream(): Bus {
+  const w = window as unknown as Record<string, Bus | undefined>;
+  const running = w[BUS];
+  if (running) return running;
+
+  const here: Bus = { subs: new Set() };
+  w[BUS] = here;
+  let lastRevision: number | null = null;
+  let scheduled = 0;
+  let reopen = 0;
+
+  const open = () => {
+    const stream = new EventSource("/events");
+    stream.onopen = () => report(false);
+    // `EventSource` retries a connection it *lost* and gives up for good on one the server
+    // answered wrongly — a proxy 502 while the controller is restarting, an error page
+    // instead of `text/event-stream`. `CLOSED` is that second case, and nothing reopens it:
+    // the page then sits there looking correct and frozen for the rest of the afternoon,
+    // which is the failure this whole path exists to stop. So reopen it ourselves.
+    stream.onerror = () => {
+      report(stream.readyState !== EventSource.OPEN);
+      if (stream.readyState !== EventSource.CLOSED || reopen) return;
+      // Two seconds, matching `Unreachable`'s retry. Long enough not to hammer a controller
+      // that is mid-restart, short enough that coming back is not something you wait for.
+      reopen = window.setTimeout(() => { reopen = 0; open(); }, 2_000);
+    };
+    // One Hue scene or mesh inventory can commit dozens of raw ingress records in the same
+    // instant. The controller's revision stream correctly wakes for every one, but issuing a
+    // full project/log fetch per byte burst makes the browser look delayed. Coalesce only the
+    // redraw, never the Core records: the next read still includes every committed entry.
+    stream.onmessage = (event) => {
+      report(false);
+      const revision = revisionOfSse(event.data);
+      if (revision === null || revision === lastRevision) return;
+      lastRevision = revision;
+      if (scheduled) return;
+      scheduled = window.setTimeout(() => {
+        scheduled = 0;
+        // A copy: a pane that unsubscribes while its neighbour is reading must not shorten
+        // the list being walked.
+        [...here.subs].forEach((read) => read());
+      }, 50);
+    };
+  };
+  open();
+  return here;
+}
+
 /** Re-read when the controller commits a change.
  *
  * Zigbee adapters stream attribute reports from their access points into core. `/events` wakes
  * this hook only after core has applied one, so the configurator never probes on a timer and a
  * battery sensor's latest reading is visible as soon as its pushed report is committed. `read`
- * must be stable (`useCallback`) or this reconnects on every render.
+ * must be stable (`useCallback`) or this resubscribes on every render.
+ *
+ * Only the *waking* is shared — every pane still reads what it reads. A pane arriving late
+ * misses nothing by sharing the revision the others have already seen: each does its own first
+ * read on mount, which is what puts something on screen before the house next moves.
  */
 export function useHouseEvents(read: () => void) {
-  const scheduled = useRef<number | null>(null);
-  const lastRevision = useRef<number | null>(null);
   useEffect(() => {
-    let events: EventSource | null = null;
-    let reopen = 0;
-    let stopped = false;
-
-    const open = () => {
-      if (stopped) return;
-      const stream = new EventSource("/events");
-      events = stream;
-      stream.onopen = () => report(false);
-      // `EventSource` retries a connection it *lost* and gives up for good on one the server
-      // answered wrongly — a proxy 502 while the controller is restarting, an error page
-      // instead of `text/event-stream`. `CLOSED` is that second case, and nothing reopens it:
-      // the page then sits there looking correct and frozen for the rest of the afternoon,
-      // which is the failure this whole path exists to stop. So reopen it ourselves.
-      stream.onerror = () => {
-        report(stream.readyState !== EventSource.OPEN);
-        if (stream.readyState !== EventSource.CLOSED || reopen) return;
-        // Two seconds, matching `Unreachable`'s retry. Long enough not to hammer a controller
-        // that is mid-restart, short enough that coming back is not something you wait for.
-        reopen = window.setTimeout(() => { reopen = 0; open(); }, 2_000);
-      };
-      // One Hue scene or mesh inventory can commit dozens of raw ingress records in the same
-      // instant. The controller's revision stream correctly wakes for every one, but issuing a
-      // full project/log fetch per byte burst makes the browser look delayed. Coalesce only the
-      // redraw, never the Core records: the next read still includes every committed entry.
-      stream.onmessage = (event) => {
-        report(false);
-        const revision = revisionOfSse(event.data);
-        if (revision === null || revision === lastRevision.current) return;
-        lastRevision.current = revision;
-        if (scheduled.current !== null) return;
-        scheduled.current = window.setTimeout(() => {
-          scheduled.current = null;
-          read();
-        }, 50);
-      };
-    };
-    open();
-
-    // Closing here is important: a hidden configurator pane must not leave an extra live
-    // stream behind after it unmounts — nor a timer that opens a new one.
-    return () => {
-      stopped = true;
-      events?.close();
-      if (reopen) window.clearTimeout(reopen);
-      if (scheduled.current !== null) window.clearTimeout(scheduled.current);
-      scheduled.current = null;
-      lastRevision.current = null;
-    };
+    const subs = houseStream().subs;
+    subs.add(read);
+    return () => { subs.delete(read); };
   }, [read]);
 }
 
