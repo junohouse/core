@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, type Device, type NativeGroupResponse } from "../../../api";
+import { Row, SelectRow } from "./PropertyRow";
 
 /** Optional bridge-native acceleration for a logical group.
  *
@@ -65,24 +66,11 @@ export function NativeGroup({ device }: { device: Device }) {
         <>
           <table className="pg">
             <tbody>
-              <tr>
-                <td className="k">Hue zone</td>
-                <td className="v"><div className="ro">{status.linked.name}</div></td>
-              </tr>
-              <tr>
-                <td className="k">Ownership</td>
-                <td className="v">
-                  <div className="ro">
-                    {status.linked.ownership === "juno" ? "Created by Juno" : "Existing Hue zone"}
-                  </div>
-                </td>
-              </tr>
-              <tr>
-                <td className="k">Native control</td>
-                <td className="v">
-                  <div className="ro">{status.linked.valid ? "Active" : "Membership changed — using individual lights"}</div>
-                </td>
-              </tr>
+              <Row label="Hue zone" value={status.linked.name} readOnly />
+              <Row label="Ownership" readOnly
+                   value={status.linked.ownership === "juno" ? "Created by Juno" : "Existing Hue zone"} />
+              <Row label="Native control" readOnly
+                   value={status.linked.valid ? "Active" : "Membership changed — using individual lights"} />
             </tbody>
           </table>
           <div className="toolbar" style={{ borderTop: 0, background: "transparent" }}>
@@ -99,22 +87,19 @@ export function NativeGroup({ device }: { device: Device }) {
           {zones.length > 0 && (
             <table className="pg">
               <tbody>
-                <tr>
-                  <td className="k">Existing zone</td>
-                  <td className="v">
-                    <select value={selected} onChange={(event) => setSelected(event.target.value)}>
-                      <option value="" disabled>
-                        {selectable.length ? "Choose an exact match" : "No exact match"}
-                      </option>
-                      {zones.map((zone) => (
-                        <option key={zone.resource} value={zone.resource}
-                                disabled={!zone.exact_match || !zone.controllable}>
-                          {zone.name}{zone.exact_match ? "" : ` (${zone.members.length} lights — not an exact match)`}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                </tr>
+                <SelectRow label="Existing zone" value={selected} onSave={setSelected}
+                           options={[
+                             {
+                               value: "", disabled: true,
+                               label: selectable.length ? "Choose an exact match" : "No exact match",
+                             },
+                             ...zones.map((zone) => ({
+                               value: zone.resource,
+                               disabled: !zone.exact_match || !zone.controllable,
+                               label: zone.name + (zone.exact_match ? ""
+                                 : ` (${zone.members.length} lights — not an exact match)`),
+                             })),
+                           ]} />
               </tbody>
             </table>
           )}

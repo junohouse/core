@@ -17,7 +17,7 @@ import { Controls } from "../controls/Controls";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
 import { NativeGroup } from "./NativeGroup";
-import { Row } from "./PropertyRow";
+import { Row, SelectRow } from "./PropertyRow";
 import { Simulate } from "./Simulate";
 
 export function DeviceProperties({ device, project, refresh, room, onBrowse, onPair, onAddDriver,
@@ -161,25 +161,21 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 <Row label="Name" value={device.name}
                      onSave={(v) => api.renameDevice(device.id, v).then(refresh)} />
                 {!isBridge && (
-                  <tr>
-                    <td className="k">Room</td>
-                    <td className="v">
-                      <select value={room?.id ?? ""}
-                              onChange={async (e) => {
-                                const target = project.rooms.find(
-                                  (candidate) => candidate.id === Number(e.target.value),
-                                );
-                                if (!target) return;
-                                const result = await api.setDeviceRoom(device.id, target.title);
-                                if (result.error) toast.error(result.error); else refresh();
-                              }}>
-                        {!room && <option value="" disabled>Not in a room</option>}
-                        {project.rooms.map((candidate) => (
-                          <option key={candidate.id} value={candidate.id}>{candidate.title}</option>
-                        ))}
-                      </select>
-                    </td>
-                  </tr>
+                  <SelectRow label="Room" value={String(room?.id ?? "")}
+                             onSave={async (v) => {
+                               const target = project.rooms.find(
+                                 (candidate) => candidate.id === Number(v),
+                               );
+                               if (!target) return;
+                               const result = await api.setDeviceRoom(device.id, target.title);
+                               if (result.error) toast.error(result.error); else refresh();
+                             }}
+                             options={[
+                               ...(!room ? [{ value: "", label: "Not in a room" }] : []),
+                               ...project.rooms.map((candidate) => (
+                                 { value: String(candidate.id), label: candidate.title }
+                               )),
+                             ]} />
                 )}
                 {own.map((k) => (
                   <Row key={k} label={k}
@@ -319,21 +315,15 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 <div className="section">Bridge</div>
                 <table className="pg">
                   <tbody>
-                    <tr>
-                      <td className="k">Behind</td>
-                      <td className="v">
-                        <select value={device.parent ?? ""}
-                                onChange={async (e) => {
-                                  const r = await api.setParent(device.id, Number(e.target.value));
-                                  if (r.error) toast.error(r.error); else refresh();
-                                }}>
-                          <option value="" disabled>choose a bridge</option>
-                          {bridges.map((b) => (
-                            <option key={b.id} value={b.id}>{b.name}</option>
-                          ))}
-                        </select>
-                      </td>
-                    </tr>
+                    <SelectRow label="Behind" value={String(device.parent ?? "")}
+                               onSave={async (v) => {
+                                 const r = await api.setParent(device.id, Number(v));
+                                 if (r.error) toast.error(r.error); else refresh();
+                               }}
+                               options={[
+                                 ...(!device.parent ? [{ value: "", label: "choose a bridge" }] : []),
+                                 ...bridges.map((b) => ({ value: String(b.id), label: b.name })),
+                               ]} />
                   </tbody>
                 </table>
                 {!device.parent && (
@@ -469,7 +459,7 @@ function ZigbeeSensorStats({ values }: { values: Record<string, unknown> }) {
     <table className="pg" style={{ marginTop: 8 }}>
       <tbody>
         {stats.map(([label, value]) => (
-          <tr key={label}><td className="k">{label}</td><td className="v"><div className="ro">{value}</div></td></tr>
+          <Row key={label} label={label} value={value} readOnly />
         ))}
       </tbody>
     </table>

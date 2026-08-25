@@ -239,7 +239,6 @@ function VoiceRows({ room, project, refresh }: {
       )}
       {outputs.length > 0 && (
         <SwitchRow label="Turn the room on to answer"
-                   hint="Off answers from the speaker that heard it, without turning anything on."
                    value={room.voice_wake === true} onSave={(on) => void wake(on)} />
       )}
     </>
