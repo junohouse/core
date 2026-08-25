@@ -229,12 +229,20 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                                )),
                              ]} />
                 )}
-                {own.map((k) => (
-                  <Row key={k} label={k}
-                       value={String(device.properties[k] ?? "")}
-                       secret={/password|token|key/i.test(k)}
-                       onSave={(v) => api.setProperty(device.id, k, coerce(v)).then(refresh)} />
-                ))}
+                {/* A list where the driver named one, a box otherwise. "What is connected to
+                    this input" was somebody spelling `chromecast` correctly from memory. */}
+                {own.map((k) => {
+                  const options = device.property_options?.[k];
+                  return options?.length
+                    ? <SelectRow key={k} label={k}
+                                 value={String(device.properties[k] ?? "")}
+                                 options={options.map((v) => ({ value: v, label: v }))}
+                                 onSave={(v) => api.setProperty(device.id, k, v).then(refresh)} />
+                    : <Row key={k} label={k}
+                           value={String(device.properties[k] ?? "")}
+                           secret={/password|token|key/i.test(k)}
+                           onSave={(v) => api.setProperty(device.id, k, coerce(v)).then(refresh)} />;
+                })}
               </tbody>
             </table>
 

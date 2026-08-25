@@ -1,0 +1,76 @@
+[driver]
+# `juno.input` rather than `juno.basic.input`: there is one of these and there will not be a
+# second kind, so a namespace under it would be a namespace with one thing in it forever.
+id = "juno.input"
+name = "Basic Input"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+primary = true
+# Shipping inside core says how this arrives, not what it is. A games console on an HDMI lead is
+# the most-added device in a real house — it belongs in the catalog beside everything else
+# somebody drags into a room, not in the drawer with the light group and the voice endpoint.
+# See `DriverDecl::internal`.
+internal = false
+
+# A source with nothing behind it. See `proxies/input.toml` for why this is its own contract and
+# not a `media_player` with the capabilities turned off: `play`, `pause` and `stop` are ungated
+# there, so every console in the house would have offered a Play button that does nothing.
+# No `name`. A proxy that declares one keeps it as written — see `Runtime::adopt_under` — and
+# there is exactly one binding here, so the useful name is whatever the installer called the
+# device. "PlayStation" in a room's source list; "Input" would be every one of them.
+[[proxy]]
+id = 1
+type = "input"
+primary = true
+
+# Three leads, because one thing on the end of a cable does not mean one cable. A games console
+# is HDMI and nothing else; a turntable is analog audio and no picture at all; a disc player is
+# often HDMI for the picture with optical for the sound, into a receiver that is not the display.
+#
+# All three are declared and none is required: an installer wires whichever exist, and the
+# pathfinder only ever solves through cables somebody actually drew. Declaring one and making
+# people add a second device for the audio would be modelling the *cable* as the thing, when the
+# thing is the console.
+[[connection]]
+id = 1
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+
+[[connection]]
+id = 2
+proxy = 1
+dir = "provider"
+class = "Optical"
+name = "Optical Out"
+
+[[connection]]
+id = 3
+proxy = 1
+dir = "provider"
+class = "Analog"
+name = "Analog Out"
+
+# What is actually plugged in. Drives the icon a screen draws and the word it puts under it, and
+# nothing else — there is no behaviour behind any of these, because there is no behaviour to
+# have.
+#
+# A `select` with a free-text escape rather than a fixed enumeration: the point of this driver is
+# the long tail, and a house with a laser projector or a rack-mounted scaler should not need a
+# core release to describe it. The listed values are the ones worth having a picture for.
+[[property]]
+name = "What is connected"
+type = "string"
+required = true
+default = "console"
+# A list somebody picks from, not an enumeration they are held to. The point of this driver is
+# the long tail — a house with a laser projector or a rack-mounted scaler should not need a core
+# release to describe it — so anything typed here is accepted and the listed values are only the
+# ones worth having a picture for.
+values = [
+  "console", "computer", "mac", "disc", "streamer", "chromecast", "camera",
+  "turntable", "cable box", "hdmi",
+]
+tooltip = "What is on the end of the cable. Decides the picture a screen draws for it."

@@ -173,6 +173,9 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
             // Nearest of the four to the truth: there is no compiled payload, and what it does
             // follows from the contract rather than from code anybody shipped.
             runtime: RuntimeKind::Declarative,
+            // Decided from the runtime, like every driver that has no opinion. See
+            // `DriverDecl::internal`.
+            internal: None,
             api: 1,
             min_core: None,
             primary: false,

@@ -2313,6 +2313,39 @@ impl Runtime {
             });
         }
 
+        // Everything plugged in that Juno cannot talk to — a games console, a disc player, a
+        // laptop on a lead. See `crate::builtin_drivers::input`.
+        //
+        // Offered on the same terms as everything else and no others: it has to be wired to this
+        // room's display, which `video_source_connected` is. What it does *not* have to do is
+        // answer for itself, which is the whole point — there is no protocol to prove reachable
+        // and nothing to ask. Switching to one is the television's job and the pathfinder's, and
+        // neither needs the source to cooperate.
+        //
+        // Not filtered on being in the room. A console on a matrix in the rack is a source for
+        // every room the matrix can reach, exactly as a streamer there is.
+        for b in &self.project.bindings {
+            if b.proxy_type != "input" || !self.video_source_connected(room, b.id) {
+                continue;
+            }
+            out.push(RoomInput {
+                binding: b.id,
+                device: b.device,
+                name: b.name.clone(),
+                kind: b.proxy_type.clone(),
+                here: here.contains(&b.id),
+                busy: false,
+                current: current == Some(b.id),
+                // What is on the end of the cable, so a screen draws a console rather than the
+                // word "Input". The driver reports it on every bind — see its `kind_changed`.
+                app: self
+                    .state_of(b.id)
+                    .and_then(|s| s.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+
         for player in self
             .room_players(room)
             .into_iter()

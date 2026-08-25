@@ -207,6 +207,10 @@ export type Device = {
   notes: string[];
   facts: Record<string, unknown>;
   properties: Record<string, unknown>;
+  /** The values a property is meant to be one of, where its driver named some. A property with
+   *  no list is not in here — a Hue application key has no options and should not grow an empty
+   *  dropdown. */
+  property_options?: Record<string, string[]>;
   /** Own properties plus anything inherited from a bridge. */
   inherited: Record<string, unknown>;
   /** Whether the controller can reach it — a different question from what it is doing. False
@@ -1064,6 +1068,10 @@ export type CatalogDriver = {
   version: string;
   parent: string | null;
   devices: number;
+  /** Whether this is core's own plumbing rather than something somebody adds. Absent means
+   *  decide from `runtime` — shipping inside core says how a driver arrives, not what it is.
+   *  See `DriverDecl::internal`. */
+  internal?: boolean | null;
   /** `local` is installed and draggable; `remote` has to be fetched first. */
   where: "local" | "remote";
   origin?: string;

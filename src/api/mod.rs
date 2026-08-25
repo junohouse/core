@@ -4838,6 +4838,11 @@ fn route(
                         // So the browser can keep core's own drivers out of a list of things
                         // to buy without keeping a list of their ids.
                         "runtime": d.runtime,
+                        // And the exceptions, where shipping inside core says nothing about
+                        // what a driver is — see `DriverDecl::internal`. Absent means decide
+                        // from the runtime, which is every driver but one.
+                        "internal": rt.manifest_of_driver(&d.driver_id)
+                            .and_then(|m| m.driver.internal),
                     })
                 })
                 .collect();
@@ -9471,6 +9476,18 @@ fn project_json(rt: &Runtime) -> Value {
                 // property marked `required` also counts when its value is blank. Resolved, so
                 // a bulb counts its bridge's address as answered rather than asking twice.
                 "missing": missing_setup(rt, d),
+                // The values a property is meant to be one of, where its driver named some.
+                // Without this the pane draws every property as a box to type into, so "what is
+                // connected to this input" was somebody spelling `chromecast` correctly from
+                // memory. Only the ones with a list — a Hue application key has no options and
+                // should not grow an empty dropdown.
+                "property_options": rt.manifest_of(d.id).map(|m| m
+                    .properties_for(d.connection)
+                    .into_iter()
+                    .filter(|p| !p.values.is_empty())
+                    .map(|p| (p.name.clone(), json!(p.values)))
+                    .collect::<serde_json::Map<String, Value>>())
+                    .unwrap_or_default(),
                 // Whether the controller can reach it at all, which is a different question
                 // from what it is doing — see `Runtime::reachable`. A television that has been
                 // unplugged at the wall reported "off" for the same reason one that is simply

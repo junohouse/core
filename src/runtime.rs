@@ -2331,6 +2331,9 @@ impl Runtime {
                 runtime: format!("{:?}", d.manifest.driver.runtime).to_lowercase(),
                 proxies: d.manifest.proxy.iter().map(|p| p.ty.clone()).collect(),
                 origin: d.origin.clone(),
+                // Shipping inside core is how a driver arrives, not what it is. See
+                // `DriverMeta::internal`; absent for every driver that has no opinion.
+                internal: d.manifest.driver.internal,
                 parent: d.manifest.driver.parent.clone(),
                 product: d.manifest.driver.product.clone(),
                 // Resolved here rather than passed through, so a driver written before `kind`

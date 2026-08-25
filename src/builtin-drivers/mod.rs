@@ -6,6 +6,10 @@
 //!
 //! - [`group`] — a light group has no hardware at all. It exists because core fans a command out
 //!   to members, and a device with no driver behind it has no contract.
+//! - [`input`] — a games console has no protocol and no address, and a room still has to be able
+//!   to be switched to it. The same shape as `group` from the other end: a device with no
+//!   hardware behind it, so that everything *not* in the control system is still something the
+//!   pathfinder can route through and a screen can draw.
 //! - [`navigator`] — a screen is placed, not driven. It finds core and draws the house by itself;
 //!   what it cannot know is *which room it is in*, and putting a device in a room is how that is
 //!   said everywhere else in Juno. Built in because a fresh house should not have to download a
@@ -39,6 +43,7 @@
 //! discovery — a manifest here declaring `mdns` is scanned for exactly as a package's would be.
 
 pub mod group;
+pub mod input;
 pub mod navigator;
 pub mod voice;
 
@@ -48,6 +53,7 @@ pub mod voice;
 /// missing, and a saved house names these, so they have to be in place first.
 pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
     group::load(rt)?;
+    input::load(rt)?;
     navigator::load(rt)?;
     voice::load(rt)?;
     Ok(())

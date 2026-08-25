@@ -93,7 +93,11 @@ export function products(catalog: CatalogDriver[]): Product[] {
         children,
         devices: all.reduce((n, d) => n + d.devices, 0),
         remote: all.every((d) => d.where === "remote"),
-        internal: lead.runtime === "builtin",
+        // Where a driver said so, and the runtime otherwise. Shipping inside core is a fact
+        // about how a driver arrives, not about what it is: a light group is plumbing and a
+        // games console on an HDMI lead is the most-added device in a house, and both are
+        // `builtin`. See `DriverDecl::internal`.
+        internal: lead.internal ?? lead.runtime === "builtin",
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
