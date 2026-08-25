@@ -2222,3 +2222,103 @@ fn a_house_with_no_history_says_so_rather_than_pretending_to_remember() {
     );
     assert!(answer.get("error").is_some(), "{answer}");
 }
+
+#[test]
+fn learned_intents_stay_shadowed_until_three_reviews_and_match_exactly() {
+    let store = Arc::new(Mutex::new(Store::memory().unwrap()));
+    let port = start_with(Some(store));
+    for _ in 0..3 {
+        let recorded = post_json(
+            port,
+            "/resolutions/record",
+            json!({
+                "said": "turn everything on",
+                "route": "large",
+                "context": {
+                    "room": "",
+                    "person": "Sam",
+                    "daypart": "evening",
+                    "standalone": true
+                },
+                "calls": [{
+                    "name": "room_command",
+                    "arguments": {"room": "", "command": "all_lights_on"}
+                }],
+                "cacheable": true
+            }),
+        );
+        let resolution = recorded["resolution"].as_i64().unwrap();
+        let reviewed = post_json(
+            port,
+            "/resolutions/review",
+            json!({
+                "resolution": resolution,
+                "cacheable": true,
+                "room_sensitive": true,
+                "person_sensitive": true,
+                "daypart_sensitive": true,
+                "reason": "explicit reversible command"
+            }),
+        );
+        assert_eq!(reviewed["ok"], true, "{reviewed}");
+    }
+
+    let exact = post_json(
+        port,
+        "/learned-intents/match",
+        json!({
+            "said": "Turn everything on!",
+            "room": "",
+            "person": "Sam",
+            "daypart": "evening",
+            "standalone": true
+        }),
+    );
+    assert!(exact["hit"].is_object(), "{exact}");
+    let id = exact["hit"]["id"].as_i64().unwrap();
+
+    let resolved = post_json(
+        port,
+        "/learned-intents/execute",
+        json!({
+            "said": "turn everything on",
+            "room": "",
+            "person": "Sam",
+            "daypart": "evening",
+            "standalone": true
+        }),
+    );
+    assert_eq!(resolved["candidate"], id, "{resolved}");
+    assert_eq!(resolved["call"]["name"], "room_command", "{resolved}");
+
+    let stale = post_json(
+        port,
+        "/learned-intents/execute",
+        json!({
+            "id": id,
+            "said": "turn it on",
+            "room": "",
+            "person": "Sam",
+            "daypart": "evening",
+            "standalone": true
+        }),
+    );
+    assert_eq!(
+        stale["error"],
+        "learned intent is stale or no longer matches",
+        "{stale}"
+    );
+
+    let other_person = post_json(
+        port,
+        "/learned-intents/match",
+        json!({
+            "said": "turn everything on",
+            "room": "",
+            "person": "Alex",
+            "daypart": "evening",
+            "standalone": true
+        }),
+    );
+    assert!(other_person["hit"].is_null(), "{other_person}");
+}

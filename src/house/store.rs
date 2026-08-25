@@ -312,6 +312,15 @@ impl Store {
                  id TEXT PRIMARY KEY,
                  doc TEXT NOT NULL,
                  updated INTEGER NOT NULL);
+             -- Reviewed, executable phrase bindings. The raw evidence remains in history.db;
+             -- this compact active/shadow state belongs in the backup artifact so a restart does
+             -- not make the house relearn movie-time wording from scratch.
+             CREATE TABLE IF NOT EXISTS learned_intents (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 fingerprint TEXT NOT NULL UNIQUE,
+                 doc TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 updated INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS automations (id INTEGER PRIMARY KEY, doc TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS drivers (
                  driver_id TEXT PRIMARY KEY,
@@ -597,6 +606,19 @@ impl Store {
              CREATE INDEX IF NOT EXISTS intents_at ON intents (at);
              CREATE INDEX IF NOT EXISTS intents_outcome ON intents (outcome, at);
 
+             -- One completed model-resolved turn. This is training/audit evidence, not active
+             -- configuration, and follows the event history's retention lifecycle.
+             CREATE TABLE IF NOT EXISTS resolution_journal (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at INTEGER NOT NULL,
+                 reviewed INTEGER NOT NULL DEFAULT 0,
+                 fingerprint TEXT NOT NULL,
+                 doc TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS resolutions_pending
+                 ON resolution_journal(reviewed, at, id);
+             CREATE INDEX IF NOT EXISTS resolutions_fingerprint
+                 ON resolution_journal(fingerprint, at);
+
              -- A durable explanation of every automation decision. This is intentionally not a
              -- replacement for `events`: events are the raw house timeline; this table is the
              -- small, human-readable decision trail that joins a proposal to its review and its
@@ -787,6 +809,335 @@ impl Store {
             .config
             .execute("DELETE FROM conversations WHERE id = ?1", params![id])?
             > 0)
+    }
+
+    // -- learned spoken intents -----------------------------------------------------------
+
+    pub fn learned_intents(
+        &self,
+    ) -> Result<Vec<crate::house::learned_intent::LearnedIntent>> {
+        let mut statement = self
+            .config
+            .prepare("SELECT doc FROM learned_intents ORDER BY updated DESC, id DESC")?;
+        let documents = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        documents
+            .into_iter()
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .collect()
+    }
+
+    pub fn learned_intent(
+        &self,
+        id: i64,
+    ) -> Result<Option<crate::house::learned_intent::LearnedIntent>> {
+        let document: Option<String> = self
+            .config
+            .query_row(
+                "SELECT doc FROM learned_intents WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        document
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .transpose()
+    }
+
+    fn save_learned_intent(
+        &self,
+        intent: &mut crate::house::learned_intent::LearnedIntent,
+    ) -> Result<()> {
+        let document = serde_json::to_string(intent)?;
+        self.config.execute(
+            "INSERT INTO learned_intents (fingerprint, doc, status, updated)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(fingerprint) DO UPDATE SET
+                 doc = excluded.doc, status = excluded.status, updated = excluded.updated",
+            params![intent.fingerprint, document, intent.status, intent.updated_at],
+        )?;
+        if intent.id == 0 {
+            intent.id = self.config.query_row(
+                "SELECT id FROM learned_intents WHERE fingerprint = ?1",
+                params![intent.fingerprint],
+                |row| row.get(0),
+            )?;
+            let document = serde_json::to_string(intent)?;
+            self.config.execute(
+                "UPDATE learned_intents SET doc = ?2 WHERE id = ?1",
+                params![intent.id, document],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn observe_learned_phrase(
+        &self,
+        intent: &mut crate::house::learned_intent::LearnedIntent,
+        said: &str,
+        hit: bool,
+        now: i64,
+    ) -> Result<()> {
+        use crate::house::learned_intent::{LearnedPhrase, normalize_phrase};
+        let normalized = normalize_phrase(said);
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        if hit {
+            intent.rejected_phrases.retain(|phrase| phrase != &normalized);
+            if let Some(phrase) = intent
+                .phrases
+                .iter_mut()
+                .find(|phrase| phrase.normalized == normalized)
+            {
+                phrase.hits = phrase.hits.saturating_add(1);
+            } else {
+                intent.phrases.push(LearnedPhrase {
+                    text: said.trim().to_string(),
+                    normalized,
+                    hits: 1,
+                    misses: 0,
+                });
+            }
+            intent.support = intent.support.saturating_add(1);
+            intent.shadow_hits = intent.shadow_hits.saturating_add(1);
+        } else {
+            if let Some(phrase) = intent
+                .phrases
+                .iter_mut()
+                .find(|phrase| phrase.normalized == normalized)
+            {
+                phrase.misses = phrase.misses.saturating_add(1);
+            }
+            if !intent.rejected_phrases.contains(&normalized) {
+                intent.rejected_phrases.push(normalized);
+            }
+            intent.shadow_misses = intent.shadow_misses.saturating_add(1);
+        }
+        intent.status = if intent.phrases.iter().any(|phrase| phrase.active()) {
+            "active".into()
+        } else {
+            "shadow".into()
+        };
+        intent.updated_at = now;
+        self.save_learned_intent(intent)
+    }
+
+    pub fn match_learned_intent(
+        &self,
+        said: &str,
+        context: &crate::house::learned_intent::ResolutionContext,
+        project_fingerprint: &str,
+    ) -> Result<(
+        Option<crate::house::learned_intent::LearnedIntent>,
+        Option<(crate::house::learned_intent::LearnedIntent, f64)>,
+    )> {
+        use crate::house::learned_intent::{normalize_phrase, phrase_similarity};
+        let normalized = normalize_phrase(said);
+        let mut active = None;
+        let mut shadow: Option<(crate::house::learned_intent::LearnedIntent, f64)> = None;
+        for intent in self.learned_intents()? {
+            if !intent.context_matches(context, project_fingerprint)
+                || intent.rejected_phrases.contains(&normalized)
+            {
+                continue;
+            }
+            for phrase in &intent.phrases {
+                if phrase.normalized == normalized && phrase.active() {
+                    active = Some(intent.clone());
+                    break;
+                }
+                let score = phrase_similarity(&phrase.normalized, &normalized);
+                if score >= 0.66 && shadow.as_ref().is_none_or(|(_, best)| score > *best) {
+                    shadow = Some((intent.clone(), score));
+                }
+            }
+            if active.is_some() {
+                break;
+            }
+        }
+        Ok((active, shadow))
+    }
+
+    pub fn mark_learned_intent_used(&self, id: i64, now: i64) -> Result<()> {
+        let Some(mut intent) = self.learned_intent(id)? else {
+            return Ok(());
+        };
+        intent.last_used_at = now;
+        intent.updated_at = now;
+        self.save_learned_intent(&mut intent)
+    }
+
+    pub fn forget_learned_intent(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .config
+            .execute("DELETE FROM learned_intents WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    pub fn resolution(
+        &self,
+        id: i64,
+    ) -> Result<Option<crate::house::learned_intent::ResolutionRecord>> {
+        let document: Option<String> = self
+            .history
+            .query_row(
+                "SELECT doc FROM resolution_journal WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        document
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .transpose()
+    }
+
+    fn save_resolution_document(
+        &self,
+        record: &crate::house::learned_intent::ResolutionRecord,
+    ) -> Result<()> {
+        self.history.execute(
+            "UPDATE resolution_journal SET reviewed = ?2, fingerprint = ?3, doc = ?4
+             WHERE id = ?1",
+            params![
+                record.id,
+                i64::from(record.reviewed),
+                crate::house::learned_intent::fingerprint(&Value::Array(record.calls.clone())),
+                serde_json::to_string(record)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_resolution(
+        &self,
+        mut record: crate::house::learned_intent::ResolutionRecord,
+    ) -> Result<crate::house::learned_intent::ResolutionRecord> {
+        use crate::house::learned_intent::safe_calls;
+        if record.at == 0 {
+            record.at = crate::house::automation::unix_now();
+        }
+        let call_fingerprint = crate::house::learned_intent::fingerprint(&Value::Array(
+            record.calls.clone(),
+        ));
+        let document = serde_json::to_string(&record)?;
+        self.history.execute(
+            "INSERT INTO resolution_journal (at, reviewed, fingerprint, doc)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![record.at, i64::from(record.reviewed), call_fingerprint, document],
+        )?;
+        record.id = self.history.last_insert_rowid();
+
+        if let Some(candidate) = record.shadow_candidate
+            && let Some(mut intent) = self.learned_intent(candidate)?
+        {
+            let agrees = record.cacheable
+                && record.context.standalone
+                && safe_calls(&record.calls)
+                && intent.context_matches(&record.context, &record.project_fingerprint)
+                && intent.calls == record.calls;
+            self.observe_learned_phrase(&mut intent, &record.said, agrees, record.at)?;
+            record.reviewed = true;
+        }
+        self.save_resolution_document(&record)?;
+        Ok(record)
+    }
+
+    pub fn pending_resolutions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::house::learned_intent::ResolutionRecord>> {
+        let mut statement = self.history.prepare(
+            "SELECT doc FROM resolution_journal WHERE reviewed = 0 ORDER BY at, id LIMIT ?1",
+        )?;
+        let documents = statement
+            .query_map(params![limit.clamp(1, 100) as i64], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        documents
+            .into_iter()
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .collect()
+    }
+
+    /// Resolution evidence contains the person's original words and follows the same retention
+    /// window as the request journal. Compiled intents are separate, manageable configuration.
+    pub fn prune_resolutions_before(&self, cutoff: i64) -> Result<usize> {
+        Ok(self.history.execute(
+            "DELETE FROM resolution_journal WHERE at < ?1",
+            params![cutoff],
+        )?)
+    }
+
+    pub fn review_resolution(
+        &self,
+        review: &crate::house::learned_intent::ResolutionReview,
+    ) -> Result<Option<crate::house::learned_intent::LearnedIntent>> {
+        use crate::house::learned_intent::{
+            LearnedConditions, LearnedIntent, fingerprint, safe_calls,
+        };
+        let Some(mut record) = self.resolution(review.resolution)? else {
+            return Ok(None);
+        };
+        if record.reviewed {
+            return Ok(None);
+        }
+        // Claim once before changing learned state. HTTP retries (or two background workers
+        // during a rolling restart) must not turn one observation into the three votes needed
+        // for activation.
+        let claimed = self.history.execute(
+            "UPDATE resolution_journal SET reviewed = 1 WHERE id = ?1 AND reviewed = 0",
+            params![record.id],
+        )?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        record.reviewed = true;
+        if !review.cacheable
+            || !record.cacheable
+            || !record.context.standalone
+            || !safe_calls(&record.calls)
+        {
+            self.save_resolution_document(&record)?;
+            return Ok(None);
+        }
+
+        let conditions = LearnedConditions {
+            room: review
+                .room_sensitive
+                .then(|| record.context.room.clone()),
+            person: review
+                .person_sensitive
+                .then(|| record.context.person.clone()),
+            daypart: review
+                .daypart_sensitive
+                .then(|| record.context.daypart.clone()),
+            project_fingerprint: record.project_fingerprint.clone(),
+        };
+        let identity = serde_json::json!({
+            "calls": record.calls,
+            "conditions": conditions,
+        });
+        let learned_fingerprint = fingerprint(&identity);
+        let mut intent = self
+            .learned_intents()?
+            .into_iter()
+            .find(|intent| intent.fingerprint == learned_fingerprint)
+            .unwrap_or_else(|| LearnedIntent {
+                fingerprint: learned_fingerprint,
+                status: "shadow".into(),
+                conditions: conditions.clone(),
+                calls: record.calls.clone(),
+                created_at: record.at,
+                updated_at: record.at,
+                review_reason: review.reason.chars().take(500).collect(),
+                ..LearnedIntent::default()
+            });
+        self.observe_learned_phrase(&mut intent, &record.said, true, record.at)?;
+        self.save_resolution_document(&record)?;
+        Ok(Some(intent))
     }
 
     /// What these bytes actually are, or `None` for anything this will not serve back.

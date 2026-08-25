@@ -35,6 +35,8 @@
 //!   POST /conversation/context  durable, relevance-bounded prompt history and live references
 //!   POST /conversation/turn     append one exchange; /forget deliberately removes the thread
 //!   GET  /conversations         full retained transcripts for the management command tester
+//!   POST /learned-intents/match|execute  reviewed phrase shortcuts; every execution revalidates
+//!   POST /resolutions/record|review      background evidence and conservative compilation
 //!   POST /tests/sessions        fork one isolated in-memory test session
 //!   DELETE /tests/session       discard the session named by `X-Juno-Test-Session`
 //!   POST /mcp                   Model Context Protocol, via the `rmcp` SDK
@@ -1007,6 +1009,13 @@ async fn json_route(
                 | "/prompt"
                 | "/ai-system"
                 | "/memories/match"
+                | "/learned-intents/match"
+                // The learned allowlist contains only live-state commands and existing scene
+                // recall. Core still settles device/journal state, but no project can change.
+                | "/learned-intents/execute"
+                | "/learned-intents/forget"
+                | "/resolutions/record"
+                | "/resolutions/review"
                 | "/conversation/context"
                 | "/conversation/turn"
                 | "/conversation/forget"
@@ -1516,6 +1525,13 @@ impl Housekeeping {
                 Ok(0) => {}
                 Ok(n) => tracing::debug!("history: pruned {n} request(s) past the retention window"),
                 Err(e) => tracing::error!("history: could not prune requests: {e:#}"),
+            }
+            match store.prune_resolutions_before(cutoff) {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(
+                    "history: pruned {n} learned-resolution record(s) past the retention window"
+                ),
+                Err(e) => tracing::error!("history: could not prune learned resolutions: {e:#}"),
             }
             match store.prune_automation_audit_before(cutoff) {
                 Ok(0) => {}
@@ -3264,6 +3280,210 @@ fn route(
                     }
                 });
             json!({ "prompt": prompt, "scope": if whole_house { "house" } else { "room" } })
+        }
+
+        // Learned spoken shortcuts are executable configuration, separate from both prose memory
+        // and conversation history. Retrieval may be fuzzy only in shadow mode; execution requires
+        // an exact active phrase, the same reviewed context, and the current project fingerprint.
+        ("GET", "/learned-intents") => {
+            let Some(store) = store else {
+                return json!({ "error": "learned-intent storage is unavailable" });
+            };
+            match store.lock().learned_intents() {
+                Ok(intents) => json!({ "intents": intents, "count": intents.len() }),
+                Err(error) => json!({ "error": format!("could not list learned intents: {error}") }),
+            }
+        }
+
+        ("POST", "/learned-intents/match") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
+            if said.trim().is_empty() {
+                return json!({ "error": "said is required" });
+            }
+            let context = crate::house::learned_intent::ResolutionContext {
+                room: req.get("room").and_then(Value::as_str).unwrap_or_default().into(),
+                person: req.get("person").and_then(Value::as_str).unwrap_or_default().into(),
+                daypart: req.get("daypart").and_then(Value::as_str).unwrap_or_default().into(),
+                standalone: req.get("standalone").and_then(Value::as_bool).unwrap_or(true),
+            };
+            if !context.standalone {
+                return json!({ "hit": null, "shadow": null });
+            }
+            let project = crate::house::learned_intent::project_fingerprint(&rt.lock().project);
+            let Some(store) = store else {
+                return json!({ "error": "learned-intent storage is unavailable" });
+            };
+            match store.lock().match_learned_intent(said, &context, &project) {
+                Ok((hit, shadow)) => json!({
+                    "hit": hit.map(|intent| json!({
+                        "id": intent.id,
+                        "support": intent.support,
+                        "last_used_at": intent.last_used_at,
+                    })),
+                    "shadow": shadow.map(|(intent, score)| json!({
+                        "id": intent.id, "score": score,
+                    })),
+                }),
+                Err(error) => json!({ "error": format!("could not match learned intent: {error}") }),
+            }
+        }
+
+        ("POST", "/learned-intents/execute") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let requested_id = req.get("id").and_then(Value::as_i64);
+            let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
+            let context = crate::house::learned_intent::ResolutionContext {
+                room: req.get("room").and_then(Value::as_str).unwrap_or_default().into(),
+                person: req.get("person").and_then(Value::as_str).unwrap_or_default().into(),
+                daypart: req.get("daypart").and_then(Value::as_str).unwrap_or_default().into(),
+                standalone: req.get("standalone").and_then(Value::as_bool).unwrap_or(true),
+            };
+            if said.trim().is_empty() || !context.standalone {
+                return json!({ "error": "an exact standalone phrase is required" });
+            }
+            let Some(store) = store else {
+                return json!({ "error": "learned-intent storage is unavailable" });
+            };
+            let mut rt = rt.lock();
+            let project = crate::house::learned_intent::project_fingerprint(&rt.project);
+            let held = store.lock();
+            let Ok((active, shadow)) = held.match_learned_intent(said, &context, &project) else {
+                return json!({ "error": "could not revalidate learned intent" });
+            };
+            let Some(intent) = active else {
+                if requested_id.is_some() {
+                    return json!({ "error": "learned intent is stale or no longer matches" });
+                }
+                return json!({
+                    "ok": false,
+                    "candidate": null,
+                    "shadow": shadow.map(|(intent, score)| json!({
+                        "id": intent.id, "score": score,
+                    })),
+                });
+            };
+            if requested_id.is_some_and(|id| id != intent.id) {
+                return json!({ "error": "learned intent is stale or no longer matches" });
+            }
+            let id = intent.id;
+            if !crate::house::learned_intent::safe_calls(&intent.calls) {
+                return json!({ "error": "learned intent is not safe to execute" });
+            }
+            let call_value = &intent.calls[0];
+            let Some(name) = call_value.get("name").and_then(Value::as_str) else {
+                return json!({ "error": "learned intent has no tool name" });
+            };
+            let call = ai::ToolCall {
+                name: name.into(),
+                arguments: call_value.get("arguments").cloned().unwrap_or_else(|| json!({})),
+            };
+            let room = req
+                .get("room")
+                .and_then(Value::as_str)
+                .and_then(|room| ai::resolve_room(&rt.project, room).ok());
+            let person = req
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let evidence = conversation_evidence(&req, &rt, room);
+            let result = ai::execute(
+                &mut rt,
+                &call,
+                &ai::Ctx {
+                    room,
+                    surface: surface_of(&req),
+                    store: Some(&held),
+                    person,
+                    evidence,
+                },
+            );
+            record_intent(Some(&held), &call, &result, room, &req);
+            if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                let _ = held.mark_learned_intent_used(
+                    id,
+                    crate::house::automation::unix_now(),
+                );
+            }
+            json!({
+                "ok": result.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                "candidate": id,
+                "call": call_value,
+                "result": result,
+            })
+        }
+
+        ("POST", "/learned-intents/forget") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("id").and_then(Value::as_i64) else {
+                return json!({ "error": "id is required" });
+            };
+            let Some(store) = store else {
+                return json!({ "error": "learned-intent storage is unavailable" });
+            };
+            match store.lock().forget_learned_intent(id) {
+                Ok(removed) => json!({ "ok": true, "removed": removed }),
+                Err(error) => json!({ "error": format!("could not forget learned intent: {error}") }),
+            }
+        }
+
+        ("POST", "/resolutions/record") => {
+            let Ok(mut record) = serde_json::from_slice::<
+                crate::house::learned_intent::ResolutionRecord,
+            >(body) else {
+                return json!({ "error": "body must be a resolution record" });
+            };
+            if record.said.trim().is_empty() {
+                return json!({ "error": "said is required" });
+            }
+            record.project_fingerprint =
+                crate::house::learned_intent::project_fingerprint(&rt.lock().project);
+            record.cacheable = record.cacheable
+                && record.context.standalone
+                && crate::house::learned_intent::safe_calls(&record.calls);
+            let Some(store) = store else {
+                return json!({ "error": "resolution storage is unavailable" });
+            };
+            match store.lock().record_resolution(record) {
+                Ok(record) => json!({
+                    "ok": true, "resolution": record.id, "reviewed": record.reviewed,
+                }),
+                Err(error) => json!({ "error": format!("could not record resolution: {error}") }),
+            }
+        }
+
+        ("GET", "/resolutions/pending") => {
+            let Some(store) = store else {
+                return json!({ "error": "resolution storage is unavailable" });
+            };
+            let limit = param("limit")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(10);
+            match store.lock().pending_resolutions(limit) {
+                Ok(resolutions) => json!({ "resolutions": resolutions }),
+                Err(error) => json!({ "error": format!("could not read resolutions: {error}") }),
+            }
+        }
+
+        ("POST", "/resolutions/review") => {
+            let Ok(review) = serde_json::from_slice::<
+                crate::house::learned_intent::ResolutionReview,
+            >(body) else {
+                return json!({ "error": "body must be a resolution review" });
+            };
+            let Some(store) = store else {
+                return json!({ "error": "resolution storage is unavailable" });
+            };
+            match store.lock().review_resolution(&review) {
+                Ok(intent) => json!({ "ok": true, "intent": intent }),
+                Err(error) => json!({ "error": format!("could not review resolution: {error}") }),
+            }
         }
 
         // Full conversations have an explicit lifecycle, not a clock-based expiry. The model sees
