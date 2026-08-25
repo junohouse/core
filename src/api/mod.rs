@@ -9024,6 +9024,11 @@ fn snapshot(rt: &Runtime) -> Value {
                 // there is nowhere a picture can end.
                 "video_sink": rt.room_video_sink(r.id),
                 "state": rt.room_state(r.id),
+                // What the room's volume control should be *now*, from the box that owns it —
+                // see `Runtime::room_volume`. `state.volume` beside it is only ever the last
+                // thing somebody asked for, so a room nobody had touched had no volume, drew no
+                // control, and could not be given one.
+                "volume": rt.room_volume(r.id),
                 "devices": devices,
                 // What this room can play, merged across every player that can reach it —
                 // including the ones in a rack that are in no room at all. `devices` above is

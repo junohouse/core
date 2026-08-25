@@ -81,13 +81,19 @@ export function CommandControl({ command, binding, busy, onSend }: {
 }
 
 /** The widget for one parameter, chosen from its resolved shape. */
-export function Widget({ param, binding, busy, value, onCommit }: {
+export function Widget({ param, binding, busy, value, liveKey, onCommit }: {
   param: Param; binding: Binding; busy: boolean;
-  value?: unknown; onCommit: (v: unknown) => void;
+  value?: unknown;
+  /** The state key this parameter is reported back under, where it is not the parameter's own
+   *  name. `set_volume(level)` lands in `volume`, so without this a volume slider never found
+   *  where the device was: it opened at the minimum and, worse, never moved when somebody
+   *  turned the sound up from a phone or a wall keypad. */
+  liveKey?: string;
+  onCommit: (v: unknown) => void;
 }) {
   // A parameter usually reports itself back under its own name — `set_level(level)` against
   // `level`. Where it does, the widget starts where the device is.
-  const live = binding.values[param.name];
+  const live = binding.values[liveKey ?? param.name];
 
   if (param.type === "bool") {
     return (

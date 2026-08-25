@@ -300,13 +300,12 @@ const CLAIMED: Record<string, string[]> = {
     "play", "play_pause", "pause", "stop", "skip_forward", "skip_back",
     "scan_forward", "scan_reverse",
   ],
-  // `set_volume` and `set_channel` are not here: a level is a slider and a channel number is a
-  // box to type in, and the generic path already draws both. What `Tv` claims is what has a
-  // better shape than the generic one — a wall of inputs rather than a dropdown, two words
-  // rather than a checkbox.
+  // `set_channel` is not here: a channel number is a box to type in and the generic path draws
+  // that fine. `set_volume` is, because a slider belongs beside the volume keys rather than in
+  // a card of its own halfway down the pane — which is where the generic path put it.
   tv: [
     "on", "off", "power_toggle",
-    "volume_up", "volume_down", "mute_toggle", "set_mute",
+    "volume_up", "volume_down", "mute_toggle", "set_mute", "set_volume",
     "set_input", "pulse_input",
   ],
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],

@@ -1,5 +1,6 @@
 import type { Binding } from "../../../api";
 import { Channels } from "../../../components/blocks";
+import { Widget } from "../../../components/widgets";
 
 /** A row of buttons in one fixed order, drawn from what the set declares.
  *
@@ -39,7 +40,8 @@ const POWER = [
   { command: "power_toggle", label: "Power" },
 ] as const;
 
-const SOUND = [
+/** Volume keys and mute. A set that takes a number gets the slider below them as well. */
+const SOUND: readonly { command: string; label: string; args?: Record<string, unknown> }[] = [
   { command: "volume_down", label: "−" },
   { command: "volume_up", label: "+" },
   { command: "mute_toggle", label: "Mute" },
@@ -48,7 +50,7 @@ const SOUND = [
   // Same reasoning as `CecLink`'s two power buttons.
   { command: "set_mute", label: "Mute on", args: { mute: true } },
   { command: "set_mute", label: "Mute off", args: { mute: false } },
-] as const;
+];
 
 /**
  * A television: power, sound, and which input it is showing.
@@ -69,6 +71,12 @@ export function Tv({ binding, busy, send }: {
 }) {
   const names = binding.commands.map((c) => c.name);
 
+  // The number this set can be put at, where it has one. A television that can only be nudged
+  // declares no `set_volume` and gets the two keys and nothing else — a slider against a box
+  // that cannot be told a level is a control that lies about where it is.
+  const level = binding.commands.find((c) => c.name === "set_volume")
+    ?.params.find((p) => p.name === "level");
+
   // The inputs this set reported, not the ones its manifest guessed — core resolves that before
   // this is handed the parameter, so a three-port panel offers three. The values are connection
   // ids because that is what a project was wired against; `titles` is what to put on the tile.
@@ -83,7 +91,32 @@ export function Tv({ binding, busy, send }: {
   return (
     <>
       <Row title="Power" keys={POWER} commands={names} busy={busy} send={send} />
-      <Row title="Sound" keys={SOUND} commands={names} busy={busy} send={send} />
+
+      {/* One block, because it is one thing: the keys a set has, and the number it can be put
+          at where it has one. `set_volume` fell to the generic path before this, which drew it
+          as its own card halfway down the pane — a slider for the sound, nowhere near the
+          buttons for the sound. */}
+      {(SOUND.some((k) => names.includes(k.command)) || level) && (
+        <div className="ctl-cmd">
+          <label>Sound</label>
+          <div className="ctl-row wrap">
+            {SOUND.filter((k) => names.includes(k.command)).map((k) => (
+              <button key={k.label} className="act" disabled={busy === k.command}
+                      onClick={() => send(k.command, k.args)}>
+                {k.label}
+              </button>
+            ))}
+          </div>
+          {/* Follows the device rather than the last thing this pane asked for: `liveKey` is
+              the state `set_volume` lands in, so turning the sound up anywhere else moves this
+              slider too. */}
+          {level && (
+            <Widget param={level} binding={binding} busy={busy === "set_volume"}
+                    liveKey="volume"
+                    onCommit={(v) => send("set_volume", { level: v })} />
+          )}
+        </div>
+      )}
 
       {/* The same wall of tiles a media player's channels are drawn as, without artwork: an
           input has no logo, and `Channels` already falls back to the name for the ones that do

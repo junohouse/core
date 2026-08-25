@@ -121,6 +121,26 @@ pub struct CecStatus {
 
 /// One thing a room can be switched to: a box, or the house's own screen.
 ///
+/// What a room's volume control should be, and where a press on it lands.
+///
+/// Built rather than persisted — see [`Runtime::room_volume`]. The room's own `volume` key is a
+/// record of the last thing asked for; this is what the device says now.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomVolume {
+    /// The binding a `set_volume` on this room actually reaches.
+    pub owner: BindingId,
+    /// Whether it takes a number. False means up, down and mute and nothing else, which is a row
+    /// of buttons rather than a slider.
+    pub discrete: bool,
+    /// Where it is, if anything has said. `None` is "not reported yet", not zero — drawing a
+    /// slider at the bottom for a device that simply has not answered is worse than drawing it
+    /// somewhere neutral.
+    pub level: Option<u64>,
+    pub muted: Option<bool>,
+    /// The top of the scale this device works in. Most are 0–100; a receiver in dB is not.
+    pub max: u64,
+}
+
 /// Not the same list as its players. A navigator is not a `media_player` — it plays nothing and
 /// launches nothing — and it is still one of the two things somebody in the room chooses between,
 /// so a list built from players alone offered a television and no way to get back to Juno.
@@ -182,6 +202,51 @@ impl Runtime {
     /// Current room state: `on`, `video_source`, `audio_source`, `volume`, `mute`.
     pub fn room_state(&self, room: RoomId) -> Args {
         self.rooms.get(&room).cloned().unwrap_or_default()
+    }
+
+    /// The room's volume as it is *now*, and whether it can be set to a number.
+    ///
+    /// `volume` in the persisted room state is only written when somebody calls `set_volume` on
+    /// the room, which made it useless for deciding whether to draw a slider: a room nobody had
+    /// ever set the volume on had no `volume`, so every screen drew no control, so there was no
+    /// way to set it. The value is on the device that owns it and has been all along — read it
+    /// from there.
+    ///
+    /// The owner is whichever box the last route decided owns the volume, and the room's audio
+    /// sink before any route has been solved — the same order [`Self::volume`] dispatches on, so
+    /// what a screen draws and what a press reaches are the same device.
+    ///
+    /// `discrete` is the question a screen actually has: a slider is a lie against a box that
+    /// can only be nudged up and down, and buttons are a poor showing for one that takes a
+    /// number. It is the owner's contract that answers it, so a room whose sound comes out of a
+    /// receiver gets a slider and the same room falling back to a television's own speakers may
+    /// not.
+    pub fn room_volume(&self, room: RoomId) -> Option<RoomVolume> {
+        let owner = self
+            .room_state(room)
+            .get("volume_owner")
+            .and_then(Value::as_u64)
+            .map(|v| v as BindingId)
+            .or_else(|| self.project.room(room).and_then(|r| r.audio_sink))?;
+        let contract = self.contract_of(owner)?;
+        let discrete = contract.supports("set_volume");
+        if !discrete && !contract.supports("volume_up") {
+            return None;
+        }
+        Some(RoomVolume {
+            owner,
+            discrete,
+            // What the box says, falling back to what the room was last told — a device that
+            // has not reported yet is not a reason to draw nothing.
+            level: self
+                .state_of(owner)
+                .and_then(|s| s.get("volume").and_then(Value::as_u64))
+                .or_else(|| self.room_state(room).get("volume").and_then(Value::as_u64)),
+            muted: self
+                .state_of(owner)
+                .and_then(|s| s.get("mute").and_then(Value::as_bool)),
+            max: contract.cap("volume_max").as_u64().unwrap_or(100),
+        })
     }
 
     /// Public for the same reason [`Runtime::set_state`] is: a test that needs a room already on
