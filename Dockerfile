@@ -97,6 +97,11 @@ RUN cargo install --locked --features pack --path /driver-sdk --bin junodrv --ro
 # From the build context, exactly as `driver-sdk` already is, so there are no submodules to
 # forget to update: whatever is checked out beside `core` is what ships. A build without those
 # checkouts fails here rather than producing a controller that quietly has no radio support.
+#
+# `core/fetch-drivers.sh` is what puts them there — it clones what is missing beside this repo and
+# never touches a checkout of its own. `run.sh` calls it, so a developer's machine is arranged by
+# using it; a machine that only ever builds images wants it run once, and then every build after
+# that finds them.
 FROM node:24-bookworm-slim AS drivers
 WORKDIR /build
 COPY --from=build /usr/local/bin/junodrv /usr/local/bin/junodrv

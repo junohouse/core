@@ -48,28 +48,25 @@ has --data    || args+=(--data data)
 has --drivers || args+=(--drivers drivers)
 has --demo || has --channel || args+=(--channel beta)
 
-# The protocol stacks, from the checkouts beside this one.
+# The protocol stacks that ship inside the controller.
 #
-# In a house these ship inside the controller — the image bakes them and `remove_driver` refuses
-# them, because a house lost Zigbee, Z-Wave and every device behind them to one click on the
-# Drivers page. A developer's machine has no image, so the same two arrive the same way from
-# source: packaged in memory at start, with the working copy's `node_modules` linked, so an edit
-# to an adapter is live the next time this script runs and there is nothing to pack by hand.
+# In a house they are baked into the image and `remove_driver` refuses them, because a house lost
+# Zigbee, Z-Wave and every device behind them to one click on the Drivers page. A developer's
+# machine has no image, so the same three arrive the same way from source: packaged in memory at
+# start, with the working copy's `node_modules` linked, so an edit to an adapter is live the next
+# time this script runs and there is nothing to pack by hand.
 #
-# Absent is not a complaint. A checkout without its siblings is a legitimate checkout — it simply
-# has no radio support, which is what the line below says rather than leaving somebody to notice.
+# Fetched rather than remembered — see `fetch-drivers.sh`, which clones what is missing and never
+# touches a checkout of your own. Nothing about it is fatal: a stack it could not get is a
+# controller without that stack, said out loud, rather than a script that refuses to start one.
 if ! has --bundled-drivers; then
-    for stack in ../core-zigbee ../core-zwave ../core-media; do
-        if [ -f "$stack/manifest.toml" ]; then
-            args+=(--bundled-drivers "$stack")
-            # An interpreted adapter cannot start without its dependencies, and the link core
-            # makes points at this directory. Said here because the failure is otherwise a
-            # crash-looping child process and a missing import in a log nobody is reading.
-            [ -d "$stack/node_modules" ] \
-                || echo "⚠ $(basename "$stack") has no node_modules — run npm install in it"
-        else
-            echo "no $(basename "$stack") beside this checkout — the controller will not have it"
-        fi
+    # `|| true` on both: neither a stack it could not fetch nor a stack that is not there is a
+    # reason to stop. Under `set -e` a failing test as the last thing in a loop ends this script
+    # one line before the `exec` that starts the controller — which reads as a prompt that
+    # announced nothing and started nothing.
+    ./fetch-drivers.sh || true
+    for name in core-zigbee core-zwave core-media; do
+        [ -f "../$name/manifest.toml" ] && args+=(--bundled-drivers "../$name") || true
     done
 fi
 
