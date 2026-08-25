@@ -16,6 +16,7 @@ import { AdapterTab } from "../AdapterTab";
 import { Controls } from "../controls/Controls";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
+import { DeviceActivity } from "./DeviceActivity";
 import { NativeGroup } from "./NativeGroup";
 import { Row, SelectRow } from "./PropertyRow";
 import { Simulate } from "./Simulate";
@@ -38,7 +39,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
 }) {
   const [tab, setTab] =
     useState<
-      "properties" | "controls" | "connections" | "docs"
+      "properties" | "controls" | "activity" | "connections" | "docs"
     >("properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
@@ -124,6 +125,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   const tabs = [
     "properties",
     ...(hasControls ? ["controls"] as const : []),
+    ...(device.bindings.length > 0 ? ["activity"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
     // The driver's own documentation — how to pair it, what its properties mean, what it does
     // not do. It was a wall of unrendered Markdown at the bottom of Info, which is where
@@ -375,6 +377,8 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
             </div>
           </>
         )}
+
+        {tab === "activity" && <DeviceActivity device={device} />}
 
         {tab === "connections" && (
           <ConnectionsGraph project={project} focus={device}
