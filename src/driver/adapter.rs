@@ -862,6 +862,11 @@ impl Adapters {
         self.containers.stop(driver_id);
     }
 
+    /// The tail of an adapter's container log. See [`docker::Containers::log`].
+    pub fn container_log(&self, driver_id: &str, lines: u32) -> Result<String, String> {
+        self.containers.log(driver_id, lines)
+    }
+
     /// Throw an adapter's container and its data away. See [`docker::Containers::reset`].
     ///
     /// The adapter is stopped first: it is talking to the thing about to be deleted, and the next

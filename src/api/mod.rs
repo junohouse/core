@@ -8220,6 +8220,23 @@ fn route(
             }
         }
 
+        // What an adapter's container has been saying, as text.
+        //
+        // The driver's own screen draws it. Whoever is looking at that screen is the person who
+        // needs the log, and they are not necessarily anywhere near a shell on this controller.
+        ("GET", "/adapter/container/log") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            let lines = param("lines")
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(300);
+            match rt.lock().adapter_container_log(device, lines) {
+                Ok(text) => json!({ "device": device, "log": text }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
         // Throw away the container behind an adapter, and everything it had learned.
         //
         // A button rather than a paragraph telling somebody to run `docker volume rm`. It is the

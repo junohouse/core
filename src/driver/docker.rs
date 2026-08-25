@@ -107,7 +107,18 @@ fn volume_arg(driver_id: &str, volume: &str) -> Result<String, String> {
     Ok(format!("{}-{}:{}", container_name(driver_id), declared, path))
 }
 
+/// Both streams, because `docker logs` uses them the way the container did: what a service wrote
+/// to stdout comes back on stdout and what it wrote to stderr comes back on stderr. Keeping only
+/// the first returns nothing at all for anything that logs the way Python does.
+fn run_both(args: &[&str], timeout: Option<Duration>) -> Result<(String, String), String> {
+    run_inner(args, timeout)
+}
+
 fn run(args: &[&str], timeout: Option<Duration>) -> Result<String, String> {
+    run_inner(args, timeout).map(|(out, _)| out)
+}
+
+fn run_inner(args: &[&str], timeout: Option<Duration>) -> Result<(String, String), String> {
     let mut cmd = Command::new("docker");
     cmd.args(args);
     cmd.stdin(std::process::Stdio::null());
@@ -142,10 +153,10 @@ fn run(args: &[&str], timeout: Option<Duration>) -> Result<String, String> {
         .wait_with_output()
         .map_err(|e| format!("docker: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if out.status.success() {
-        return Ok(stdout);
-    }
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        return Ok((stdout, stderr.trim().to_string()));
+    }
     // The last line, because docker's failures are one useful sentence under a stack of
     // progress output, and the useful sentence is always the last one.
     let why = stderr
@@ -335,6 +346,35 @@ impl Containers {
         map.get(driver_id)
             .and_then(|e| e.status.clone())
             .unwrap_or(Status::Starting("checking Docker".into()))
+    }
+
+    /// The tail of what this adapter's container has said.
+    ///
+    /// The same thing an operator gets from `docker logs`, and for the same reason the controller
+    /// carries the service's web interface: whoever is looking at the driver's screen is the
+    /// person who needs it, and they are not necessarily anywhere near a shell on this machine.
+    ///
+    /// Read straight from docker rather than kept: the daemon already has it, with rotation and a
+    /// size cap somebody else maintains, and a second copy in this process would be one more thing
+    /// to bound.
+    pub fn log(&self, driver_id: &str, lines: u32) -> Result<String, String> {
+        let name = container_name(driver_id);
+        // Capped, because the caller is a browser and this is a subprocess. `--tail` is the
+        // daemon's own limit, so the whole file is never read to answer for the end of it.
+        let tail = lines.clamp(1, 5_000).to_string();
+        // stderr as well as stdout: a Python service logs to one and dies on the other, and the
+        // useful half is whichever one nobody expected.
+        let (out, err) = run_both(&["logs", "--tail", &tail, &name], Some(QUICK))?;
+        // Interleaved as well as it can be without timestamps, which is to say not at all: the
+        // two streams are returned in order, each already in its own. A service that uses one of
+        // them — which is most — reads correctly, and one that uses both gets its halves adjacent
+        // rather than woven. Weaving them would need `--timestamps` and a merge, and the cost of
+        // that is every line carrying a second clock nobody asked about.
+        Ok(match (out.is_empty(), err.is_empty()) {
+            (true, _) => err,
+            (_, true) => out,
+            _ => format!("{out}\n{err}"),
+        })
     }
 
     /// Throw this adapter's container and its data away, so the next tick builds a new one.

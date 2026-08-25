@@ -5334,6 +5334,28 @@ impl Runtime {
         events
     }
 
+    /// What the container behind one adapter has been saying.
+    ///
+    /// Refused for anything that is not a docker-backed adapter, on the same grounds as
+    /// [`Self::reset_adapter_container`]: the set of things a caller can read is the set of
+    /// containers this controller started.
+    pub fn adapter_container_log(&self, device: DeviceId, lines: u32) -> Result<String, String> {
+        let driver_id = self
+            .project
+            .device(device)
+            .map(|d| d.driver_id.clone())
+            .ok_or("no such device")?;
+        if !self
+            .drivers
+            .get(&driver_id)
+            .and_then(|d| d.manifest.adapter.as_ref())
+            .is_some_and(|a| a.docker.is_some())
+        {
+            return Err("that device's driver does not run a container".into());
+        }
+        self.adapters.container_log(&driver_id, lines)
+    }
+
     /// Throw away the container behind one adapter, and everything it had learned.
     ///
     /// Offered because the alternative is a driver that is installed, correct and silent for ever
