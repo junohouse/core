@@ -129,6 +129,24 @@ body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; over
                 background: #fff; transition: transform .15s; transform: translateX(0); }
 .switch[data-state="checked"] .switch-thumb { transform: translateX(14px); }
 
+.select-trigger { all: unset; display: flex; align-items: center; justify-content: space-between;
+                  gap: 8px; width: 100%; font: inherit; font-size: 13px; color: var(--text);
+                  cursor: pointer; }
+.select-trigger[data-disabled] { opacity: .5; cursor: not-allowed; }
+.select-trigger[data-placeholder] { color: var(--dim); }
+.select-icon { display: flex; color: var(--dim); flex: none; }
+.select-content { overflow: hidden; background: #1a1b20; border: 1px solid var(--line);
+                  border-radius: 8px; box-shadow: 0 10px 30px rgb(0 0 0 / .5); z-index: 60; }
+.select-viewport { padding: 4px; }
+.select-item { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+               padding: 6px 10px; border-radius: 6px; font-size: 13px; color: var(--text);
+               cursor: pointer; outline: none; }
+.select-item[data-highlighted] { background: var(--accent); color: #0d1420; }
+.select-item[data-disabled] { color: var(--dim); opacity: .5; cursor: not-allowed; }
+.select-indicator { display: flex; }
+.select-scroll { display: flex; align-items: center; justify-content: center; height: 20px;
+                 color: var(--dim); background: #1a1b20; cursor: default; }
+
 button.act { font: inherit; background: #262932; color: var(--text); border: 1px solid var(--line);
              border-radius: 7px; padding: 6px 12px; cursor: pointer; }
 button.act:hover { border-color: var(--dim); }

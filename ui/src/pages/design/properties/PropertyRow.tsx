@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { Select } from "../../../components/Select";
 import { Switch } from "../../../components/Switch";
 
 /** One row of a property table: a label, and a value you can type over.
@@ -53,11 +54,8 @@ export function SelectRow<T extends string>({ label, value, options, onSave, dis
 }) {
   return (
     <Field label={label}>
-      <select value={value} disabled={disabled} onChange={(e) => onSave(e.target.value as T)}>
-        {options.map((o) => (
-          <option key={o.value} value={o.value} disabled={o.disabled}>{o.label}</option>
-        ))}
-      </select>
+      <Select value={value} onValueChange={onSave} options={options} disabled={disabled}
+              label={label} />
     </Field>
   );
 }

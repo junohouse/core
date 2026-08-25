@@ -109,9 +109,11 @@
 .pg td { padding:0; border-bottom:1px solid var(--line); }
 .pg td.k { width:190px; padding:10px 14px; color:var(--dim); vertical-align:middle; }
 .pg td.v { padding:10px 14px; vertical-align:middle; }
-.pg td.v input, .pg td.v select { display:block; width:calc(100% + 28px); margin:-10px -14px;
-                                  border:0; background:transparent; border-radius:0;
-                                  padding:10px 14px; font:inherit; font-size:13px; }
+.pg td.v input:not([hidden]), .pg td.v select {
+  display:block; width:calc(100% + 28px); margin:-10px -14px;
+  border:0; background:transparent; border-radius:0; padding:10px 14px;
+  font:inherit; font-size:13px;
+}
 .pg td.v input:focus, .pg td.v select:focus { background:#0f1116; outline:1px solid var(--accent);
                                               outline-offset:-1px; }
 .pg td.v .ro { color:var(--dim); }
