@@ -68,41 +68,47 @@ export function NavigatorTab({ room }: { room: number }) {
     ? Math.min(box.w / WIDTH, box.h / height)
     : box.w / WIDTH;
 
-  /** Follow the page inside: it grows a row when a room gains an app, and a card when something
-   *  starts playing. Same origin, so this is a read rather than a message.
+  /**
+   * Follow the page inside: it grows a row when a room gains an app, and a card when something
+   * starts playing. Same origin, so this is a read rather than a message.
    *
-   *  `body`, not `documentElement`. The root element's box *is* the viewport — the one thing we
-   *  are setting — so observing it only ever reports the height we just wrote, and the frame
-   *  stopped growing at whatever the page happened to be on the first measurement. */
-  const measure = useCallback(() => {
-    const doc = frame.current?.contentDocument;
-    if (!doc?.body) return undefined;
-    const tall = () => setHeight(Math.max(HEIGHT, doc.body.scrollHeight));
-    tall();
-    const seen = new ResizeObserver(tall);
-    seen.observe(doc.body);
-    return seen;
-  }, []);
-
+   * `body`, not `documentElement`. The root element's box *is* the viewport — the one thing
+   * being set — so observing it only ever reports the height just written.
+   *
+   * And not until the frame is showing the OSD. A fresh iframe has a perfectly good
+   * `contentDocument` that is `about:blank`, whose body is nothing at all; binding to that gets
+   * an observer on a document that is about to be thrown away, watching a box that will never
+   * change again. `load` is not enough on its own either — a same-origin document out of the
+   * disk cache can be there before this effect runs, and then the event never comes. So: try
+   * now, try on `load`, and keep trying until the document is the one that was asked for.
+   */
   useEffect(() => {
     // Back to a television's worth before measuring the new room: the OSD's own surface fills
     // whatever viewport it is given, so a frame left tall by the last room never shrinks on its
     // own — it just paints more background under nothing.
     setHeight(HEIGHT);
-    // The frame may already have loaded by the time this runs — a same-origin document out of
-    // the disk cache often has — so measure now as well as on `load`.
-    let seen = measure();
-    const again = () => {
-      seen?.disconnect();
-      seen = measure();
+
+    let seen: ResizeObserver | undefined;
+    const bind = () => {
+      if (seen) return true;
+      const doc = frame.current?.contentDocument;
+      if (!doc?.body || doc.URL === "about:blank") return false;
+      const tall = () => setHeight(Math.max(HEIGHT, doc.body.scrollHeight));
+      tall();
+      seen = new ResizeObserver(tall);
+      seen.observe(doc.body);
+      return true;
     };
+
     const el = frame.current;
-    el?.addEventListener("load", again);
+    const waiting = bind() ? undefined : setInterval(() => bind() && clearInterval(waiting), 100);
+    el?.addEventListener("load", bind);
     return () => {
+      clearInterval(waiting);
       seen?.disconnect();
-      el?.removeEventListener("load", again);
+      el?.removeEventListener("load", bind);
     };
-  }, [measure, room]);
+  }, [room]);
 
   return (
     <div ref={pane} className="osd-pane">
