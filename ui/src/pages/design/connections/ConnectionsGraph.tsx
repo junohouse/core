@@ -28,6 +28,59 @@ import {
   socketOf, sourceLabel, type DeviceData, type RoomData, type Socket,
 } from "./sockets";
 
+/** How long a line stays lit after its key is pressed. Long enough to catch out of the corner
+ *  of an eye, short enough that a held key does not leave the canvas green. */
+const FLASH_MS = 700;
+
+/** Which button-link lines are firing right now, as source handles.
+ *
+ *  A button link is drawn as wiring, because what a key *could* do is not something that is
+ *  happening. The one moment it is worth more than that is the moment it fires.
+ *
+ *  There is no event stream to the browser to hear that on: `/events` carries a revision and
+ *  the pane re-reads the project. So a press is a *change* between two reads of the keypad's
+ *  own `last_action` — `key 2 pressed`, which every keypad proxy carries. A click is a press
+ *  and a release, so pressing the same key twice still reads as two changes rather than one
+ *  value that happens to be equal to itself.
+ *
+ *  ponytail: a press that lands and is undone between two reads is not seen. Polling is what
+ *  there is; a line that misses a flash is a line that looks like every other line, which is
+ *  the state it spends its life in anyway.
+ */
+function useFiring(project: Project): Set<string> {
+  const [firing, setFiring] = useState<Set<string>>(new Set());
+  const was = useRef<Map<number, string> | null>(null);
+
+  useEffect(() => {
+    const now = new Map<number, string>();
+    for (const device of project.devices) {
+      for (const binding of device.bindings) {
+        const action = (binding.values ?? {}).last_action;
+        if (typeof action === "string") now.set(binding.id, action);
+      }
+    }
+    const before = was.current;
+    was.current = now;
+    // The first read is the baseline. Everything in it is new, and none of it just happened.
+    if (!before) return;
+
+    const lit = [...now].flatMap(([binding, action]) => {
+      const key = Number(/key (\d+)/.exec(action)?.[1]);
+      const changed = before.has(binding) && before.get(binding) !== action;
+      return changed && key ? [`btn-${binding}-${key}`] : [];
+    });
+    if (lit.length === 0) return;
+
+    setFiring((prev) => new Set([...prev, ...lit]));
+    const done = window.setTimeout(
+      () => setFiring((prev) => new Set([...prev].filter((h) => !lit.includes(h)))),
+      FLASH_MS);
+    return () => window.clearTimeout(done);
+  }, [project]);
+
+  return firing;
+}
+
 /**
  * What type each room-command argument is.
  *
@@ -285,6 +338,16 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shape, setNodes, setEdges]);
 
+  // Lines lit by a key being pressed. Layered on rather than built in: `built` is rebuilt only
+  // when the graph's *shape* changes, and a flash is neither a new line nor a new label.
+  const firing = useFiring(project);
+  const shown = useMemo(
+    () => (firing.size === 0 ? edges : edges.map((e) =>
+      firing.has(String(e.sourceHandle))
+        ? { ...e, className: `${e.className ?? ""} firing` }
+        : e)),
+    [edges, firing]);
+
   /** Where a box was let go. Saved one at a time as it happens rather than behind a Save
    *  button: nobody presses Save on a diagram they have just tidied, and the arrangement is
    *  worth no more than the drag that made it. */
@@ -470,7 +533,7 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
            }}>
         {nodes.length > 0 && (
         <Drawing.Provider value={drawing}>
-        <ReactFlow key={subject} nodes={nodes} edges={edges} nodeTypes={NODE_TYPES}
+        <ReactFlow key={subject} nodes={nodes} edges={shown} nodeTypes={NODE_TYPES}
                    onConnectStart={(_, p) => {
                      const node = nodes.find((n) => n.id === p.nodeId);
                      if (!p.handleId || !node) { setDrawing(null); return; }

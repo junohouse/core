@@ -215,6 +215,20 @@ export function summarize(l: Link, commands: Command[] = []): string {
   return `${action} · ${what}`;
 }
 
+/** The same, for a line on a canvas — where a link that carries no argument says nothing.
+ *
+ *  "Press · 60%" earns its place: the level is the only thing about that line not already
+ *  drawn, and it is the reason the same key can run to the same lamp twice. A button that
+ *  fires `all_lights_off` carries nothing to set, so its summary is a restatement of a line
+ *  that is already pointing at the room — the label sat there implying there was something to
+ *  read. Nothing to say, so nothing said.
+ *
+ *  The link's *name*, which is what an automation is found by in a list of forty, still comes
+ *  from `summarize` — an unnamed rule is a different problem from an over-labelled line. */
+export function labelFor(l: Link, commands: Command[] = []): string {
+  return Object.keys(l.args ?? {}).length > 0 ? summarize(l, commands) : "";
+}
+
 /** The rule a link is: one trigger, one action per thing it drives. */
 export function toDoc(link: Link, sourceLabel: string): Doc {
   const args = Object.keys(link.args ?? {}).length ? { args: link.args } : {};

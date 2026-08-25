@@ -99,9 +99,15 @@
 .react-flow__edge.edge-cond .react-flow__edge-textbg { fill:var(--side); }
 .react-flow__edge.edge-control .react-flow__edge-path { stroke:var(--warn); stroke-width:1.4;
                                                         stroke-dasharray:4 3; }
-/* A button link. Green, because it is neither a cable nor a port binding — it is somebody
-   pressing something. */
-.react-flow__edge.edge-button .react-flow__edge-path { stroke:var(--on); stroke-width:1.5; }
+/* A button link: neither a cable nor a port binding, but somebody pressing something.
+   Wiring, drawn as wiring: what this key *could* do is not a thing that is happening, and a
+   canvas of green lines said everything on it was live. The one moment a button link is worth
+   more than the cables around it is the moment it fires — so it flashes then, and fades back.
+   See `useFiring`. */
+.react-flow__edge.edge-button .react-flow__edge-path { stroke:var(--dim); stroke-width:1.5;
+  transition:stroke .55s ease-out, stroke-width .55s ease-out; }
+.react-flow__edge.edge-button.firing .react-flow__edge-path { stroke:var(--on); stroke-width:2.8;
+  transition:none; }
 .react-flow__edge.edge-button { cursor:pointer; }
 .react-flow__edge.edge-button .react-flow__edge-text { fill:var(--text); font-size:9.5px; }
 .react-flow__edge.edge-button .react-flow__edge-textbg { fill:var(--side); }
