@@ -32,6 +32,7 @@
 //!   POST /ai-system             validate and atomically activate that model-facing configuration
 //!   POST /call                  {"name":..., "arguments":{...}, "room":"...", "said":"..."}
 //!   POST /calls                 {"room":"...", "calls":[{name, arguments}, …]} — one round trip
+//!   POST /calls/guarded         preference-check and execute one deterministic batch atomically
 //!   POST /conversation/context  durable, relevance-bounded prompt history and live references
 //!   POST /conversation/turn     append one exchange; /forget deliberately removes the thread
 //!   GET  /conversations         full retained transcripts for the management command tester
@@ -287,6 +288,42 @@ fn memory_applies(
         }
     }
     true
+}
+
+/// Active preference memories that can change how this exact batch should be carried out.
+///
+/// Kept beside the matching predicates because both the read-only audit endpoint and the guarded
+/// command endpoint must make precisely the same decision. If these drift, the fast path can
+/// report that a command is safe and execute it under a preference the audit path would find.
+fn matching_preference_memories(
+    rt: &Runtime,
+    calls: &[Value],
+    room: Option<crate::house::project::RoomId>,
+    person: Option<&str>,
+    daypart: Option<&str>,
+) -> Vec<Value> {
+    use crate::house::working_memory::MemoryKind;
+    rt.project
+        .active_memories(person)
+        .into_iter()
+        .filter(|memory| {
+            !memory.key.starts_with("intent.")
+                && memory.kind == MemoryKind::Preference
+                && memory_subject_matches(rt, &memory.subject, room, person, calls)
+                && (memory.applies_to.is_empty()
+                    || memory.applies_to.iter().any(|applies| {
+                        calls.iter().any(|call| memory_applies(call, applies, daypart))
+                    }))
+        })
+        .map(|memory| {
+            json!({
+                "id": memory.id, "key": memory.key, "summary": memory.summary,
+                "scope": memory.scope, "subject": memory.subject,
+                "value": memory.value, "applies_to": memory.applies_to,
+                "updated_at": memory.updated_at,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3088,7 +3125,6 @@ fn route(
         }
 
         ("POST", "/memories/match") => {
-            use crate::house::working_memory::MemoryKind;
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
@@ -3104,32 +3140,7 @@ fn route(
                 .get("room")
                 .and_then(Value::as_str)
                 .and_then(|name| ai::resolve_room(&rt.project, name).ok());
-            let matches: Vec<_> = rt
-                .project
-                .active_memories(person)
-                .into_iter()
-                .filter(|memory| {
-                    // Legacy executable intent records are never general preferences. Startup and
-                    // import migration remove them; keep this filter for an in-flight old project.
-                    !memory.key.starts_with("intent.")
-                        && memory.kind == MemoryKind::Preference
-                        && memory_subject_matches(&rt, &memory.subject, room, person, &calls)
-                        && (memory.applies_to.is_empty()
-                            || memory.applies_to.iter().any(|applies| {
-                                calls
-                                    .iter()
-                                    .any(|call| memory_applies(call, applies, daypart))
-                            }))
-                })
-                .map(|memory| {
-                    json!({
-                        "id": memory.id, "key": memory.key, "summary": memory.summary,
-                        "scope": memory.scope, "subject": memory.subject,
-                        "value": memory.value, "applies_to": memory.applies_to,
-                        "updated_at": memory.updated_at,
-                    })
-                })
-                .collect();
+            let matches = matching_preference_memories(&rt, &calls, room, person, daypart);
             json!({ "matched": !matches.is_empty(), "memories": matches })
         }
 
@@ -3666,7 +3677,7 @@ fn route(
         // Sending them one at a time is three round trips and three separate grabs of the
         // runtime lock, with the house half-changed in between if one fails. Take them
         // together: same order, same lock, one answer.
-        ("POST", "/calls") => {
+        ("POST", "/calls") | ("POST", "/calls/guarded") => {
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
@@ -3685,6 +3696,19 @@ fn route(
                 .get("room")
                 .and_then(Value::as_str)
                 .and_then(|r| ai::resolve_room(&rt.project, r).ok());
+
+            // The deterministic tier must not race a preference edit and must not pay one HTTP
+            // request to ask before paying another to act. Hold the same runtime snapshot across
+            // the guard and execution. A match returns the evidence without touching the house;
+            // the AI service then gives that preference to its reasoning tier.
+            if path == "/calls/guarded" {
+                let person = req.get("person").and_then(Value::as_str);
+                let daypart = req.get("daypart").and_then(Value::as_str);
+                let matches = matching_preference_memories(&rt, &calls, room, person, daypart);
+                if !matches.is_empty() {
+                    return json!({ "matched": true, "memories": matches, "results": [] });
+                }
+            }
 
             let held = store.map(|s| s.lock());
             let person = req
@@ -3755,7 +3779,11 @@ fn route(
                     }
                 }
             }
-            json!({ "results": results })
+            if path == "/calls/guarded" {
+                json!({ "matched": false, "memories": [], "results": results })
+            } else {
+                json!({ "results": results })
+            }
         }
 
         ("GET", "/automations") => {
