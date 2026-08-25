@@ -12,6 +12,7 @@ title = "Light"
 [capabilities]
 dimmer = { type = "bool", default = false }
 supports_color = { type = "bool", default = false }
+supports_ramp = { type = "bool", default = false }
 cct_min = { type = "u32", default = 2700 }
 
 [commands.on]
@@ -19,7 +20,7 @@ cct_min = { type = "u32", default = 2700 }
 [commands.set_level]
 requires = "dimmer"
 params.level = { type = "u8", min = 0, max = 100 }
-params.ramp_ms = { type = "u32", optional = true }
+params.ramp_ms = { type = "u32", optional = true, requires = "supports_ramp" }
 
 [commands.set_mode]
 params.mode = { type = "string", values = ["fade", "snap"] }
@@ -98,7 +99,12 @@ fn unsupported_command_is_absent_not_erroring() {
 #[test]
 fn params_are_checked_against_the_contract() {
     let p = light();
-    let dim = p.resolve(&args(&[("dimmer", json!(true))])).unwrap();
+    let dim = p
+        .resolve(&args(&[
+            ("dimmer", json!(true)),
+            ("supports_ramp", json!(true)),
+        ]))
+        .unwrap();
 
     p.validate_call(&dim, "set_level", &args(&[("level", json!(50))]))
         .expect("in range, optional param omitted");
@@ -332,4 +338,52 @@ fn sensitivity_is_three_steps_because_the_scale_is_arbitrary() {
         .get("level")
         .unwrap();
     assert_eq!(level.values, vec!["low", "medium", "high"]);
+}
+
+/// A parameter a device does not honour is not a parameter.
+///
+/// A Tapo dimmer takes `set_level` and keeps its fade time in the switch's own settings, so a
+/// `ramp_ms` sent at it was accepted, dropped, and reported as success — and the pane drew a
+/// box for it. Gated one level below the command, because the command itself is fine.
+#[test]
+fn a_parameter_the_device_does_not_honour_is_refused() {
+    let p = light();
+    let plain = p.resolve(&args(&[("dimmer", json!(true))])).unwrap();
+    let ramps = p
+        .resolve(&args(&[("dimmer", json!(true)), ("supports_ramp", json!(true))]))
+        .unwrap();
+
+    let with_ramp = args(&[("level", json!(50)), ("ramp_ms", json!(2000))]);
+    p.validate_call(&plain, "set_level", &args(&[("level", json!(50))]))
+        .expect("the command itself is untouched");
+    assert!(
+        matches!(
+            p.validate_call(&plain, "set_level", &with_ramp),
+            Err(CallError::UnknownParam(_))
+        ),
+        "no `supports_ramp`, no fade time"
+    );
+    p.validate_call(&ramps, "set_level", &with_ramp)
+        .expect("declared, so accepted");
+}
+
+/// `requires` on a required parameter would leave a command nobody could call.
+#[test]
+fn gating_a_required_parameter_is_a_contract_error() {
+    let p = Proxy::parse(
+        r#"
+name = "light"
+title = "Light"
+[capabilities]
+supports_ramp = { type = "bool", default = false }
+[commands.set_level]
+params.level = { type = "u8", min = 0, max = 100, requires = "supports_ramp" }
+"#,
+    )
+    .expect("parses");
+    assert!(
+        p.validate().iter().any(|e| e.contains("not optional")),
+        "{:?}",
+        p.validate()
+    );
 }

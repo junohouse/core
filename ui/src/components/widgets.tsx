@@ -31,6 +31,19 @@ export function label(name: string) {
 
 const NUMERIC = ["u8", "u32", "i32", "f32"];
 
+/** The fades worth offering. Long enough at the top for a slow evening scene, and no attempt
+ *  at every number in between — a fade is a choice off a short list, not a measurement. */
+const FADES = [
+  { ms: 0, label: "Instant" },
+  { ms: 500, label: "Half a second" },
+  { ms: 1000, label: "1 second" },
+  { ms: 2000, label: "2 seconds" },
+  { ms: 5000, label: "5 seconds" },
+  { ms: 10000, label: "10 seconds" },
+  { ms: 30000, label: "30 seconds" },
+  { ms: 60000, label: "1 minute" },
+];
+
 /** One command that takes parameters.
  *
  *  The single-parameter cases are the ones people actually use, so they act immediately: move
@@ -143,9 +156,25 @@ export function Widget({ param, binding, busy, value, liveKey, onCommit }: {
     return <JsonBox param={param} busy={busy} onCommit={onCommit} />;
   }
 
-  // Stated bounds mean a slider. A parameter with none — `ramp_ms`, which is a u32 spanning
-  // the whole type — gets a box to type in, because a slider across four billion values is
-  // not a control.
+  // A fade time. Milliseconds on the wire and seconds to everybody else, so a raw u32 box
+  // asked whoever was standing there to know both — and to guess which four-digit number the
+  // fitting would take. These are the fades anybody actually sets; the milliseconds are this
+  // widget's business.
+  if (NUMERIC.includes(param.type) && param.name.endsWith("_ms")) {
+    const ms = typeof value === "number" ? value : undefined;
+    return (
+      <Picker
+        disabled={busy} width={116} placeholder="Instant"
+        value={ms !== undefined ? String(ms) : undefined}
+        options={FADES.filter((f) => param.max === null || f.ms <= param.max)
+                      .map((f) => ({ id: String(f.ms), label: f.label }))}
+        onChange={(v) => onCommit(Number(v))}
+      />
+    );
+  }
+
+  // Stated bounds mean a slider. A parameter with none — a u32 spanning the whole type — gets
+  // a box to type in, because a slider across four billion values is not a control.
   if (NUMERIC.includes(param.type) && param.min !== null && param.max !== null) {
     return <Slider param={param} busy={busy}
                    live={typeof live === "number" ? live : undefined}

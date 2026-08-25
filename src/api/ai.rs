@@ -574,6 +574,10 @@ pub fn params(rt: &Runtime, binding: BindingId, command: &str) -> Vec<ResolvedPa
 
     sig.params
         .iter()
+        // A parameter this device does not honour is not offered: a Tapo dimmer takes
+        // `set_level`, but its fade time lives in the switch's own settings, so a `ramp_ms`
+        // box beside the slider was a control that did nothing. See `Param::requires`.
+        .filter(|(_, p)| p.enabled(&caps))
         .map(|(name, p)| {
             // Values discovered from the device beat the ones written into the contract:
             // the contract cannot know what channels this Roku has installed.
