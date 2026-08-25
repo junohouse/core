@@ -2481,6 +2481,26 @@ impl Runtime {
         {
             let _ = std::fs::remove_file(source);
         }
+
+        // Said out loud, because until now it was not. A removal takes a package off the
+        // controller and deletes its file, and it left no trace anywhere: a house that lost
+        // seven of them had seven fewer files in a directory and nothing else to go on, and
+        // answering "why is Zigbee gone" meant reading a mtime. Every other irreversible thing
+        // here is journalled and most are announced; this is both.
+        let names = going.join(", ");
+        self.record_log(None, "warn", format!("removed driver package: {names}"));
+        self.notify_user(
+            "driver_removed",
+            None,
+            match going.as_slice() {
+                [one] => format!("{one} was removed"),
+                _ => format!("{} drivers were removed", going.len()),
+            },
+            format!(
+                "{names} — the package is off this controller and its file is deleted. Adding it \
+                 again fetches it from the catalog, or it can be uploaded on the Drivers page."
+            ),
+        );
         Ok(())
     }
 
