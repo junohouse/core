@@ -1,0 +1,7 @@
+**/.git
+**/target
+**/node_modules
+**/dist
+core/data
+core/*.db
+core/*.db-*

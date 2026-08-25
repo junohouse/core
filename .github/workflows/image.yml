@@ -1,0 +1,96 @@
+name: container image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  repository_dispatch:
+    types: [osd-updated, driver-sdk-updated]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: core-image
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Start timer
+        run: echo "WORKFLOW_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          path: core
+          persist-credentials: false
+
+      # Core's image deliberately contains the SDK contracts and an OSD preview. These are
+      # separate private repositories, so this is a fine-grained token with Contents: read only.
+      - uses: actions/checkout@v5
+        with:
+          repository: junohouse/driver-sdk
+          token: ${{ secrets.JUNO_BUILD_TOKEN }}
+          path: driver-sdk
+          persist-credentials: false
+
+      - uses: actions/checkout@v5
+        with:
+          repository: junohouse/osd
+          token: ${{ secrets.JUNO_BUILD_TOKEN }}
+          path: osd
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: metadata
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/junohouse/core
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=edge,enable={{is_default_branch}}
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Start image timer
+        run: echo "BUILD_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Build and publish ARM64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: core/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha,scope=core-arm64
+          cache-to: type=gha,mode=max,scope=core-arm64
+          provenance: false
+          sbom: false
+
+      - name: Report build time
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          finished=$(date +%s)
+          build_started=${BUILD_STARTED:-$WORKFLOW_STARTED}
+          {
+            echo "### Core ARM64 image"
+            echo
+            echo "- Result: $RESULT"
+            echo "- Image build: $((finished - build_started)) seconds"
+            echo "- Whole job: $((finished - WORKFLOW_STARTED)) seconds"
+          } >> "$GITHUB_STEP_SUMMARY"
