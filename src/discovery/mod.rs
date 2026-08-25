@@ -1782,6 +1782,7 @@ pub fn start_seed_with(rt: &Runtime, driver_id: &str, seed: Value) -> Value {
     } else {
         seed
     };
+    order_candidates_for(rt, driver_id, &mut seed);
     if seed.get("browse").and_then(Value::as_bool) == Some(true) {
         refresh_candidates(&mut seed, rt.discovery_seed_for(driver_id, true));
     }
@@ -1807,6 +1808,55 @@ pub fn start_seed_with(rt: &Runtime, driver_id: &str, seed: Value) -> Value {
         state.entry(key).or_insert(value);
     }
     Value::Object(state)
+}
+
+/// Put the services this driver actually asked for at the front of what it is handed.
+///
+/// A device answers on several and only one row is kept per address, so which service a
+/// sighting leads with is whichever replied in the last window — a sample, not a census. The
+/// seed carries all of them (see `Sighting::answers`), but every driver written so far reads
+/// `mdns_candidates[0]`, which is the right thing to write and was quietly a coin toss.
+///
+/// So the manifest's own rules decide the order. A VIZIO claims `_viziocast._tcp` and
+/// `_airplay._tcp`; both are its television, only the first knows what port SmartCast is on,
+/// and the difference was a set that could not be paired at all — the flow dialled AirPlay's
+/// 7000, timed out, and reported the address was wrong.
+///
+/// A stable sort, so anything the driver did not name keeps the order it arrived in rather than
+/// being dropped: a rule that matches nothing this window must not empty the list a driver was
+/// about to read. Rules match on the TXT too, so a `{ service, txt = { … } }` claim that this
+/// particular device does not satisfy is not treated as this driver's.
+fn order_candidates_for(rt: &Runtime, driver_id: &str, seed: &mut Value) {
+    let Some(manifest) = rt.manifest_of_driver(driver_id) else {
+        return;
+    };
+    let rules = manifest.discovery.mdns.clone();
+    if rules.is_empty() {
+        return;
+    }
+    let Some(list) = seed
+        .get_mut("mdns_candidates")
+        .and_then(Value::as_array_mut)
+        .filter(|list| list.len() > 1)
+    else {
+        return;
+    };
+    list.sort_by_key(|candidate| {
+        let service = candidate
+            .get("service")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let txt: std::collections::BTreeMap<String, String> = candidate
+            .get("txt")
+            .and_then(Value::as_object)
+            .map(|txt| {
+                txt.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        u8::from(!rules.iter().any(|rule| rule.matches(service, &txt)))
+    });
 }
 
 /// What browsing an existing bridge starts from: the bridge's own settings, so the driver can

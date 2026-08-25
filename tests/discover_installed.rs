@@ -909,6 +909,104 @@ fn a_row_seeds_the_setup_flow_it_starts() {
     );
 }
 
+/// A television answering on two services hands its driver the port of the right one.
+///
+/// The bug this fixes, with the shape of the real thing: a VIZIO V505-H9 publishes
+/// `_viziocast._tcp` on 7345 and `_airplay._tcp` on 7000. Only one row is kept per address, so
+/// which service it leads with is whichever replied in the last four-second window — and the
+/// set arrived under AirPlay. Its setup flow read `mdns_candidates[0]`, dialled 7000, hung
+/// until the connect timed out, and reported that the address was wrong about a television
+/// answering perfectly on 7345.
+#[test]
+fn a_device_on_two_services_leads_with_the_one_its_driver_asked_for() {
+    use junod::discovery::survey::SurveyCache;
+
+    const CLAIMS_ONE_OF_TWO: &str = r#"
+[driver]
+id = "test.tv"
+name = "TV (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+
+[discovery]
+mdns = ["_test-cast._tcp"]
+"#;
+
+    let mut rt = rt();
+    rt.load_driver(
+        junod::driver::manifest::Manifest::parse(CLAIMS_ONE_OF_TWO).expect("parses"),
+        std::sync::Arc::new(Nothing),
+    )
+    .expect("loads");
+
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+    let mut cache = SurveyCache::default();
+    let heard = |service: &str, port: u16, txt: &[(&str, &str)]| {
+        junod::discovery::mdns::Found {
+            name: format!("Living Room.{service}.local."),
+            service: service.into(),
+            address: "192.168.1.175".into(),
+            port,
+            txt: txt
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    };
+    // Two windows, because that is how this happens: one listen rarely hears every service a
+    // device offers, and the second must not unsay the first.
+    cache.merge(rt.describe_scan(
+        &empty,
+        junod::discovery::survey::RawScan {
+            mdns: vec![heard("_test-cast._tcp", 7345, &[("hsp", "7345")])],
+            ..Default::default()
+        },
+    ));
+    cache.merge(rt.describe_scan(
+        &empty,
+        junod::discovery::survey::RawScan {
+            mdns: vec![heard("_test-air._tcp", 7000, &[("manufacturer", "Test")])],
+            ..Default::default()
+        },
+    ));
+
+    // One row, because a picker showing one television twice is worse than showing it once.
+    assert_eq!(cache.found.len(), 1, "still one row per device");
+
+    let seed = cache.seed_for("192.168.1.175").expect("the row that was pressed");
+    let both = seed["mdns_candidates"]
+        .as_array()
+        .expect("every service it answered on");
+    assert_eq!(both.len(), 2, "not just the one that replied last: {both:?}");
+
+    // Unordered, the leading service is whichever answered last — here AirPlay, which is the
+    // losing coin toss.
+    assert_eq!(both[0]["service"], "_test-air._tcp");
+
+    let ordered = junod::discovery::start_seed_with(&rt, "test.tv", seed);
+    let first = &ordered["mdns_candidates"][0];
+    assert_eq!(
+        first["service"], "_test-cast._tcp",
+        "the driver's own rule decides which it reads first",
+    );
+    assert_eq!(first["port"], 7345, "and it carries that service's port");
+    assert_eq!(
+        first["txt"]["hsp"], "7345",
+        "and that service's TXT, not a union of every service's",
+    );
+    assert_eq!(
+        ordered["mdns_candidates"].as_array().map(Vec::len),
+        Some(2),
+        "nothing is dropped — a driver may still want to look at the rest",
+    );
+}
+
 /// The prompt goes when the thing it offered is in the project.
 ///
 /// "Found Hue Bridge - 6010C6" has done its job the moment the bridge is added, and a bell

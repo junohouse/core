@@ -23,6 +23,21 @@ use std::time::Duration;
 /// wait, not twice it.
 const WINDOW: Duration = Duration::from_secs(4);
 
+/// One service an address answered on, with the port and TXT *that* service published.
+///
+/// A device answers on several and they disagree about everything except the address. A VIZIO
+/// television publishes `_viziocast._tcp` on 7345, `_airplay._tcp` on 7000, and Chromecast on
+/// 8009 — three ports, three TXT records, three names for one set. A row that keeps one of each
+/// is right for a picker and wrong for the driver being handed a port to dial.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Answer {
+    pub service: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub txt: BTreeMap<String, String>,
+}
+
 /// Something that answered, and what could drive it.
 ///
 /// `Default` is derived so that adding a field here does not break every literal at once —
@@ -53,6 +68,25 @@ pub struct Sighting {
     pub port: u16,
     /// A driver already installed that claims this. Nothing to fetch.
     pub installed: Option<String>,
+    /// Some driver browses for the service type this answered to.
+    ///
+    /// The mDNS meta-query asks the network what it advertises and browses all of it, which is
+    /// what lets a controller with no drivers and an unreachable catalog find a Hue bridge at
+    /// all — see [`super::mdns::service_types`]. The cost of that reach is a page of laptops: a
+    /// MacBook answers `_raop._tcp`, an iPhone answers `_remotepairing._tcp`, and nothing will
+    /// ever drive either.
+    ///
+    /// Recorded rather than filtered, because dropping the row would take real things with it —
+    /// a television answers on two service types and only one is declared, and the other is how
+    /// its setup flow learns which port to pair on. The two arrive in different listen windows,
+    /// so no single scan can tell that the second belongs to a device the first already
+    /// claimed. So everything heard is kept, and what a person is shown is decided where the
+    /// whole picture is: see the configurator's discovery pane.
+    ///
+    /// Always true of SDDP, SSDP, a probe and a UDP reply — each of those is sent or listened
+    /// for on some driver's behalf, so there is nothing there that nobody asked about.
+    #[serde(default)]
+    pub browsed: bool,
     /// What this would be, as a device class — a proxy name.
     ///
     /// Of the driver the row would actually use: the installed one that claims it, else the
@@ -85,6 +119,21 @@ pub struct Sighting {
     /// no driver of its own and is driven through its coordinator.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub node: String,
+    /// Every service this address answered on, each with its own port and TXT.
+    ///
+    /// `service`, `port` and `announced` above are one of these, flattened, because a row on
+    /// screen is one device and a picker showing a television four times is worse than showing
+    /// it once. Which one they are flattened *to* is whichever service answered in the most
+    /// recent window — a sample, not a census, so it moves between scans.
+    ///
+    /// That is fine for a label and wrong for a driver: a setup flow dials the port it is
+    /// given. A VIZIO filed under `_airplay._tcp` handed its own flow **7000**, pairing timed
+    /// out, and the flow reported the address was wrong about a television answering perfectly
+    /// on 7345. So the per-service facts are kept here rather than reduced, and `seed_for` hands
+    /// a driver all of them — see `start_seed_with`, which puts the ones that driver's own
+    /// manifest asked for first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answer>,
     /// What a `udp` responder actually sent, undecoded.
     ///
     /// Kept so that pressing Add on the row hands the driver's own flow what this window
@@ -118,6 +167,10 @@ fn absorb(previous: &mut Sighting, incoming: Sighting) {
     if previous.installed.is_none() {
         previous.installed = was.installed;
     }
+    // Nor is a device somebody browses for. A television answers on two service types and only
+    // one of them is declared; whichever window heard the declared one is what makes the row
+    // worth showing, and the other window must not unsay it.
+    previous.browsed |= was.browsed;
     // Nor is a device that answered a broadcast last window and only mDNS this one. The reply
     // is the only place a model number lives for those vendors, and losing it means the flow
     // has to go and ask again.
@@ -139,6 +192,17 @@ fn absorb(previous: &mut Sighting, incoming: Sighting) {
     for (key, value) in was.announced {
         previous.announced.entry(key).or_insert(value);
     }
+    // Union by service, incoming winning. This is the half that must not be flattened: one
+    // window rarely hears every service a device offers, so a set that answered `_viziocast`
+    // last time and only `_airplay` this time still has to be able to say what port SmartCast
+    // is on. Ageing is per *address* — see `merge` — so a service that has genuinely gone stays
+    // until the whole row does, which is the same bargain `installed` and `reply` make above.
+    for answer in was.answers {
+        if !previous.answers.iter().any(|a| a.service == answer.service) {
+            previous.answers.push(answer);
+        }
+    }
+    previous.answers.sort_by(|a, b| a.service.cmp(&b.service));
 }
 
 /// Whether a name reads as something a person chose.
@@ -611,36 +675,49 @@ impl SurveyCache {
         // from `mdns_candidates` — and this only ever filled in the mDNS one. So a Roku, which
         // is found by answering `roku:ecp`, got no seed at all: core fell back to a fresh
         // five-second search, and the driver then asked which of the results was meant.
-        let candidate = serde_json::json!({
-            "name": sighting.name,
-            "service": sighting.service,
-            "address": sighting.address,
-            "port": sighting.port,
-            "txt": sighting.announced,
-        });
+        // One per service the device answered on, not one per device. They disagree about the
+        // port and the TXT, which is exactly what a setup flow reads — see `Sighting::answers`.
+        // The flattened row leads, so a driver that takes the first still gets what it always
+        // got, and `start_seed_with` reorders these so the first is the one that driver asked
+        // for.
+        let mut candidates: Vec<serde_json::Value> = sighting
+            .answers
+            .iter()
+            .map(|answer| {
+                serde_json::json!({
+                    "name": sighting.name,
+                    "service": answer.service,
+                    "address": sighting.address,
+                    "port": answer.port,
+                    "txt": answer.txt,
+                })
+            })
+            .collect();
+        if candidates.is_empty() {
+            candidates.push(serde_json::json!({
+                "name": sighting.name,
+                "service": sighting.service,
+                "address": sighting.address,
+                "port": sighting.port,
+                "txt": sighting.announced,
+            }));
+        }
+        // The flattened row first, so a driver that reads `.first()` and knows nothing about
+        // any of this gets exactly what it got before.
+        if let Some(at) = candidates.iter().position(|c| {
+            c.get("service").and_then(serde_json::Value::as_str) == Some(sighting.service.as_str())
+        }) {
+            candidates.swap(0, at);
+        }
+        let candidates = serde_json::Value::Array(candidates);
         let empty = serde_json::json!([]);
         let (mdns, ssdp, sddp, udp) = match sighting.via.as_str() {
-            "mdns" => (
-                serde_json::json!([candidate]),
-                empty.clone(),
-                empty.clone(),
-                empty,
-            ),
+            "mdns" => (candidates, empty.clone(), empty.clone(), empty),
             // `probe` answered a TCP knock the driver's own manifest described, which is the
             // same thing it would have found by searching — so it goes in beside SSDP rather
             // than nowhere.
-            "ssdp" | "probe" => (
-                empty.clone(),
-                serde_json::json!([candidate]),
-                empty.clone(),
-                empty,
-            ),
-            "sddp" => (
-                empty.clone(),
-                empty.clone(),
-                serde_json::json!([candidate]),
-                empty,
-            ),
+            "ssdp" | "probe" => (empty.clone(), candidates, empty.clone(), empty),
+            "sddp" => (empty.clone(), empty.clone(), candidates, empty),
             // Its own key, because unlike the others this one carries an *answer* and not just
             // the fact of one. A driver reads the model, the MAC and — for TP-Link — which
             // encryption scheme the device wants out of it, which is the whole reason the reply
@@ -1057,6 +1134,17 @@ impl Runtime {
         seen: &Discovered,
         mut sighting: Sighting,
     ) -> Sighting {
+        // From the sighting's own fields, here rather than at each of the five call sites that
+        // build one — mDNS, SDDP, SSDP, a TCP probe and a UDP responder all come through this,
+        // and a path that forgot would silently hand a driver nothing to choose from.
+        if !sighting.service.is_empty() {
+            sighting.answers = vec![Answer {
+                service: sighting.service.clone(),
+                port: sighting.port,
+                txt: sighting.announced.clone(),
+            }];
+        }
+
         // Installed manifests shadow the public entry with the same id.
         let matches: Vec<_> = index
             .match_discovery(seen)
