@@ -32,8 +32,10 @@ id = 1
 type = "bridge"
 primary = true
 
-[[transport]]
+[[control]]
+id = 1
 kind = "mqtt"
+name = "Test broker"
 port = 0
 
 [[property]]

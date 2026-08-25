@@ -2370,3 +2370,56 @@ fn learned_intents_stay_shadowed_until_three_reviews_and_match_exactly() {
     );
     assert!(other_person["hit"].is_null(), "{other_person}");
 }
+
+#[test]
+fn alarm_timer_and_sleep_timer_routes_share_one_visible_task_list() {
+    let port = start_demo();
+    let snapshot = get_json(port, "/snapshot");
+    let room = snapshot["rooms"][0]["id"].as_u64().expect("a demo room");
+
+    let alarm = post_json(
+        port,
+        "/alarm",
+        json!({
+            "room": room, "after_seconds": 120, "owner": "sam",
+            "label": "Wake up", "sound": "gentle", "volume": 64,
+        }),
+    );
+    assert_eq!(alarm["ok"], true, "{alarm}");
+    assert_eq!(alarm["task"]["kind"], "alarm");
+    assert_eq!(alarm["task"]["sound"]["sound"], "gentle");
+
+    let timer = post_json(
+        port,
+        "/timer",
+        json!({ "room": room, "seconds": 300, "label": "Tea" }),
+    );
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert_eq!(timer["task"]["kind"], "timer");
+
+    let sleep = post_json(
+        port,
+        "/sleep-timer",
+        json!({ "room": room, "seconds": 1800, "owner": "sam" }),
+    );
+    assert_eq!(sleep["ok"], true, "{sleep}");
+    assert_eq!(sleep["task"]["target"]["target"], "whole_room");
+
+    let listed = get_json(port, &format!("/scheduled-tasks?room={room}&owner=sam"));
+    let tasks = listed["tasks"].as_array().expect("task list");
+    assert_eq!(tasks.len(), 3, "{listed}");
+    assert_eq!(listed["sounds"].as_array().map(Vec::len), Some(5));
+
+    let cancelled = post_json(
+        port,
+        "/scheduled-task/cancel",
+        json!({ "task": alarm["task"]["id"] }),
+    );
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+    assert_eq!(
+        get_json(port, "/scheduled-tasks")["tasks"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+    );
+}

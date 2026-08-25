@@ -157,10 +157,23 @@ pub struct Sighting {
 /// nothing, which is the Chromecast answer to the same television. Which one was on screen came
 /// down to which service happened to reply in the last four seconds.
 ///
-/// ponytail: a claim carried forward outlives the driver being uninstalled, until the row ages
-/// out at [`GONE`]. The alternative is asking the runtime here, which this deliberately cannot
-/// reach — it holds no lock and touches no shared state.
 fn absorb(previous: &mut Sighting, incoming: Sighting) {
+    // `describe_scan` only offers a catalog candidate when that *same* driver is not loaded.
+    // This is stronger evidence than a silent service response: the device answered again,
+    // the live runtime did not claim it, and the catalog supplied the package that would.
+    // Carrying an old `installed` value through that transition makes Discovery skip the
+    // download and try to open setup for a driver the controller no longer has.
+    //
+    // Same id is load-bearing. A television can answer one service claimed by its installed
+    // driver in one window and another service claimed by a different driver in the next; the
+    // second driver's offer does not prove the first driver was uninstalled.
+    let offered_after_uninstall = incoming.installed.is_none()
+        && previous.installed.as_deref().is_some_and(|installed| {
+            incoming
+                .candidates
+                .iter()
+                .any(|candidate| candidate.driver_id == installed)
+        });
     let was = std::mem::replace(previous, incoming);
     // Whether a driver claimed each of the two, read before the merging below blurs it. A
     // Caséta bridge answers `_lutron._tcp`, which its driver claims, and `_hap._tcp`, which
@@ -170,8 +183,9 @@ fn absorb(previous: &mut Sighting, incoming: Sighting) {
     };
     let (was_claimed, now_claimed) = (claimed(&was), claimed(previous));
 
-    // A driver being installed is not something a silent window disproves.
-    if previous.installed.is_none() {
+    // A driver being installed is not something a silent or unrelated service response
+    // disproves. A current registry offer does disprove it — see above.
+    if previous.installed.is_none() && !offered_after_uninstall {
         previous.installed = was.installed;
     }
     // Nor is a device somebody browses for. A television answers on two service types and only
@@ -185,7 +199,14 @@ fn absorb(previous: &mut Sighting, incoming: Sighting) {
         previous.reply = was.reply;
     }
     for candidate in was.candidates {
-        if !previous.candidates.contains(&candidate) {
+        // The incoming scan leads. Preserve claims learned from a different service, but not
+        // an older release of the same driver: Discovery should describe — and fetch — the
+        // newest compatible build in the catalog now.
+        if !previous
+            .candidates
+            .iter()
+            .any(|current| current.driver_id == candidate.driver_id)
+        {
             previous.candidates.push(candidate);
         }
     }

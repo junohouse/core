@@ -671,7 +671,10 @@ name = "Screen"
     // list of its own out of the per-box browser — see `Runtime::playable_apps`.
     assert!(rt.reported_apps(b).is_empty());
     assert_eq!(
-        rt.room_players(room).iter().find(|p| p.binding == b).map(|p| p.app_count),
+        rt.room_players(room)
+            .iter()
+            .find(|p| p.binding == b)
+            .map(|p| p.app_count),
         Some(0),
         "a box that will not say what it has is not offered an `All apps` screen",
     );
@@ -1078,8 +1081,10 @@ id = 1
 type = "tv"
 primary = true
 
-[[transport]]
-kind = "network"
+[[control]]
+id = 1
+kind = "tcp"
+name = "TV network control"
 port = 80
 "#;
     const OVER_IR: &str = r#"
@@ -1110,8 +1115,10 @@ id = 1
 type = "tv"
 primary = true
 
-[[transport]]
+[[control]]
+id = 1
 kind = "mqtt"
+name = "TV broker control"
 port = 36669
 "#;
 

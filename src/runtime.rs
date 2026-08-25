@@ -581,6 +581,10 @@ pub struct Runtime {
     /// are durable: the AI is not the clock, and a controller restart must not strand a lit path.
     pub(crate) scheduled_actions: Vec<crate::house::automation::ScheduledActions>,
     pub(crate) next_scheduled_action: u32,
+    /// Alarms, countdown timers, and sleep timers. Separate from delayed automation actions:
+    /// these have resident-visible state, ownership, snooze, and output lifecycle.
+    pub(crate) scheduled_tasks: Vec<crate::house::scheduled::ScheduledTask>,
+    pub(crate) next_scheduled_task: u32,
     /// When a person last asked the house for something, in unix seconds.
     ///
     /// Read by [`Runtime::moment`] to keep the assistant from speaking over somebody who is
@@ -688,6 +692,8 @@ struct TestingSnapshot {
     timers: Vec<Pending>,
     scheduled_actions: Vec<crate::house::automation::ScheduledActions>,
     next_scheduled_action: u32,
+    scheduled_tasks: Vec<crate::house::scheduled::ScheduledTask>,
+    next_scheduled_task: u32,
     presence: BTreeMap<crate::house::project::RoomId, i64>,
     arrived: Option<i64>,
     empty_since: Option<i64>,
@@ -789,6 +795,8 @@ impl Runtime {
             timers: Vec::new(),
             scheduled_actions: Vec::new(),
             next_scheduled_action: 0,
+            scheduled_tasks: Vec::new(),
+            next_scheduled_task: 0,
             last_person_command: 0,
             presence: BTreeMap::new(),
             arrived: None,
@@ -834,6 +842,8 @@ impl Runtime {
         fork.timers = self.timers.clone();
         fork.scheduled_actions = self.scheduled_actions.clone();
         fork.next_scheduled_action = self.next_scheduled_action;
+        fork.scheduled_tasks = self.scheduled_tasks.clone();
+        fork.next_scheduled_task = self.next_scheduled_task;
         fork.last_person_command = self.last_person_command;
         fork.presence = self.presence.clone();
         fork.arrived = self.arrived;
@@ -888,6 +898,8 @@ impl Runtime {
                 timers: self.timers.clone(),
                 scheduled_actions: self.scheduled_actions.clone(),
                 next_scheduled_action: self.next_scheduled_action,
+                scheduled_tasks: self.scheduled_tasks.clone(),
+                next_scheduled_task: self.next_scheduled_task,
                 presence: self.presence.clone(),
                 arrived: self.arrived,
                 empty_since: self.empty_since,
@@ -916,6 +928,8 @@ impl Runtime {
             self.timers = snapshot.timers;
             self.scheduled_actions = snapshot.scheduled_actions;
             self.next_scheduled_action = snapshot.next_scheduled_action;
+            self.scheduled_tasks = snapshot.scheduled_tasks;
+            self.next_scheduled_task = snapshot.next_scheduled_task;
             self.presence = snapshot.presence;
             self.arrived = snapshot.arrived;
             self.empty_since = snapshot.empty_since;
@@ -992,6 +1006,12 @@ impl Runtime {
         self.testing
             .as_ref()
             .map_or(&self.scheduled_actions, |saved| &saved.scheduled_actions)
+    }
+
+    pub(crate) fn durable_scheduled_tasks(&self) -> &[crate::house::scheduled::ScheduledTask] {
+        self.testing
+            .as_ref()
+            .map_or(&self.scheduled_tasks, |saved| &saved.scheduled_tasks)
     }
 
     // -- who is about ------------------------------------------------------------------------

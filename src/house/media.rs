@@ -36,7 +36,7 @@
 use super::project::{BindingId, RoomId};
 use crate::driver::Args;
 use crate::runtime::{Event, Runtime};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -56,14 +56,14 @@ const LEAD_MS: i64 = 1_500;
 
 /// Something to play. Whatever produced it — a media server, a radio station's directory, a person
 /// pasting a URL — has already done the resolving.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub url: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub artist: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub artwork: String,
 }
 

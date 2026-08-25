@@ -56,6 +56,7 @@ RUN npm run build
 # Keep deploy builds reproducible; update this digest deliberately with the Rust toolchain.
 FROM rust:1-bookworm@sha256:e70e2eec3d495fd5c8e0be74adda86507dfac7f51a724fbf9813ff59b2b247c7 AS build
 WORKDIR /src
+ARG CARGO_BUILD_JOBS=4
 
 # `rusqlite` builds SQLite from source and `ring` compiles C, so a toolchain is not optional.
 RUN apt-get update \
@@ -69,14 +70,14 @@ COPY driver-sdk /driver-sdk
 RUN mkdir -p src \
  && echo 'fn main() {}' > src/main.rs \
  && echo '' > src/lib.rs \
- && cargo build --release \
+ && cargo build --release --jobs "$CARGO_BUILD_JOBS" \
  && rm -rf src
 
 COPY core/src ./src
 # Cargo skips a rebuild when only mtimes moved, and the stub above left one behind. Touching
 # the real sources is what stops the stub binary being what ships.
 RUN touch src/main.rs src/lib.rs \
- && cargo build --release --bin junod --bin juno-ui
+ && cargo build --release --jobs "$CARGO_BUILD_JOBS" --bin junod --bin juno-ui
 
 # The packager, for the stage below. It validates every manifest against the real proxy
 # contracts and refuses to write an archive that would not install, so a protocol stack that has

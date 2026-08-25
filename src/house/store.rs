@@ -804,6 +804,35 @@ impl Store {
             .unwrap_or_else(|| Ok(Vec::new()))
     }
 
+    pub fn save_scheduled_tasks(
+        &self,
+        tasks: &[crate::house::scheduled::ScheduledTask],
+    ) -> Result<()> {
+        self.set_meta("scheduled_tasks", &serde_json::to_string(tasks)?)
+    }
+
+    pub fn load_scheduled_tasks(&self) -> Result<Vec<crate::house::scheduled::ScheduledTask>> {
+        self.meta("scheduled_tasks")?
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    pub fn save_sleep_preferences(
+        &self,
+        preferences: &crate::house::scheduled::SleepPreferences,
+    ) -> Result<()> {
+        self.set_meta(
+            "sleep_timer_preferences",
+            &serde_json::to_string(preferences)?,
+        )
+    }
+
+    pub fn load_sleep_preferences(&self) -> Result<crate::house::scheduled::SleepPreferences> {
+        self.meta("sleep_timer_preferences")?
+            .map(|document| serde_json::from_str(&document).map_err(Into::into))
+            .unwrap_or_else(|| Ok(crate::house::scheduled::SleepPreferences::default()))
+    }
+
     pub fn load_project(&self) -> Result<Option<Project>> {
         let doc: Option<String> = self
             .config
@@ -2908,6 +2937,7 @@ impl Runtime {
         store.save_project(&self.project)?;
         store.save_automations(&self.durable_automations())?;
         store.save_scheduled_actions(self.durable_scheduled_actions())?;
+        store.save_scheduled_tasks(self.durable_scheduled_tasks())?;
         store.save_state(self.durable_state())?;
         self.save_scratch(store)?;
         Ok(())
@@ -2963,6 +2993,7 @@ impl Runtime {
             store.load_scratch()?,
         );
         self.restore_scheduled_actions(store.load_scheduled_actions()?);
+        self.restore_scheduled_tasks(store.load_scheduled_tasks()?);
         Ok(problems)
     }
 

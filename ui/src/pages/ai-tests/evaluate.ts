@@ -109,7 +109,7 @@ function evaluateOne(
   }
   if (condition.type === "memory_absent") {
     const found = (knowledge.afterMemories ?? []).filter((memory) =>
-      jsonText(memory).includes(condition.contains.toLocaleLowerCase()));
+      memorySemanticText(memory).includes(condition.contains.toLocaleLowerCase()));
     return { passed: found.length === 0, label: `No active memory containing “${condition.contains}”`,
       detail: found.length ? `Found memory ${found.map((memory) => memory.id).join(", ")}.` : "No matching record or projection remains." };
   }
@@ -121,8 +121,9 @@ function evaluateOne(
       && (!condition.person || memory.person?.toLocaleLowerCase() === condition.person.toLocaleLowerCase()));
     const record = candidates.find((memory) => {
       // Prior values remain in audit evidence by design. An active-value oracle checks the
-      // structured record projected into the graph, not the historical conversation excerpt.
-      const text = jsonText({ ...memory, evidence: [] });
+      // structured record projected into the graph, not record metadata or conversation history.
+      // Otherwise a retired value such as "30" can match digits inside updated_at.
+      const text = memorySemanticText(memory);
       return condition.contains.every((part) => text.includes(part.toLocaleLowerCase()))
         && !(condition.excludes ?? []).some((part) => text.includes(part.toLocaleLowerCase()));
     });
@@ -260,6 +261,20 @@ export function recheck(scenario: AiTestScenario, expected: TestExpectation[]) {
 
 function jsonText(value: unknown) {
   return JSON.stringify(value ?? "").toLocaleLowerCase();
+}
+
+function memorySemanticText(memory: WorkingMemory) {
+  return jsonText({
+    scope: memory.scope,
+    person: memory.person,
+    subject: memory.subject,
+    kind: memory.kind,
+    key: memory.key,
+    value: memory.value,
+    summary: memory.summary,
+    applies_to: memory.applies_to,
+    source: memory.source,
+  });
 }
 
 function graphNode(graph: ContextGraph | undefined, kind: string, subject: string): ContextGraphNode | undefined {
