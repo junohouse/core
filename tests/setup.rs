@@ -491,3 +491,24 @@ fn the_chosen_connection_survives_an_empty_scan() {
     }
     panic!("the flow never finished");
 }
+
+/// Two controllers on a LAN must not claim one mDNS host record.
+///
+/// The instance name is conflict-resolved by the responder; the host record is not. When both
+/// were `juno-core.local.`, the second controller's SRV pointed at the first controller's
+/// address — so a phone that picked it reached nothing, or reached a different house.
+#[test]
+fn every_controller_publishes_its_own_host_record() {
+    let one = junod::discovery::host_record(7420);
+    let other = junod::discovery::host_record(7471);
+    assert_ne!(one, other, "two controllers on one box collided: {one}");
+    assert!(one.ends_with(".local."), "not an mDNS name: {one}");
+    // Letters, digits, hyphens and the trailing dot. A label with an apostrophe or a space in it
+    // is one a responder will refuse, and the machine this was written on is called "Joey's".
+    assert!(
+        one.trim_end_matches(".local.")
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+        "not a usable label: {one}"
+    );
+}

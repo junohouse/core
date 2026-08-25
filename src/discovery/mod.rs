@@ -835,7 +835,7 @@ fn advertise_with_txt(
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    let service = mdns_sd::ServiceInfo::new(&ty, name, &format!("{name}.local."), (), port, props)
+    let service = mdns_sd::ServiceInfo::new(&ty, name, &host_record(port), (), port, props)
         .map_err(|e| format!("mDNS: {e}"))?
         // Fills in this host's addresses, which is the whole point — a driver cannot know
         // which interface a controller will be reached on.
@@ -843,6 +843,73 @@ fn advertise_with_txt(
     let full = service.get_fullname().to_string();
     daemon.register(service).map_err(|e| format!("mDNS: {e}"))?;
     Ok(Advert { daemon, full })
+}
+
+/// The host record this machine publishes its addresses under.
+///
+/// # Why this is not `juno-core.local.`
+///
+/// It was, and it is the sort of bug that only appears once there are two of something. The
+/// *service instance* name is conflict-resolved by the responder — a second controller announces
+/// itself as `juno-core (2)` — but the **host record is not**. Both machines claimed
+/// `juno-core.local.`, both filled it with their own addresses, and a resolver merged them: the
+/// second controller's SRV record pointed at the first controller's IP.
+///
+/// The failure that produces is worse than being invisible. A phone browsing the network sees two
+/// controllers, picks the second, and is handed an address where either nothing answers — or, if
+/// something is listening on that port, *a different house*. Nothing anywhere says a name was
+/// taken. It was found by an app refusing to list a controller that would not answer `/health` on
+/// the address it had just been given.
+///
+/// So the record is derived from the machine, and from the port as well: two controllers on one
+/// box — a live one and a bench one, which is exactly how this was reproduced — are two hosts as
+/// far as a resolver is concerned, and giving them one name recreates the same collision locally.
+///
+/// Nothing types this. Every client here finds a controller by browsing `_junocore._tcp` and reads
+/// the address off the answer, so the host record is plumbing rather than a name anybody has to
+/// know — which is what makes it free to change.
+pub fn host_record(port: u16) -> String {
+    let machine = hostname().unwrap_or_default();
+    // mDNS labels are letters, digits and hyphens. Anything else — a dot from a fully-qualified
+    // name, an apostrophe from "Joey's MacBook" — becomes a hyphen rather than being dropped, so
+    // two machines whose names differ only in punctuation stay different here too.
+    let mut clean: String = machine
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    clean.truncate(40);
+    let clean = clean.trim_matches('-');
+    if clean.is_empty() {
+        // A box whose name we could not read still needs a record of its own. The port alone is
+        // enough on one machine, and a machine with no name is not one that is about to collide
+        // with another by name.
+        format!("juno-{port}.local.")
+    } else {
+        format!("juno-{clean}-{port}.local.")
+    }
+}
+
+/// This machine's name, as the OS knows it.
+fn hostname() -> Option<String> {
+    // 256 is the POSIX maximum plus room for the terminator; `gethostname` truncates rather than
+    // failing on a longer one, which is fine — it is truncated again below.
+    let mut buffer = [0i8; 256];
+    // SAFETY: the buffer outlives the call and its length is passed honestly.
+    if unsafe { libc::gethostname(buffer.as_mut_ptr(), buffer.len()) } != 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = buffer
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    String::from_utf8(bytes).ok().filter(|h| !h.is_empty())
 }
 
 /// An advertisement that is withdrawn when it goes out of scope.
