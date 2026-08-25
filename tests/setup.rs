@@ -413,6 +413,46 @@ impl DriverModule for TwoWays {
     }
 }
 
+/// Browsing an existing device is the same conversation as pairing it was.
+///
+/// The answer is not asked for a second time — nobody is choosing anything, the device has been
+/// reached one particular way for weeks — so it comes off the device. Without that, a Qolsys
+/// panel paired as a touchscreen was browsed over the security protocol, and the flow went
+/// looking for an SDDP announcement to list the devices behind a bridge already in the project.
+#[test]
+fn browsing_uses_the_connection_the_device_was_set_up_on() {
+    let (port, rt) = serve();
+    let device = {
+        let mut held = rt.lock();
+        held.load_driver(Manifest::parse(TWO_WAYS).unwrap(), Arc::new(TwoWays))
+            .unwrap();
+        let device = held.add_device("test.twoways", "Panel").unwrap();
+        held.set_connection(device, 2).unwrap();
+        device
+    };
+
+    let started = post(port, "/setup/start", &format!(r#"{{"device":{device}}}"#));
+    let id = started
+        .split("\"job\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no job id in {started}"))
+        .to_string();
+
+    for _ in 0..200 {
+        let job: Value = serde_json::from_str(&get(port, &format!("/job?id={id}"))).unwrap();
+        if job["state"] == "done" {
+            assert_eq!(
+                job["detail"]["step"]["title"], "connection 2",
+                "browsing should open on the connection the device is reached over: {job}"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the flow never finished");
+}
+
 /// Which way in the installer chose reaches the driver even when the opening scan found nothing.
 ///
 /// A driver that announces nothing seeds `Null`, and the answer used to be dropped on the floor

@@ -1899,6 +1899,14 @@ pub fn browse_seed(rt: &Runtime, bridge: DeviceId) -> Result<(String, Value), St
     let mut state = serde_json::Map::new();
     state.insert("browse".into(), json!(true));
     state.insert("parent".into(), json!(bridge));
+    // Which way in this device was set up on, for a driver that offers more than one — the
+    // same answer `/setup/start` carries when it is a person choosing. Browsing is the same
+    // conversation as pairing was, so without it a Qolsys panel paired as a touchscreen was
+    // asked to browse over the security protocol instead, and the flow went looking for an
+    // SDDP announcement to set up a device that was already sitting in front of it.
+    if let Some(control) = rt.connection_of(bridge) {
+        state.insert("connection".into(), json!(control.id));
+    }
     for (k, v) in rt.project.resolved_properties(bridge) {
         state.insert(k, v);
     }
