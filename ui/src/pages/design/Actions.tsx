@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, type DriverAction, type DriverActionArg } from "../../api";
 import { Tip, useDialog } from "../../components/Dialogs";
+import { Select } from "../../components/Select";
+import { Switch } from "../../components/Switch";
 
 /** What a device's driver can be asked to do beyond its proxy contract.
  *
@@ -224,15 +226,14 @@ function ArgWidget({ arg, value, onChange }: {
       );
     }
     return (
-      <select value={String(value ?? arg.values[0])} onChange={(e) => onChange(e.target.value)}>
-        {arg.values.map((v) => <option key={v} value={v}>{v}</option>)}
-      </select>
+      <Select value={String(value ?? arg.values[0])} onValueChange={onChange}
+              label={arg.label || arg.name}
+              options={arg.values.map((v) => ({ value: v, label: v }))} />
     );
   }
   if (arg.type === "bool") {
     return (
-      <input type="checkbox" checked={Boolean(value)}
-             onChange={(e) => onChange(e.target.checked)} />
+      <Switch checked={Boolean(value)} onCheckedChange={onChange} label={arg.label || arg.name} />
     );
   }
   if (arg.type === "number") {

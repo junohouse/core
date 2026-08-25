@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, type Adapter, type AdapterNode, type Device, type Project } from "../../api";
 import { Tip } from "../../components/Dialogs";
+import { Select } from "../../components/Select";
 import { useHouseEvents } from "../../lib/ui";
 
 /** The adapter-specific part of a coordinator's Controls pane.
@@ -108,13 +109,10 @@ export function AdapterTab({ device, project, refresh }: {
           </h3>
 
           <div className="ctl-row" style={{ gap: 8, alignItems: "center", margin: "10px 0 8px" }}>
-            <label className="k" htmlFor="adapter-room">Rooms not named by the system</label>
-            <select id="adapter-room" value={fallbackRoom}
-                    onChange={(e) => setRoom(e.target.value)}>
-              {project.rooms.map((r) => (
-                <option key={r.id} value={r.title}>{r.title}</option>
-              ))}
-            </select>
+            <span className="k">Rooms not named by the system</span>
+            <Select value={fallbackRoom} onValueChange={setRoom}
+                    label="Rooms not named by the system"
+                    options={project.rooms.map((r) => ({ value: r.title, label: r.title }))} />
             <span className="grow" />
             <button className="act primary" disabled={busy || !wanted.length} onClick={adopt}>
               {busy ? "Adopting…" : `Add ${wanted.length}`}

@@ -129,8 +129,13 @@ body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; over
                 background: #fff; transition: transform .15s; transform: translateX(0); }
 .switch[data-state="checked"] .switch-thumb { transform: translateX(14px); }
 
-.select-trigger { all: unset; display: flex; align-items: center; justify-content: space-between;
-                  gap: 8px; width: 100%; font: inherit; font-size: 13px; color: var(--text);
+/* Content-sized and bordered like `.act`, not stretched to fill its row — a select is a button
+   with a list behind it, and every other control a property row holds (a switch, a picker) is
+   sized to its own content rather than to the column. Fixed by hand once already: `width:100%`
+   here meant "100% of the flex row it sits in" the first time this landed in a toolbar beside
+   other controls, not "100% of the table cell" it was written for. */
+.select-trigger { display: inline-flex; align-items: center; justify-content: space-between;
+                  gap: 8px; min-width: 120px; font: inherit; font-size: 13px; color: var(--text);
                   cursor: pointer; }
 .select-trigger[data-disabled] { opacity: .5; cursor: not-allowed; }
 .select-trigger[data-placeholder] { color: var(--dim); }
