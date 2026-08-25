@@ -3,9 +3,10 @@
 //! ```text
 //!   _juno-sysmon._tcp    what a box is doing — CPU, memory, disks, temperature
 //!   _juno-netmon._tcp    what is on a network, and a way in to each of it
+//!   _junoai._tcp         the reasoning layer — a turn of conversation in, a reply out
 //! ```
 //!
-//! Both are optional and neither is part of `junod`. A house with one controller and no managed
+//! All three are optional and none is part of `junod`. A house with one controller and no managed
 //! network needs neither; a site with three VLANs may want a `netmon` on each, which a module
 //! inside this process could never be. And `netmon` in particular holds an SSH client and a TLS
 //! client that deliberately verifies nothing — a long way from what should share an address
@@ -14,8 +15,8 @@
 //! # Found, or told
 //!
 //! mDNS first, because a controller that has to be configured to see the box next to it is a
-//! controller somebody has to configure. `JUNO_SYSMON` and `JUNO_NETMON` name one directly, for
-//! a different VLAN, a routed subnet, or anywhere multicast does not carry.
+//! controller somebody has to configure. `JUNO_SYSMON`, `JUNO_NETMON` and `JUNO_AI` name one
+//! directly, for a different VLAN, a routed subnet, or anywhere multicast does not carry.
 //!
 //! **What mDNS says is a hint, not authentication** — the same rule as everywhere else in
 //! [`super`]. Anything on the LAN can announce these service types. What stops that mattering is
@@ -58,6 +59,10 @@ const BROWSE: Duration = Duration::from_secs(4);
 pub enum Agent {
     System,
     Network,
+    /// The AI server in the `ai` repo. Found here rather than by every screen separately so a
+    /// phone off the house LAN — or one that cannot browse mDNS at all — reaches the assistant
+    /// through the one address it already has. See [`crate::api::assistant`].
+    Assistant,
 }
 
 impl Agent {
@@ -65,6 +70,11 @@ impl Agent {
         match self {
             Agent::System => "_juno-sysmon._tcp",
             Agent::Network => "_juno-netmon._tcp",
+            // Deliberately not `_juno-ai._tcp`: this is the name the AI server has always
+            // advertised and the one the voice firmware was built against. See
+            // `crate::discovery::announce_controller` for why the two Juno services are named
+            // apart at all.
+            Agent::Assistant => "_junoai._tcp",
         }
     }
 
@@ -73,6 +83,7 @@ impl Agent {
         let name = match self {
             Agent::System => "JUNO_SYSMON",
             Agent::Network => "JUNO_NETMON",
+            Agent::Assistant => "JUNO_AI",
         };
         std::env::var(name).ok().filter(|v| !v.trim().is_empty())
     }
@@ -82,14 +93,31 @@ impl Agent {
         let name = match self {
             Agent::System => "JUNO_SYSMON_TOKEN",
             Agent::Network => "JUNO_NETMON_TOKEN",
+            // The AI server has no token. It is reached the way every other Juno service on
+            // this LAN is reached, which is the note at the top of `super`.
+            Agent::Assistant => return None,
         };
         std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+
+    /// The environment variable that names this agent, for an error a person has to act on.
+    ///
+    /// One accessor rather than the `match` that used to be written out at each error site: a
+    /// third agent added there would have failed to compile in two places and named the wrong
+    /// variable in any place somebody patched by hand.
+    pub fn variable(self) -> &'static str {
+        match self {
+            Agent::System => "JUNO_SYSMON",
+            Agent::Network => "JUNO_NETMON",
+            Agent::Assistant => "JUNO_AI",
+        }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Agent::System => "system monitor",
             Agent::Network => "network monitor",
+            Agent::Assistant => "AI server",
         }
     }
 }
@@ -100,9 +128,11 @@ type Cache = parking_lot::Mutex<Option<(String, Instant)>>;
 fn cache(agent: Agent) -> &'static Cache {
     static SYSTEM: OnceLock<Cache> = OnceLock::new();
     static NETWORK: OnceLock<Cache> = OnceLock::new();
+    static ASSISTANT: OnceLock<Cache> = OnceLock::new();
     match agent {
         Agent::System => SYSTEM.get_or_init(|| parking_lot::Mutex::new(None)),
         Agent::Network => NETWORK.get_or_init(|| parking_lot::Mutex::new(None)),
+        Agent::Assistant => ASSISTANT.get_or_init(|| parking_lot::Mutex::new(None)),
     }
 }
 
@@ -165,10 +195,7 @@ pub fn ask(agent: Agent, method: &str, path: &str, body: Option<String>) -> Resu
         return Err(format!(
             "no {} was found on this network — start one, or set {}",
             agent.label(),
-            match agent {
-                Agent::System => "JUNO_SYSMON",
-                Agent::Network => "JUNO_NETMON",
-            }
+            agent.variable()
         ));
     };
 
@@ -195,10 +222,7 @@ pub fn ask(agent: Agent, method: &str, path: &str, body: Option<String>) -> Resu
         return Err(format!(
             "the {} refused this controller — its token and {}_TOKEN do not match",
             agent.label(),
-            match agent {
-                Agent::System => "JUNO_SYSMON",
-                Agent::Network => "JUNO_NETMON",
-            }
+            agent.variable()
         ));
     }
     serde_json::from_str(&response.body).map_err(|e| {
@@ -252,8 +276,15 @@ mod tests {
     /// service that is working perfectly.
     #[test]
     fn the_two_agents_are_told_apart_everywhere_it_matters() {
-        assert_ne!(Agent::System.service(), Agent::Network.service());
-        assert_ne!(Agent::System.label(), Agent::Network.label());
-        assert!(!std::ptr::eq(cache(Agent::System), cache(Agent::Network)));
+        for (a, b) in [
+            (Agent::System, Agent::Network),
+            (Agent::System, Agent::Assistant),
+            (Agent::Network, Agent::Assistant),
+        ] {
+            assert_ne!(a.service(), b.service());
+            assert_ne!(a.label(), b.label());
+            assert_ne!(a.variable(), b.variable());
+            assert!(!std::ptr::eq(cache(a), cache(b)));
+        }
     }
 }

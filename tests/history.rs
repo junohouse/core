@@ -25,6 +25,7 @@ fn journal(rt: &mut junod::runtime::Runtime) -> Vec<(u32, String, serde_json::Va
                 key,
                 value,
                 cause,
+                ..
             } => Some((binding, key, value, cause)),
             // This helper is about values over time; an event has none. `recorded_events` below
             // is the one that looks at those. A room's own row is keyed by a room rather than a
@@ -199,12 +200,14 @@ fn a_rules_own_output_is_not_evidence() {
                     key: "on".into(),
                     value: json!(true),
                     cause: Cause::Automation(3),
+                    by: Default::default(),
                 },
                 Journalled::State {
                     binding: 7,
                     key: "on".into(),
                     value: json!(true),
                     cause: Cause::PERSON,
+                    by: Default::default(),
                 },
             ],
         )
@@ -253,6 +256,7 @@ fn a_rule_that_is_always_undone_says_so() {
                     key: "on".into(),
                     value: json!(true),
                     cause: Cause::Automation(9),
+                    by: Default::default(),
                 }],
             )
             .unwrap();
@@ -265,6 +269,7 @@ fn a_rule_that_is_always_undone_says_so() {
                     key: "on".into(),
                     value: json!(false),
                     cause: Cause::PERSON,
+                    by: Default::default(),
                 }],
             )
             .unwrap();
@@ -291,6 +296,7 @@ fn a_rule_that_is_always_undone_says_so() {
                 key: "on".into(),
                 value: json!(true),
                 cause: Cause::Automation(10),
+                by: Default::default(),
             }],
         )
         .unwrap();
@@ -302,6 +308,7 @@ fn a_rule_that_is_always_undone_says_so() {
                 key: "on".into(),
                 value: json!(false),
                 cause: Cause::PERSON,
+                by: Default::default(),
             }],
         )
         .unwrap();
@@ -318,6 +325,7 @@ fn pruning_drops_the_old_and_keeps_the_new() {
             key: "on".into(),
             value,
             cause: Cause::PERSON,
+            by: Default::default(),
         }]
     };
     store
@@ -383,12 +391,14 @@ fn what_a_room_ended_up_on_is_kept() {
                 key: "video_source".into(),
                 value: json!(7),
                 cause: Cause::PERSON,
+                by: Default::default(),
             },
             Journalled::State {
                 binding: 4,
                 key: "on".into(),
                 value: json!(true),
                 cause: Cause::PERSON,
+                by: Default::default(),
             },
         ])
         .unwrap();
@@ -437,12 +447,77 @@ fn a_room_told_to_do_what_it_is_already_doing_is_not_a_second_row() {
 #[test]
 fn a_rooms_own_bookkeeping_stays_out_of_history() {
     let mut hall = Hall::build(0);
-    hall.rt
-        .set_room_state(hall.room, "volume_owner", json!(4));
+    hall.rt.set_room_state(hall.room, "volume_owner", json!(4));
     hall.rt
         .set_room_state(hall.room, "last_video_source", json!(7));
     assert!(
         hall.rt.take_journal().is_empty(),
         "bookkeeping is not something the house did"
     );
+}
+
+/// Who did it, and from what, survives the fan-out and the round trip to disk.
+///
+/// The fan-out is the half worth testing. `attributed_to` is set once around a whole request and
+/// every row a room command produces has to carry it — nine lights signed by one press. And the
+/// restore matters as much as the set: a nested call that reset the attribution on the way out
+/// would sign the first light and leave the rest anonymous, which reads on a screen as two
+/// different people acting at the same instant.
+#[test]
+fn who_asked_and_from_what_rides_the_whole_request() {
+    let mut hall = Hall::build(0);
+    let store = Store::memory().unwrap();
+
+    let by = junod::runtime::By {
+        person: Some("Joey".into()),
+        origin: Some("ios".into()),
+    };
+    hall.rt.attributed_to(by, |rt| {
+        rt.command(hall.lamp, "on", &empty()).unwrap();
+    });
+    // Back to nobody afterwards, or every background report would be filed under whoever last
+    // held a phone.
+    hall.rt.command(hall.lamp, "off", &empty()).unwrap();
+
+    let entries = hall.rt.take_journal();
+    store.record(&entries).unwrap();
+
+    let rows = store.house_history(50).unwrap();
+    let signed: Vec<_> = rows
+        .iter()
+        .filter(|r| r.person.as_deref() == Some("Joey"))
+        .collect();
+    assert!(
+        !signed.is_empty(),
+        "the rows a named person caused should carry the name: {rows:?}"
+    );
+    assert!(
+        signed.iter().all(|r| r.origin.as_deref() == Some("ios")),
+        "and what they were holding: {signed:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.person.is_none()),
+        "and the command outside the attribution must stay unattributed: {rows:?}"
+    );
+}
+
+/// An unattributed row stores NULL, not `''`.
+///
+/// Two values meaning "nobody said" is a filter that silently misses half the rows it is for.
+#[test]
+fn nobody_saying_is_one_value_not_two() {
+    let store = Store::memory().unwrap();
+    store
+        .record(&[Journalled::State {
+            binding: 4,
+            key: "on".into(),
+            value: json!(true),
+            cause: Cause::PERSON,
+            by: Default::default(),
+        }])
+        .unwrap();
+    let rows = store.house_history(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].person, None);
+    assert_eq!(rows[0].origin, None);
 }

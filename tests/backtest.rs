@@ -29,6 +29,7 @@ fn state(binding: u32, key: &str, value: serde_json::Value, cause: Cause) -> Jou
         key: key.into(),
         value,
         cause,
+        by: Default::default(),
     }
 }
 
@@ -654,6 +655,7 @@ fn a_request_that_failed_is_the_clearest_thing_a_household_ever_says() {
                     target: "porch light".into(),
                     outcome: "not_found".into(),
                     detail: "nothing here matches `porch light`".into(),
+                    ..Default::default()
                 },
             )
             .unwrap();

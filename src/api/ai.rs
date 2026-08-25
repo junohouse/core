@@ -2372,6 +2372,9 @@ pub fn intent_of(
         target: target_of(call),
         outcome: outcome.to_string(),
         detail,
+        // Filled by the one intent writer, which is the only place that has the request. See
+        // `super::record_intent`.
+        ..Default::default()
     }
 }
 

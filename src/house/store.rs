@@ -72,6 +72,11 @@ pub struct HistoryRow {
     pub cause: Option<String>,
     /// Which rule, when one is responsible.
     pub actor: Option<i64>,
+    /// Which resident, when one said. `None` is unattributed — a keypad, a rule, or somebody who
+    /// deliberately chose not to be named. Never inferred: see `crate::runtime::By`.
+    pub person: Option<String>,
+    /// What they were holding: `ios`, `webui`, `osd:Kitchen`, `respeaker:Kitchen`.
+    pub origin: Option<String>,
 }
 
 /// Something somebody asked the house for, and how it went.
@@ -90,6 +95,9 @@ pub struct Intent {
     /// `ok`, or a short refusal.
     pub outcome: String,
     pub detail: String,
+    /// Who asked and from what, on the same terms as `HistoryRow`. Empty for unattributed.
+    pub person: String,
+    pub origin: String,
 }
 
 /// Something the house has been told, or would like to be told, about one context-graph object.
@@ -674,7 +682,19 @@ impl Store {
         // In `events` rather than a table of its own so the house's history stays one thing: one
         // query for a feed, one retention window, one pipe in. A second table would have bought
         // a merge-and-sort in front of every reader.
-        for (column, ty) in [("cause", "TEXT"), ("actor", "INTEGER"), ("room", "INTEGER")] {
+        // `person` and `origin` join them on the same terms and for the same reason a `cause`
+        // column exists at all: a row saying the porch light went on at 23:10 is a fact about the
+        // house, and a row saying *Joey's phone, from the drive* turned it on is a fact about the
+        // household. Text rather than a `people` row id — see `crate::runtime::By` for why — and
+        // NULL rather than `''` for unattributed, so "nobody said" is one value to query for
+        // instead of two.
+        for (column, ty) in [
+            ("cause", "TEXT"),
+            ("actor", "INTEGER"),
+            ("room", "INTEGER"),
+            ("person", "TEXT"),
+            ("origin", "TEXT"),
+        ] {
             if !columns.iter().any(|c| c == column) {
                 self.history
                     .execute(&format!("ALTER TABLE events ADD COLUMN {column} {ty}"), [])?;
@@ -682,6 +702,22 @@ impl Store {
         }
         self.history
             .execute_batch("CREATE INDEX IF NOT EXISTS events_room ON events (room, at);")?;
+
+        // The same two on `intents`, which records what was *asked for*. Both halves of the
+        // history need them or neither does: a refused request — "turn on the porch light" in a
+        // house with no porch light — writes an intent and no event, and that is exactly the row
+        // somebody wants to know the author of.
+        let intent_columns: Vec<String> = {
+            let mut stmt = self.history.prepare("PRAGMA table_info(intents)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for column in ["person", "origin"] {
+            if !intent_columns.iter().any(|c| c == column) {
+                self.history
+                    .execute(&format!("ALTER TABLE intents ADD COLUMN {column} TEXT"), [])?;
+            }
+        }
 
         let found: Option<i64> = self
             .config
@@ -1512,17 +1548,21 @@ impl Store {
                         key,
                         value,
                         cause,
+                        by,
                     } => {
                         self.history.execute(
-                            "INSERT INTO events (at, binding, kind, key, value, cause, actor)
-                             VALUES (?1, ?2, 'state', ?3, ?4, ?5, ?6)",
+                            "INSERT INTO events
+                                (at, binding, kind, key, value, cause, actor, person, origin)
+                             VALUES (?1, ?2, 'state', ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![
                                 at,
                                 binding,
                                 key,
                                 value.to_string(),
                                 cause.tag(),
-                                cause.actor()
+                                cause.actor(),
+                                by.person,
+                                by.origin
                             ],
                         )?;
                         written += 1;
@@ -1566,6 +1606,7 @@ impl Store {
                         name,
                         args,
                         cause,
+                        by,
                     } => {
                         // The event's name goes in `key`, which is what `events_lookup` indexes
                         // alongside the binding — so "how often is that button held" is the same
@@ -1578,9 +1619,19 @@ impl Store {
                         let payload = (!args.is_empty())
                             .then(|| serde_json::to_string(args).unwrap_or_default());
                         self.history.execute(
-                            "INSERT INTO events (at, binding, kind, key, value, cause, actor)
-                             VALUES (?1, ?2, 'event', ?3, ?4, ?5, ?6)",
-                            params![at, binding, name, payload, cause.tag(), cause.actor()],
+                            "INSERT INTO events
+                                (at, binding, kind, key, value, cause, actor, person, origin)
+                             VALUES (?1, ?2, 'event', ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![
+                                at,
+                                binding,
+                                name,
+                                payload,
+                                cause.tag(),
+                                cause.actor(),
+                                by.person,
+                                by.origin
+                            ],
                         )?;
                         written += 1;
                     }
@@ -1589,19 +1640,23 @@ impl Store {
                         key,
                         value,
                         cause,
+                        by,
                     } => {
                         // `binding` stays NULL and `room` carries it — the same row shape, so a
                         // feed over the house is one query rather than a merge.
                         self.history.execute(
-                            "INSERT INTO events (at, binding, room, kind, key, value, cause, actor)
-                             VALUES (?1, NULL, ?2, 'room', ?3, ?4, ?5, ?6)",
+                            "INSERT INTO events
+                                (at, binding, room, kind, key, value, cause, actor, person, origin)
+                             VALUES (?1, NULL, ?2, 'room', ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![
                                 at,
                                 room,
                                 key,
                                 value.to_string(),
                                 cause.tag(),
-                                cause.actor()
+                                cause.actor(),
+                                by.person,
+                                by.origin
                             ],
                         )?;
                         written += 1;
@@ -1656,7 +1711,7 @@ impl Store {
     /// a reader can tell what a row is about without a second lookup.
     pub fn house_history(&self, limit: usize) -> Result<Vec<HistoryRow>> {
         let mut stmt = self.history.prepare(
-            "SELECT at, binding, room, kind, key, value, cause, actor FROM events \
+            "SELECT at, binding, room, kind, key, value, cause, actor, person, origin FROM events \
              ORDER BY at DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
@@ -1671,6 +1726,8 @@ impl Store {
                     .and_then(|v| serde_json::from_str(&v).ok()),
                 cause: r.get(6)?,
                 actor: r.get(7)?,
+                person: r.get(8)?,
+                origin: r.get(9)?,
             })
         })?;
         Ok(rows.filter_map(std::result::Result::ok).collect())
@@ -1771,8 +1828,9 @@ impl Store {
 
     pub fn record_intent_at(&self, at: i64, intent: &Intent) -> Result<()> {
         self.history.execute(
-            "INSERT INTO intents (at, surface, room, said, tool, target, outcome, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO intents
+                (at, surface, room, said, tool, target, outcome, detail, person, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 at,
                 intent.surface,
@@ -1782,6 +1840,10 @@ impl Store {
                 intent.target,
                 intent.outcome,
                 intent.detail,
+                // NULL, not `''`, so "nobody said" is one value to query for. Same rule as the
+                // two columns on `events` beside it.
+                Some(intent.person.as_str()).filter(|p| !p.is_empty()),
+                Some(intent.origin.as_str()).filter(|o| !o.is_empty()),
             ],
         )?;
         Ok(())

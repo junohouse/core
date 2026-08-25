@@ -35,6 +35,7 @@ fn person(binding: u32, key: &str, value: serde_json::Value) -> Journalled {
         key: key.into(),
         value,
         cause: Cause::PERSON,
+        by: Default::default(),
     }
 }
 
@@ -44,6 +45,7 @@ fn device(binding: u32, key: &str, value: serde_json::Value) -> Journalled {
         key: key.into(),
         value,
         cause: Cause::Device,
+        by: Default::default(),
     }
 }
 
@@ -53,6 +55,7 @@ fn rule(binding: u32, key: &str, value: serde_json::Value, id: u32) -> Journalle
         key: key.into(),
         value,
         cause: Cause::Automation(id),
+        by: Default::default(),
     }
 }
 
@@ -746,6 +749,7 @@ fn rule_change(binding: u32, id: u32, on: bool) -> Journalled {
         key: "on".into(),
         value: json!(on),
         cause: Cause::Automation(id),
+        by: Default::default(),
     }
 }
 

@@ -195,6 +195,7 @@ pub enum Journalled {
         key: String,
         value: Value,
         cause: Cause,
+        by: By,
     },
     /// A rule ran. Kept so "this rule fires twice a day and is undone every time" is a query
     /// rather than a hunch.
@@ -227,6 +228,7 @@ pub enum Journalled {
         name: String,
         args: Args,
         cause: Cause,
+        by: By,
     },
     /// What a room ended up on: which source it is watching, whether it is on at all.
     ///
@@ -243,7 +245,58 @@ pub enum Journalled {
         key: String,
         value: Value,
         cause: Cause,
+        by: By,
     },
+}
+
+/// Who asked, and from what.
+///
+/// Beside `Cause` rather than inside it, because they answer different questions and are known
+/// at different moments: `Cause` is *what kind of thing* is acting and is set by every path that
+/// drives the house, while this is *which resident, holding what* and is known only where a
+/// request came in off the network. Folding them together would have made `Cause` — which is
+/// `Copy`, lives in every journal entry, and is compared all over the rules engine — carry two
+/// heap strings that nothing but the history reads.
+///
+/// Both halves are optional and empty is meaningful, not missing. A house may genuinely not know
+/// who pressed something: a wall keypad is a person with no name, and an app whose owner chose
+/// "Someone else" is a deliberate refusal to be named rather than a gap to be guessed at. So this
+/// is recorded exactly as given and never inferred — an attribution the house invented would be
+/// worse than none, because it reads identically to one somebody stood behind.
+///
+/// `person` is the name rather than a `people` row id, on purpose. It is what the assistant
+/// already carries end to end (`ai::Ctx::person`), so nothing has to resolve a name against the
+/// household to write a history row — and a resident removed from the household should not
+/// silently rewrite who did what last winter.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct By {
+    /// The resident, as they are named in the household. Empty for unattributed.
+    pub person: Option<String>,
+    /// What they were holding: `ios`, `webui`, `osd:Kitchen`, `respeaker:Kitchen`.
+    pub origin: Option<String>,
+}
+
+impl By {
+    pub fn is_empty(&self) -> bool {
+        self.person.is_none() && self.origin.is_none()
+    }
+
+    /// Read one off a request body. Blank strings are absent — a form that sends `person: ""`
+    /// means the same as one that sends nothing, and storing `""` would make "unattributed"
+    /// two different values to query for.
+    pub fn from_request(req: &Value) -> By {
+        let text = |key: &str| {
+            req.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        By {
+            person: text("person"),
+            origin: text("origin"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -574,6 +627,10 @@ pub struct Runtime {
     /// [`Runtime::attributed`]; nested calls inherit it, so an automation's room command tags
     /// every device command it fans out to.
     cause: Cause,
+    /// Who is behind the current `cause`, where anybody said. Set and restored exactly like
+    /// `cause` — see [`Runtime::as_person_from`] — so a room command fanning out to nine lights
+    /// attributes all nine to the person who pressed the button.
+    by: By,
     /// Timers that are counting down: `StateFor` triggers that have been satisfied, and
     /// boolean sensors that never report their own clear. See [`Runtime::tick_timers`].
     pub(crate) timers: Vec<Pending>,
@@ -792,6 +849,7 @@ impl Runtime {
             revision: 0,
             revision_listener: None,
             cause: Cause::PERSON,
+            by: By::default(),
             timers: Vec::new(),
             scheduled_actions: Vec::new(),
             next_scheduled_action: 0,
@@ -1222,6 +1280,7 @@ impl Runtime {
             key: key.to_string(),
             value: value.clone(),
             cause: self.cause,
+            by: self.by.clone(),
         });
     }
 
@@ -1250,6 +1309,7 @@ impl Runtime {
             key: key.to_string(),
             value: value.clone(),
             cause: self.cause,
+            by: self.by.clone(),
         });
     }
 
@@ -1315,6 +1375,7 @@ impl Runtime {
             name: name.to_string(),
             args: args.clone(),
             cause: self.cause,
+            by: self.by.clone(),
         });
     }
 
@@ -1324,6 +1385,23 @@ impl Runtime {
     /// layer sets it from how the request arrived.
     pub fn as_person<T>(&mut self, surface: Surface, f: impl FnOnce(&mut Self) -> T) -> T {
         self.attributed(Cause::Person(surface), f)
+    }
+
+    /// Run `f` as the doing of somebody in particular, holding something in particular.
+    ///
+    /// Deliberately separate from [`Runtime::attributed`] rather than folded into `Cause`: the
+    /// cause is set and reset many times inside one request — a room command issues a device
+    /// command per light, each with its own `Issued` — while who is behind all of that is a fact
+    /// about the request and is set once around the outside. Two lifetimes, two fields.
+    ///
+    /// Restores the previous attribution for the same reason `attributed` restores the cause:
+    /// these nest, and a nested call that reset it to nobody on the way out would leave the
+    /// second half of a fan-out unsigned while the first half carried a name.
+    pub fn attributed_to<T>(&mut self, by: By, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.by, by);
+        let out = f(self);
+        self.by = previous;
+        out
     }
 
     /// Run `f` as the doing of a rule, so everything it causes is attributed to that rule.

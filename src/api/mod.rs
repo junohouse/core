@@ -92,6 +92,7 @@
 
 pub mod adapter_web;
 pub mod ai;
+pub mod assistant;
 mod geocode;
 pub mod job;
 pub mod mcp;
@@ -740,6 +741,13 @@ async fn serve_async(
     }
 
     let router = axum::Router::new()
+        // A turn of conversation, relayed to the AI server — see `assistant`. Its own route
+        // because `route` runs under the house lock and a model takes seconds to answer; this
+        // reads nothing from the project and must never hold it.
+        .route(
+            "/ask",
+            axum::routing::post(assistant::ask).fallback(json_route),
+        )
         .route("/events", axum::routing::get(events_route))
         .route("/control", axum::routing::get(control_route))
         .route("/artwork", axum::routing::get(artwork_route))
@@ -934,7 +942,7 @@ fn requested_test_session(headers: &axum::http::HeaderMap) -> Result<Option<Stri
         .transpose()
 }
 
-fn json_body(status: u16, body: String) -> axum::response::Response {
+pub(crate) fn json_body(status: u16, body: String) -> axum::response::Response {
     use axum::response::IntoResponse;
     cors(
         (
@@ -3729,17 +3737,19 @@ fn route(
                 .map(str::to_string);
             let evidence = conversation_evidence(&req, &rt, room);
             let project_before = is_learning_tool(name).then(|| rt.project.clone());
-            let mut result = ai::execute(
-                &mut rt,
-                &call,
-                &ai::Ctx {
-                    room,
-                    surface: surface_of(&req),
-                    store: held.as_deref(),
-                    person,
-                    evidence,
-                },
-            );
+            let mut result = rt.attributed_to(crate::runtime::By::from_request(&req), |rt| {
+                ai::execute(
+                    rt,
+                    &call,
+                    &ai::Ctx {
+                        room,
+                        surface: surface_of(&req),
+                        store: held.as_deref(),
+                        person,
+                        evidence,
+                    },
+                )
+            });
             if is_learning_tool(name)
                 && result.get("ok").and_then(Value::as_bool) == Some(true)
                 && let Some(store) = held.as_deref()
@@ -3803,34 +3813,39 @@ fn route(
                     .is_some_and(is_learning_tool)
             });
             let project_before = has_learning.then(|| rt.project.clone());
-            let mut results: Vec<Value> = calls
-                .iter()
-                .map(|c| {
-                    let Some(name) = c.get("name").and_then(Value::as_str) else {
-                        return json!({ "error": "each call needs a name" });
-                    };
-                    let call = ai::ToolCall {
-                        name: name.to_string(),
-                        arguments: c.get("arguments").cloned().unwrap_or(json!({})),
-                    };
-                    let result = ai::execute(
-                        &mut rt,
-                        &call,
-                        &ai::Ctx {
-                            room,
-                            surface: surface_of(&req),
-                            store: held.as_deref(),
-                            person: person.clone(),
-                            evidence: evidence.clone(),
-                        },
-                    );
-                    record_intent(held.as_deref(), &call, &result, room, &req);
-                    // Carry the name back. The caller has to pair each result with the
-                    // `tool_call_id` the model gave it, and position alone is a bug waiting
-                    // for the first time someone filters this list.
-                    json!({ "name": name, "result": result })
-                })
-                .collect();
+            // Around the whole batch rather than each call: a model that dims three lights emits
+            // one message, and all three rows have the same author. See `Runtime::attributed_to`.
+            let by = crate::runtime::By::from_request(&req);
+            let mut results: Vec<Value> = rt.attributed_to(by, |rt| {
+                calls
+                    .iter()
+                    .map(|c| {
+                        let Some(name) = c.get("name").and_then(Value::as_str) else {
+                            return json!({ "error": "each call needs a name" });
+                        };
+                        let call = ai::ToolCall {
+                            name: name.to_string(),
+                            arguments: c.get("arguments").cloned().unwrap_or(json!({})),
+                        };
+                        let result = ai::execute(
+                            rt,
+                            &call,
+                            &ai::Ctx {
+                                room,
+                                surface: surface_of(&req),
+                                store: held.as_deref(),
+                                person: person.clone(),
+                                evidence: evidence.clone(),
+                            },
+                        );
+                        record_intent(held.as_deref(), &call, &result, room, &req);
+                        // Carry the name back. The caller has to pair each result with the
+                        // `tool_call_id` the model gave it, and position alone is a bug waiting
+                        // for the first time someone filters this list.
+                        json!({ "name": name, "result": result })
+                    })
+                    .collect()
+            });
             let learned = results.iter().any(|entry| {
                 entry
                     .get("name")
@@ -4416,6 +4431,11 @@ fn route(
                             "value": row.value,
                             "cause": row.cause,
                             "actor": row.actor,
+                            // Who, and from what. Empty rather than absent for an unattributed
+                            // row, for the same reason `room_name` is: a column sorts and filters
+                            // on a string and can do neither on a hole.
+                            "person": row.person.clone().unwrap_or_default(),
+                            "origin": row.origin.clone().unwrap_or_default(),
                             "binding": row.binding,
                             "room": row.room,
                             // Empty rather than absent for a row belonging to no room — a bridge
@@ -8606,7 +8626,13 @@ fn record_intent(
 ) {
     let Some(store) = store else { return };
     let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
-    let intent = ai::intent_of(call, result, room, said, surface_of(req).tag());
+    let mut intent = ai::intent_of(call, result, room, said, surface_of(req).tag());
+    // Who asked, and from what. Recorded here rather than inside `intent_of` because this is the
+    // one function that has the request — and because a refused request writes an intent and no
+    // event at all, which makes this the only row saying who wanted the thing that did not happen.
+    let by = crate::runtime::By::from_request(req);
+    intent.person = by.person.unwrap_or_default();
+    intent.origin = by.origin.unwrap_or_default();
     if let Err(e) = store.record_intent(&intent) {
         tracing::error!("history: could not record the intent: {e:#}");
     }

@@ -23,6 +23,7 @@ fn device(binding: u32, key: &str, value: serde_json::Value) -> Journalled {
         key: key.into(),
         value,
         cause: Cause::Device,
+        by: Default::default(),
     }
 }
 
@@ -32,6 +33,7 @@ fn person(binding: u32, key: &str, value: serde_json::Value) -> Journalled {
         key: key.into(),
         value,
         cause: Cause::PERSON,
+        by: Default::default(),
     }
 }
 

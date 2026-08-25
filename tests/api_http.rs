@@ -1456,6 +1456,7 @@ fn a_month_of_evenings(store: &Arc<Mutex<Store>>, house: &House) {
         key: key.into(),
         value,
         cause,
+        by: Default::default(),
     };
     for day in 0..20 {
         let evening = today - (20 - day) * 86_400;
