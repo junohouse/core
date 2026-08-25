@@ -51,6 +51,26 @@ export function normalizeExpected(
     }
     if (type === "graph_node") return { id, type, kind: String(row.kind ?? ""),
       subject: String(row.subject ?? ""), field: String(row.field ?? ""), contains: String(row.contains ?? "") };
+    if (type === "automation") return { id, type,
+      ...(typeof row.name_contains === "string" && row.name_contains.trim()
+        ? { name_contains: row.name_contains.trim() } : {}),
+      ...(typeof row.trigger_device === "string" && row.trigger_device.trim()
+        ? { trigger_device: row.trigger_device.trim() } : {}),
+      ...(typeof row.trigger_time === "string" && row.trigger_time.trim()
+        ? { trigger_time: row.trigger_time.trim() } : {}),
+      ...(typeof row.trigger_key === "string" && row.trigger_key.trim()
+        ? { trigger_key: row.trigger_key.trim() } : {}),
+      ...(Object.prototype.hasOwnProperty.call(row, "trigger_becomes")
+        ? { trigger_becomes: row.trigger_becomes } : {}),
+      ...(typeof row.trigger_for_seconds === "number"
+        ? { trigger_for_seconds: Math.max(1, Math.min(86400, Math.round(row.trigger_for_seconds))) } : {}),
+      ...(Array.isArray(row.condition_time_range) && row.condition_time_range.length === 2
+        ? { condition_time_range: [String(row.condition_time_range[0]), String(row.condition_time_range[1])] as [string, string] } : {}),
+      action_target: stringOrList(row.action_target), action_command: stringOrList(row.action_command),
+      ...(typeof row.action_args_contains === "string" && row.action_args_contains.trim()
+        ? { action_args_contains: row.action_args_contains.trim() } : {}),
+      ...(typeof row.action_level_min === "number" ? { action_level_min: row.action_level_min } : {}),
+      ...(typeof row.action_level_max === "number" ? { action_level_max: row.action_level_max } : {}) };
     if (type === "no_changes" || type === "asks" || type === "graph_schema" || type === "graph_relations") {
       return { id, type } as TestExpectation;
     }
@@ -61,6 +81,10 @@ export function normalizeExpected(
 function stringList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((item) => String(item).trim()).filter(Boolean);
+}
+
+function stringOrList(value: unknown): string | string[] {
+  return Array.isArray(value) ? stringList(value) : String(value ?? "");
 }
 
 /** Validate the auditor's complete replacement while preserving browser-owned identity fields. */

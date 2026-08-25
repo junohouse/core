@@ -1703,13 +1703,17 @@ impl DraftAutomation {
 
                     // Tool callers occasionally wrap a scalar as `{ "value": false }`, the
                     // same shape used by several event APIs. The friendly draft contract asks
-                    // for the scalar itself; unwrap that harmless single-field spelling so a
-                    // vacancy rule watches for `false` rather than an impossible object value.
+                    // for the scalar itself; unwrap that harmless single-field spelling. Reject
+                    // every other object: `{ "false": true }` is not a state and accepting it
+                    // creates a rule that can never fire while reporting success to the resident.
                     let to = self.when_becomes.clone().unwrap_or(json!(true));
                     let to = match to {
-                        Value::Object(mut object) if object.len() == 1 => object
-                            .remove("value")
-                            .unwrap_or_else(|| Value::Object(object)),
+                        Value::Object(mut object) if object.len() == 1 && object.contains_key("value") => {
+                            object.remove("value").expect("value key checked")
+                        }
+                        Value::Object(_) => {
+                            return Err("when_becomes must be a scalar value such as true or false, not an object".into());
+                        }
                         other => other,
                     };
                     match self.when_for_seconds.filter(|s| *s > 0) {

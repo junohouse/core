@@ -993,6 +993,24 @@ primary = true
         Trigger::State { binding, ref key, to: Some(Value::Bool(true)), .. }
             if binding == sensor && key == "detected"
     ));
+
+    let malformed = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "create_automation".into(),
+            arguments: serde_json::json!({
+                "name": "Impossible vacancy value",
+                "when_device": "Zigbee occupancy sensor",
+                "when_room": "Kitchen",
+                "when_key": "detected",
+                "when_becomes": {"false": true},
+                "then": [{ "device": "Hall Light", "command": "off" }]
+            }),
+        },
+        &ai::Ctx::room_only(None),
+    );
+    assert!(ai::failed(&malformed), "an object state would never fire: {malformed}");
+    assert!(malformed["error"].as_str().unwrap().contains("scalar value"));
 }
 
 #[test]

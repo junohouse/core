@@ -461,6 +461,8 @@ function ExpectedRow({ item, rooms, onChange, onRemove }: {
       subject: "", contains: [], projected: true } as Partial<TestExpectation>);
     else if (type === "graph_node") onChange({ type, kind: "room", subject: rooms[0] ?? "",
       field: "description", contains: "" } as Partial<TestExpectation>);
+    else if (type === "automation") onChange({ type, trigger_device: "", action_target: "",
+      action_command: "on" } as Partial<TestExpectation>);
     else onChange({ type } as Partial<TestExpectation>);
   }
   return <div className="ai-test-condition-row expected">
@@ -474,6 +476,7 @@ function ExpectedRow({ item, rooms, onChange, onRemove }: {
       <option value="memory_count">memory count change</option><option value="memory">structured memory</option>
       <option value="memory_absent">memory absent</option><option value="graph_schema">context graph schema</option>
       <option value="graph_relations">context graph relations</option><option value="graph_node">context graph field</option>
+      <option value="automation">saved automation</option>
     </select>
     {(item.type === "room_lights" || item.type === "room_has_light_on" || item.type === "room_lights_dimmer" || item.type === "scheduled_room_lights" || item.type === "room_unchanged" || item.type === "room_context") &&
       <RoomSelect rooms={rooms} value={item.room} onChange={(room) => onChange({ room } as Partial<TestExpectation>)} />}
@@ -530,6 +533,45 @@ function ExpectedRow({ item, rooms, onChange, onRemove }: {
         : <input value={item.subject} placeholder="subject" onChange={(event) => onChange({ subject: event.target.value } as Partial<TestExpectation>)} />}
       <input value={item.field} placeholder="field" onChange={(event) => onChange({ field: event.target.value } as Partial<TestExpectation>)} />
       <input value={item.contains} placeholder="contains" onChange={(event) => onChange({ contains: event.target.value } as Partial<TestExpectation>)} />
+    </>}
+    {item.type === "automation" && <>
+      <input value={item.trigger_device ?? ""} placeholder="trigger device"
+        onChange={(event) => onChange({ trigger_device: event.target.value || undefined } as Partial<TestExpectation>)} />
+      <input value={item.trigger_time ?? ""} placeholder="or HH:MM"
+        onChange={(event) => onChange({ trigger_time: event.target.value || undefined } as Partial<TestExpectation>)} />
+      <input value={item.trigger_key ?? ""} placeholder="trigger key"
+        onChange={(event) => onChange({ trigger_key: event.target.value || undefined } as Partial<TestExpectation>)} />
+      <select value={typeof item.trigger_becomes === "boolean" ? String(item.trigger_becomes) : ""}
+        onChange={(event) => onChange(event.target.value === ""
+          ? { trigger_becomes: undefined } as Partial<TestExpectation>
+          : { trigger_becomes: event.target.value === "true" } as Partial<TestExpectation>)}>
+        <option value="">any state</option><option value="true">true / occupied / open</option>
+        <option value="false">false / vacant / closed</option>
+      </select>
+      <input type="number" min="1" max="86400" value={item.trigger_for_seconds ?? ""}
+        placeholder="held seconds" aria-label="Trigger held seconds"
+        onChange={(event) => onChange({ trigger_for_seconds: event.target.value === ""
+          ? undefined : Number(event.target.value) } as Partial<TestExpectation>)} />
+      <input value={item.condition_time_range?.join(", ") ?? ""} placeholder="window: 22:00, 06:00"
+        onChange={(event) => {
+          const values = event.target.value.split(",").map((part) => part.trim());
+          onChange({ condition_time_range: values.length === 2 && values.every(Boolean)
+            ? values as [string, string] : undefined } as Partial<TestExpectation>);
+        }} />
+      <input value={Array.isArray(item.action_target) ? item.action_target.join(", ") : item.action_target} placeholder="action target"
+        onChange={(event) => onChange({ action_target: event.target.value } as Partial<TestExpectation>)} />
+      <input value={Array.isArray(item.action_command) ? item.action_command.join(", ") : item.action_command} placeholder="action command"
+        onChange={(event) => onChange({ action_command: event.target.value } as Partial<TestExpectation>)} />
+      <input value={item.action_args_contains ?? ""} placeholder="action args contain"
+        onChange={(event) => onChange({ action_args_contains: event.target.value || undefined } as Partial<TestExpectation>)} />
+      <input type="number" min="0" max="100" value={item.action_level_min ?? ""}
+        placeholder="min level" aria-label="Minimum action level"
+        onChange={(event) => onChange({ action_level_min: event.target.value === ""
+          ? undefined : Number(event.target.value) } as Partial<TestExpectation>)} />
+      <input type="number" min="0" max="100" value={item.action_level_max ?? ""}
+        placeholder="max level" aria-label="Maximum action level"
+        onChange={(event) => onChange({ action_level_max: event.target.value === ""
+          ? undefined : Number(event.target.value) } as Partial<TestExpectation>)} />
     </>}
     <button className="icon-btn" title="Remove expected condition" onClick={onRemove}><X size={14} /></button>
   </div>;
@@ -724,5 +766,6 @@ function expectationLabel(condition: TestExpectation) {
   if (condition.type === "graph_schema") return "Context graph uses juno.context_graph.v1";
   if (condition.type === "graph_relations") return "Only CONTAINS, CONNECTS, and ABOUT relations";
   if (condition.type === "graph_node") return `${condition.kind} ${condition.subject || "node"} · ${condition.field} includes “${condition.contains}”`;
+  if (condition.type === "automation") return `${condition.trigger_device ?? condition.trigger_time ?? "trigger"} → ${condition.action_target} ${condition.action_command}`;
   return `Reply ${condition.type === "reply_contains" ? "includes" : "excludes"} “${condition.text}”`;
 }

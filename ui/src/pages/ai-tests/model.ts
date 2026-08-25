@@ -43,7 +43,13 @@ export type TestExpectation =
   | { id: string; type: "graph_schema" }
   | { id: string; type: "graph_relations" }
   | { id: string; type: "graph_node"; kind: string; subject: string;
-      field: string; contains: string };
+      field: string; contains: string }
+  | { id: string; type: "automation"; name_contains?: string;
+      trigger_device?: string; trigger_time?: string; trigger_key?: string;
+      trigger_becomes?: unknown; trigger_for_seconds?: number;
+      condition_time_range?: [string, string]; action_target: string | string[];
+      action_command: string | string[]; action_args_contains?: string;
+      action_level_min?: number; action_level_max?: number };
 
 export type TestCheck = { passed: boolean; label: string; detail: string };
 
