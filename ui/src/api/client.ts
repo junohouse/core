@@ -10,7 +10,7 @@ import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
   DeviceWiring, Driver, DriverAction, DriverVersions, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
-  AutomationVerification, LogEntry, DriverLogLevel, Notification, Floorplan,
+  AutomationVerification, LogEntry, HistoryRow, DriverLogLevel, Notification, Floorplan,
   AiTurn, AiConversation, AiSystemDocument, AiSystemTool, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
@@ -587,6 +587,12 @@ export const api = {
   generateAiTestScenario,
 
   logs: (limit = 1_000) => json<{ entries: LogEntry[]; error?: string }>(`/logs?limit=${limit}`),
+
+  /** What the house *did*, durably — as opposed to `logs`, which is what the controller observed
+   *  while doing it. Rooms and bindings in one feed; names are resolved by core so a page of five
+   *  hundred rows is not five hundred lookups against the project. */
+  history: (limit = 500) =>
+    json<{ history: HistoryRow[]; error?: string }>(`/history?limit=${limit}`),
 
   logLevels: () => json<{ drivers: DriverLogLevel[]; error?: string }>("/log-levels"),
 

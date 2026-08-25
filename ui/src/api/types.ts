@@ -428,6 +428,28 @@ export type LogEntry = {
   target: string;
 };
 
+/** One thing the house did, out of its durable history — a different question from a `LogEntry`,
+ *  which is what the controller observed while doing it.
+ *
+ *  `binding` and `room` are each null on the rows that are not about one: a state change names a
+ *  binding, a room resolving its source names a room, a rule firing names neither. `subject` is
+ *  what to call whichever it was, resolved by core. */
+export type HistoryRow = {
+  at: number;
+  /** `state` a value moved | `event` something happened | `fired` a rule ran | `room` a room
+   *  resolved what it was on. */
+  kind: string;
+  key: string | null;
+  value: unknown;
+  /** `person` | `automation` | `device`, where it was recorded. Null on rows written before the
+   *  provenance columns existed. */
+  cause: string | null;
+  actor: number | null;
+  binding: number | null;
+  room: number | null;
+  subject: string;
+};
+
 /** One driver's logging, as the Logs page sets it. `adjustable` is the driver's manifest
  *  having declared a `log_level` at all; the rest are shown but left alone. */
 export type DriverLogLevel = {

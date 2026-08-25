@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Bug, Info, Radio, SlidersHorizontal, XCircle } from "lucide-react";
 import { api, type DriverLogLevel, type LogEntry, type Project } from "../../api";
 import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
+import { Tabs } from "../../components/Tabs";
 import { useHouseEvents } from "../../lib/ui";
+import { HistoryBrowser } from "./HistoryBrowser";
 
 type Filter = "all" | "error" | "warn" | "info" | "debug" | "trace" | "raw";
 
@@ -14,6 +16,27 @@ type Line = LogEntry & { source: string; driverName: string; time: string };
 
 const column = gridColumns<Line>();
 
+/** Two questions that were one page.
+ *
+ *  What the controller *observed while doing something* is a ring buffer that forgets, is pruned
+ *  by nothing but its own capacity, and is read while bringing a driver up. What the house *did*
+ *  is durable, kept on a retention window, and is what the miner and the assistant read. This
+ *  page's own doc comment has said they are different for as long as it has existed; they are two
+ *  tabs now rather than one sheet with a note about it.
+ *
+ *  Separate components rather than one with a branch in it, so the tab nobody is looking at is
+ *  not also polling. */
+export function LogsPage({ project }: { project: Project }) {
+  const [tab, setTab] = useState<"system" | "history">("system");
+  return <div className="logs-page">
+    <Tabs value={tab} onChange={setTab} className="detail-tabs" tabs={[
+      { id: "system", label: "System logs" },
+      { id: "history", label: "History" },
+    ]} />
+    {tab === "system" ? <SystemLogs project={project} /> : <HistoryBrowser />}
+  </div>;
+}
+
 /** A compact, live operational trail. Core owns the buffer; this view only filters and renders
  * it, so a controller restart or a second browser never makes a device look quieter than it is.
  *
@@ -24,8 +47,8 @@ const column = gridColumns<Line>();
  *
  * State changes are not here and are not meant to be. The house keeps a timestamped history of
  * every one of those, durably, and it answers a different question — what happened — where this
- * answers why the controller thinks so. */
-export function LogsPage({ project }: { project: Project }) {
+ * answers why the controller thinks so. That history is the tab beside this one. */
+function SystemLogs({ project }: { project: Project }) {
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [filter, setFilter] = useState<Filter>("all");
   const [source, setSource] = useState("all");
@@ -101,7 +124,7 @@ export function LogsPage({ project }: { project: Project }) {
     column.accessor("message", { header: "Message", size: 640 }),
   ], []);
 
-  return <div className="logs-page">
+  return <>
     <div className="logs-controls">
       {(["all", "raw", "error", "warn", "info", "debug", "trace"] as Filter[]).map((level) => <button key={level}
         className={filter === level ? "on" : ""} onClick={() => setFilter(level)}>
@@ -137,7 +160,7 @@ export function LogsPage({ project }: { project: Project }) {
         <span className="grid-formula-key">{line.time} · {line.source} · {line.target}</span>
         <pre>{line.message}</pre>
       </>} />
-  </div>;
+  </>;
 }
 
 /** How much each driver is allowed to say.

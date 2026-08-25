@@ -18,6 +18,13 @@
 .grid-row.log-debug .grid-cell,.grid-row.log-trace .grid-cell { color:#98a0af; }
 .grid-row.log-raw .grid-cell:last-child { color:#b9a5e8; }
 
+/* The history sheet beside the log. A room resolving what it is on is the row somebody is
+   looking for among a thousand value changes — the same faint tint the log gives an error, for
+   the same reason: it reads as the important row without anybody reading the Kind column. */
+.grid-row.hist-room { background:#6ea8ff0e; }
+.grid-row.hist-fired { background:#5ad18e0b; }
+.grid-row.hist-event .grid-cell { color:#c9d2e2; }
+
 @media (max-width:700px) { .logs-controls input { margin-left:0; width:100%; max-width:none; } }
 
 /* The level panel, above the filters and below the heading — where it reads as a setting for
