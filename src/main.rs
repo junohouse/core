@@ -546,6 +546,10 @@ fn main() -> Result<()> {
             rt.set_adapter_state_dir(data.join("adapter-state"));
             // Where a driver fetched from the registry lands, so it is still there next start.
             rt.set_driver_dir(drivers.clone());
+            // What this controller calls itself to hardware that remembers who it is paired
+            // with. Read once, here, because the store is not the runtime's to reach — see
+            // `Store::install_id`, and `discovery::start_seed_with`, which passes it on.
+            rt.set_install_id(store.install_id());
 
             // The virtual drivers go in before `restore` for the same reason the packaged
             // ones do: a saved dummy house names them, and a project whose drivers are

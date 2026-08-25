@@ -732,6 +732,35 @@ impl Store {
         self.set_meta("driver_log_levels", &serde_json::to_string(levels)?)
     }
 
+    /// This controller's own name for itself, stable for the life of the installation.
+    ///
+    /// Not the house's name and not a device's: it identifies *this controller* to hardware that
+    /// keeps a table of clients it has been paired with. A VIZIO issues one auth token per name
+    /// and evicts the previous one when the same name pairs again — so a fixed constant compiled
+    /// into a driver means two Juno controllers on one LAN quietly unpair each other, and it is
+    /// this controller's identity that has to vary rather than the driver's.
+    ///
+    /// Written once and kept. It has to survive restarts for the same reason the token beside it
+    /// does; a name regenerated at boot would re-pair every set on every start, which is the
+    /// exact failure it exists to prevent.
+    ///
+    /// A UUID rather than the house's name, because it goes on the wire to third-party hardware:
+    /// a name is somebody's business and "Smith Residence" appearing in a television's settings
+    /// menu is not something a controller should decide on their behalf.
+    pub fn install_id(&self) -> String {
+        if let Ok(Some(id)) = self.meta("install_id")
+            && !id.trim().is_empty()
+        {
+            return id;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        // A failed write is not worth refusing to set up a device over: the id is still usable
+        // for this run, and the next start makes another. Pairing again is a nuisance; being
+        // unable to pair at all is worse.
+        let _ = self.set_meta("install_id", &id);
+        id
+    }
+
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .config

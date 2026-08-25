@@ -1798,6 +1798,19 @@ pub fn start_seed_with(rt: &Runtime, driver_id: &str, seed: Value) -> Value {
         seed
     };
     order_candidates_for(rt, driver_id, &mut seed);
+    // What this controller calls itself, for hardware that keeps a table of paired clients. A
+    // VIZIO issues one auth token per name and evicts the previous one when the same name pairs
+    // again, so a constant compiled into a driver means two Juno controllers on one LAN quietly
+    // unpair each other. Handed to every flow rather than to the one driver that needs it today
+    // — the next protocol with a client registry will want the same string, and a second way of
+    // deciding it would be a second thing to keep in step. See `Store::install_id`.
+    if !rt.install_id().is_empty()
+        && let Some(object) = seed.as_object_mut()
+    {
+        object
+            .entry("install_id")
+            .or_insert_with(|| json!(rt.install_id()));
+    }
     if seed.get("browse").and_then(Value::as_bool) == Some(true) {
         refresh_candidates(&mut seed, rt.discovery_seed_for(driver_id, true));
     }
