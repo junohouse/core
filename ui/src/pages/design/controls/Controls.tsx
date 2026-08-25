@@ -3,6 +3,7 @@ import { api, type Binding, type Command, type Project } from "../../../api";
 import { MediaPlayer } from "./MediaPlayer";
 import { Thermostat } from "./Thermostat";
 import { Navigator } from "./Navigator";
+import { MediaOutput } from "./MediaOutput";
 import { Tv } from "./Tv";
 import { CecLink } from "./CecLink";
 import { CommandControl, label, primary } from "../../../components/widgets";
@@ -75,9 +76,11 @@ export function Controls({
       ? <Thermostat binding={binding} busy={busy} send={send} />
       : binding.kind === "navigator"
         ? <Navigator binding={binding} busy={busy} send={send} />
-        : binding.kind === "cec_link"
-          ? <CecLink binding={binding} busy={busy} send={send} />
-          : null;
+        : binding.kind === "media_output"
+          ? <MediaOutput binding={binding} busy={busy} send={send} />
+          : binding.kind === "cec_link"
+            ? <CecLink binding={binding} busy={busy} send={send} />
+            : null;
   const claimed = special ? CLAIMED[binding.kind] ?? [] : [];
 
   const rest = commands.filter((c) => !claimed.includes(c.name));
@@ -313,6 +316,10 @@ const CLAIMED: Record<string, string[]> = {
     "dpad",
     "play", "play_pause", "pause", "stop", "skip_forward", "skip_back",
   ],
+  // An output's own transport, plus the two commands that are the controller talking to a box
+  // rather than a person deciding something — see `MediaOutput`. `play` is claimed and never
+  // drawn: it needs a URL and an instant, and a button that sends neither can only fail.
+  media_output: ["play", "pause", "resume", "stop", "set_services"],
   cec_link: ["tv_power", "tv_select"],
 };
 

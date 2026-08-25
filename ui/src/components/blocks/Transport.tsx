@@ -4,7 +4,10 @@ import { label } from "../widgets";
  *  A row that followed the contract's own order would put Stop between Play and Pause on one
  *  device and not on another, which is the kind of difference somebody's thumb notices. */
 const ORDER = [
-  "scan_reverse", "skip_back", "play", "play_pause", "pause", "stop",
+  // `resume` sits with the play cluster rather than at the end: on a media output it *is* play —
+  // the contract keeps them apart because starting something needs a URL and carrying on does
+  // not, and that distinction is the driver's, not the thumb's.
+  "scan_reverse", "skip_back", "play", "play_pause", "resume", "pause", "stop",
   "skip_forward", "scan_forward",
 ] as const;
 
