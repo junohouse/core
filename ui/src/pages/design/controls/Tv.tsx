@@ -88,6 +88,18 @@ export function Tv({ binding, busy, send }: {
   // are keyed on.
   const on = inputs.indexOf(String(binding.values.connection));
 
+  // The set's own sources — AirPlay, a built-in free-TV app — drawn beside the jacks because
+  // that is where the television lists them and a set sitting on one should say so rather than
+  // looking like it is on nothing.
+  //
+  // Not selectable, and shown anyway. Nothing is wired to AirPlay and no command puts a set on
+  // it — a phone does that — so the tile explains itself instead of being hidden, which would
+  // leave a television showing something its own control surface has no word for. They are also
+  // deliberately not connections: see `tv.toml`, and the pathfinder that would otherwise solve
+  // a path to a socket that does not exist.
+  const builtIn = (binding.values.built_in_sources as string[] | undefined) ?? [];
+  const onSource = typeof binding.values.source === "string" ? binding.values.source : "";
+
   return (
     <>
       <Row title="Power" keys={POWER} commands={names} busy={busy} send={send} />
@@ -122,12 +134,19 @@ export function Tv({ binding, busy, send }: {
           input has no logo, and `Channels` already falls back to the name for the ones that do
           not — an HDMI port is that case for the same reason a bare tuner is. A dropdown here
           was the one control on this pane you had to open before you could see what it held. */}
-      {inputs.length > 0 && (
+      {(inputs.length > 0 || builtIn.length > 0) && (
         <Channels
           title="Inputs"
-          apps={inputs.map((_, i) => named(i))}
-          playing={on >= 0 ? named(on) : undefined}
+          apps={[...inputs.map((_, i) => named(i)), ...builtIn]}
+          playing={onSource || (on >= 0 ? named(on) : undefined)}
           busy={busy === "set_input"}
+          // The set's own are past the end of the jack list, and that index is what tells them
+          // apart — a name comparison would break on a television with an HDMI port somebody
+          // renamed "AirPlay".
+          why={(app, i) => (i < inputs.length
+            ? null
+            : `${app} is one of this set's own sources. Nothing is wired to it and no command `
+              + "switches to it — a phone or the set's own remote does.")}
           // By position, and back down the wire as the number it is. The contract says u32 and
           // the controller refuses "1002" as the wrong type rather than guessing.
           send={(_, i) => send("set_input", { connection: Number(inputs[i]) })}

@@ -6,7 +6,7 @@ import {
 } from "../../lib/dragsel";
 import { activate, cx } from "../../lib/ui";
 import { ownedByItsParent, roomOf } from "../../lib/project";
-import { classIcon, RoomIcon, Twisty } from "../../components/icons";
+import { classIcon, inputIcon, RoomIcon, Twisty } from "../../components/icons";
 import { Tip } from "../../components/Dialogs";
 import { bridgesOf, devicesIn, summaryOf, unplacedOf } from "./tree";
 import type { MenuTarget, Sel } from "./SystemDesign";
@@ -402,7 +402,12 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
                   ? open : undefined}
                 onToggle={(e) => { e.stopPropagation(); onExpand(device.id); }} />
         <span className="tw-ic" style={{ color: live ? "var(--on)" : undefined }}>
-          {classIcon(device.bindings[0]?.kind ?? "")}
+          {/* A Basic Input is drawn as what is on the end of its cable, not as a plug. Four of
+              them in a room are a console, a Blu-ray player, a Mac and a camera — and as one
+              icon four times they are four rows nobody can tell apart. */}
+          {device.bindings[0]?.kind === "input"
+            ? inputIcon(device.bindings[0]?.values?.kind as string | undefined)
+            : classIcon(device.bindings[0]?.kind ?? "")}
         </span>
         {/* A device that is there and is not the control path — a screen's CEC link in a room
             whose television has its own two-way driver. Struck out rather than hidden or removed:

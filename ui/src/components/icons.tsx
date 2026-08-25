@@ -1,9 +1,9 @@
 import {
   Armchair, Bath, BedDouble, Blinds, Briefcase, Car, ChefHat, ChevronDown, ChevronRight,
-  CircleDot, Compass, Cpu, Dumbbell, Gamepad, Gamepad2,
+  Camera, Cast, CircleDot, Compass, Cpu, Disc, Dumbbell, Gamepad, Gamepad2,
   Gauge, Lamp, Lightbulb, Link2, Lock, Mic, MonitorSpeaker, PanelsTopLeft, RadioTower, Router,
-  Sofa, ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed, Volume2, WashingMachine,
-  Warehouse,
+  Laptop, Plug, Radio, Sofa, ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed,
+  Volume2, WashingMachine, Warehouse,
 } from "lucide-react";
 import type { MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
@@ -43,7 +43,36 @@ export function classIcon(kind: string, size = 14) {
     case "blind": return <Blinds {...p} />;
     case "voice_speaker": return <Mic {...p} />;
     case "serial_port": return <Cpu {...p} />;
+    // Something with no control path — see the `input` contract. The plug is the fallback and
+    // is drawn only where nobody has said what is on the end of the cable; `inputIcon` is what
+    // a row that knows uses instead.
+    case "input": return <Plug {...p} />;
     default: return <Speaker {...p} />;
+  }
+}
+
+/** What is on the end of a Basic Input's cable, as a picture.
+ *
+ *  The `kind` a `juno.input` device reports — `console`, `disc`, `mac` — which is the whole
+ *  reason that driver asks the question. A row of identical plug icons is a room with four
+ *  things called Input in it, and the point of adding one is being able to tell them apart at a
+ *  glance from across the room.
+ *
+ *  Falls back to the plug rather than guessing. The list of kinds is deliberately open — a house
+ *  with a laser projector types its own — and a picture invented for a word nobody recognised
+ *  would be worse than the honest neutral one.
+ */
+export function inputIcon(kind: string | undefined, size = 14) {
+  const p = { size, strokeWidth: 1.8 };
+  switch ((kind ?? "").toLowerCase()) {
+    case "console": return <Gamepad2 {...p} />;
+    case "disc": return <Disc {...p} />;
+    case "computer": case "mac": return <Laptop {...p} />;
+    case "streamer": case "cable box": return <MonitorSpeaker {...p} />;
+    case "chromecast": return <Cast {...p} />;
+    case "camera": return <Camera {...p} />;
+    case "turntable": return <Radio {...p} />;
+    default: return <Plug {...p} />;
   }
 }
 

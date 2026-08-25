@@ -12,7 +12,7 @@ import { Tip } from "../Dialogs";
  * a box's own channels are asked for by position in that box's list, and a room's are asked for
  * by the catalog's slug. Neither belongs in here.
  */
-export function Channels({ apps, send, artwork, playing, busy = false, title = "Channels", className = "" }: {
+export function Channels({ apps, send, artwork, playing, why, busy = false, title = "Channels", className = "" }: {
   apps: readonly string[];
   /** The index comes along because two callers need it and neither can get it back from the
    *  name: a television's inputs are ids with names hung on them, and a duplicate spelling in a
@@ -21,6 +21,11 @@ export function Channels({ apps, send, artwork, playing, busy = false, title = "
   artwork?: (app: string, index: number) => string | null;
   /** What is on now, drawn as the lit tile. */
   playing?: string | null;
+  /** Why a particular tile cannot be pressed, if it cannot. Shown rather than hidden, because
+   *  the tile is still true — a television really is on AirPlay and really does list it beside
+   *  its HDMI ports; what is missing is a way for the house to *select* it. The string is the
+   *  tooltip, so a dead tile explains itself instead of reading as one that is broken. */
+  why?: (app: string, index: number) => string | null;
   busy?: boolean;
   title?: string;
   /** Extra classes on the block itself. `wide` makes it span a `.ctl` grid rather than
@@ -35,10 +40,11 @@ export function Channels({ apps, send, artwork, playing, busy = false, title = "
       <div className="tiles">
         {apps.map((app, i) => {
           const src = artwork?.(app, i) ?? null;
+          const stuck = why?.(app, i) ?? null;
           return (
-            <Tip key={app} text={app}>
+            <Tip key={app} text={stuck ?? app}>
               <button className={"tile" + (app === playing ? " on" : "")}
-                      disabled={busy} onClick={() => send(app, i)}>
+                      disabled={busy || !!stuck} onClick={() => send(app, i)}>
                 {src && (
                   <img src={src} alt="" loading="lazy"
                        onError={(e) => { e.currentTarget.style.display = "none"; }} />
