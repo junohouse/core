@@ -7936,6 +7936,40 @@ fn route(
             }
         }
 
+        // Put an adapter's own device in the project.
+        //
+        // An adapter has no setup conversation to run — there is no module in this process to
+        // hold one, only a child process that is not started until something needs it — so the
+        // ordinary Add opened a flow that finished having offered nothing, and said so: "the
+        // driver finished without offering anything to add". There was nothing wrong except that
+        // it had been asked the wrong question. The answer for a protocol stack is not a
+        // conversation, it is a device: the place its address and its process health live, with
+        // its radios underneath.
+        //
+        // Installing one already makes this device — see `ensure_adapter_device` — so this is
+        // for the case where it is missing: a controller whose house was saved before the driver
+        // arrived, or before it shipped inside the controller at all. Idempotent, because the
+        // honest answer to "add it" when it is already there is to say which one it is.
+        ("POST", "/adapter/add") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(driver_id) = req.get("driver_id").and_then(Value::as_str) else {
+                return json!({ "error": "driver_id is required" });
+            };
+            let mut rt = rt.lock();
+            let adapter = rt
+                .manifest_of_driver(driver_id)
+                .is_some_and(|m| m.driver.runtime == crate::driver::manifest::Runtime::Adapter);
+            if !adapter {
+                return json!({ "error": format!("`{driver_id}` is not an adapter") });
+            }
+            match rt.ensure_adapter_device(driver_id) {
+                Ok(device) => json!({ "device": device }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
         // What the driver's own screen draws, as its adapter last published it.
         //
         // Per coordinator rather than per driver: one adapter process holds every Zigbee network

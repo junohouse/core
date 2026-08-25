@@ -670,6 +670,11 @@ export const api = {
 
   /** The driver's own settings page, as text. Fetched separately from the list because it is
    *  large and only the open one is ever shown. */
+  /** Put an adapter's own device in the project. A protocol stack has no setup conversation —
+   *  see the endpoint — so adding one is this rather than a flow. Idempotent. */
+  adapterAdd: (driver_id: string) =>
+    post<{ device?: number; error?: string }>("/adapter/add", { driver_id }),
+
   /** The panes this device's driver ships, resolved for it. See `Manifest::tab`. */
   deviceTabs: (device: number) =>
     json<{ tabs: { id: string; title: string; block?: unknown[] }[]; error?: string }>(

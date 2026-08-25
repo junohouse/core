@@ -219,6 +219,20 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         return;
       }
     }
+    // A protocol stack has no setup conversation to run: there is no module in the controller
+    // to hold one, only a child process that is not started until something needs it. Opening
+    // the wizard for one finished having offered nothing and said so — "the driver finished
+    // without offering anything to add" — which reads as a broken driver rather than the wrong
+    // question. What adding a stack means is its device: the place its address and its process
+    // health live, with its radios underneath. Its radios are found, not added here.
+    if (driver.runtime === "adapter") {
+      const t = toast.loading(`Adding ${driver.name}…`);
+      const r = await api.adapterAdd(driver.driver_id);
+      if (r.error) toast.error(r.error, { id: t });
+      else { toast.success(`${driver.name} is in the project`, { id: t }); refresh(); }
+      return;
+    }
+
     // The same hardware reached more than one way — an Apple TV over its Companion link or
     // over an IR emitter. One product, and a question, because the answer changes the whole
     // setup that follows: the network flow pairs and shows a code on the television, the IR
