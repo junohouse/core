@@ -41,6 +41,14 @@ pub struct Sighting {
     /// The advertised port, where one was advertised. Kept because it is half of what a
     /// driver's setup flow needs, and re-finding it means another listen window — see
     /// [`Runtime::seed_from_survey`].
+    ///
+    /// **It is the port of whichever service matched, which is not necessarily the driver's.**
+    /// A device announces several, a manifest may claim more than one of them, and only one
+    /// sighting is kept per address — so a driver that reads this without checking `service`
+    /// dials a port belonging to something else on the same box. A VIZIO claims `_viziocast._tcp`
+    /// and `_airplay._tcp`; filed under AirPlay it handed its setup flow **7000**, and pairing
+    /// timed out against a television that was answering perfectly on 7345. Read `service` first,
+    /// and fall back to the port your own protocol uses.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub port: u16,
     /// A driver already installed that claims this. Nothing to fetch.
