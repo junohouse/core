@@ -7637,8 +7637,17 @@ fn route(
             let wanted = driver_id.clone();
             setup_job(rt, survey, jobs, &driver_id, None, move |rt, say, stop| {
                 let mut seeded = crate::discovery::start_seed_with(&rt.lock(), &wanted, seed);
-                if let (Some(c), Some(obj)) = (chose, seeded.as_object_mut()) {
-                    obj.insert("connection".into(), json!(c));
+                if let Some(c) = chose {
+                    // An opening scan that found nothing seeds `Null`, and the answer has to
+                    // survive that. It is the pairing case exactly: a Qolsys panel announces
+                    // nothing over SDDP when it is being added as an IQ Remote, because there
+                    // the panel is the one about to dial us. Dropping the answer into a `Null`
+                    // sent the flow down the other connection's branch, which then said no
+                    // panel was advertising — for a setup that never wanted one to be.
+                    if !seeded.is_object() {
+                        seeded = json!({});
+                    }
+                    seeded["connection"] = json!(c);
                 }
                 crate::discovery::begin(rt, &wanted, seeded, say, stop)
             })

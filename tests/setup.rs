@@ -353,3 +353,101 @@ fn a_skipped_device_is_added_and_marked_unfinished() {
         "filling both in should finish the device: {project}"
     );
 }
+
+const TWO_WAYS: &str = r#"
+[driver]
+id = "test.twoways"
+name = "Two Ways In"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+
+[[control]]
+id = 1
+kind = "tcp"
+name = "Security protocol"
+port = 12345
+
+[[control]]
+id = 2
+kind = "mqtt"
+name = "Pairing protocol"
+port = 8883
+"#;
+
+/// Reports which way in it was told to use, because that is the whole test.
+struct TwoWays;
+
+impl DriverModule for TwoWays {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        _proxy: LocalId,
+        _cmd: &str,
+        _args: &Args,
+    ) -> Vec<junod::driver::HostCall> {
+        Vec::new()
+    }
+
+    fn discover(&self, driver_id: &str, state: &Value, input: &Args) -> (SetupStep, Value) {
+        self.setup(driver_id, state, input)
+    }
+
+    fn setup(&self, _driver_id: &str, state: &Value, _input: &Args) -> (SetupStep, Value) {
+        let chose = state.get("connection").and_then(Value::as_u64);
+        (
+            SetupStep::Instruct {
+                title: match chose {
+                    Some(c) => format!("connection {c}"),
+                    None => "nothing was chosen".into(),
+                },
+                body: String::new(),
+                continue_label: "Continue".into(),
+            },
+            Value::Null,
+        )
+    }
+}
+
+/// Which way in the installer chose reaches the driver even when the opening scan found nothing.
+///
+/// A driver that announces nothing seeds `Null`, and the answer used to be dropped on the floor
+/// there — so a Qolsys panel being added as an IQ Remote, which announces nothing precisely
+/// because it is the one that dials us, ran the security protocol's flow instead and reported
+/// that no panel was advertising over SDDP.
+#[test]
+fn the_chosen_connection_survives_an_empty_scan() {
+    let (port, rt) = serve();
+    rt.lock()
+        .load_driver(Manifest::parse(TWO_WAYS).unwrap(), Arc::new(TwoWays))
+        .unwrap();
+
+    let started = post(
+        port,
+        "/setup/start",
+        r#"{"driver_id":"test.twoways","connection":2}"#,
+    );
+    let id = started
+        .split("\"job\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no job id in {started}"))
+        .to_string();
+
+    for _ in 0..200 {
+        let job: Value = serde_json::from_str(&get(port, &format!("/job?id={id}"))).unwrap();
+        if job["state"] == "done" {
+            assert_eq!(
+                job["detail"]["step"]["title"], "connection 2",
+                "the flow should have opened on the connection that was chosen: {job}"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the flow never finished");
+}
