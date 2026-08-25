@@ -1186,6 +1186,21 @@ impl Runtime {
                 self.project.assign(room, *id);
             }
             placed = self.project.room(room).map(|r| r.title.clone());
+            // A room that has just gained a television has somewhere for its picture to end up,
+            // and a room that has just gained a receiver has somewhere better for its sound.
+            // Working it out here is what makes a set usable the moment it is added: until this
+            // ran, `room_video_sink` was `None`, so nothing was routable, every video source
+            // read "not connected" in the configurator with its own controls working perfectly,
+            // and the room offered no channels at all.
+            //
+            // An assumption, and a replaceable one — the same one `infer_room_endpoints` makes
+            // everywhere else it is called, and only ever filling in a choice nobody has made.
+            // A room whose endpoints somebody set by hand keeps them; see the `/room` route,
+            // which is where that edit lives.
+            //
+            // It ran for a presented node and for a simulated device and not for the ordinary
+            // path a television takes, which is the one that matters most.
+            self.infer_room_endpoints(room);
         }
 
         // A device with several proxies needs distinguishable controls: two things both called

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { House, PanelLeftClose, Plus, Router, TriangleAlert, Wand2 } from "lucide-react";
-import type { Device, Project, Room } from "../../api";
+import type { Binding, Device, Project, Room } from "../../api";
 import {
   DEVICE_DRAG, ROOM_DRAG, dragPayload, draggedDevices, draggedRoom, roomPayload,
 } from "../../lib/dragsel";
@@ -301,11 +301,17 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   // Reachability is not state. A television unplugged at the wall reports nothing at all,
   // which reads identically to one that is simply switched off — so it is drawn differently
   // rather than left to look like an ordinary quiet device.
-  // Why this device is not the control path, when core says it is not. Only a CEC link ever
-  // has one — see `Runtime::cec_status`.
-  const stoodDown = device.bindings.map((b) => b.cec).find(Boolean)?.in_use === false
-    ? device.bindings.map((b) => b.cec).find(Boolean)?.why ?? ""
-    : null;
+  // Why a binding is not the control path, when core says it is not. Only a `cec_link` ever has
+  // one — see `Runtime::cec_status` — so this is per binding, not per device.
+  //
+  // It used to be per device, taken off whichever binding had a status. On a screen that is one
+  // device with three proxies — the navigator, its media output and its CEC line — that struck
+  // out the whole screen because the *wire* was standing down. The screen is fine; the picture
+  // and the sound are still coming out of it. Only the line up to the television is not the way
+  // the set is being driven.
+  const stoodDownOn = (b: Binding) => (b.cec && b.cec.in_use === false ? b.cec.why : null);
+  // A device with one binding has no sub-row to carry it, so the device row is where it goes.
+  const stoodDown = device.bindings.length === 1 ? stoodDownOn(device.bindings[0]) : null;
   const offline = device.reachable === false;
   const disconnected = device.bindings.some((binding) => binding.connected === false);
   // What it is *doing*, read off the values rather than the prose. This tested the summary
@@ -433,14 +439,23 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
         </span>
       </div>
 
-      {open && device.bindings.length > 1 && device.bindings.map((b) => (
-        <div key={b.id} className="tw-row" style={{ paddingLeft: indent + 16 }}>
-          <span className="tw-tw" />
-          <span className="tw-ic" style={{ opacity: .6 }}>{classIcon(b.kind, 12)}</span>
-          <span className="tw-label" style={{ color: "var(--dim)" }}>{b.name}</span>
-          <span className="tw-meta">{b.kind}</span>
-        </div>
-      ))}
+      {open && device.bindings.length > 1 && device.bindings.map((b) => {
+        const down = stoodDownOn(b);
+        return (
+          <div key={b.id} className="tw-row" style={{ paddingLeft: indent + 16 }}>
+            <span className="tw-tw" />
+            <span className="tw-ic" style={{ opacity: .6 }}>{classIcon(b.kind, 12)}</span>
+            {/* Struck out rather than hidden: the wire has not gone anywhere, and one press is
+                still how you test it. The tooltip is the whole point of it. */}
+            <Tip text={down ?? ""}>
+              <span className={cx("tw-label", down && "struck")} style={{ color: "var(--dim)" }}>
+                {b.name}
+              </span>
+            </Tip>
+            <span className="tw-meta">{b.kind}</span>
+          </div>
+        );
+      })}
       {/* Under a bridge, show what is behind it — with the room each one ended up in, since
           that is the question you ask while looking at a bridge. */}
       {open && children.map((c) => (

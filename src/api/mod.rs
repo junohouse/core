@@ -9155,9 +9155,16 @@ fn project_json(rt: &Runtime) -> Value {
                         // configurator builds button links and controls from these, and
                         // without them it would have to guess at the shape of the hardware.
                         "capabilities": contract.map(|c| c.caps.clone()).unwrap_or_default(),
-                        "states": proxy.map(|p| p.state.iter().map(|(k, f)| json!({
-                            "key": k, "type": f.ty, "title": f.label(k),
-                        })).collect::<Vec<_>>()).unwrap_or_default(),
+                        // Narrowed to what this device reports, not everything its class can.
+                        // A `media_player` carries `mute` because many can be muted; a VIZIO's
+                        // SmartCast launcher cannot and declares no `has_mute`, and the
+                        // connections canvas was still offering "Muted" beside the identical
+                        // one from the set in the same device. See `StateField::requires`.
+                        "states": proxy.map(|p| p.state.iter()
+                            .filter(|(k, _)| contract.is_none_or(|c| c.reports(k)))
+                            .map(|(k, f)| json!({
+                                "key": k, "type": f.ty, "title": f.label(k),
+                            })).collect::<Vec<_>>()).unwrap_or_default(),
                         "events": contract.map(|c| c.notifications.iter().map(|n| json!({
                             "name": n,
                             "title": proxy.and_then(|p| p.notifications.get(n))

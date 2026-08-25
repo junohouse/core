@@ -473,3 +473,64 @@ fn a_candidate_says_what_that_one_device_can_do() {
         "every light on this manifest was offered color",
     );
 }
+
+/// Adding a television to a room gives the room somewhere for its picture to end up.
+///
+/// Not a convenience. Until this ran, `room_video_sink` was `None` for a room that had just
+/// gained a set, so nothing in it was routable: the television's own controls worked perfectly
+/// while the configurator drew "not connected" against every video source in the room, and the
+/// room offered no channels at all. Adopting is the moment the assumption can be made, and it
+/// is only ever filling in a choice nobody has made — see `Runtime::infer_room_endpoints`.
+#[test]
+fn adopting_a_television_gives_its_room_a_video_endpoint() {
+    let mut rt = rt_with_virtual_drivers();
+    let living = rt.project.add_room("living", "Living Room");
+
+    let set = Candidate {
+        label: "Television".into(),
+        kind: "tv".into(),
+        driver_id: "juno.virtual.tv".into(),
+        verified: "test".into(),
+        ..Default::default()
+    };
+    let adopted = rt
+        .adopt_under(&set, "juno.virtual.tv", Some(living), None, None)
+        .expect("adopts into the room");
+
+    let sink = rt.room_video_sink(living).expect("the room has a display now");
+    assert_eq!(
+        rt.project.binding(sink).map(|b| b.device),
+        Some(adopted.device),
+        "and it is the set that was just added",
+    );
+    // Sound ends at the television too, until something better arrives.
+    assert_eq!(
+        rt.project.room(living).and_then(|r| r.audio_sink),
+        Some(sink),
+        "a room with no receiver makes its noise through the screen",
+    );
+
+    // A receiver takes the sound and leaves the picture alone — the same rule, applied when the
+    // room gains one rather than only when somebody opens the room's settings.
+    let avr = Candidate {
+        label: "Receiver".into(),
+        kind: "receiver".into(),
+        driver_id: "juno.virtual.receiver".into(),
+        verified: "test".into(),
+        ..Default::default()
+    };
+    rt.adopt_under(&avr, "juno.virtual.receiver", Some(living), None, None)
+        .expect("adopts into the room");
+
+    let audio = rt
+        .project
+        .room(living)
+        .and_then(|r| r.audio_sink)
+        .expect("the room still makes noise somewhere");
+    assert_ne!(audio, sink, "the receiver is where the sound ends now");
+    assert_eq!(
+        rt.room_video_sink(living),
+        Some(sink),
+        "and the picture still ends at the television",
+    );
+}

@@ -597,12 +597,15 @@ impl Runtime {
 
         // Sound ends at whatever can still set a volume after it. A receiver in the room is that
         // box; failing one, the television is.
-        if audio.is_none() {
-            audio = bindings
-                .iter()
-                .find(|b| kind(b) == "receiver")
-                .copied()
-                .or(video);
+        //
+        // A receiver also takes it *back* from the television, which is the one case this
+        // deliberately re-decides. The television is a fallback, not a choice — it is only ever
+        // here because there was nothing better when the room was last looked at, and the day
+        // somebody adds a receiver is the day there is. Told apart from a real choice by being
+        // the video sink: a room whose sound was deliberately pointed anywhere else keeps it.
+        let receiver = bindings.iter().find(|b| kind(b) == "receiver").copied();
+        if audio.is_none() || (audio == video && receiver.is_some()) {
+            audio = receiver.or(video);
         }
 
         if let Some(r) = self.project.rooms.iter_mut().find(|r| r.id == room) {
@@ -827,11 +830,7 @@ impl Runtime {
         match self.answers_for_itself(television) {
             Some(name) => Some(CecStatus {
                 in_use: false,
-                why: format!(
-                    "{name} answers for itself — it can be asked whether it is really on. CEC can \
-                     only be shouted down, so it is the control path where nothing else reaches \
-                     the television."
-                ),
+                why: format!("{name} has its own driver, which can be asked. CEC cannot."),
             }),
             None => Some(CecStatus {
                 in_use: true,
