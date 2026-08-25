@@ -130,6 +130,15 @@ fn bind_shared() -> std::io::Result<UdpSocket> {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // Every socket std makes is close-on-exec; one made by hand is not, and this one is
+        // made by hand for the reuse flags below. Without it, anything spawned while a scan is
+        // open inherits the port — and on macOS a scan spawns `dns-sd` browsers by the dozen.
+        // A controller that was stopped mid-scan left them orphaned and holding the SDDP port
+        // for as long as the machine stayed up: 58 of them here. That is not merely untidy.
+        // A reply to a SEARCH is unicast, and a unicast datagram goes to exactly one socket in
+        // an `SO_REUSEPORT` group — so the answers went to a `dns-sd` that will never read
+        // them, and discovery found nothing while the device was plainly answering.
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         let socket = UdpSocket::from_raw_fd(fd);
         let on: libc::c_int = 1;
         for opt in [libc::SO_REUSEADDR, libc::SO_REUSEPORT] {
@@ -253,6 +262,20 @@ mod tests {
         assert!(request.contains("From: \"192.168.1.10:1902\"\r\n"));
         assert!(request.contains("Tran: 1\r\n"));
         assert!(request.ends_with("\r\n\r\n"));
+    }
+
+    /// A hand-made socket is not close-on-exec unless it is made so, and this one has to be
+    /// hand-made for its reuse flags. Inherited, it outlives the scan inside whatever the scan
+    /// spawned — and then swallows the unicast replies the next scan is waiting for.
+    #[test]
+    fn the_port_is_not_inherited_by_whatever_a_scan_spawns() {
+        use std::os::fd::AsRawFd;
+        let socket = bind_shared().expect("the SDDP port binds");
+        let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            flags & libc::FD_CLOEXEC != 0,
+            "the SDDP socket would be inherited by every child a scan spawns"
+        );
     }
 
     #[test]
