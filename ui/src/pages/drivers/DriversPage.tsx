@@ -34,6 +34,9 @@ export function DriversPage() {
   // Which driver's builds are being read. One at a time, and only on request: the list costs
   // a fetch of the catalog per driver.
   const [versionsFor, setVersionsFor] = useState<Driver | null>(null);
+  // The selected package, by key rather than by value: the rows are rebuilt from scratch after
+  // every install and removal, and a held object would go on describing the list as it was.
+  const [pickedKey, setPickedKey] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const dialog = useDialog();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -172,6 +175,7 @@ export function DriversPage() {
   // one that counts what it can do. Nor is a held one — somebody rolled that back deliberately,
   // and a bulk button is not where that decision gets reversed. Its own row still can.
   const staleRows = rows.filter((row) => installable(row.update) && !row.pinned);
+  const picked = rows.find((row) => row.key === pickedKey);
 
   return (
     <>
@@ -214,18 +218,40 @@ export function DriversPage() {
         getRowId={(row) => row.key}
         empty="No drivers installed. Drop a .junodrv anywhere, or use Upload."
         rowClass={(row) => installable(row.update) ? "drv-stale" : undefined}
-        detail={(row) => <>
-          <span className="grid-formula-key">{row.name} · {row.origin}
-            {row.key.endsWith(".junodrv") && <><br />{row.key}</>}</span>
-          <div className="drv-detail">
-            {row.drivers.map((d) => <span key={d.driver_id}>
-              <i>{classIcon(d.proxies[0] ?? "")}</i>
-              <b>{withoutPrefix(d.name, row.name)}</b>
-              <code>{d.driver_id}</code>
-              {d.devices > 0 && <em>{d.devices} in use</em>}
-            </span>)}
-          </div>
-        </>} />
+        onSelect={(row) => setPickedKey(row?.key ?? null)} />
+
+      {/* What is in the selected package, under the sheet rather than in the bar above it.
+          A package is a product line — the Hue one is a bridge, five kinds of bulb, three
+          controls and a sensor — and eleven of those wrapped into a 46px strip was a list
+          nobody could read: names and ids ran together on one line, and the count of what is
+          in use, which is the thing that decides whether a package can be removed, was the
+          first thing to wrap out of sight. */}
+      {picked && <div className="drv-card">
+        <div className="drv-card-head">
+          <b>{picked.name}</b>
+          <span>{picked.drivers.length} driver{picked.drivers.length === 1 ? "" : "s"}
+            {picked.devices > 0 && <> · {picked.devices} in use</>}
+            {picked.origin !== "package" && <> · {picked.origin}</>}
+          </span>
+          {/* The archive it came out of. The version is in it, and it is the name to look for
+              in the controller's drivers directory. */}
+          {picked.key.endsWith(".junodrv") && <code>{picked.key}</code>}
+        </div>
+        <div className="drv-card-list">
+          {picked.drivers.map((d) => <div className="drv-card-row" key={d.driver_id}>
+            <i>{classIcon(d.proxies[0] ?? "")}</i>
+            <b>{withoutPrefix(d.name, picked.name)}</b>
+            <code>{d.driver_id}</code>
+            {/* Every class it provides, not just the one the icon is for: a television is a
+                display and a launcher, and which of them a house is using is the question
+                somebody has this panel open to answer. */}
+            <span className="drv-card-proxies">{d.proxies.join(" · ")}</span>
+            {d.devices > 0
+              ? <em>{d.devices} in use</em>
+              : <em className="dim">not used</em>}
+          </div>)}
+        </div>
+      </div>}
     </>
   );
 }
