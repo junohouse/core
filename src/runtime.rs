@@ -2082,6 +2082,20 @@ impl Runtime {
     /// It packages in memory and hands the result to the ordinary loader, so the shortcut
     /// cannot accept a driver the packaged path would reject.
     pub fn install_unpacked(&mut self, dir: &std::path::Path) -> anyhow::Result<String> {
+        self.install_unpacked_as(dir, "sideloaded")
+    }
+
+    /// The same, under an origin the caller chooses.
+    ///
+    /// For a developer's machine, where the stacks that ship inside the container are two
+    /// checkouts beside this one — see `run.sh`. Installed as `bundled` they behave exactly as
+    /// they do in a house: present at every start, and refused by the Drivers page's Trash
+    /// button, which is the behaviour worth having the same in both places.
+    pub fn install_unpacked_as(
+        &mut self,
+        dir: &std::path::Path,
+        origin: &str,
+    ) -> anyhow::Result<String> {
         use anyhow::Context;
 
         let out = std::env::temp_dir();
@@ -2147,7 +2161,7 @@ impl Runtime {
             (built, Some(staging))
         };
 
-        let id = self.install_package(&built, "sideloaded");
+        let id = self.install_package(&built, origin);
         let _ = std::fs::remove_file(&built);
         if let Some(staging) = staging {
             let _ = std::fs::remove_dir_all(&staging);

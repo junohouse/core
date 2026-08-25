@@ -48,6 +48,31 @@ has --data    || args+=(--data data)
 has --drivers || args+=(--drivers drivers)
 has --demo || has --channel || args+=(--channel beta)
 
+# The protocol stacks, from the checkouts beside this one.
+#
+# In a house these ship inside the controller — the image bakes them and `remove_driver` refuses
+# them, because a house lost Zigbee, Z-Wave and every device behind them to one click on the
+# Drivers page. A developer's machine has no image, so the same two arrive the same way from
+# source: packaged in memory at start, with the working copy's `node_modules` linked, so an edit
+# to an adapter is live the next time this script runs and there is nothing to pack by hand.
+#
+# Absent is not a complaint. A checkout without its siblings is a legitimate checkout — it simply
+# has no radio support, which is what the line below says rather than leaving somebody to notice.
+if ! has --bundled-drivers; then
+    for stack in ../core-zigbee ../core-zwave; do
+        if [ -f "$stack/manifest.toml" ]; then
+            args+=(--bundled-drivers "$stack")
+            # An interpreted adapter cannot start without its dependencies, and the link core
+            # makes points at this directory. Said here because the failure is otherwise a
+            # crash-looping child process and a missing import in a log nobody is reading.
+            [ -d "$stack/node_modules" ] \
+                || echo "⚠ $(basename "$stack") has no node_modules — run npm install in it"
+        else
+            echo "no $(basename "$stack") beside this checkout — the controller will not have it"
+        fi
+    done
+fi
+
 # A developer's checkout, or a copy of the source that happens to be on disk?
 #
 # `git ls-remote` is the question actually worth asking: this is a repository *and* its remote

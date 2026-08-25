@@ -124,15 +124,23 @@ enum Cmd {
         /// Driver packages to install at start.
         #[arg(long, default_value = "dist")]
         drivers: PathBuf,
-        /// Driver packages that ship *with* the controller and cannot be removed from it.
+        /// Drivers that ship *with* the controller and cannot be removed from it.
         ///
-        /// A protocol stack is not an optional extra. Zigbee and Z-Wave arrive in the image, so
-        /// a controller has them on the day it is unboxed and still has them after somebody has
-        /// been through the Drivers page — which is how a house lost both of them and every
-        /// device behind them in one afternoon. Missing directory, nothing loaded, no complaint:
-        /// a build that carries none is a legitimate build.
-        #[arg(long, default_value = "/usr/lib/juno/drivers")]
-        bundled_drivers: PathBuf,
+        /// A protocol stack is not an optional extra. Zigbee and Z-Wave arrive with the
+        /// controller, so it has them on the day it is unboxed and still has them after somebody
+        /// has been through the Drivers page — which is how a house lost both of them and every
+        /// device behind them in one afternoon.
+        ///
+        /// Each path is a `.junodrv`, a directory of them, or a driver's own source tree.
+        /// The container passes the directory it baked them into; `run.sh` passes the two
+        /// checkouts beside this one, which is the same arrangement without a build step — see
+        /// `Runtime::install_unpacked_as`, which packages in memory and links the working copy's
+        /// `node_modules` so an edit is live at the next start.
+        ///
+        /// Repeatable. Nothing at a path is not a complaint: a build that carries none, and a
+        /// checkout without its siblings, are both legitimate.
+        #[arg(long)]
+        bundled_drivers: Vec<PathBuf>,
         /// Run a dummy house: virtual devices with no hardware behind them.
         ///
         /// Seeds a small flat the first time, into whatever `--data` points at, and then
@@ -575,18 +583,40 @@ fn main() -> Result<()> {
             }
 
             // What ships with the controller, before what somebody installed on it: a driver
-            // present in both directories should be the copy that was chosen deliberately, and
-            // `install_dir` lets the later one win.
-            if bundled_drivers.is_dir() {
-                let (loaded, failed) =
-                    rt.install_dir(&bundled_drivers, junod::driver::BUNDLED_ORIGIN);
-                for problem in &failed {
-                    tracing::error!("bundled driver failed to load: {problem}");
+            // present in both places should be the copy that was chosen deliberately, and the
+            // later install wins.
+            //
+            // Defaulted here rather than on the flag so that naming one path does not silently
+            // drop the image's own directory — on a controller that is where the stacks are, and
+            // a developer adding a third would have removed both.
+            let bundled = match bundled_drivers.is_empty() {
+                true => vec![PathBuf::from("/usr/lib/juno/drivers")],
+                false => bundled_drivers,
+            };
+            let mut carried = 0;
+            for path in &bundled {
+                if path.is_file() {
+                    match rt.install_package(path, junod::driver::BUNDLED_ORIGIN) {
+                        Ok(_) => carried += 1,
+                        Err(e) => tracing::error!("bundled driver {}: {e}", path.display()),
+                    }
+                } else if path.join("manifest.toml").is_file() || path.join("manifests").is_dir() {
+                    // A driver's own checkout. Packaged in memory, so the shortcut cannot accept
+                    // anything the packaged path would refuse.
+                    match rt.install_unpacked_as(path, junod::driver::BUNDLED_ORIGIN) {
+                        Ok(_) => carried += 1,
+                        Err(e) => tracing::error!("bundled driver {}: {e}", path.display()),
+                    }
+                } else if path.is_dir() {
+                    let (loaded, failed) = rt.install_dir(path, junod::driver::BUNDLED_ORIGIN);
+                    for problem in &failed {
+                        tracing::error!("bundled driver failed to load: {problem}");
+                    }
+                    carried += loaded.len();
                 }
-                tracing::info!(
-                    "{} driver(s) bundled with this controller",
-                    loaded.len()
-                );
+            }
+            if carried > 0 {
+                tracing::info!("{carried} driver(s) bundled with this controller");
             }
 
             // Drivers first — `restore` refuses a project whose drivers are missing, and it is
