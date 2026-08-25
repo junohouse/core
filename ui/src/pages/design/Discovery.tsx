@@ -171,7 +171,22 @@ export function DiscoveryPanel({
   // that has been commissioned, that is most of the pane.
   const here = (s: Sighting) => addresses?.has(s.address) ?? false;
   const claimed = found?.filter((s) => !here(s) && (s.installed || s.candidates.length > 0)) ?? [];
-  const rest = found?.filter((s) => !here(s) && !s.installed && s.candidates.length === 0) ?? [];
+  // Heard, unclaimed, and worth showing: something browses for the service it answered to.
+  //
+  // The mDNS meta-query asks the network what it advertises and browses all of it, which is
+  // what finds a Hue bridge on a controller that has no drivers yet — and what fills this
+  // group with laptops, because a MacBook answers `_raop._tcp` and an iPhone answers
+  // `_remotepairing._tcp`. Nothing will ever drive either, so neither is a find.
+  //
+  // What is left is the near miss: a device answering a type some driver browses for whose
+  // rule did not match — an Apple TV that failed `rpMd = AppleTV*`, a VIZIO that failed its
+  // manufacturer. That is the row worth reading when a rule is not firing, which is what this
+  // group is for and what `announced` is on it for.
+  //
+  // `browsed !== false` rather than `=== true`: an older controller does not send the field,
+  // and a pane that hid everything against one would be worse than the noise.
+  const rest = found?.filter((s) =>
+    !here(s) && !s.installed && s.candidates.length === 0 && s.browsed !== false) ?? [];
 
   return (
     <>

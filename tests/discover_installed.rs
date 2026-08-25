@@ -1225,3 +1225,85 @@ fn removing_a_device_makes_it_offerable_again() {
         "on the network, nothing driving it — that is something to discover",
     );
 }
+
+/// A laptop is not a device, and the pane should stop offering one.
+///
+/// The mDNS meta-query browses every service type the network advertises, which is what lets a
+/// controller with no drivers find a Hue bridge at all. The cost is that a MacBook answers
+/// `_raop._tcp` and an iPhone answers `_remotepairing._tcp` — services no driver has ever
+/// declared, and nothing will ever drive either.
+///
+/// Marked rather than dropped: a television answers on two service types and only one of them
+/// is declared, the other being how its setup flow learns which port to pair on, and the two
+/// arrive in different listen windows. So everything heard is kept and the pane decides.
+#[test]
+fn a_service_nothing_browses_for_is_marked_as_unasked_for() {
+    let rt = rt();
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+
+    let raw = junod::discovery::survey::RawScan {
+        mdns: vec![
+            // What a MacBook shouts. Nothing declares `_raop._tcp` — Denon's driver used to
+            // and deliberately stopped, precisely because it claimed every Mac in the house.
+            junod::discovery::mdns::Found {
+                name: "Benjamin's MacBook Pro._raop._tcp.local.".into(),
+                service: "_raop._tcp".into(),
+                address: "192.168.1.40".into(),
+                port: 7000,
+                txt: Default::default(),
+            },
+            // And the type the installed driver actually browses for.
+            junod::discovery::mdns::Found {
+                name: "thing._test-finder._tcp.local.".into(),
+                service: "_test-finder._tcp".into(),
+                address: "192.168.1.50".into(),
+                port: 1234,
+                txt: Default::default(),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let seen = rt.describe_scan(&empty, raw);
+    let of = |service: &str| {
+        seen.iter()
+            .find(|s| s.service == service)
+            .unwrap_or_else(|| panic!("nothing is dropped: {service}"))
+    };
+    assert!(
+        of("_test-finder._tcp").browsed,
+        "somebody browses for this, which is why it was heard at all"
+    );
+    assert!(
+        !of("_raop._tcp").browsed,
+        "nothing browses for this, so the pane has no reason to show it"
+    );
+}
+
+/// Except when nothing is declared at all, which is the case the meta-query exists for.
+///
+/// A fresh controller with no drivers and an unreachable catalog has no basis to say nobody
+/// asked for something, and answering "nobody" would hide the network instead of tidying it.
+#[test]
+fn with_nothing_declared_everything_counts_as_asked_for() {
+    let bare = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+
+    let raw = junod::discovery::survey::RawScan {
+        mdns: vec![junod::discovery::mdns::Found {
+            name: "Hue Bridge - 6010C6._hue._tcp.local.".into(),
+            service: "_hue._tcp".into(),
+            address: "192.168.1.50".into(),
+            port: 443,
+            txt: Default::default(),
+        }],
+        ..Default::default()
+    };
+
+    let seen = bare.describe_scan(&empty, raw);
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].browsed,
+        "with no drivers and no catalog, everything heard is worth showing"
+    );
+}

@@ -990,6 +990,13 @@ export type Sighting = {
   port?: number;
   /** A driver already installed that claims this — nothing to fetch. */
   installed: string | null;
+  /** Something browses for the service type this answered to.
+   *
+   *  False means the mDNS meta-query turned it up and no driver anywhere asked about it — a
+   *  laptop on `_raop._tcp`, a phone on `_remotepairing._tcp`. Kept in the survey rather than
+   *  dropped, because a device answering on two types may be claimed on only one of them, and
+   *  the two arrive in different listen windows. Absent from an older controller. */
+  browsed?: boolean;
   /** What this would be, as a device class — of whichever driver the row would use. Resolved
    *  by core, because only core holds the manifests: a page can see a driver id and not that
    *  the thing behind it is a television. Empty when nothing claims it. */
