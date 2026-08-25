@@ -5207,10 +5207,18 @@ impl Runtime {
             }
             // Idempotent: `open` returns immediately for a coordinator already up.
             let address = self.address_of(*coord).unwrap_or_default();
+            // A service the controller runs itself has no address to enter and never will: its
+            // adapter is on the same machine as its container. So core says where it is, from the
+            // port the manifest already declares for its web interface — which is the same port
+            // its API is on, and is now written in exactly one place. The adapter used to carry a
+            // default of its own, which is two numbers to keep in step and one of them silently
+            // wrong the first time a port moved.
+            let address = match (address.is_empty(), decl.single, decl.web_port) {
+                (true, true, Some(port)) => format!("127.0.0.1:{port}"),
+                _ => address,
+            };
             // A radio with no address is one nobody has finished adding, and opening it would be
-            // a connection to nothing. A service the controller runs itself has no address to
-            // enter and never will — its adapter is on the same machine as its container, and
-            // making somebody type `127.0.0.1` to say so would be a question with one answer.
+            // a connection to nothing.
             if !address.is_empty() || decl.single {
                 let config = self
                     .project
@@ -5246,6 +5254,35 @@ impl Runtime {
 
         self.adapters.flush();
         events
+    }
+
+    /// Throw away the container behind one adapter, and everything it had learned.
+    ///
+    /// Offered because the alternative is a driver that is installed, correct and silent for ever
+    /// — see [`crate::driver::docker::Containers::reset`] for the state this exists to escape.
+    /// Refused for anything that is not a docker-backed adapter, so it cannot become a general
+    /// "delete this device's data".
+    pub fn reset_adapter_container(&mut self, device: DeviceId) -> Result<String, String> {
+        let driver_id = self
+            .project
+            .device(device)
+            .map(|d| d.driver_id.clone())
+            .ok_or("no such device")?;
+        let decl = self
+            .drivers
+            .get(&driver_id)
+            .and_then(|d| d.manifest.adapter.as_ref())
+            .and_then(|a| a.docker.clone())
+            .ok_or("that device's driver does not run a container")?;
+        self.adapters.reset_container(&driver_id, &decl);
+        self.notify_user(
+            "adapter_reset",
+            Some(device),
+            format!("{driver_id} was started again from scratch"),
+            "Its container and everything it had learned were removed. It comes back in a \
+             moment as a new one.",
+        );
+        Ok(driver_id)
     }
 
     /// Tell somebody when an adapter cannot start for a reason nothing in the house can fix.

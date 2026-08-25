@@ -8200,6 +8200,24 @@ fn route(
             }
         }
 
+        // Throw away the container behind an adapter, and everything it had learned.
+        //
+        // A button rather than a paragraph telling somebody to run `docker volume rm`. It is the
+        // way out of one dead end — a service holding an account the house has lost — and it is
+        // destructive, so the screen that offers it asks first.
+        ("POST", "/adapter/container/reset") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            match rt.lock().reset_adapter_container(device as u32) {
+                Ok(driver_id) => json!({ "ok": true, "driver_id": driver_id }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
         // What the driver's own screen draws, as its adapter last published it.
         //
         // Per coordinator rather than per driver: one adapter process holds every Zigbee network

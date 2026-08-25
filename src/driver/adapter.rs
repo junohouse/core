@@ -862,6 +862,22 @@ impl Adapters {
         self.containers.stop(driver_id);
     }
 
+    /// Throw an adapter's container and its data away. See [`docker::Containers::reset`].
+    ///
+    /// The adapter is stopped first: it is talking to the thing about to be deleted, and the next
+    /// tick starts it again against whatever replaces it.
+    pub fn reset_container(&mut self, driver_id: &str, decl: &crate::driver::manifest::DockerDecl) {
+        let removed = self.running.lock().remove(driver_id);
+        if let Some(adapter) = removed {
+            adapter.lock().stop();
+        }
+        self.open.remove(driver_id);
+        self.backoff.remove(driver_id);
+        self.blocked.remove(driver_id);
+        self.waiting.remove(driver_id);
+        self.containers.reset(driver_id, decl);
+    }
+
     /// Why an adapter cannot run, when the reason is a container rather than the adapter.
     ///
     /// Owned, per the lock rule at the top of this file.

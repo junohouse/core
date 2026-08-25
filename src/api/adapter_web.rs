@@ -79,28 +79,20 @@ enum Frame {
 /// ordinary house, and is what keeps the reachable set closed.
 fn upstream(rt: &crate::runtime::Runtime, device: u32) -> Option<String> {
     let driver_id = rt.project.device(device)?.driver_id.clone();
-    let port_property = rt
+    let port = rt
         .drivers
         .get(&driver_id)?
         .manifest
         .adapter
         .as_ref()?
         .web_port
-        .clone()?;
+        .filter(|port| *port > 0)?;
 
+    // No address means the controller runs the service itself, which is the normal case for
+    // anything with a container behind it — and the only case for a driver that asks the
+    // installer for nothing. Loopback rather than this controller's LAN address: it is the same
+    // machine, and a service bound only to loopback is one nothing else could reach anyway.
     let properties = rt.project.resolved_properties(device);
-    let port = properties
-        .get(&port_property)
-        .and_then(|value| {
-            value
-                .as_u64()
-                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-        })
-        .filter(|port| *port > 0 && *port < 65536)?;
-
-    // Blank means the controller runs the service itself, which is the normal case for anything
-    // with a container behind it. Loopback rather than this controller's LAN address: it is the
-    // same machine, and a service bound only to loopback is one nothing else could reach anyway.
     let host = properties
         .get("Address")
         .and_then(|value| value.as_str())

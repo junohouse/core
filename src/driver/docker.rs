@@ -337,6 +337,42 @@ impl Containers {
             .unwrap_or(Status::Starting("checking Docker".into()))
     }
 
+    /// Throw this adapter's container and its data away, so the next tick builds a new one.
+    ///
+    /// The way out of one specific dead end. A service the controller runs usually keeps an
+    /// account the controller created — and if the house loses that credential while the container
+    /// survives, neither end can get in: the service refuses every call, and it will not let
+    /// anybody set it up again because it already has been. Nothing in the project can fix that,
+    /// because the thing holding the stale account is a volume.
+    ///
+    /// Destructive, and there is no version of this that is not. The volume is where the service
+    /// keeps everything it learned — a library, provider credentials, a scan of somebody's music.
+    /// It is offered because the alternative is a driver that is installed, correct, and silent
+    /// for ever, and because whatever is in that volume belongs to a house that can no longer
+    /// reach it.
+    pub fn reset(&self, driver_id: &str, decl: &DockerDecl) {
+        {
+            let mut map = self.inner.lock();
+            let entry = map.entry(driver_id.to_string()).or_default();
+            entry.status = None;
+            entry.want = None;
+        }
+        let name = container_name(driver_id);
+        let volumes: Vec<String> = decl
+            .volumes
+            .iter()
+            .filter_map(|v| Some(volume_arg(driver_id, v).ok()?.split(':').next()?.to_string()))
+            .collect();
+        std::thread::spawn(move || {
+            // Force, because a container that is running is the normal case here.
+            let _ = run(&["rm", "-f", &name], Some(Duration::from_secs(30)));
+            for volume in &volumes {
+                let _ = run(&["volume", "rm", volume], Some(QUICK));
+            }
+            tracing::warn!(container = name, "container and its data removed on request");
+        });
+    }
+
     /// Take a container down because nothing in the project uses its driver any more.
     ///
     /// Stopped, not removed: the volume survives either way, and a container that is only
