@@ -256,7 +256,9 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
       // A gate's op and what is in it are its label — changing All to Any changes no id.
       return [n.id, d.label ?? "", d.op ?? "", (d.terms ?? []).join("|")];
     }),
-    built.edges.map((e) => [e.id, e.label ?? ""]),
+    // `className` too: a cable going live changes neither id nor label, and without it the
+    // canvas kept an animated line running to an input the television had already left.
+    built.edges.map((e) => [e.id, e.label ?? "", e.className ?? ""]),
   ]);
 
   useEffect(() => {
