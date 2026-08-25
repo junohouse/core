@@ -23,6 +23,7 @@ import logo from "./juno-logo.svg";
 // were split first and for the same reason.
 const SystemDesign = lazy(() => import("./pages/design/SystemDesign").then((m) => ({ default: m.SystemDesign })));
 const AutomationsPage = lazy(() => import("./pages/automations/AutomationsPage").then((m) => ({ default: m.AutomationsPage })));
+const LogsPage = lazy(() => import("./pages/logs/LogsPage").then((m) => ({ default: m.LogsPage })));
 const WorldModelPage = lazy(() => import("./pages/world/WorldModelPage").then((m) => ({ default: m.WorldModelPage })));
 const NetworkPage = lazy(() => import("./pages/network/NetworkPage").then((m) => ({ default: m.NetworkPage })));
 const PeoplePage = lazy(() => import("./pages/people/PeoplePage").then((m) => ({ default: m.PeoplePage })));
@@ -35,13 +36,12 @@ import { WORLD_SIMULATION_EVENT, type WorldSimulationRequest } from "./lib/simul
 // each other and from the room you were putting it in.
 // House Settings is not here: a house's name, position, clock and backup are properties of the
 // project, and they live on the Project selection in System Design — see `ProjectProperties`.
-// Logs followed the same move: the controller's own account of itself is a property of the
-// project too, and a top-level tab for it was one more click away from the tree it is about.
-type View = "design" | "world" | "scenes" | "automations" | "ai" | "people" | "network";
+type View = "design" | "world" | "scenes" | "automations" | "ai" | "people" | "network"
+  | "logs";
 
 const VIEWS: { id: View; label: string }[] = [
   { id: "design", label: "System Design" },
-  { id: "world", label: "Floorplan" },
+  { id: "world", label: "World Model" },
   { id: "scenes", label: "Scenes" },
   { id: "automations", label: "Automations" },
   { id: "ai", label: "AI Configuration" },
@@ -50,6 +50,7 @@ const VIEWS: { id: View; label: string }[] = [
   // calling them devices next to a System Design tab full of actual devices is how somebody
   // looks for their dimmer in here.
   { id: "network", label: "Network" },
+  { id: "logs", label: "Logs" },
 ];
 
 export default function App() {
@@ -161,7 +162,9 @@ export default function App() {
                 setPage={setAiView} />
             : view === "people"
             ? <PeoplePage />
-            : <NetworkPage />}
+            : view === "network"
+            ? <NetworkPage />
+            : <LogsPage project={project} />}
         </Suspense>
       </div>
 

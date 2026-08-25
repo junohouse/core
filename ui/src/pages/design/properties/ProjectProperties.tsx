@@ -6,10 +6,6 @@ import { Tabs, titled } from "../../../components/Tabs";
 import { DriversPage } from "../../drivers/DriversPage";
 import { Row } from "./PropertyRow";
 
-/** Its own chunk, like every other tab-sized page — the grid underneath it (TanStack Table plus
- *  its virtualizer) is weight nothing else on this panel needs. */
-const LogsPage = lazy(() => import("../../logs/LogsPage").then((m) => ({ default: m.LogsPage })));
-
 type Draft = {
   name: string;
   description: string;
@@ -22,7 +18,7 @@ type Draft = {
 /** ≈800kB of map, fetched only when Location is opened with coordinates set. */
 const LocationMap = lazy(() => import("./LocationMap"));
 
-const TABS = ["properties", "location", "clock", "drivers", "logs", "backup"] as const;
+const TABS = ["properties", "location", "clock", "drivers", "backup"] as const;
 export type ProjectTab = typeof TABS[number];
 
 /** The project itself: what it is called, where it is, what time it is there, and the file that
@@ -252,12 +248,6 @@ export function ProjectProperties({ project, refresh, tab: opened, onTab }: {
       </div>}
 
       {tab === "drivers" && <DriversPage />}
-
-      {tab === "logs" && (
-        <Suspense fallback={<div className="panel-body"><p className="empty">Loading…</p></div>}>
-          <LogsPage project={project} />
-        </Suspense>
-      )}
 
       {tab === "backup" && <div className="panel-body">
         <table className="pg">
