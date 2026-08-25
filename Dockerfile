@@ -31,7 +31,8 @@ RUN npm run build
 # --------------------------------------------------------------------------------------
 # Build
 # --------------------------------------------------------------------------------------
-FROM rust:1-bookworm AS build
+# Keep deploy builds reproducible; update this digest deliberately with the Rust toolchain.
+FROM rust:1-bookworm@sha256:e70e2eec3d495fd5c8e0be74adda86507dfac7f51a724fbf9813ff59b2b247c7 AS build
 WORKDIR /src
 
 # `rusqlite` builds SQLite from source and `ring` compiles C, so a toolchain is not optional.

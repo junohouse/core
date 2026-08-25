@@ -2282,6 +2282,10 @@ fn list_rooms(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
                 result["device_names"] = json!(room.bindings.iter().filter_map(|id| {
                     rt.project.binding(*id).map(|binding| binding.name.clone())
                 }).collect::<Vec<_>>());
+                // Existing scene names are part of the deterministic speech directory too. A
+                // missing exact name must reach the model so it can decide whether to create a
+                // scene; a present exact name can be recalled without inference.
+                result["scenes"] = json!(crate::house::scene::titles(&rt.project, room.id));
                 result["device_directory"] = json!(room.bindings.iter().filter_map(|id| {
                     let binding = rt.project.binding(*id)?;
                     let device = rt.project.device(binding.device)?;
@@ -2317,7 +2321,43 @@ fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
     };
     match resolve_room(&rt.project, &q) {
         Err(e) => json!({ "error": e.to_string() }),
-        Ok(id) => json!({ "room": room_digest(rt, id) }),
+        Ok(id) => {
+            let lights = rt
+                .room_light_leaves(id)
+                .into_iter()
+                .filter_map(|binding| {
+                    let named = rt.project.binding(binding)?;
+                    let state = rt.state_of(binding);
+                    let on = state.and_then(|state| state.get("on")).and_then(Value::as_bool);
+                    let level = state.and_then(|state| state.get("level")).and_then(Value::as_u64);
+                    let status = match (on, level) {
+                        (Some(false), _) | (_, Some(0)) => "off",
+                        (Some(true), _) | (_, Some(1..)) => "on",
+                        _ => "unknown",
+                    };
+                    Some(json!({
+                        "name": named.name,
+                        "status": status,
+                        "state": state_summary(rt, binding),
+                    }))
+                })
+                .collect::<Vec<_>>();
+            let on = lights.iter().filter(|light| light["status"] == "on").count();
+            let off = lights.iter().filter(|light| light["status"] == "off").count();
+            let unknown = lights.len().saturating_sub(on + off);
+            let state = match (lights.is_empty(), on, off, unknown) {
+                (true, _, _, _) => "none",
+                (false, 0, _, 0) => "off",
+                (false, _, 0, 0) => "on",
+                (false, _, _, 0) => "mixed",
+                _ => "unknown",
+            };
+            json!({
+                "room": room_digest(rt, id),
+                "lighting": { "state": state, "on": on, "off": off,
+                    "unknown": unknown, "lights": lights },
+            })
+        }
     }
 }
 

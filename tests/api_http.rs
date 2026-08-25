@@ -319,6 +319,45 @@ fn durable_memory_is_managed_matched_prompted_and_forgotten_over_http() {
     assert_eq!(get_json(port, "/memories")["count"], 0);
 }
 
+#[test]
+fn guarded_batch_checks_preferences_and_executes_under_one_core_request() {
+    let port = start_demo();
+    let saved = post_json(
+        port,
+        "/memory",
+        json!({
+            "scope": "household", "subject": {"kind": "house"},
+            "kind": "preference", "key": "lighting.night_level", "value": 20,
+            "summary": "Use 20 percent lighting at night",
+            "applies_to": [{
+                "tool": "room_command", "command": "all_lights_on",
+                "dayparts": ["night"]
+            }]
+        }),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    let calls = json!([{"name": "room_command", "arguments": {
+        "room": "Kitchen", "command": "all_lights_on"
+    }}]);
+
+    let guarded = post_json(
+        port,
+        "/calls/guarded",
+        json!({"room": "Kitchen", "daypart": "night", "calls": calls}),
+    );
+    assert_eq!(guarded["matched"], true, "{guarded}");
+    assert_eq!(guarded["results"], json!([]), "a matched guard executes nothing");
+    assert_eq!(guarded["memories"][0]["value"], 20);
+
+    let executed = post_json(
+        port,
+        "/calls/guarded",
+        json!({"room": "Kitchen", "daypart": "day", "calls": calls}),
+    );
+    assert_eq!(executed["matched"], false, "{executed}");
+    assert_eq!(executed["results"].as_array().unwrap().len(), 1);
+}
+
 fn local_clock(minute: u32) -> String {
     let minute = minute % (24 * 60);
     format!("{:02}:{:02}", minute / 60, minute % 60)
@@ -898,7 +937,8 @@ fn the_whole_surface_answers_over_http() {
 
 #[test]
 fn rooms_keep_the_legacy_count_and_offer_the_voice_device_directory() {
-    let response = get_json(start_demo(), "/rooms");
+    let port = start_demo();
+    let response = get_json(port, "/rooms");
     let rooms = response["rooms"].as_array().expect("room list");
     let named = rooms
         .iter()
@@ -922,6 +962,14 @@ fn rooms_keep_the_legacy_count_and_offer_the_voice_device_directory() {
                 && device["commands"].is_array()
         }),
         "canonical names, spoken aliases and Core contract commands: {directory:?}"
+    );
+    assert!(named["scenes"].is_array(), "scene recall directory: {named}");
+
+    let live = get_json(port, "/room?name=Kitchen");
+    assert!(live["lighting"]["lights"].is_array(), "structured light state: {live}");
+    assert!(
+        matches!(live["lighting"]["state"].as_str(), Some("on" | "off" | "mixed" | "unknown" | "none")),
+        "bounded aggregate state: {live}"
     );
 }
 
