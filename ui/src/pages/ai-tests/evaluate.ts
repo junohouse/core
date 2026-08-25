@@ -61,11 +61,42 @@ function evaluateOne(
       detail: relations.length ? `Relations: ${relations.join(", ")}.` : "No graph edges were captured." };
   }
   if (condition.type === "graph_node") {
-    const node = graphNode(knowledge.afterGraph, condition.kind, condition.subject);
+    const wanted = condition.subject.trim().toLocaleLowerCase();
+    const candidates = (knowledge.afterGraph?.nodes ?? []).filter((node) => {
+      if (node.kind !== condition.kind) return false;
+      if (!wanted || condition.kind === "house") return true;
+      const attributes = node.attributes ?? {};
+      const names = [node.id, attributes.name, attributes.title, attributes.key,
+        ...(Array.isArray(attributes.aliases) ? attributes.aliases : [])];
+      return names.some((name) => String(name ?? "").toLocaleLowerCase() === wanted);
+    });
+    const node = candidates.find((candidate) => jsonText(candidate.attributes?.[condition.field])
+      .includes(condition.contains.toLocaleLowerCase()));
     const value = node?.attributes?.[condition.field];
-    const passed = jsonText(value).includes(condition.contains.toLocaleLowerCase());
+    const passed = Boolean(node);
     return { passed, label: `${condition.kind} ${condition.subject} · ${condition.field}`,
-      detail: node ? `${condition.field}: ${JSON.stringify(value ?? null)}.` : "No matching graph node was captured." };
+      detail: node ? `${condition.field}: ${JSON.stringify(value ?? null)}.`
+        : `No matching ${condition.kind} node contains “${condition.contains}” in ${condition.field}.` };
+  }
+  if (condition.type === "automation") {
+    const candidates = (knowledge.afterGraph?.nodes ?? [])
+      .filter((node) => node.kind === "automation")
+      .filter((node) => !condition.name_contains
+        || jsonText(node.attributes?.name).includes(condition.name_contains.toLocaleLowerCase()));
+    const matching = candidates.find((node) => automationMatches(
+      knowledge.afterGraph, node.attributes ?? {}, condition));
+    return {
+      passed: Boolean(matching),
+      label: automationLabel(condition),
+      detail: matching
+        ? `Saved ${matching.attributes?.name ?? matching.id}: ${JSON.stringify({
+          trigger: matching.attributes?.trigger,
+          condition: matching.attributes?.condition,
+          action: matching.attributes?.action,
+        })}.`
+        : `No saved automation has the required trigger, conditions, and action. Captured: ${JSON.stringify(
+          candidates.map((node) => node.attributes ?? {}))}.`,
+    };
   }
   if (condition.type === "memory_count") {
     const beforeCount = knowledge.beforeMemories?.length;
@@ -241,6 +272,72 @@ function graphNode(graph: ContextGraph | undefined, kind: string, subject: strin
       ...(Array.isArray(attributes.aliases) ? attributes.aliases : [])];
     return names.some((name) => String(name ?? "").toLocaleLowerCase() === wanted);
   });
+}
+
+function automationMatches(
+  graph: ContextGraph | undefined, attributes: Record<string, unknown>,
+  expected: Extract<TestExpectation, { type: "automation" }>,
+) {
+  const triggers = Array.isArray(attributes.trigger) ? attributes.trigger : [];
+  const conditions = Array.isArray(attributes.condition) ? attributes.condition : [];
+  const actions = Array.isArray(attributes.action) ? attributes.action : [];
+  const triggerMatches = triggers.some((raw) => {
+    if (!raw || typeof raw !== "object") return false;
+    const trigger = raw as Record<string, unknown>;
+    if (expected.trigger_device
+      && !sameGraphTarget(graph, "binding", trigger.binding, expected.trigger_device)) return false;
+    if (expected.trigger_time && trigger.at !== expected.trigger_time) return false;
+    if (expected.trigger_key && trigger.key !== expected.trigger_key) return false;
+    if (expected.trigger_becomes !== undefined
+      && JSON.stringify(trigger.to) !== JSON.stringify(expected.trigger_becomes)) return false;
+    return expected.trigger_for_seconds == null
+      || Number(trigger.for_seconds) === expected.trigger_for_seconds;
+  });
+  if (!triggerMatches) return false;
+  if (expected.condition_time_range) {
+    const [after, before] = expected.condition_time_range;
+    if (!conditions.some((raw) => {
+      if (!raw || typeof raw !== "object") return false;
+      const condition = raw as Record<string, unknown>;
+      return condition.after === after && condition.before === before;
+    })) return false;
+  }
+  return actions.some((raw) => {
+    if (!raw || typeof raw !== "object") return false;
+    const action = raw as Record<string, unknown>;
+    if (!stringOptions(expected.action_command).includes(String(action.command ?? ""))) return false;
+    const kind = action.kind === "room" ? "room" : "binding";
+    const id = kind === "room" ? action.room : action.binding;
+    if (!sameGraphTarget(graph, kind, id, expected.action_target)) return false;
+    if (expected.action_args_contains
+      && !jsonText(action.args).includes(expected.action_args_contains.toLocaleLowerCase())) return false;
+    const args = action.args && typeof action.args === "object"
+      ? action.args as Record<string, unknown> : {};
+    const level = Number(args.level);
+    if (expected.action_level_min != null
+      && (!Number.isFinite(level) || level < expected.action_level_min)) return false;
+    return expected.action_level_max == null
+      || (Number.isFinite(level) && level <= expected.action_level_max);
+  });
+}
+
+function sameGraphTarget(
+  graph: ContextGraph | undefined, kind: "binding" | "room", rawId: unknown,
+  expectedName: string | string[],
+) {
+  const node = graph?.nodes.find((candidate) => candidate.id === `${kind}:${rawId}`);
+  const names = [node?.attributes?.name, node?.attributes?.title, node?.attributes?.key];
+  const wanted = stringOptions(expectedName).map((name) => name.trim().toLocaleLowerCase());
+  return names.some((name) => wanted.includes(String(name ?? "").trim().toLocaleLowerCase()));
+}
+
+function automationLabel(condition: Extract<TestExpectation, { type: "automation" }>) {
+  const trigger = condition.trigger_device ?? condition.trigger_time ?? "trigger";
+  return `${trigger} → ${stringOptions(condition.action_target).join(" / ")} ${stringOptions(condition.action_command).join(" / ")}`;
+}
+
+function stringOptions(value: string | string[]) {
+  return Array.isArray(value) ? value : [value];
 }
 
 function memorySubjectNode(memory: WorkingMemory) {

@@ -152,6 +152,8 @@ fn decl() -> AdapterDecl {
     AdapterDecl {
         exec: "python3".into(),
         args: vec!["tests/fixtures/echo-adapter.py".into()],
+        single: false,
+        docker: None,
     }
 }
 
@@ -196,6 +198,8 @@ fn a_failing_adapter_backs_off_rather_than_spinning() {
     let missing = AdapterDecl {
         exec: "/nonexistent/adapter".into(),
         args: vec![],
+        single: false,
+        docker: None,
     };
 
     assert!(

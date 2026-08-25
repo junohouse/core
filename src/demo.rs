@@ -1174,6 +1174,44 @@ capabilities = { kind = "motion", is_boolean = true }
 "#,
     },
     Kind {
+        id: "juno.virtual.occupancy",
+        proxies: &[(1, "sensor")],
+        sensor: Some(Seed::Boolean(false)),
+        manifest: r#"
+[driver]
+id = "juno.virtual.occupancy"
+name = "Occupancy sensor (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "sensor"
+primary = true
+capabilities = { kind = "occupancy", is_boolean = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.door",
+        proxies: &[(1, "sensor")],
+        sensor: Some(Seed::Boolean(false)),
+        manifest: r#"
+[driver]
+id = "juno.virtual.door"
+name = "Door contact (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "sensor"
+primary = true
+capabilities = { kind = "door", is_boolean = true }
+"#,
+    },
+    Kind {
         id: "juno.virtual.temperature",
         proxies: &[(1, "sensor")],
         sensor: Some(Seed::Number(20.5)),
@@ -1294,18 +1332,37 @@ pub fn seed(rt: &mut Runtime) -> Result<(), String> {
     }
     rt.recompute_group_contract(couch_lamps);
     add(rt, living, "juno.virtual.speaker", "Living Room Speaker")?;
-    add(rt, living, "juno.virtual.motion", "Motion")?;
+    add(
+        rt,
+        living,
+        "juno.virtual.occupancy",
+        "Living Room Occupancy Sensor",
+    )?;
     let tv = add(rt, living, "juno.virtual.tv", "Television")?;
 
     add(rt, kitchen, "juno.virtual.light", "Kitchen Lights")?;
     add(rt, kitchen, "juno.virtual.speaker", "Kitchen Speaker")?;
     add(rt, kitchen, "juno.virtual.switch", "Extractor Fan")?;
+    add(
+        rt,
+        kitchen,
+        "juno.virtual.occupancy",
+        "Kitchen Occupancy Sensor",
+    )?;
+    add(rt, kitchen, "juno.virtual.door", "Back Door Sensor")?;
     add(rt, kitchen, "juno.virtual.temperature", "Temperature")?;
 
     add(rt, bedroom, "juno.virtual.light", "Bedroom Lights")?;
     add(rt, bedroom, "juno.virtual.light", "Bedside Lamp")?;
     add(rt, bedroom, "juno.virtual.speaker", "Bedroom Speaker")?;
     add(rt, bedroom, "juno.virtual.thermostat", "Thermostat")?;
+    add(rt, bedroom, "juno.virtual.switch", "Air Purifier")?;
+    add(
+        rt,
+        bedroom,
+        "juno.virtual.occupancy",
+        "Bedroom Occupancy Sensor",
+    )?;
 
     add(rt, bathroom, "juno.virtual.light", "Bathroom Lights")?;
     let bathroom_speaker = add(rt, bathroom, "juno.virtual.speaker", "Bathroom Speaker")?;
@@ -1315,12 +1372,12 @@ pub fn seed(rt: &mut Runtime) -> Result<(), String> {
     add(
         rt,
         bathroom,
-        "juno.virtual.motion",
+        "juno.virtual.occupancy",
         "Bathroom Occupancy Sensor",
     )?;
 
     add(rt, hall, "juno.virtual.light", "Ceiling Light")?;
-    add(rt, hall, "juno.virtual.motion", "Front Door")?;
+    add(rt, hall, "juno.virtual.door", "Front Door Sensor")?;
 
     // The screen in front of the television, and with it the CEC link core grows underneath —
     // see `Runtime::ensure_cec_link`. A `cec_link` is the one device contract nobody adds: it
@@ -1488,6 +1545,59 @@ mod tests {
         let player = rt.project.binding_of(speaker, 1).unwrap();
         rt.command(player, "volume_down", &Args::new()).unwrap();
         assert_eq!(rt.state_of(player).unwrap()["volume"], json!(15));
+    }
+
+    #[test]
+    fn the_benchmark_house_has_realistic_automation_inputs_and_switches() {
+        let rt = demo();
+        let expected = [
+            ("Living Room Occupancy Sensor", "occupancy", "Living Room"),
+            ("Kitchen Occupancy Sensor", "occupancy", "Kitchen"),
+            ("Bedroom Occupancy Sensor", "occupancy", "Bedroom"),
+            ("Bathroom Occupancy Sensor", "occupancy", "Bathroom"),
+            ("Front Door Sensor", "door", "Hall"),
+            ("Back Door Sensor", "door", "Kitchen"),
+        ];
+        for (name, sensor_kind, room) in expected {
+            let device = rt
+                .project
+                .devices
+                .iter()
+                .find(|device| device.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let binding = rt
+                .project
+                .binding_of(device.id, 1)
+                .expect("sensor binding");
+            assert_eq!(
+                rt.contract_of(binding).unwrap().cap("kind").as_str(),
+                Some(sensor_kind)
+            );
+            assert_eq!(
+                rt.project
+                    .room_of(binding)
+                    .and_then(|id| rt.project.room(id))
+                    .map(|r| r.title.as_str()),
+                Some(room)
+            );
+            assert_eq!(rt.state_of(binding).unwrap()["detected"], json!(false));
+        }
+
+        for name in ["Extractor Fan", "Air Purifier"] {
+            let device = rt
+                .project
+                .devices
+                .iter()
+                .find(|device| device.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let binding = rt
+                .project
+                .binding_of(device.id, 1)
+                .expect("switch binding");
+            let contract = rt.contract_of(binding).unwrap();
+            assert!(contract.supports("on"));
+            assert!(contract.supports("off"));
+        }
     }
 
     #[test]
