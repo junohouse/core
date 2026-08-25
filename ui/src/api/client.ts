@@ -670,6 +670,11 @@ export const api = {
 
   /** The driver's own settings page, as text. Fetched separately from the list because it is
    *  large and only the open one is ever shown. */
+  /** The panes this device's driver ships, resolved for it. See `Manifest::tab`. */
+  deviceTabs: (device: number) =>
+    json<{ tabs: { id: string; title: string }[]; error?: string }>(
+      `/device/tabs?device=${device}`),
+
   adapterUi: (driver_id: string) =>
     json<{ html?: string; error?: string }>(
       `/adapter/ui?driver_id=${encodeURIComponent(driver_id)}`,

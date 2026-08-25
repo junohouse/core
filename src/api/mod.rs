@@ -5250,6 +5250,20 @@ fn route(
             json!({ "actions": rt.actions_for(device) })
         }
 
+        // The panes this device's driver ships, for the tab strip.
+        //
+        // Resolved per device, not per driver: one adapter manifest covers the process and every
+        // radio behind it, and a strip built from the driver's whole list would offer a Zigbee
+        // coordinator the converters table and the adapter a pairing button with no radio behind
+        // it. See `Manifest::tab`.
+        ("GET", "/device/tabs") => {
+            let Some(device) = param("device").and_then(|d| d.parse::<u32>().ok()) else {
+                return json!({ "error": "device is required" });
+            };
+            let rt = rt.lock();
+            json!({ "tabs": rt.tabs_for(device) })
+        }
+
         // Does this house hold the device with this hardware address?
         //
         // Asked by devices about themselves, not by the configurator about them. A screen or a

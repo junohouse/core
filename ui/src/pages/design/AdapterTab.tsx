@@ -5,13 +5,19 @@ import { Tip } from "../../components/Dialogs";
 import { Select } from "../../components/Select";
 import { useHouseEvents } from "../../lib/ui";
 
-/** The adapter-specific part of a coordinator's Controls pane.
+/** The fallback pane for an adapter whose driver ships no screen of its own.
  *
  *  An adapter is not a device with properties — it is a whole foreign system behind a child
- *  process, and none of what matters about one fits the properties table: whether the process
- *  is alive, what it has found that nobody has adopted, and the driver's own screen. Until
- *  this existed a Control4 project with sixty-three devices in it looked, from here, exactly
- *  like a device with two properties set.
+ *  process, and none of what matters about one fits the properties table: whether the process is
+ *  alive, what it has found that nobody has adopted, and the driver's own screen.
+ *
+ *  A driver that ships one gets tabs of its own instead — see `DriverUi` and `Manifest::tab` —
+ *  and this used to be drawn above it regardless, which said the same three things twice: the
+ *  Zigbee driver draws its adapter's health, its networks and every device on each of them, and
+ *  had core's summary of all three stacked on top of it. The offers list was the worse half. An
+ *  offered node is a find; it is in Discovery beside every other find with a notification behind
+ *  it, and a second list of the same rows in a pane somebody has to go looking for is not a
+ *  second chance to see them.
  */
 export function AdapterTab({ device, project, refresh }: {
   device: Device; project: Project; refresh: () => void;
@@ -141,12 +147,9 @@ export function AdapterTab({ device, project, refresh }: {
         </div>
       )}
 
-      {adapter?.has_ui && <DriverUi driverId={device.driver_id} device={device.id} />}
-
-      {!nodes.length && !adapter?.has_ui && (
+      {!nodes.length && (
         <p className="empty">
-          Nothing waiting. Open the network above, then put the device into pairing mode —
-          on most it is a button held until the light blinks. It appears here when it joins.
+          Nothing waiting. Anything this system finds appears here and in Discovery.
         </p>
       )}
     </div>
@@ -193,7 +196,31 @@ function Health({ adapter, coordinators }: { adapter: Adapter | null; coordinato
  *  is acceptable: this driver's *binary already runs on the controller*. A page is strictly
  *  less privileged than the process that shipped it.
  */
-function DriverUi({ driverId, device }: { driverId: string; device: number }) {
+/** The design tokens a driver's page is handed, read off the running app.
+ *
+ *  Listed rather than scraped from the stylesheet: these are the ones a page has any business
+ *  using, and a driver reaching for an internal variable that gets renamed is a page that breaks
+ *  on a controller update. Read once — the palette does not move while somebody is looking at a
+ *  device.
+ */
+const TOKENS = ["--bg", "--bar", "--side", "--line", "--text", "--dim", "--accent", "--on",
+                "--warn", "--bad"] as const;
+
+function themeOf() {
+  const root = getComputedStyle(document.documentElement);
+  return {
+    scheme: root.colorScheme || "dark",
+    tokens: TOKENS
+      .map((t) => `${t}:${root.getPropertyValue(t).trim()}`)
+      .filter((pair) => !pair.endsWith(":"))
+      .join(";"),
+  };
+}
+
+export function DriverUi({ driverId, device, pane }: {
+  driverId: string; device: number; pane: string;
+}) {
+  const theme = useMemo(themeOf, []);
   const [html, setHtml] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [height, setHeight] = useState(460);
@@ -206,6 +233,13 @@ function DriverUi({ driverId, device }: { driverId: string; device: number }) {
       .catch((e) => { if (live) setErr(String(e)); });
     return () => { live = false; };
   }, [driverId]);
+
+  // Which pane the strip is on. Posted rather than re-rendered: the frame stays mounted across
+  // the driver's tabs, so a four-hundred-kilobyte page is parsed once and switching costs a
+  // message. Re-mounting it per tab would re-fetch and re-parse the whole thing every click.
+  useEffect(() => {
+    frame.current?.contentWindow?.postMessage({ juno: "pane", id: pane }, "*");
+  }, [pane, html]);
 
   // A page that says how tall it is gets to be that tall. A fixed frame is fine for a driver
   // with three buttons and wrong for one with a device table in it: the inner scrollbar hides
@@ -226,12 +260,21 @@ function DriverUi({ driverId, device }: { driverId: string; device: number }) {
   if (err) return <p className="err">{err}</p>;
   if (html === null) return <p className="empty">Loading the driver's page…</p>;
 
+  
+
   // Which coordinator the page is looking at. A house with two Directors renders this twice,
   // and a page that had to work out which one it was would get it wrong. Prepended rather
   // than passed in a query string because `srcdoc` has no URL to put one on. Both values are
   // a number and an installed driver's id, so there is nothing here to escape.
+  //
+  // The theme goes with it. A frame is a document of its own: none of the configurator's
+  // stylesheet reaches inside, so a driver's page either hard-codes colours that will not match
+  // or follows the operating system and renders a light page inside a dark app. These are the
+  // live values off `:root`, so a driver that writes `var(--line)` matches whatever the app is
+  // wearing, today and after the palette moves.
   const context =
-    `<script>window.JUNO=${JSON.stringify({ device, driverId })}</script>\n`;
+    `<script>window.JUNO=${JSON.stringify({ device, driverId, pane })}</script>\n`
+    + `<style>:root{color-scheme:${theme.scheme};${theme.tokens}}</style>\n`;
 
   return (
     <iframe

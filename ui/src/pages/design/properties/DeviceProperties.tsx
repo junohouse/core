@@ -12,7 +12,7 @@ import { overWhat } from "../../../lib/items";
 import { Markdown } from "../../../components/Markdown";
 import { Tabs, titled } from "../../../components/Tabs";
 import { Actions } from "../Actions";
-import { AdapterTab } from "../AdapterTab";
+import { AdapterTab, DriverUi } from "../AdapterTab";
 import { Controls } from "../controls/Controls";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
@@ -37,10 +37,10 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
    *  removing a bridge means. */
   onRemove: () => void;
 }) {
-  const [tab, setTab] =
-    useState<
-      "properties" | "controls" | "activity" | "connections" | "docs"
-    >("properties");
+  // `driver:<id>` for a pane the driver ships, so the strip carries both without core having to
+  // know what any of them are — the id is the driver's own vocabulary and is handed straight
+  // back to its page.
+  const [tab, setTab] = useState<string>("properties");
   const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
   const bridge = device.parent ? project.devices.find((d) => d.id === device.parent) : null;
   const own = Object.keys(device.properties);
@@ -115,15 +115,34 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
     binding.commands.some((command) => !hiddenCommands.includes(command.name)),
   );
   const hasRegularActions = actionNames.some((name) => name !== "remove_node");
+  // The panes the driver ships, resolved for *this* device — an adapter offers different ones
+  // from a radio under it, and both are the same driver. Read from the controller rather than
+  // announced by the page at load, so the strip is right before four hundred kilobytes of
+  // driver page has been fetched.
+  const [driverTabs, setDriverTabs] = useState<{ id: string; title: string }[]>([]);
+  useEffect(() => {
+    let live = true;
+    setDriverTabs([]);
+    api.deviceTabs(device.id)
+      .then((r) => { if (live) setDriverTabs(r.tabs ?? []); })
+      .catch(() => { /* A driver with no panes is the ordinary case, not a fault. */ });
+    return () => { live = false; };
+  }, [device.id]);
+
   const hasMeshRemoval = actionNames.includes("remove_node");
   // A keypad has no commands and no readings — it only reports. Its Controls tab held the test
   // events and nothing else, so with those gone it would open onto an empty pane, which reads
   // as a device that failed to load rather than one with nothing to drive.
+  // An adapter with no screen of its own still needs somewhere for its health and its offers;
+  // one that ships panes has them in the strip, and drawing the fallback underneath as well was
+  // how the Zigbee coordinator said the same three things twice.
   const hasControls = sensorBindings.length > 0 || commandBindings.length > 0
-    || isCoordinator || isAdapter || hasRegularActions || hasMeshRemoval;
+    || ((isCoordinator || isAdapter) && driverTabs.length === 0)
+    || hasRegularActions || hasMeshRemoval;
 
   const tabs = [
     "properties",
+    ...driverTabs.map((t) => `driver:${t.id}`),
     ...(hasControls ? ["controls"] as const : []),
     ...(device.bindings.length > 0 ? ["activity"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
@@ -152,9 +171,25 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
           : project.testing_mode && <span className="tag warn">test</span>}
       </div>
       <Tabs value={tab} onChange={setTab}
-            tabs={tabs.map((t) => ({ id: t, label: titled(t) }))} />
+            tabs={tabs.map((t) => ({
+              id: t,
+              label: t.startsWith("driver:")
+                ? driverTabs.find((d) => `driver:${d.id}` === t)?.title ?? titled(t)
+                : titled(t),
+            }))} />
 
       <div className="panel-body">
+        {/* Mounted while the driver has any pane at all, and hidden rather than unmounted when
+            the strip is elsewhere. The frame holds a page the driver ships whole — the Zigbee
+            one is four hundred kilobytes of converters table — and re-mounting it per tab would
+            re-fetch and re-parse all of it on every click. Which pane it shows is a message. */}
+        {driverTabs.length > 0 && (
+          <div style={{ display: tab.startsWith("driver:") ? "block" : "none" }}>
+            <DriverUi driverId={device.driver_id} device={device.id}
+                      pane={tab.startsWith("driver:") ? tab.slice("driver:".length)
+                                                      : driverTabs[0].id} />
+          </div>
+        )}
         {tab === "properties" && (
           <>
             <table className="pg">
@@ -401,7 +436,7 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 {device.driver_id === "juno.zigbee" && <ZigbeeSensorStats values={b.values} />}
               </div>
             ))}
-            {(isCoordinator || isAdapter) && (
+            {(isCoordinator || isAdapter) && driverTabs.length === 0 && (
               <div className="ctl-block">
                 <AdapterTab device={device} project={project} refresh={refresh} />
               </div>

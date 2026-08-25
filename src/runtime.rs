@@ -475,6 +475,15 @@ pub struct Runtime {
     /// Where installed `.junodrv` packages are kept, so a driver fetched from the registry
     /// is still there on the next start.
     driver_dir: std::path::PathBuf,
+    /// What this controller calls itself to hardware that keeps a table of paired clients.
+    ///
+    /// Read from the store at start-up and handed to every setup flow — see
+    /// `discovery::start_seed_with`. It lives here rather than being read where it is needed
+    /// because the store is the API's, not the runtime's, and a setup flow only ever has this.
+    ///
+    /// Empty until set, which is what a driver sees on a controller too old to send one; every
+    /// driver reading it has to have an answer for that.
+    install_id: String,
     pub(crate) next_session: u32,
     /// Requests and bytes waiting to go on the wire.
     ///
@@ -755,6 +764,7 @@ impl Runtime {
             // more than a finger can produce between polls and small enough to be free.
             control: tokio::sync::broadcast::channel(64).0,
             driver_dir: std::path::PathBuf::from("dist"),
+            install_id: String::new(),
             next_session: 0,
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
@@ -1839,6 +1849,16 @@ impl Runtime {
         self.driver_dir.clone()
     }
 
+    /// See [`Self::install_id`]. Set once at start-up, from the store.
+    pub fn set_install_id(&mut self, id: String) {
+        self.install_id = id;
+    }
+
+    /// What this controller calls itself to third-party hardware. Empty if nothing set one.
+    pub fn install_id(&self) -> &str {
+        &self.install_id
+    }
+
     pub fn set_driver_dir(&mut self, dir: std::path::PathBuf) {
         self.driver_dir = dir;
     }
@@ -2707,11 +2727,7 @@ impl Runtime {
         manifest
             .action
             .iter()
-            .filter(|a| match &a.on {
-                ActionOn::Own => !is_node,
-                ActionOn::Node => is_node,
-                ActionOn::Proxy(p) => kinds.iter().any(|k| k == p),
-            })
+            .filter(|a| self.in_scope(&a.on, device, is_node, &kinds))
             .filter(|a| {
                 if a.needs_one_of.is_empty() {
                     return true;
@@ -2721,6 +2737,61 @@ impl Runtime {
                     Some(have) => a.needs_one_of.iter().any(|n| have.contains(&n.as_str())),
                 }
             })
+            .collect()
+    }
+
+    /// Whether one scope covers this device. Shared by actions and tabs, which narrow the same
+    /// way and must not drift — a driver that scopes a button to its radios and a pane to the
+    /// same radios should not need to know that only one of them was believed.
+    fn in_scope(
+        &self,
+        on: &crate::driver::manifest::ActionOn,
+        device: DeviceId,
+        is_node: bool,
+        kinds: &[&str],
+    ) -> bool {
+        use crate::driver::manifest::ActionOn;
+        match on {
+            ActionOn::Own => !is_node,
+            ActionOn::Node => is_node,
+            // The two an adapter needs, and the reason they exist: an adapter and its radios are
+            // one driver id, so `Own` covers both and cannot tell "the process" from "one mesh".
+            ActionOn::Adapter => self
+                .project
+                .device(device)
+                .is_some_and(|d| d.parent.is_none()),
+            ActionOn::Coordinator => self.project.device(device).is_some_and(|d| {
+                !is_node && d.parent.is_some_and(|p| self.adapter_device(&d.driver_id) == Some(p))
+            }),
+            ActionOn::Proxy(p) => kinds.iter().any(|k| k == p),
+        }
+    }
+
+    /// The panes this device's driver offers, for the configurator's tab strip.
+    ///
+    /// Resolved per device for the same reason actions are: one adapter manifest covers the
+    /// process and every radio behind it, and a strip listing every pane on every device would
+    /// offer "Converters" on a light.
+    pub fn tabs_for(&self, device: DeviceId) -> Vec<&crate::driver::manifest::TabDecl> {
+        let Some(d) = self.project.device(device) else {
+            return Vec::new();
+        };
+        if d.simulation.is_some() {
+            return Vec::new();
+        }
+        let Some(manifest) = self.manifest_of(device) else {
+            return Vec::new();
+        };
+        let is_node = d.properties.contains_key(Self::NODE_PROPERTY);
+        let kinds: Vec<&str> = self
+            .project
+            .bindings_of(device)
+            .map(|b| b.proxy_type.as_str())
+            .collect();
+        manifest
+            .tab
+            .iter()
+            .filter(|t| self.in_scope(&t.on, device, is_node, &kinds))
             .collect()
     }
 
