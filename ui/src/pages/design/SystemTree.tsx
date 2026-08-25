@@ -60,7 +60,8 @@ const carrying = (e: React.DragEvent) =>
 export function SystemTree({
   project, sel, marked, expanded, open, openBridges,
   onSelect, onPick, onExpand, onToggleRoom, onToggleBridges, onMenu,
-  onDropDevices, onDropDriver, onMoveDevices, onMoveRoom, onDeleteMarked, onAddRoom, onHide,
+  onDropDevices, onDropDriver, onMoveDevices, onMoveRoom, onDeleteMarked, onAddRoom, onRepair,
+  onHide,
 }: {
   project: Project;
   sel: Sel;
@@ -83,6 +84,9 @@ export function SystemTree({
   onMoveDevices: (ids: number[], target: number, edge: "before" | "after") => void;
   onMoveRoom: (room: number, target: number, edge: "before" | "after") => void;
   onDeleteMarked: () => void;
+  /** A device that is answering and refusing this controller, pressed. The way out of a stale
+   *  credential is the driver's own setup flow, and this is what opens it. */
+  onRepair: (device: Device) => void;
   /** Collapse this pane. The composer owns the panel; this is only the button. */
   onHide: () => void;
   onAddRoom: () => void;
@@ -178,7 +182,7 @@ export function SystemTree({
               <DeviceNode key={d.id} device={d} project={project} depth={1}
                           sel={sel} marked={marked} expanded={expanded}
                           onExpand={onExpand} onPick={onPick}
-                          onMenu={onMenu} onMoveDevices={onMoveDevices}
+                          onMenu={onMenu} onMoveDevices={onMoveDevices} onRepair={onRepair}
                           dropAt={dropAt} setDropAt={setDropAt} clearDrop={clear} />
             ))}
           </>
@@ -251,7 +255,7 @@ export function SystemTree({
                 <DeviceNode key={d.id} device={d} project={project} depth={1}
                             sel={sel} marked={marked} expanded={expanded}
                             onExpand={onExpand} onPick={onPick}
-                            onMenu={onMenu} onMoveDevices={onMoveDevices}
+                            onMenu={onMenu} onMoveDevices={onMoveDevices} onRepair={onRepair}
                             dropAt={dropAt} setDropAt={setDropAt} clearDrop={clear} />
               ))}
               {/* After the room's devices, not after its header row: a room dropped "below the
@@ -273,7 +277,7 @@ export function SystemTree({
               <DeviceNode key={d.id} device={d} project={project} depth={1}
                           sel={sel} marked={marked} expanded={expanded}
                           onExpand={onExpand} onPick={onPick}
-                          onMenu={onMenu} onMoveDevices={onMoveDevices}
+                          onMenu={onMenu} onMoveDevices={onMoveDevices} onRepair={onRepair}
                           dropAt={dropAt} setDropAt={setDropAt} clearDrop={clear} />
             ))}
           </>
@@ -287,13 +291,16 @@ export function SystemTree({
 type DropAt = { kind: "room" | "device"; id: number; edge: "before" | "after" } | null;
 
 function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, onPick,
-                      onMenu, onMoveDevices, dropAt, setDropAt, clearDrop, showRoom }: {
+                      onMenu, onMoveDevices, onRepair, dropAt, setDropAt, clearDrop,
+                      showRoom }: {
   device: Device; project: Project; depth: number;
   sel: Sel; marked: Set<number>;
   expanded: Set<number>; onExpand: (id: number) => void;
   onPick: (id: number, e: React.MouseEvent | React.KeyboardEvent) => void;
   onMenu: (e: React.MouseEvent, t: { kind: "device"; device: Device }) => void;
   onMoveDevices: (ids: number[], target: number, edge: "before" | "after") => void;
+  /** A device answering and refusing this controller, pressed — see the mark below. */
+  onRepair: (device: Device) => void;
   dropAt: DropAt; setDropAt: (at: DropAt) => void; clearDrop: () => void;
   showRoom?: boolean;
 }) {
@@ -413,11 +420,15 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
             </span>
           </Tip>
         )}
+        {/* Pressable, because the mark is only half of it: a stale credential cannot be typed
+            back in — the device issued it — so the only way out is the driver's own setup flow,
+            and this is the one place somebody is already looking when they want it. */}
         {!offline && refused !== null && (
-          <Tip text={`Answering, but refusing this controller (HTTP ${refused}). Its credentials are no longer accepted — run its setup again to pair it.`}>
-            <span className="tw-off" aria-label="refusing this controller">
+          <Tip text={`Answering, but refusing this controller (HTTP ${refused}). Press to pair it again.`}>
+            <button className="tw-off" aria-label="Refusing this controller — pair it again"
+                    onClick={(e) => { e.stopPropagation(); onRepair(device); }}>
               <TriangleAlert size={12} strokeWidth={2.2} />
-            </span>
+            </button>
           </Tip>
         )}
         {!offline && refused === null && disconnected && (
@@ -473,6 +484,7 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
         <DeviceNode key={c.id} device={c} project={project} depth={depth + 1}
                     sel={sel} marked={marked} expanded={expanded} onExpand={onExpand}
                     onPick={onPick} onMenu={onMenu} onMoveDevices={onMoveDevices}
+                    onRepair={onRepair}
                     dropAt={dropAt} setDropAt={setDropAt} clearDrop={clearDrop} showRoom />
       ))}
       {/* Below everything this row owns, so "after the bridge" is after its children too. */}

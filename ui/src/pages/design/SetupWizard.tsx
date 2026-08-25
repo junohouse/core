@@ -415,7 +415,10 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
                 </div>
               ))}
             </div>
-            {!roomFixed && !infrastructure && (
+            {/* Not when the answers are going onto a device that is already in the tree. It has
+                a room, and it is not moving — pairing it again is a credential, not a
+                placement. */}
+            {!roomFixed && !infrastructure && applyTo === undefined && (
               <div className="field" style={{ marginTop: 14 }}>
                 <label>{step.devices.some((d) => d.room) ? "Room for the rest" : "Room"}</label>
                 {/* "Assign later" is the honest default for a bridge full of devices: the
@@ -436,7 +439,8 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
               <button className="act primary" disabled={busy || step.devices.length === 0}
                       onClick={() => void adopt()}>
                 {busy
-                  ? <><i className="spin" />Adding…</>
+                  ? <><i className="spin" />{applyTo === undefined ? "Adding…" : "Saving…"}</>
+                  : applyTo !== undefined ? "Save"
                   : infrastructure ? "Add" : (room ? `Add to ${room}` : "Add unplaced")}
               </button>
             </div>

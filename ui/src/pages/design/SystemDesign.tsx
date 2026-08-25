@@ -50,6 +50,45 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
   showDiscovery?: number;
 }) {
   const dialog = useDialog();
+  /**
+   * A device that is answering and refusing us, pressed in the tree.
+   *
+   * The mark says what is wrong; this is the way out of it. A stale credential cannot be typed
+   * back in — nobody has the token, the television issued it — so the only fix is the driver's
+   * own setup flow, which is what `applyTo` runs: the same conversation as adopting, with the
+   * answers written onto the device already in the tree rather than adding a second one.
+   *
+   * Asked first, because it is a conversation with hardware: a VIZIO puts a code on screen and
+   * waits, so somebody has to be standing in front of the television before this starts.
+   */
+  async function repair(device: Device) {
+    const driver = project.drivers.find((d) => d.driver_id === device.driver_id);
+    if (!driver) return;
+    const status = typeof device.refused === "number" ? device.refused : null;
+    if (!await dialog.confirm({
+      title: `${device.name} is refusing this controller`,
+      description:
+        `It is answering${status ? ` — HTTP ${status}` : ""}, so it is powered on and on the `
+        + "network. What it will not accept is the credential this controller holds: paired "
+        + "again somewhere else, revoked, or expired. Nobody can type it back in — the device "
+        + "issued it — so the fix is to pair it again.\n\n"
+        + "Have the device in front of you: this may put a code on its screen.",
+      confirmLabel: "Pair again",
+    })) return;
+    // Seeded with the address it already has, so re-pairing does not start by asking somebody
+    // to find a television the project has known the address of all along. Core looks the
+    // address up in what the survey found — a device it has not seen this session simply falls
+    // back to the flow's own search, which is what it did before.
+    const address = Object.entries(device.inherited ?? device.properties ?? {})
+      .find(([key]) => key === "Address" || key.endsWith(" Address"))?.[1];
+    setWizard({
+      driver,
+      room: "",
+      applyTo: device.id,
+      foundAt: typeof address === "string" && address.trim() ? address.trim() : undefined,
+    });
+  }
+
   const [sel, setSel] = useState<Sel>({ kind: "project" });
   // Which tab the Project pane is on. Up here rather than inside that component because Items'
   // "Manage drivers" opens it — see `onManageDrivers` below.
@@ -669,6 +708,7 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
                   onDropDevices={moveDevices} onDropDriver={addTo}
                   onMoveDevices={placeDevices} onMoveRoom={placeRoom}
                   onDeleteMarked={removeMarked} onAddRoom={() => setNewRoom(true)}
+                  onRepair={repair}
                   onHide={() => tree.current?.collapse()} />}
       </Panel>
       <Separator className="composer-grip" />
@@ -819,7 +859,9 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
             <div className="modal-head">
               <h2>{wizard.driver.name}</h2>
               <span className="sub">
-                {wizard.browse !== undefined ? "add devices" : `into ${wizard.room}`}
+                {wizard.browse !== undefined ? "add devices"
+                  : wizard.applyTo !== undefined ? "pair again"
+                  : `into ${wizard.room}`}
               </span>
               <button aria-label="Close" onClick={() => setWizard(null)}>✕</button>
             </div>

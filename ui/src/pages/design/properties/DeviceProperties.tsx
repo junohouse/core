@@ -270,6 +270,26 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
               </div>
             )}
 
+            {/* The other kind of unfinished, and the one nobody can type their way out of: the
+                device is set up and answering, and will not accept the credential this
+                controller holds. Whoever issued it was the device, so there is nothing to paste
+                back in — pairing again is the only fix. Offered here as well as on the tree's
+                mark, because this is where somebody ends up when they open the thing that is
+                not working. */}
+            {typeof device.refused === "number" && driver && (
+              <div className="unfinished">
+                <TriangleAlert size={14} strokeWidth={2} />
+                <span>
+                  Answering, and refusing this controller — HTTP {device.refused}. Its
+                  credentials are no longer accepted: paired again somewhere else, revoked, or
+                  expired.
+                </span>
+                <button className="act primary" onClick={() => onPair(device.id, driver)}>
+                  Pair again
+                </button>
+              </div>
+            )}
+
             {(device.dummy || project.testing_mode) && (
               <Simulate device={device} refresh={refresh} temporary={!device.dummy} />
             )}
