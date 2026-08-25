@@ -840,6 +840,23 @@ impl Runtime {
         (mdns_types, ssdp_targets, probes, udp_wants)
     }
 
+    /// Every mDNS service type some driver browses for — installed, or published in the index.
+    ///
+    /// The same two sources `wants` collects for the scan itself, which is the point: a type
+    /// nobody browses for is a type nobody could match a rule against, so a row that answered
+    /// only to it can never become a device.
+    fn browsed_mdns(&self, index: &Index) -> std::collections::BTreeSet<String> {
+        let mut out: std::collections::BTreeSet<String> = index
+            .drivers
+            .iter()
+            .flat_map(|e| e.discovery.mdns.iter().map(|m| m.service.clone()))
+            .collect();
+        for m in self.manifests() {
+            out.extend(m.discovery.mdns.iter().map(|r| r.service.clone()));
+        }
+        out
+    }
+
     /// Work out who could drive what, given a scan somebody else performed.
     ///
     /// Fast: it only reads the catalog and what is loaded. The listening already happened.
@@ -854,6 +871,7 @@ impl Runtime {
         } = raw;
         let mut out = Vec::new();
         let mine = own_addresses();
+        let browsed = self.browsed_mdns(index);
 
         for f in mdns {
             let seen = Discovered {
@@ -864,6 +882,10 @@ impl Runtime {
                 ..Default::default()
             };
             let name = instance_name(&f.name, &f.service);
+            // With nothing declared anywhere — no drivers, and a catalog that could not be
+            // reached — there is no basis to say nobody asked for this, and answering "nobody"
+            // would hide the whole network. That is the case the meta-query exists for.
+            let asked_for = browsed.is_empty() || browsed.contains(&f.service);
             out.push(self.describe(
                 index,
                 core_version.as_ref(),
@@ -880,6 +902,9 @@ impl Runtime {
                     port: f.port,
                     installed: None,
                     candidates: Vec::new(),
+                    // The one kind of row that can be something nobody asked about: the
+                    // meta-query browses every type the network advertises.
+                    browsed: asked_for,
                     // The TXT, for the same reason SDDP keeps its fields: these are what a
                     // `{ service, txt = { … } }` rule matches on, so somebody writing one reads
                     // the row instead of running a packet capture. It was dropped here, which
@@ -931,6 +956,7 @@ impl Runtime {
                     name,
                     address,
                     via: "sddp".into(),
+                    browsed: true,
                     service,
                     port: 0,
                     installed: None,
@@ -971,6 +997,7 @@ impl Runtime {
                     },
                     address: f.address,
                     via: "ssdp".into(),
+                    browsed: true,
                     service: f.target,
                     port: 0,
                     installed: None,
@@ -1016,6 +1043,7 @@ impl Runtime {
                     name: address.clone(),
                     address,
                     via: "udp".into(),
+                    browsed: true,
                     service: format!("udp/{port}"),
                     port,
                     installed: None,
@@ -1038,6 +1066,7 @@ impl Runtime {
                 name: format!("{name} at {}", f.address),
                 address: f.address,
                 via: "probe".into(),
+                    browsed: true,
                 service: format!("tcp/{}", f.port),
                 port: f.port,
                 installed: Some(f.driver_id),
