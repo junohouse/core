@@ -49,6 +49,10 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
 
   async function begin(driverId: string) {
     setErr(null); setAdded(null); setImported([]); setScenes([]);
+    // Back to the opening screen, not sitting on the last one. Trying again re-runs the whole
+    // flow — the scan included — and a failure that stays on screen while it does reads as a
+    // button that did nothing, right up until the same message reappears.
+    setSession(null);
     setBusy(true); setForm({}); setPicked(new Set());
     try {
       const r = browseDevice !== undefined
