@@ -17,7 +17,9 @@ import type {
   Sighted, SystemStats, Agents, Person, Peer, AccessCode, AccessCodes, AiHealth, ReasoningHealth, VoicePosition,
   NativeGroupResponse,
 } from "./types";
-import { enrolmentForm } from "../lib/people";
+// By filename: `client.check.ts` runs this under node, which needs the extension. See
+// `allowImportingTsExtensions` in `tsconfig.json`.
+import { enrolmentForm } from "../lib/people.ts";
 
 /** How long a request gets before it is treated as wedged rather than slow.
  *
@@ -55,6 +57,30 @@ async function json<T>(path: string, init?: RequestInit, patience = PATIENCE): P
   return r.json() as Promise<T>;
 }
 
+/** A model thinking about it. Whole-house analysis, a scenario written from a sentence, an
+ *  enrolment training on three clips: real work on a controller with no GPU, and minutes rather
+ *  than seconds. Still a ceiling — an answer nobody is going to get should say so. */
+const THINKING = 5 * 60_000;
+
+/** A call to one of the sibling services — AI on 7101, Voice on 7100.
+ *
+ *  Thirteen of these were written out longhand, each with the same five lines around the
+ *  `fetch` turning the browser's "Failed to fetch" into a sentence naming the box. None of them
+ *  had a ceiling, so a sibling that accepted a connection and then said nothing hung the panel
+ *  that asked — the same failure `PATIENCE` fixes for core, on a service that is more likely to
+ *  be missing than core is.
+ */
+async function reach(what: string, base: string, path: string,
+                     init?: RequestInit, patience = PATIENCE): Promise<Response> {
+  try {
+    return await fetch(path, { ...init, signal: AbortSignal.timeout(patience) });
+  } catch (error) {
+    throw new Error((error as Error)?.name === "TimeoutError"
+      ? `${what} at ${base} did not answer inside ${patience / 1_000}s`
+      : `${what} unavailable at ${base}: ${String(error)}`);
+  }
+}
+
 /** A write. Every one of these was three identical lines of headers and `JSON.stringify`; the
  *  one that got them subtly wrong would have failed at runtime with a shrug from core. */
 const post = <T>(path: string, body: unknown) =>
@@ -83,12 +109,7 @@ function aiBase(): string {
 
 async function reasoningHealth(): Promise<ReasoningHealth> {
   const path = `${aiBase()}/health`;
-  let response: Response;
-  try {
-    response = await fetch(path);
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path);
   const answer = await response.json().catch(() => ({})) as Partial<ReasoningHealth> & { error?: string };
   if (!response.ok || answer.service !== "juno-ai") {
     throw new Error(answer.error || `${path} is not the Juno AI service`);
@@ -104,16 +125,11 @@ async function reasoningHealth(): Promise<ReasoningHealth> {
 /** Submit-only credential boundary. No companion method can retrieve the stored value. */
 async function submitAiApiKey(api_key: string): Promise<{ ok?: boolean; configured?: boolean; error?: string }> {
   const path = `${aiBase()}/config/api-key`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ api_key }),
-    });
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ api_key }),
+  });
   const answer = await response.json().catch(() => ({})) as {
     ok?: boolean; configured?: boolean; error?: string;
   };
@@ -139,19 +155,14 @@ async function askAi(
   testSession?: string,
 ): Promise<AiTurn> {
   const path = `${aiBase()}/ask`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(testSession ? { "x-juno-test-session": testSession } : {}),
-      },
-      body: JSON.stringify({ said, room, sessionId, surface, person, minimal: true }),
-    });
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(testSession ? { "x-juno-test-session": testSession } : {}),
+    },
+    body: JSON.stringify({ said, room, sessionId, surface, person, minimal: true }),
+  }, THINKING);
   const body = await response.json().catch(() => ({})) as { error?: unknown } & AiTurn;
   if (!response.ok) throw new Error(typeof body.error === "string" ? body.error : `${path}: ${response.status}`);
   return body;
@@ -159,12 +170,7 @@ async function askAi(
 
 async function voiceHealth(): Promise<AiHealth> {
   const path = `${voiceBase()}/health`;
-  let response: Response;
-  try {
-    response = await fetch(path);
-  } catch (error) {
-    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
-  }
+  const response = await reach("Voice server", voiceBase(), path);
   const answer = await response.json().catch(() => ({})) as Partial<AiHealth> & { error?: string };
   if (!response.ok || answer.service !== "juno") {
     throw new Error(answer.error || `${path} is not a Juno Voice service`);
@@ -181,16 +187,11 @@ async function voiceHealth(): Promise<AiHealth> {
 
 async function recordReSpeaker(device: string, seconds = 5): Promise<Blob> {
   const path = `${voiceBase()}/respeaker/record`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ device, seconds }),
-    });
-  } catch (error) {
-    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
-  }
+  const response = await reach("Voice server", voiceBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ device, seconds }),
+  }, seconds * 1_000 + PATIENCE);
   if (!response.ok) {
     const answer = await response.json().catch(() => ({})) as { error?: string };
     throw new Error(answer.error || `${path}: ${response.status}`);
@@ -202,16 +203,11 @@ async function recordReSpeaker(device: string, seconds = 5): Promise<Blob> {
 
 async function identifyReSpeaker(device: string, seconds = 5) {
   const path = `${voiceBase()}/respeaker/identify`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ device, seconds }),
-    });
-  } catch (error) {
-    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
-  }
+  const response = await reach("Voice server", voiceBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ device, seconds }),
+  }, seconds * 1_000 + PATIENCE);
   const answer = await response.json().catch(() => ({})) as {
     recognized?: boolean; person?: string; result?: string; position?: VoicePosition; error?: string;
   };
@@ -226,12 +222,9 @@ async function identifyReSpeaker(device: string, seconds = 5) {
 
 async function enrolVoice(name: string, clips: readonly Blob[]) {
   const path = `${voiceBase()}/enrol`;
-  let response: Response;
-  try {
-    response = await fetch(path, { method: "POST", body: enrolmentForm(name, clips) });
-  } catch (error) {
-    throw new Error(`Voice server unavailable at ${voiceBase()}: ${String(error)}`);
-  }
+  const response = await reach(
+    "Voice server", voiceBase(), path,
+    { method: "POST", body: enrolmentForm(name, clips) }, THINKING);
   const answer = await response.json().catch(() => ({})) as {
     ok?: boolean; name?: string; clips?: number; voices?: string[]; error?: string;
   };
@@ -242,6 +235,9 @@ async function enrolVoice(name: string, clips: readonly Blob[]) {
 async function forgetAiConversation(sessionId: string, testSession?: string): Promise<void> {
   try {
     await fetch(`${aiBase()}/conversation/forget`, {
+      // Nobody is waiting on this — but a request nobody is waiting on is exactly the one that
+      // sits on a socket for the rest of the session.
+      signal: AbortSignal.timeout(PATIENCE),
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -272,16 +268,11 @@ function initialAiSetup(): Promise<InitialAutomationSetup> {
 
 async function runInitialAiSetup(): Promise<InitialAutomationSetup> {
   const path = `${aiBase()}/setup/automations`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-    });
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  }, THINKING);
   const body = await response.json().catch(() => ({})) as InitialAutomationSetup;
   if (!response.ok) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
@@ -292,16 +283,11 @@ async function reviseSuggestionWithAi(
   request: string,
 ): Promise<SuggestionRevision> {
   const path = `${aiBase()}/setup/automations/revise`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ suggestion, request }),
-    });
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ suggestion, request }),
+  }, THINKING);
   const body = await response.json().catch(() => ({})) as SuggestionRevision;
   if (!response.ok) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
@@ -313,16 +299,11 @@ async function auditAiTestScenario(
   context: Record<string, unknown>,
 ): Promise<AiTestScenarioRevision> {
   const path = `${aiBase()}/tests/revise`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ scenario, request, context }),
-    });
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ scenario, request, context }),
+  }, THINKING);
   const body = await response.json().catch(() => ({})) as AiTestScenarioRevision;
   if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
@@ -335,16 +316,11 @@ async function materializeAiTestScenario(
   context: Record<string, unknown>,
 ): Promise<AiTestScenarioRevision> {
   const path = `${aiBase()}/tests/materialize`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ scenario, expected_result: expectedResult, setup_mode: setupMode, context }),
-    });
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ scenario, expected_result: expectedResult, setup_mode: setupMode, context }),
+  }, THINKING);
   const body = await response.json().catch(() => ({})) as AiTestScenarioRevision;
   if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
@@ -360,16 +336,11 @@ async function generateAiTestScenario(
   available: { rooms: string[]; devices: { name: string; room: string | null; kind: string }[] },
 ): Promise<AiTestScenarioGeneration> {
   const path = `${aiBase()}/tests/generate`;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt, room, available }),
-    });
-  } catch (error) {
-    throw new Error(`AI server unavailable at ${aiBase()}: ${String(error)}`);
-  }
+  const response = await reach("AI server", aiBase(), path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt, room, available }),
+  }, THINKING);
   const body = await response.json().catch(() => ({})) as AiTestScenarioGeneration;
   if (!response.ok || body.error) throw new Error(body.error ?? `${path}: ${response.status}`);
   return body;
@@ -946,7 +917,10 @@ export const api = {
    *  Bytes, not text — it is a zip now. A project restored without its drivers is a list of
    *  devices nothing can talk to, and the registry's newest build is not always the build
    *  that was running. */
-  exportProject: () => fetch("/export").then((r) => r.blob()),
+  // Ten minutes, like `upload`: an archive carrying every driver is honest work over a slow
+  // link, and this is the one call whose answer is measured in megabytes.
+  exportProject: () => fetch("/export", { signal: AbortSignal.timeout(10 * 60_000) })
+    .then((r) => r.blob()),
 
   /** Accepts an archive or a bare project.json — every export before archives existed was
    *  one, and refusing to read your own backups is not an upgrade. */
@@ -1140,7 +1114,8 @@ export const api = {
    *  the rectangle cannot offer to delete those; one keyed on this can. `bytes` stays `null` when the
    *  controller does not send a length, which costs a number in a sentence and nothing else. */
   underlayHeld: async (): Promise<{ held: boolean; bytes: number | null }> => {
-    const r = await fetch("/floorplan/underlay", { method: "HEAD" });
+    const r = await fetch("/floorplan/underlay",
+                          { method: "HEAD", signal: AbortSignal.timeout(PATIENCE) });
     const n = Number(r.headers.get("content-length"));
     return { held: r.ok, bytes: r.ok && Number.isFinite(n) && n > 0 ? n : null };
   },
