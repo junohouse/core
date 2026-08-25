@@ -76,10 +76,10 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
             <Row label="Name" value={room.title} onSave={(v) => save({ title: v })} />
             <Row label="Floor" value={room.floor} onSave={(v) => save({ floor: v })} />
             <Row label="Devices" value={String(devices.length)} readOnly />
-            {/* Where the room's picture and sound end up. Worked out from what is in the room and
+            {/* Where the room's video and sound end up. Worked out from what is in the room and
                 how it is wired — a receiver in the chain owns the sound, ARC or not — and stated
                 here when that guess has a choice to make, which is any room with two televisions. */}
-            <SinkRow label="Picture ends at" room={room} project={project} field="video_sink"
+            <SinkRow label="Video output" room={room} project={project} field="video_sink"
                      refresh={refresh} />
             <SinkRow label="Sound ends at" room={room} project={project} field="audio_sink"
                      refresh={refresh} />
@@ -87,11 +87,6 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
                 the answer changes with whether anybody is in the room and whether anything is
                 already on. */}
             <VoiceRows room={room} project={project} refresh={refresh} />
-            {/* Which screen draws this room, which is not always one in it: a matrix feeds one
-                Pi to four rooms, and then every one of them has a navigator without having one
-                standing in it. Beside the other two ends of the room's AV, because it is the
-                same kind of fact — where something of this room's ends up. */}
-            <NavigatorRow room={room} project={project} refresh={refresh} />
             <BackgroundRow room={room} />
             <Field label="Icon">
               <IconPicker title={room.title} icon={room.icon ?? ""}
@@ -402,43 +397,6 @@ interface CatalogApp {
   name: string;
   aliases?: string[];
   icon: boolean;
-}
-
-/** Which on-screen display draws this room.
- *
- *  Every navigator in the house is offered, not only the ones in this room: the whole reason a
- *  room can name one is that it is somewhere else — one Pi in a rack, its picture routed to four
- *  rooms through a matrix. Empty hands it back to "whichever one is in here", which is every
- *  house with a screen behind the television and is what this said before it said anything. */
-function NavigatorRow({ room, project, refresh }: {
-  room: Room; project: Project; refresh: () => void;
-}) {
-  const navigators = project.devices.flatMap((d) =>
-    d.bindings.filter((b) => b.kind === "navigator").map((b) => ({ device: d, binding: b })));
-  if (navigators.length === 0) return null;
-  const worked = navigators.find(({ binding }) => binding.id === room.navigator);
-
-  const choose = async (value: string) => {
-    const r = await api.updateRoom(room.id, { navigator: value ? Number(value) : null });
-    if (r.error) toast.error(r.error); else refresh();
-  };
-
-  return (
-    <SelectRow
-      label="Screen"
-      value={String(room.navigator_choice ?? "")}
-      options={[
-        { value: "", label: worked && !room.navigator_choice
-          ? `Work it out — ${worked.device.name}`
-          : "Work it out" },
-        ...navigators.map(({ device, binding }) => ({
-          value: String(binding.id),
-          label: `${device.name}${binding.name === "Navigator" ? "" : ` — ${binding.name}`}`,
-        })),
-      ]}
-      onSave={(v) => void choose(v)}
-    />
-  );
 }
 
 /* ------------------------------------------------------------------------- the background */

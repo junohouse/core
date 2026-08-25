@@ -331,11 +331,10 @@ export type Room = {
   /** What the navigators draw for this room, in the order they draw it. `null` or absent is a
    *  room nobody has arranged, which draws everything it has. */
   tiles?: string[] | null;
-  /** Which on-screen display draws this room, resolved: the room's own choice, or the screen
-   *  standing in it. `null` means the room has no navigator, and there is nothing to arrange. */
+  /** Which on-screen display draws this room, worked out from the wiring — the nearest screen
+   *  that can reach it. Nothing to choose, so there is only the answer. `null` means no screen
+   *  reaches this room at all, and there is nothing to arrange. */
   navigator?: number | null;
-  /** The room's own choice, unresolved — `null` is "whichever one is in here". */
-  navigator_choice?: number | null;
   floor: string;
   aliases: string[];
   labels: string[];

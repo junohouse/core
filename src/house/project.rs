@@ -365,18 +365,6 @@ pub struct Room {
     /// two different ways is a house that disagrees with itself about what the room is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tiles: Option<Vec<String>>,
-    /// Which on-screen display draws this room, when it is not the one standing in it.
-    ///
-    /// A navigator is usually a Pi behind the television, bound to the room it is in, and this
-    /// stays `None`. It stops being true the moment a house has a matrix: one Pi in the rack,
-    /// its picture routed to four rooms, and every one of those rooms has a navigator without
-    /// having a navigator *in* it. So a room may name one.
-    ///
-    /// Only ever a hint about which screen this room is seen on — the arrangement it draws is
-    /// [`Self::tiles`], which is the room's, not the screen's. Two rooms sharing a Pi still get
-    /// their own launchers; they are the same box showing different rooms at different times.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub navigator: Option<BindingId>,
     /// Bumped every time this room's photograph is replaced or cleared.
     ///
     /// Not a claim that a picture exists — `room_background` remains the only answer to that,
@@ -781,7 +769,6 @@ impl Project {
             voice_wake: false,
             hidden: false,
             tiles: None,
-            navigator: None,
             background: 0,
         });
         id

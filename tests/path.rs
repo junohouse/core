@@ -855,3 +855,162 @@ fn a_spare_key_puts_on_what_the_room_has_shelved() {
         "a key past the end of the shelf does nothing at all"
     );
 }
+
+// --- which screen draws a room -----------------------------------------------------------------
+
+/// A navigator with two HDMI outs, so one screen can feed two rooms — the rack case.
+const NAV: &str = r#"
+[driver]
+id = "test.nav"
+name = "Screen"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "navigator"
+capabilities = { is_video_source = true, has_control = true }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+
+[[connection]]
+id = 2
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out 2"
+"#;
+
+#[test]
+fn a_room_draws_on_the_nearest_screen_rather_than_one_in_a_rack() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    for src in [NAV, RECEIVER, TV] {
+        rt.load_driver(Manifest::parse(src).unwrap(), Arc::new(Obedient))
+            .unwrap();
+    }
+    let receiver = rt.add_device("test.receiver", "Denon").unwrap();
+    let tv = rt.add_device("test.tv", "Living Room TV").unwrap();
+    let near = rt.add_device("test.nav", "Screen behind the set").unwrap();
+    let far = rt.add_device("test.nav", "Rack screen").unwrap();
+
+    // The rack screen goes the long way round, through the receiver. The other is plugged
+    // straight into the set.
+    for link in [
+        junod::house::project::SignalLink {
+            from_device: far,
+            from_connection: 1,
+            to_device: receiver,
+            to_connection: 1,
+        },
+        junod::house::project::SignalLink {
+            from_device: receiver,
+            from_connection: 10,
+            to_device: tv,
+            to_connection: 1,
+        },
+        junod::house::project::SignalLink {
+            from_device: near,
+            from_connection: 1,
+            to_device: tv,
+            to_connection: 2,
+        },
+    ] {
+        rt.project.link_signal(link);
+    }
+
+    let room = rt.project.add_room("living_room", "Living Room");
+    let tv_binding = rt.project.binding_of(tv, 1).unwrap();
+    rt.project.assign(room, tv_binding);
+    if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == room) {
+        r.video_sink = Some(tv_binding);
+    }
+
+    // Neither screen is *in* the room — a navigator is wired to the set, not filed under it —
+    // so this is decided by the cable and nothing else.
+    assert_eq!(
+        rt.navigator_of(room),
+        rt.project.binding_of(near, 1),
+        "the screen on the set beats the one two hops away in a rack"
+    );
+}
+
+#[test]
+fn two_rooms_sharing_a_rack_get_a_screen_each() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    for src in [NAV, TV] {
+        rt.load_driver(Manifest::parse(src).unwrap(), Arc::new(Obedient))
+            .unwrap();
+    }
+    let one = rt.add_device("test.tv", "Bedroom TV").unwrap();
+    let two = rt.add_device("test.tv", "Study TV").unwrap();
+    let a = rt.add_device("test.nav", "Screen A").unwrap();
+    let b = rt.add_device("test.nav", "Screen B").unwrap();
+
+    // Both screens reach both sets, equally far. Nothing in the wiring prefers either.
+    for (nav, set, port) in [(a, one, 1), (a, two, 2), (b, one, 1), (b, two, 2)] {
+        rt.project.link_signal(junod::house::project::SignalLink {
+            from_device: nav,
+            from_connection: port,
+            to_device: set,
+            to_connection: if nav == a { 1 } else { 2 },
+        });
+    }
+
+    let mut rooms = Vec::new();
+    for (key, title, set) in [
+        ("bedroom", "Bedroom", one),
+        ("study", "Study", two),
+    ] {
+        let room = rt.project.add_room(key, title);
+        let binding = rt.project.binding_of(set, 1).unwrap();
+        rt.project.assign(room, binding);
+        if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == room) {
+            r.video_sink = Some(binding);
+        }
+        rooms.push(room);
+    }
+
+    let first = rt.navigator_of(rooms[0]).expect("the bedroom finds a screen");
+    let second = rt.navigator_of(rooms[1]).expect("the study finds a screen");
+    // The point of the tie-break: two rooms with the same two options in front of them do not
+    // both take the first one and leave the second screen dark.
+    assert_ne!(
+        first, second,
+        "a tie goes to a screen nobody else is drawing on"
+    );
+}
+
+#[test]
+fn a_screen_nobody_has_plugged_in_yet_still_draws_its_room() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    for src in [NAV, TV] {
+        rt.load_driver(Manifest::parse(src).unwrap(), Arc::new(Obedient))
+            .unwrap();
+    }
+    let tv = rt.add_device("test.tv", "Living Room TV").unwrap();
+    let screen = rt.add_device("test.nav", "OSD").unwrap();
+
+    let room = rt.project.add_room("living_room", "Living Room");
+    let tv_binding = rt.project.binding_of(tv, 1).unwrap();
+    let screen_binding = rt.project.binding_of(screen, 1).unwrap();
+    for b in [tv_binding, screen_binding] {
+        rt.project.assign(room, b);
+    }
+    if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == room) {
+        r.video_sink = Some(tv_binding);
+    }
+
+    // No cable between them — this is a house halfway through being installed, which is every
+    // house at some point. The room still has a screen and the configurator still has something
+    // to arrange, even though the picture cannot reach the set yet.
+    assert_eq!(
+        rt.navigator_of(room),
+        Some(screen_binding),
+        "an unwired screen standing in the room beats reporting no screen at all"
+    );
+}

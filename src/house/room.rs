@@ -13,6 +13,7 @@ use crate::house::project::{BindingId, OverMedia, RoomId};
 use crate::runtime::{Event, Runtime};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Outcome {
@@ -2122,22 +2123,95 @@ impl Runtime {
     /// [`Self::room_navigator`] answers the second and is what the pathfinder wants: a screen in
     /// here, wired so the picture reaches the television. This one answers "whose launcher shows
     /// this room", and a house with a matrix separates the two — one Pi in a rack, its picture
-    /// routed to four rooms, and every one of those has a navigator without having one in it. So
-    /// the room's own choice wins, then the wired screen in the room, then an unwired one, which
-    /// is a Pi somebody has adopted and not finished plugging in.
+    /// routed to four rooms, and every one of those has a navigator without having one in it.
     ///
-    /// A choice that is no longer a navigator is ignored rather than returned: somebody deleted
-    /// the screen, and answering with a dead binding puts a frame in the configurator that can
-    /// never load.
+    /// Worked out rather than chosen. This was a field somebody set on the room, which meant a
+    /// house with a screen behind every television still had a row asking which one — and the
+    /// answer was the television it was plugged into every time. The wiring already knows: the
+    /// nearest navigator by the same pathfinder that solves every other signal in this house, so
+    /// a screen on the box wired straight to the set beats the same model sitting in a rack four
+    /// hops away through a matrix.
+    ///
+    /// Two rooms that could draw on the same screen take one each where there is a second to take,
+    /// so a pair of Pis in a rack feeding a pair of rooms does not leave one of them idle while
+    /// both rooms queue for the other.
+    ///
+    /// Which means this cannot be answered for one room alone: "is that screen spoken for" is a
+    /// question about every other room's answer, and answering it per-room independently gave two
+    /// rooms the same screen — each one stepping off the first candidate because the *other* room
+    /// was assumed to want it. So the whole house is assigned in one pass, in project room order,
+    /// and this returns the one row it was asked about. Deterministic, and no room's answer
+    /// depends on being asked first.
     pub fn navigator_of(&self, room: RoomId) -> Option<BindingId> {
-        let is_navigator =
-            |b: BindingId| self.project.binding(b).is_some_and(|x| x.proxy_type == "navigator");
-        let here = self.project.room(room)?;
-        if let Some(chosen) = here.navigator.filter(|b| is_navigator(*b)) {
-            return Some(chosen);
+        self.navigators_by_room().remove(&room)
+    }
+
+    /// Every room's screen, decided together. See [`Self::navigator_of`].
+    fn navigators_by_room(&self) -> BTreeMap<RoomId, BindingId> {
+        let mut claimed: Vec<BindingId> = Vec::new();
+        let mut out = BTreeMap::new();
+        for here in &self.project.rooms {
+            let mut ranked = self.navigator_distances(here.id);
+            // Distance first, then binding id — the id only to break a tie the wiring cannot, so
+            // that the same house always answers the same way rather than however the device list
+            // happened to be ordered.
+            ranked.sort_by_key(|(binding, hops)| (*hops, *binding));
+            // Sharing is legitimate — one Pi feeding four rooms is the case the matrix exists for
+            // — so a room whose every candidate is claimed still gets its nearest rather than
+            // nothing.
+            let Some(pick) = ranked
+                .iter()
+                .find(|(binding, _)| !claimed.contains(binding))
+                .or_else(|| ranked.first())
+                .map(|(binding, _)| *binding)
+            else {
+                continue;
+            };
+            claimed.push(pick);
+            out.insert(here.id, pick);
         }
-        self.room_navigator(room)
-            .or_else(|| here.bindings.iter().copied().find(|b| is_navigator(*b)))
+        out
+    }
+
+    /// Every navigator in the house that could draw this room, and how far away it is.
+    ///
+    /// The whole house, not this room's own bindings: a matrix feeding four rooms off one Pi is
+    /// the case where the right screen is standing somewhere else entirely.
+    ///
+    /// A screen in the room that the picture cannot reach is still a candidate, ranked behind
+    /// every one that routes. That is a Pi somebody has adopted and not finished plugging in, and
+    /// it is the whole of what a fresh house looks like — dropping it left a room with a screen
+    /// standing in it reporting no screen at all, which takes the arranging tab away at exactly
+    /// the moment somebody is trying to set it up.
+    fn navigator_distances(&self, room: RoomId) -> Vec<(BindingId, usize)> {
+        let sink_device = self
+            .room_video_sink(room)
+            .and_then(|sink| self.project.binding(sink))
+            .map(|display| display.device);
+        let here = self
+            .project
+            .room(room)
+            .map(|r| r.bindings.clone())
+            .unwrap_or_default();
+        self.project
+            .devices
+            .iter()
+            .flat_map(|device| self.project.bindings_of(device.id))
+            .filter(|binding| binding.proxy_type == "navigator")
+            .filter_map(|binding| {
+                // A screen built into the television it draws has no cable to solve and is as
+                // close as anything gets — see `video_source_connected`, which makes the same
+                // exception for the same reason.
+                if sink_device.is_some_and(|sink| self.same_device_family(sink, binding.device)) {
+                    return Some((binding.id, 0));
+                }
+                match path::route(self, binding.device, room, Signal::Video) {
+                    Ok(plan) => Some((binding.id, plan.hops.len())),
+                    Err(_) if here.contains(&binding.id) => Some((binding.id, usize::MAX)),
+                    Err(_) => None,
+                }
+            })
+            .collect()
     }
 
     /// Everything this room can be switched to, in the order somebody would be offered them.
