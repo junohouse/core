@@ -19,8 +19,32 @@ import type {
 } from "./types";
 import { enrolmentForm } from "../lib/people";
 
-async function json<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(path, init);
+/** How long a request gets before it is treated as wedged rather than slow.
+ *
+ *  Nothing on this surface is meant to take long: the work that genuinely does — a bridge
+ *  probe, a pairing wait, a light list — is a job the controller answers for separately, see
+ *  `awaitJob`. So a request still open after thirty seconds is not working, and a `fetch` has
+ *  no ceiling of its own: it waits for as long as the socket stays open, which is for ever if
+ *  nothing on the other end ever writes.
+ *
+ *  What that cost: a panel that spins for the rest of the afternoon, and on the connections
+ *  canvas something worse — it dims itself and stops taking the pointer while a write is in
+ *  flight, so a wedged POST left a canvas greyed out and dead until the page was reloaded. The
+ *  cause of that one is fixed (`useHouseEvents` no longer takes a socket per pane), but a
+ *  gesture whose failure mode is "the pane never comes back" should not depend on that.
+ */
+const PATIENCE = 30_000;
+
+async function json<T>(path: string, init?: RequestInit, patience = PATIENCE): Promise<T> {
+  let r: Response;
+  try {
+    // Native rather than an `AbortController` and a timer: same thing, three fewer lines.
+    r = await fetch(path, { ...init, signal: AbortSignal.timeout(patience) });
+  } catch (e) {
+    // `TimeoutError: signal timed out` names neither the request nor the ceiling.
+    if ((e as Error)?.name !== "TimeoutError") throw e;
+    throw new Error(`${path} did not answer inside ${patience / 1_000}s`);
+  }
   if (!r.ok) {
     // The body, when there is one. A 502 from the configurator's proxy says which controller
     // address it could not reach, and that sentence is the whole answer — `/project: 502` on
@@ -367,7 +391,8 @@ const upload = <T>(path: string, file: File | Blob) =>
     method: "POST",
     headers: { "content-type": "application/octet-stream" },
     body: file,
-  });
+    // A house archive over a phone's hotspot is minutes of honest work, not a wedged socket.
+  }, 10 * 60_000);
 
 /**
  * Wait for a job the controller started, and hand back what it produced.
