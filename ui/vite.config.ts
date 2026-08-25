@@ -73,7 +73,7 @@ export default defineConfig({
        "/adapter", "/adapters", "/device", "/group", "/scene", "/position", "/suggestions",
        "/export", "/import", "/job", "/artwork", "/apps", "/connections", "/floorplan",
        "/world-model", "/house-settings", "/testing-mode", "/geocode", "/events", "/logs",
-       "/log-levels",
+       "/log-levels", "/history",
        "/memory", "/memories", "/notifications",
        // The People page: the household, its credentials, and the phones paired to it.
        // `/access-codes` was missing until the page was split into tabs and somebody looked

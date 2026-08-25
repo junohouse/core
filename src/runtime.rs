@@ -228,6 +228,22 @@ pub enum Journalled {
         args: Args,
         cause: Cause,
     },
+    /// What a room ended up on: which source it is watching, whether it is on at all.
+    ///
+    /// A room's own state has always lived in memory and nowhere else, so "what was the living
+    /// room watching on Sunday" had no answer — the field is wiped on every restart, and the
+    /// binding-level rows underneath it say a receiver switched input without saying the room
+    /// resolved to the Roku. This is the resolved fact, which is the one worth keeping and the
+    /// one the assistant and the miner can use.
+    ///
+    /// Deliberately not the route it took to get there. That is a diagnostic with a different
+    /// lifetime and it goes to the log ring — see `Runtime::room_command`.
+    RoomState {
+        room: crate::house::project::RoomId,
+        key: String,
+        value: Value,
+        cause: Cause,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1168,6 +1184,34 @@ impl Runtime {
         }
         self.journal.push_back(Journalled::State {
             binding,
+            key: key.to_string(),
+            value: value.clone(),
+            cause: self.cause,
+        });
+    }
+
+    /// Keep what a room resolved to. See [`Journalled::RoomState`].
+    ///
+    /// Only worth a row when it moved: a room told to watch what it is already watching is not a
+    /// second thing happening, and writing it anyway would fill the history with the same answer
+    /// every time somebody pressed a button that changed nothing.
+    pub(crate) fn journal_room_state(
+        &mut self,
+        room: crate::house::project::RoomId,
+        key: &str,
+        value: &Value,
+    ) {
+        if self.testing_mode() {
+            return;
+        }
+        if self.room_state(room).get(key) == Some(value) {
+            return;
+        }
+        if self.journal.len() >= MAX_JOURNAL {
+            self.journal.pop_front();
+        }
+        self.journal.push_back(Journalled::RoomState {
+            room,
             key: key.to_string(),
             value: value.clone(),
             cause: self.cause,

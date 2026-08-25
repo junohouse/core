@@ -27,10 +27,12 @@ fn journal(rt: &mut junod::runtime::Runtime) -> Vec<(u32, String, serde_json::Va
                 cause,
             } => Some((binding, key, value, cause)),
             // This helper is about values over time; an event has none. `recorded_events` below
-            // is the one that looks at those.
+            // is the one that looks at those. A room's own row is keyed by a room rather than a
+            // binding and does not fit this shape either.
             Journalled::Fired { .. }
             | Journalled::Failed { .. }
-            | Journalled::Notification { .. } => None,
+            | Journalled::Notification { .. }
+            | Journalled::RoomState { .. } => None,
         })
         .collect()
 }
@@ -360,4 +362,87 @@ fn a_file_written_by_the_previous_schema_still_opens() {
     assert!(store.reached(4, "on", &json!(true), 0).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a room resolved to, kept — see `Journalled::RoomState`.
+///
+/// The room's own state lived in memory and nowhere else, so "what was the living room watching"
+/// had no answer at all: the field is wiped on restart, and the binding rows underneath it say a
+/// receiver switched input without saying the room resolved to the Roku.
+#[test]
+fn what_a_room_ended_up_on_is_kept() {
+    let dir = std::env::temp_dir().join(format!("juno-roomhist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir).unwrap();
+
+    store
+        .record(&[
+            Journalled::RoomState {
+                room: 1,
+                key: "video_source".into(),
+                value: json!(7),
+                cause: Cause::PERSON,
+            },
+            Journalled::State {
+                binding: 4,
+                key: "on".into(),
+                value: json!(true),
+                cause: Cause::PERSON,
+            },
+        ])
+        .unwrap();
+
+    // One feed, both kinds of row, newest first — a room resolving its source and the binding
+    // that moved underneath it are one story, and reading them as two lists is how somebody
+    // reconstructs the order by hand.
+    let feed = store.house_history(10).unwrap();
+    assert_eq!(feed.len(), 2, "both rows are in the house's history");
+
+    let room_row = feed
+        .iter()
+        .find(|r| r.kind == "room")
+        .expect("the room's own row is there");
+    assert_eq!(room_row.room, Some(1));
+    assert_eq!(room_row.value, Some(json!(7)));
+    // A room row is about a room, so it names no binding — and the reverse for a state row.
+    assert_eq!(room_row.binding, None, "a room row is not about a binding");
+    let state_row = feed.iter().find(|r| r.kind == "state").unwrap();
+    assert_eq!(state_row.binding, Some(4));
+    assert_eq!(state_row.room, None, "a binding row is not about a room");
+
+    // It is history like any other: the same retention window takes it away.
+    assert_eq!(store.event_count().unwrap(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_room_told_to_do_what_it_is_already_doing_is_not_a_second_row() {
+    let mut hall = Hall::build(0);
+    hall.rt.set_room_state(hall.room, "on", json!(true));
+    let first = hall.rt.take_journal().len();
+    hall.rt.set_room_state(hall.room, "on", json!(true));
+    let again = hall.rt.take_journal().len();
+
+    assert!(first > 0, "the room coming on is worth a row");
+    assert_eq!(
+        again, 0,
+        "saying it again is not a second thing happening, and would fill history with one answer"
+    );
+}
+
+/// The plumbing this file writes to itself is not history. `volume_owner` names the binding a
+/// level was sent to and `last_*` is a restore hint — neither is a fact anybody asks about later.
+#[test]
+fn a_rooms_own_bookkeeping_stays_out_of_history() {
+    let mut hall = Hall::build(0);
+    hall.rt
+        .set_room_state(hall.room, "volume_owner", json!(4));
+    hall.rt
+        .set_room_state(hall.room, "last_video_source", json!(7));
+    assert!(
+        hall.rt.take_journal().is_empty(),
+        "bookkeeping is not something the house did"
+    );
 }

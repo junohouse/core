@@ -55,6 +55,25 @@ pub struct Store {
     history: Connection,
 }
 
+/// One row of the house's durable history, whatever it was about.
+///
+/// `binding` and `room` are each null on the rows that are not about one — a state change names a
+/// binding, a room resolving its source names a room, and a rule firing names neither.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HistoryRow {
+    pub at: i64,
+    pub binding: Option<BindingId>,
+    pub room: Option<crate::house::project::RoomId>,
+    /// `state` | `event` | `fired` | `room`.
+    pub kind: String,
+    pub key: Option<String>,
+    pub value: Option<Value>,
+    /// `person` | `automation` | `device`, when it was recorded. See `runtime::Cause`.
+    pub cause: Option<String>,
+    /// Which rule, when one is responsible.
+    pub actor: Option<i64>,
+}
+
 /// Something somebody asked the house for, and how it went.
 #[derive(Debug, Clone, Default)]
 pub struct Intent {
@@ -647,12 +666,22 @@ impl Store {
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for (column, ty) in [("cause", "TEXT"), ("actor", "INTEGER")] {
+        // `room` joins them on the same terms: a row about a room rather than about one of its
+        // bindings. Which is why `binding` was already nullable — a room's resolved source is a
+        // fact about the room, and filing it under whichever box happened to win would make
+        // "what was the living room watching" a question about a device.
+        //
+        // In `events` rather than a table of its own so the house's history stays one thing: one
+        // query for a feed, one retention window, one pipe in. A second table would have bought
+        // a merge-and-sort in front of every reader.
+        for (column, ty) in [("cause", "TEXT"), ("actor", "INTEGER"), ("room", "INTEGER")] {
             if !columns.iter().any(|c| c == column) {
                 self.history
                     .execute(&format!("ALTER TABLE events ADD COLUMN {column} {ty}"), [])?;
             }
         }
+        self.history
+            .execute_batch("CREATE INDEX IF NOT EXISTS events_room ON events (room, at);")?;
 
         let found: Option<i64> = self
             .config
@@ -1497,6 +1526,28 @@ impl Store {
                         )?;
                         written += 1;
                     }
+                    Journalled::RoomState {
+                        room,
+                        key,
+                        value,
+                        cause,
+                    } => {
+                        // `binding` stays NULL and `room` carries it — the same row shape, so a
+                        // feed over the house is one query rather than a merge.
+                        self.history.execute(
+                            "INSERT INTO events (at, binding, room, kind, key, value, cause, actor)
+                             VALUES (?1, NULL, ?2, 'room', ?3, ?4, ?5, ?6)",
+                            params![
+                                at,
+                                room,
+                                key,
+                                value.to_string(),
+                                cause.tag(),
+                                cause.actor()
+                            ],
+                        )?;
+                        written += 1;
+                    }
                 }
             }
             Ok(())
@@ -1538,6 +1589,33 @@ impl Store {
             .filter_map(std::result::Result::ok)
             .map(|(at, key, v)| (at, key, serde_json::from_str(&v).unwrap_or(Value::Null)))
             .collect())
+    }
+
+    /// The whole house's history, newest first — rooms and bindings in one feed.
+    ///
+    /// One query rather than a merge, which is the reason a room's rows live in `events` beside
+    /// everything else. `binding` and `room` are each null on the rows that are not about one, so
+    /// a reader can tell what a row is about without a second lookup.
+    pub fn house_history(&self, limit: usize) -> Result<Vec<HistoryRow>> {
+        let mut stmt = self.history.prepare(
+            "SELECT at, binding, room, kind, key, value, cause, actor FROM events \
+             ORDER BY at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(HistoryRow {
+                at: r.get(0)?,
+                binding: r.get(1)?,
+                room: r.get(2)?,
+                kind: r.get(3)?,
+                key: r.get(4)?,
+                value: r
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|v| serde_json::from_str(&v).ok()),
+                cause: r.get(6)?,
+                actor: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
     /// How often a binding reached a value, over a window of days.

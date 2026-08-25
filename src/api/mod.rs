@@ -4177,6 +4177,55 @@ fn route(
             json!({ "activity": rows })
         }
 
+        // The whole house's history, newest first — what happened, as opposed to `GET /logs`,
+        // which is what the controller observed while doing it. Rooms and bindings in one feed,
+        // because "the living room went to the Roku and its receiver switched input" is one story
+        // and reading it as two lists is how somebody reconstructs the order by hand.
+        //
+        // Names are resolved here rather than in the browser: a row is about a binding id, and a
+        // feed of four hundred of them would otherwise make the page join every one against the
+        // project itself.
+        ("GET", "/history") => {
+            let Some(store) = store else {
+                return json!({ "error": "no store" });
+            };
+            let limit = param("limit")
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(500)
+                .min(5_000);
+            let (rt, store) = (rt.lock(), store.lock());
+            match store.house_history(limit) {
+                Ok(rows) => json!({
+                    "history": rows.iter().map(|row| {
+                        let binding = row.binding.and_then(|b| rt.project.binding(b));
+                        let device = binding.and_then(|b| rt.project.device(b.device));
+                        json!({
+                            "at": row.at,
+                            "kind": row.kind,
+                            "key": row.key,
+                            "value": row.value,
+                            "cause": row.cause,
+                            "actor": row.actor,
+                            "binding": row.binding,
+                            "room": row.room,
+                            // What to call it: the device and, where a device has more than one
+                            // binding, which of them. A room row names the room.
+                            "subject": match (device, row.room.and_then(|r| rt.project.room(r))) {
+                                (Some(device), _) => match binding {
+                                    Some(b) if b.name != device.name =>
+                                        format!("{} · {}", device.name, b.name),
+                                    _ => device.name.clone(),
+                                },
+                                (None, Some(room)) => room.title.clone(),
+                                (None, None) => "House".to_string(),
+                            },
+                        })
+                    }).collect::<Vec<_>>(),
+                }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+
         ("GET", "/suggestions/unreviewed") => {
             let Some(store) = store else {
                 return json!({ "error": "no store" });

@@ -252,7 +252,17 @@ impl Runtime {
 
     /// Public for the same reason [`Runtime::set_state`] is: a test that needs a room already on
     /// should not have to solve a route through a rack it does not care about to get there.
+    ///
+    /// Every room-state write in the house goes through here, which is why the durable record is
+    /// taken here and not at the nine call sites above it: one of them would have been forgotten,
+    /// and a history missing the one command nobody thought about is worse than no history.
     pub fn set_room_state(&mut self, room: RoomId, key: &str, value: Value) {
+        // What the room resolved to, kept. Not the plumbing beside it: `volume_owner` names the
+        // binding a level was sent to, and `last_*` is a restore hint this file writes to itself
+        // — neither is a fact about the house that anybody, or anything, would ask about later.
+        if !key.starts_with("last_") && key != "volume_owner" {
+            self.journal_room_state(room, key, &value);
+        }
         self.rooms
             .entry(room)
             .or_default()
