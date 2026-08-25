@@ -1042,7 +1042,52 @@ impl Runtime {
 
     /// Run a room command. The single entry point for keypads, the UI, automations, and the
     /// assistant.
+    ///
+    /// Wrapped so the route it took is written down. `Outcome::steps` has always held the devices
+    /// a room command touched, in order, and it was handed to the caller and then dropped — so
+    /// "why did the bedroom end up on the wrong input" was answerable only by whoever happened to
+    /// be holding the response. It goes to the log ring, at debug, because it is a diagnostic:
+    /// what the controller did on the way to an answer. What the room *ended up on* is a
+    /// different fact with a different lifetime, and is not this.
     pub fn room_command(
+        &mut self,
+        room: RoomId,
+        command: &str,
+        args: &Args,
+    ) -> Result<Outcome, String> {
+        let result = self.run_room_command(room, command, args);
+        let title = self
+            .project
+            .room(room)
+            .map(|r| r.title.clone())
+            .unwrap_or_else(|| format!("room {room}"));
+        match &result {
+            Ok(outcome) if !outcome.steps.is_empty() => crate::log::line(
+                None,
+                tracing::Level::DEBUG,
+                &format!(
+                    "{title}: {command} via {}{}",
+                    outcome.steps.join(" → "),
+                    match outcome.problems.is_empty() {
+                        true => String::new(),
+                        // The half that says why it is not what somebody expected — a set that
+                        // would not take `info`, a box another room is holding.
+                        false => format!(" — {}", outcome.problems.join("; ")),
+                    }
+                ),
+            ),
+            // A command that touched nothing is not worth a line; one that could not run is.
+            Err(why) => crate::log::line(
+                None,
+                tracing::Level::DEBUG,
+                &format!("{title}: {command} did not run — {why}"),
+            ),
+            Ok(_) => {}
+        }
+        result
+    }
+
+    fn run_room_command(
         &mut self,
         room: RoomId,
         command: &str,
