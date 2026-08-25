@@ -209,3 +209,74 @@ fn a_wired_port_will_not_change_under_the_cable() {
         "and nothing changed"
     );
 }
+
+const TAGGED: &str = r#"
+[driver]
+id = "test.tagged"
+name = "Tagged"
+version = "1.0.0"
+runtime = "declarative"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+
+[[control]]
+id = 1
+kind = "tcp"
+name = "Security protocol"
+port = 12345
+
+[[control]]
+id = 2
+kind = "mqtt"
+name = "Automation protocol"
+port = 8883
+tls = true
+
+[[property]]
+name = "Address"
+type = "string"
+required = true
+
+[[property]]
+name = "Token"
+type = "password"
+required = true
+connection = 1
+
+[[property]]
+name = "Client certificate"
+type = "password"
+required = true
+connection = 2
+"#;
+
+/// A field that belongs to the other way in is not shown, and not counted as unfinished.
+///
+/// Both halves matter. Five fields of which two are dead, with no way to tell which, is the
+/// same bug as a slider that does nothing — and a panel flagged as needing a certificate it
+/// will never present hangs a warning off the tree that nobody can ever clear.
+#[test]
+fn a_property_belongs_to_the_way_in_that_needs_it() {
+    let mut rt = rt_with(&[TAGGED]);
+    let d = rt.add_device("test.tagged", "Panel").expect("adds");
+    let manifest = rt.manifest_of(d).expect("its manifest").clone();
+
+    let names = |c: Option<u32>| {
+        manifest
+            .properties_for(c)
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+    };
+
+    // Untagged applies either way; each tagged one only to its own.
+    assert_eq!(names(Some(1)), ["Address", "Token"]);
+    assert_eq!(names(Some(2)), ["Address", "Client certificate"]);
+
+    // Nobody has said yet, so nothing can be ruled out. That is the honest answer while the
+    // question is open, and it is every device of every single-connection driver.
+    assert_eq!(names(None), ["Address", "Token", "Client certificate"]);
+}

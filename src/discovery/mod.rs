@@ -426,7 +426,17 @@ fn drive(
             return Err("cancelled".into());
         }
         let response = ask(request)?;
+        // Which way in was chosen survives every turn of the conversation.
+        //
+        // Core put it in the seed and a driver returns whatever state it likes, so without
+        // this it is gone after the first step — and a flow that branched on it at the start
+        // would take the other branch on the second screen. It is core's field, so core keeps
+        // it rather than asking every driver to carry it through.
+        let chose = session.state.get("connection").cloned();
         session.state = response.state.unwrap_or(Value::Null);
+        if let (Some(c), Some(obj)) = (chose, session.state.as_object_mut()) {
+            obj.entry("connection").or_insert(c);
+        }
         let step = response
             .step
             .ok_or_else(|| format!("`{}` has no setup flow", session.driver_id))?;

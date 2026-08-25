@@ -8765,9 +8765,12 @@ fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<St
         return Vec::new();
     };
     let answered = rt.project.resolved_properties(device.id);
+    // Only what this device's own way in needs. A panel on the security protocol is not
+    // unfinished for want of a client certificate it will never present, and flagging it would
+    // hang a warning off the tree that nobody can clear.
     let mut missing: Vec<String> = manifest
-        .property
-        .iter()
+        .properties_for(device.connection)
+        .into_iter()
         .filter(|p| {
             p.required
                 && match answered.get(&p.name) {
