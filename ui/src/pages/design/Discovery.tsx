@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { Info, Plus, Router, Wifi } from "lucide-react";
 import { api, type AdapterNode, type DriverCandidate, type Sighting } from "../../api";
 import { activate, useHouseEvents } from "../../lib/ui";
-import { Twisty } from "../../components/icons";
+import { classIcon, Twisty } from "../../components/icons";
 import { Tip, useDialog } from "../../components/Dialogs";
 
 /** Kilobytes, so "how big is this download" is answerable at a glance. */
@@ -229,11 +229,12 @@ export function DiscoveryPanel({
                      onDragStart={(e) =>
                        e.dataTransfer.setData("text/plain", `zbnode:${n.coordinator}:${n.node}`)}>
                   <Twisty />
-                  <span className="tw-ic">
-                    <span className={"dot " + (n.online ? "near" : "far")} />
-                  </span>
+                  {/* A node reports its own class, so it has always been able to say what it
+                      is — and said it in a text column instead. */}
+                  <span className="tw-ic">{classIcon(n.kind)}</span>
                   <span className="tw-label">{n.name}</span>
-                  <span className="tw-meta">{n.kind}</span>
+                  <i className={"dot " + (n.online ? "near" : "far")}
+                     aria-label={n.online ? "online" : "not answering"} />
                 </div>
               ))}
             </>
@@ -299,13 +300,24 @@ export function DiscoveryPanel({
            onDragStart={(e) => driverId &&
              e.dataTransfer.setData("text/plain", `found:${driverId}@${s.address}`)}>
         <Twisty />
+        {/* What it is, not that it is. The dot said only "installed or not" and every row
+            carried the same one, so a page of finds looked like a page of identical things —
+            when half the point of a survey is seeing at a glance that the new arrival is a
+            television. Drawn from the class of whichever driver would claim it, so the mark
+            here is the mark it keeps in the tree once it is added. */}
         <span className="tw-ic">
-          <span className={"dot " + (s.installed ? "near" : "far")} />
+          {s.kind
+            ? classIcon(s.kind)
+            : <span className={"dot " + (s.installed ? "near" : "far")} />}
         </span>
         {/* No address column. It is the least useful thing on the row and it was taking the
             width from the one thing that tells two bridges apart — what they are called. It
             is on the Info dialog, where somebody looking for it will look. */}
         <span className="tw-label">{cleanName(s.name)}</span>
+        {/* Whether it is already here, which the icon used to carry and can no longer. Same
+            dot as the Items list, in the same place. */}
+        {s.kind && <i className={"dot " + (s.installed ? "near" : "far")}
+                      aria-label={s.installed ? "installed" : "needs fetching"} />}
 
         <span className="tw-acts">
           {/* The slot is held open when there is nothing to add, so Info sits in the same place

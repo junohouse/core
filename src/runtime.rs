@@ -370,6 +370,8 @@ const POLL_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub struct Runtime {
     pub proxies: ProxyRegistry,
+    /// Packages in the driver directory that would not load — see [`Runtime::unloadable`].
+    unloadable: Vec<String>,
     pub project: Project,
     /// A driver changed the project and nothing has written it out yet.
     ///
@@ -714,6 +716,7 @@ impl Runtime {
         // to remember, discovered by a log page that stayed blank. It is idempotent.
         crate::log::init();
         Runtime {
+            unloadable: Vec::new(),
             proxies,
             stated: BTreeMap::new(),
             project: Project::default(),
@@ -1868,6 +1871,17 @@ impl Runtime {
         events
     }
 
+    /// Packages in the driver directory that would not load, by file name.
+    ///
+    /// Kept because a failure here is invisible to everything downstream: a package that does
+    /// not parse contributes no driver, so every later question — is anything out of date, is
+    /// this house complete — is answered over a set it was silently dropped from. See
+    /// `api::check_for_updates`, which reported that every installed driver was current on a
+    /// controller that had just failed to load both of them.
+    pub fn unloadable(&self) -> &[String] {
+        &self.unloadable
+    }
+
     /// Install every `.junodrv` in a directory. Returns what loaded and what did not.
     pub fn install_dir(
         &mut self,
@@ -1875,6 +1889,7 @@ impl Runtime {
         origin: &str,
     ) -> (Vec<String>, Vec<String>) {
         let (mut loaded, mut failed) = (Vec::new(), Vec::new());
+        self.unloadable.clear();
         let Ok(entries) = std::fs::read_dir(dir) else {
             return (loaded, failed);
         };
@@ -1929,7 +1944,12 @@ impl Runtime {
             }
             match self.install_package(&path, origin) {
                 Ok(id) => loaded.push(id),
-                Err(e) => failed.push(format!("{}: {e}", path.display())),
+                Err(e) => {
+                    self.unloadable.push(
+                        path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                    );
+                    failed.push(format!("{}: {e}", path.display()));
+                }
             }
         }
 
@@ -1972,7 +1992,12 @@ impl Runtime {
         for path in dirs {
             match self.install_unpacked(&path) {
                 Ok(id) => loaded.push(id),
-                Err(e) => failed.push(format!("{}: {e:#}", path.display())),
+                Err(e) => {
+                    self.unloadable.push(
+                        path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                    );
+                    failed.push(format!("{}: {e:#}", path.display()));
+                }
             }
         }
 

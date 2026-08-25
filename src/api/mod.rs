@@ -7684,7 +7684,24 @@ fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
         (rt.driver_dir(), wanted)
     };
     if wanted.is_empty() {
-        tracing::info!("every installed driver is the build the {channel:?} catalog offers");
+        // Said over what actually loaded, and only over that.
+        //
+        // A package that will not parse contributes no driver, so this check was answering
+        // about a set the failures had been silently dropped from — a controller that had just
+        // failed to load both of its packages reported that every installed driver was
+        // current, which is true of an empty set and worthless. The errors were three lines
+        // higher and this line read as the verdict on them.
+        let stuck = rt.lock().unloadable().to_vec();
+        if stuck.is_empty() {
+            tracing::info!("every installed driver is the build the {channel:?} catalog offers");
+        } else {
+            tracing::warn!(
+                "{} package(s) here will not load, so nothing can be said about whether they \
+                 are current: {}",
+                stuck.len(),
+                stuck.join(", ")
+            );
+        }
         return;
     }
 

@@ -990,6 +990,10 @@ export type Sighting = {
   port?: number;
   /** A driver already installed that claims this — nothing to fetch. */
   installed: string | null;
+  /** What this would be, as a device class — of whichever driver the row would use. Resolved
+   *  by core, because only core holds the manifests: a page can see a driver id and not that
+   *  the thing behind it is a television. Empty when nothing claims it. */
+  kind?: string;
   candidates: DriverCandidate[];
   /** What the device announced about itself: an SDDP announcement's fields, or an mDNS TXT.
    *  Here so an unclaimed row is still useful, because these are the fields a match rule is

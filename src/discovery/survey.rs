@@ -45,6 +45,14 @@ pub struct Sighting {
     pub port: u16,
     /// A driver already installed that claims this. Nothing to fetch.
     pub installed: Option<String>,
+    /// What this would be, as a device class — a proxy name.
+    ///
+    /// Of the driver the row would actually use: the installed one that claims it, else the
+    /// first candidate. So a row can be drawn as what it is rather than as a dot, and the same
+    /// mark it will have in the tree the moment it is added. Empty when nothing claims it,
+    /// which is exactly the row that has nothing to say about itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     /// Certified drivers that claim it but are not installed yet.
     pub candidates: Vec<Candidate>,
     /// Exactly what the device said about itself, when it said anything.
@@ -1167,6 +1175,29 @@ impl Runtime {
             }
             sighting.candidates = by_package.into_iter().map(|(_, c)| c).collect();
         }
+        // What the row will be drawn as: the class of whichever driver it would actually use.
+        //
+        // Resolved here rather than in the browser because only core holds the manifests — a
+        // page can see a driver id and not that the thing behind it is a television. The same
+        // answer the catalog gives, so a row keeps its mark from the moment it is found to
+        // after it is added.
+        sighting.kind = sighting
+            .installed
+            .as_deref()
+            .and_then(|id| self.manifest_of_driver(id))
+            .and_then(|m| m.kind().map(str::to_string))
+            .or_else(|| {
+                // A candidate is by definition *not* installed, so there is no manifest here
+                // to ask — the index row is where its class comes from, which is exactly why
+                // `kind` is carried there.
+                let first = sighting.candidates.first()?;
+                matches
+                    .iter()
+                    .find(|e| e.id == first.driver_id)
+                    .and_then(|e| e.kind.clone())
+            })
+            .unwrap_or_default();
+
         sighting
     }
 }
