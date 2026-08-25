@@ -179,6 +179,32 @@ fn declared_port(rt: &Runtime, device: DeviceId) -> Option<u16> {
         .or_else(|| transport_for(rt, device).and_then(|t| t.port))
 }
 
+/// Whether the connection this device dials presents a client certificate.
+///
+/// Read off a manifest rather than a second transport flag: a driver that presents a client
+/// certificate has to have somewhere to keep one, so declaring the property *is* the
+/// declaration. A Caséta bridge does and must; a Hue bridge does not — it wants ordinary TLS
+/// with a self-signed certificate.
+///
+/// Which manifest, though, is the bridge's for anything behind one. A Caséta Pico dials the
+/// same mutual-TLS port its bridge does, with the same certificate — which it already has,
+/// since `resolved_properties` hands a child its parent's. Asking only the child's own
+/// manifest meant it presented none, and the bridge answered `BadCertificate` on the first
+/// write: the same inheritance the address, the port and the connection itself already have,
+/// missing from the one field that decides whether any of them can be used.
+fn wants_client_cert(rt: &Runtime, device: DeviceId) -> bool {
+    let declares = |device: DeviceId| {
+        rt.manifest_of(device)
+            .is_some_and(|m| m.property.iter().any(|p| p.name == "Client certificate"))
+    };
+    declares(device)
+        || rt
+            .project
+            .device(device)
+            .and_then(|d| d.parent)
+            .is_some_and(declares)
+}
+
 /// The connection this device is reached over: its own, or the bridge's it hangs behind.
 ///
 /// Only a dialled one — a patched connection is an emitter or a relay somebody wired, and
@@ -329,13 +355,7 @@ impl Io {
         // is a device somebody expects to talk to over one. The HTTP path defaults differently —
         // see `base_for`.
         let port = declared_port(rt, device).unwrap_or(23);
-        // Whether this driver does mutual TLS is read off its manifest rather than a second
-        // transport flag: a driver that presents a client certificate has to have somewhere to
-        // keep one, so declaring the property *is* the declaration. A Caséta bridge does and
-        // must; a Hue bridge does not — it wants ordinary TLS with a self-signed certificate.
-        let wants_cert = rt
-            .manifest_of(device)
-            .is_some_and(|m| m.property.iter().any(|p| p.name == "Client certificate"));
+        let wants_cert = wants_client_cert(rt, device);
 
         let secure = match (transport.is_some_and(|t| t.tls), wants_cert) {
             (false, _) => Secure::No,
@@ -709,6 +729,100 @@ mod tests {
         let reply = line.read_available(Duration::from_millis(1500));
         assert!(reply.contains("reply"), "heard {reply:?}");
         server.join().unwrap();
+    }
+
+    /// A bridge that pairs, and something behind it that dials the bridge's own port.
+    const PAIRS: &str = r#"
+[driver]
+id = "test.pairing_bridge"
+name = "Pairing bridge (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "bridge"
+primary = true
+
+[[property]]
+name = "Address"
+type = "string"
+
+[[property]]
+name = "Client certificate"
+type = "password"
+
+[[property]]
+name = "Client key"
+type = "password"
+"#;
+
+    const BEHIND_IT: &str = r#"
+[driver]
+id = "test.paired_child"
+name = "Paired child (test)"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "builtin"
+parent = "test.pairing_bridge"
+
+[[proxy]]
+id = 1
+type = "light"
+primary = true
+
+[[control]]
+id = 1
+kind = "network"
+name = "Secure"
+port = 8081
+tls = true
+"#;
+
+    struct Nothing;
+    impl driver_sdk::host::DriverModule for Nothing {
+        fn on_command(
+            &self,
+            _i: &mut driver_sdk::host::Instance,
+            _p: driver_sdk::LocalId,
+            _c: &str,
+            _a: &driver_sdk::host::Args,
+        ) -> Vec<driver_sdk::host::HostCall> {
+            Vec::new()
+        }
+    }
+
+    /// The bug this pins: a Caséta Pico dials its bridge's mutual-TLS port, on the certificate
+    /// its bridge was issued — which it inherits, like the address and the port. Deciding
+    /// whether to present one from the *child's* manifest meant it presented none, and the
+    /// bridge closed the first write with `BadCertificate`.
+    #[test]
+    fn something_behind_a_bridge_presents_the_certificate_its_bridge_was_issued() {
+        let mut rt = crate::runtime::Runtime::new(
+            driver_sdk::proxy::ProxyRegistry::bundled().expect("bundled proxies parse"),
+        );
+        for source in [PAIRS, BEHIND_IT] {
+            let manifest = crate::driver::manifest::Manifest::parse(source).expect("parses");
+            rt.load_driver(manifest, Arc::new(Nothing)).expect("loads");
+        }
+        let bridge = rt.add_device("test.pairing_bridge", "Bridge").expect("a bridge");
+        let child = rt.add_device("test.paired_child", "Child").expect("a child");
+        rt.set_parent(child, bridge).expect("parented");
+
+        assert!(
+            wants_client_cert(&rt, bridge),
+            "the bridge declares the certificate, so it presents one",
+        );
+        assert!(
+            wants_client_cert(&rt, child),
+            "and so does what hangs behind it, dialling the same port with the same identity",
+        );
+
+        // Not something with no bridge behind it: a Hue bridge wants ordinary TLS, and asking
+        // for a certificate nothing has is how a working device stops connecting.
+        let alone = rt.add_device("test.paired_child", "Orphan").expect("another child");
+        assert!(!wants_client_cert(&rt, alone));
     }
 
     /// Presenting a client certificate is core's job — a bridge's authenticated port refuses
