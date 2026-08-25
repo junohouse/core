@@ -13,11 +13,14 @@ import react from "@vitejs/plugin-react";
  * Its *build*, not its dev server. A dev server cannot be proxied under a path — vite injects
  * its client and module graph at root-absolute URLs, so `/osd/index.html` comes back asking this
  * server for `/src/main.tsx` and gets the configurator's. Serving the bundle is also what
- * production does, so the pane is the same thing in both places. Run `npm run build` in `osd/`
- * to see a change to it here.
+ * production does, so the pane is the same thing in both places. `npm run dev` runs
+ * `fetch-osd.sh` first; run it again by hand to pick up a change to the OSD.
  */
 function osd(): Plugin {
-  const root = resolve(process.env.JUNO_OSD ?? "../../osd/dist");
+  // Inside this repo, never beside it: `fetch-osd.sh` clones the OSD into `build/` and builds
+  // it there, and the container does the same thing into its image. Resolved against this
+  // server's own directory, which is `core/ui`.
+  const root = resolve(process.env.JUNO_OSD ?? "../build/osd/dist");
   const types: Record<string, string> = {
     html: "text/html", js: "text/javascript", css: "text/css", svg: "image/svg+xml",
     json: "application/json", png: "image/png", woff2: "font/woff2",

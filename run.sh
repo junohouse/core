@@ -1,13 +1,13 @@
 #!/bin/bash
 # Start the controller with everything it serves actually current.
 #
-# There are three copies of this project on a developer's disk that can each be out of date on
-# their own: the `junod` binary, the driver packages in `drivers/`, and the configurator bundle
-# in `ui/dist` that `juno-ui` serves. Any one of them being stale looks identical from a
-# browser — a fix that was written, tested, committed and is not running — and an afternoon
-# went into finding that all three were.
+# There are four copies of this project on a developer's disk that can each be out of date on
+# their own: the `junod` binary, the driver packages in `drivers/`, the configurator bundle in
+# `ui/dist` that `juno-ui` serves, and the on-screen display it serves beside it. Any one of
+# them being stale looks identical from a browser — a fix that was written, tested, committed
+# and is not running — and an afternoon went into finding that three of them were.
 #
-# So this builds the bundle, builds the binaries, and runs. Arguments are the controller's:
+# So this builds all of it, builds the binaries, and runs. Arguments are the controller's:
 #
 #   ./run.sh                        # the whole thing: every default below, nothing to remember
 #   ./run.sh --addr 127.0.0.1:7420  # anything passed here overrides the matching default
@@ -32,6 +32,11 @@ export JUNO_LOG="${JUNO_LOG:-junod=debug,juno_ui=debug}"
 # controller says it is up should get the pages that were just built.
 echo "building the configurator…"
 npm --prefix ui run build --silent
+
+# And the on-screen display, which is a fourth copy that can be out of date on its own: the
+# configurator frames it so a room's launcher can be arranged in front of the screen it will
+# appear on. Its own repo, cloned into `build/` — see `fetch-osd.sh`, which never fails hard.
+./fetch-osd.sh
 
 # Bound to every interface by default, because the reason to run this rather than the container
 # is usually a screen somewhere else in the house — see `reachable()` in src/main.rs, which is

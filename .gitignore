@@ -24,6 +24,10 @@ ui/tsconfig.tsbuildinfo
 *.db-wal
 *.db-shm
 
+# The on-screen display, cloned here so the configurator can serve it — see `fetch-osd.sh`.
+# Disposable: delete it and the next run clones it again.
+/build
+
 # Packaged drivers are built from source, not tracked. Drivers themselves now live in their
 # own repos under Juno-Certified-Drivers; this is only where a local `junod pack` puts them.
 /dist

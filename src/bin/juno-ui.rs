@@ -40,8 +40,8 @@
 //!   JUNO_LISTEN   where to listen             (default 127.0.0.1:7421)
 //!   JUNO_CORE     the controller              (default http://127.0.0.1:7420)
 //!   JUNO_UI       the configurator build dir  (default ui/dist, like junod's own defaults)
-//!   JUNO_OSD      the on-screen display build   (default ../osd/dist — the sibling checkout;
-//!                 the image builds one and sets this, see core/Dockerfile)
+//!   JUNO_OSD      the on-screen display build   (default build/osd/dist, which `fetch-osd.sh`
+//!                 clones and builds; the image builds its own — see core/Dockerfile)
 //!   JUNO_CONTROL  where `/` and the app's "Control →" link go — point it at webui
 //!                 (default /ui/, which is not a dead end but is not the resident screen)
 //! ```
@@ -87,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let control = env_or("JUNO_CONTROL", "/ui/");
     // The 10ft screen, served here so the configurator can show the real one rather than a
     // drawing of it — see the `/osd` route below.
-    let osd = PathBuf::from(env_or("JUNO_OSD", "../osd/dist"));
+    let osd = PathBuf::from(env_or("JUNO_OSD", "build/osd/dist"));
 
     tracing::info!("configurator on http://{listen}/ui  —  forwarding to {core}");
     tracing::info!("\"Control →\" and / go to {control}");
@@ -212,9 +212,10 @@ fn router(
     // forwarder below exactly as the configurator's does.
     //
     // A separate build from a separate repo, because it also ships separately: onto a Pi, in a
-    // card image, from `pi-osd-os`. The container builds its own copy for this pane and points
-    // `JUNO_OSD` at it — see `core/Dockerfile`. A deployment that has not is an ordinary
-    // installation rather than an error, and the Navigator tab simply does not appear.
+    // card image, from `pi-osd-os`. Nothing here reaches outside this repo to find it — the
+    // container builds its own into the image, and `fetch-osd.sh` clones one into `build/` for
+    // a checkout. A deployment with neither is an ordinary installation rather than an error,
+    // and the Navigator tab simply does not appear.
     let osd_index = osd.join("index.html");
     let osd_files = tower_http::services::ServeDir::new(osd)
         .fallback(tower_http::services::ServeFile::new(osd_index));
