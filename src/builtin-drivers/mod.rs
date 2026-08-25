@@ -10,12 +10,17 @@
 //!   what it cannot know is *which room it is in*, and putting a device in a room is how that is
 //!   said everywhere else in Juno. Built in because a fresh house should not have to download a
 //!   driver before it can assign the screen already showing on the television.
-//! - [`service`] — a migration shell for old Spotify/AirPlay project devices. New projects add the
-//!   Music Assistant package; it owns providers while core publishes project `media_output`s.
 //! - [`voice`] — the voice path is core's own: core is what tells a speaker where to send its
 //!   audio. A house cannot be set up by talking to it if the driver that adopts the microphone has
 //!   to be downloaded first, and certifying a driver against a protocol core itself defines is a
 //!   circle.
+//!
+//! Nothing here is kept for compatibility. A `juno.media.service` shell lived in this directory
+//! so that projects naming it would still load; it did nothing, could not be added, and every
+//! reader had to work out that it was dead before ignoring it. A driver that exists only to be
+//! loadable is a driver nobody can delete later, because by then no one can tell whether some
+//! house still names it. Load refuses a project whose drivers are missing, and says which — that
+//! is the honest failure, and it is one somebody can act on.
 //!
 //! Being built in costs something, and it is worth naming: these ship on core's release cycle
 //! rather than their own, so a fix here waits for a core release. That is the wrong trade for
@@ -35,7 +40,6 @@
 
 pub mod group;
 pub mod navigator;
-pub mod service;
 pub mod voice;
 
 /// Load every built-in, before the house is read back.
@@ -45,7 +49,6 @@ pub mod voice;
 pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
     group::load(rt)?;
     navigator::load(rt)?;
-    service::load(rt)?;
     voice::load(rt)?;
     Ok(())
 }

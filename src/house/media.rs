@@ -194,7 +194,21 @@ impl Runtime {
                 ""
             };
             let now = (services.to_string(), name.clone(), configuration.clone());
-            if self.last_services.get(&binding) == Some(&now) {
+            let device = self.project.binding(binding).map(|b| b.device);
+            // An output that is not answering has not been configured, whatever was sent to it.
+            //
+            // `command` below succeeds when the *request is queued*; whether the box took it is
+            // known later, on the transport, and by then this has already recorded it as done.
+            // So a screen adopted before its endpoint is up -- a Pi still booting, an installer
+            // who added the device first -- was told once, into a refused connection, and never
+            // again: the route set only changes when somebody edits the project. The symptom is
+            // a media output that is in the project, looks right, and is silent for ever.
+            //
+            // Forgetting it while it is unreachable is what makes coming back repair itself,
+            // which is what the comment on the error arm below has always claimed happens.
+            if device.is_some_and(|d| self.is_unreachable(d)) {
+                self.last_services.remove(&binding);
+            } else if self.last_services.get(&binding) == Some(&now) {
                 continue;
             }
             let mut args = Args::new();

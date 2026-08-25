@@ -3018,6 +3018,14 @@ impl Runtime {
         self.poll_misses.remove(&device);
     }
 
+    /// Whether this device is currently not answering.
+    ///
+    /// Read by [`crate::house::media`], which must not treat a message queued for a box that is
+    /// not there as a message that arrived.
+    pub(crate) fn is_unreachable(&self, device: DeviceId) -> bool {
+        self.unreachable_since.contains_key(&device)
+    }
+
     pub fn note_unreachable(&mut self, device: DeviceId, why: &str) {
         if !self.unreachable_since.contains_key(&device) {
             self.unreachable_since
