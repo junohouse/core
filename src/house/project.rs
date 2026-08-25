@@ -340,6 +340,23 @@ pub struct Room {
     /// that is never off, and no in every bedroom in the house.
     #[serde(default)]
     pub voice_wake: bool,
+    /// Kept off the room lists in the apps people live in the house with.
+    ///
+    /// A rack cupboard, a plant room, the zone that is really a pair of speakers in a corridor:
+    /// a real room, with real devices, that nobody navigates to. It stays everywhere it is
+    /// useful — the configurator, the plan, rules, a voice turn, the assistant's context — and
+    /// leaves only the list a resident scrolls, which is the one place it is noise.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Bumped every time this room's photograph is replaced or cleared.
+    ///
+    /// Not a claim that a picture exists — `room_background` remains the only answer to that,
+    /// for the reason its schema gives. This is a number that changes when the bytes behind a
+    /// URL that never changes do, and it is the whole of what a screen needs to stop showing
+    /// last week's picture: without it the OSD paints the background once when a room opens and
+    /// has nothing to tell it the installer just chose another one.
+    #[serde(default)]
+    pub background: u64,
 }
 
 impl Room {
@@ -733,6 +750,8 @@ impl Project {
             audio_sink: None,
             av_zone: None,
             voice_wake: false,
+            hidden: false,
+            background: 0,
         });
         id
     }

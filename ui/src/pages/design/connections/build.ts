@@ -18,6 +18,7 @@ import {
 import { CONTROL_PROXIES, roomName, sourceEdges } from "../../../lib/project";
 import { grid, type Spot } from "../../../lib/layout";
 import { gateEdgeId, roomKey, splitRoomKey, targetTag } from "./handles";
+import { liveSignals } from "./live";
 import { termLabel, type DeviceData, type Socket } from "./sockets";
 
 /** Everything the canvas is drawn from, in one answer — see `api.wiring`. */
@@ -256,6 +257,12 @@ export function buildGraph({
       : null;
   };
 
+  // Which cables are carrying, house-wide. Worked out over the whole wiring rather than over
+  // what is in this drawing: a chain that starts in a rack and ends at a television in here runs
+  // through devices the room filter has excluded, and following it inside the filter would lose
+  // the path halfway along it.
+  const carrying = liveSignals(project, wiring);
+
   const edges: Edge[] = [
     // One line per thing a link drives: a rule with three lights is three lines, so cutting
     // one is cutting one. A link with a gate is drawn through it instead — see below.
@@ -304,12 +311,19 @@ export function buildGraph({
     }),
     ...wiring.signal_links
       .filter((l) => here.has(l.from_device) && here.has(l.to_device))
-      .map((l) => ({
-        id: `s:${l.from_device}:${l.from_connection}:${l.to_device}:${l.to_connection}`,
-        source: String(l.from_device), sourceHandle: `sig-out-${l.from_connection}`,
-        target: String(l.to_device), targetHandle: `sig-in-${l.to_connection}`,
-        className: "edge-signal", animated: false,
-      })),
+      .map((l) => {
+        const id = `s:${l.from_device}:${l.from_connection}:${l.to_device}:${l.to_connection}`;
+        // The one cable in the room that is actually carrying, drawn as such. Every other line
+        // on this canvas says what the house *could* do; this says what it is doing, which is
+        // the question somebody standing in front of a set that is on the wrong input has.
+        const live = carrying.has(id);
+        return {
+          id,
+          source: String(l.from_device), sourceHandle: `sig-out-${l.from_connection}`,
+          target: String(l.to_device), targetHandle: `sig-in-${l.to_connection}`,
+          className: live ? "edge-signal live" : "edge-signal", animated: live,
+        };
+      }),
     ...wiring.control_links
       .map((l) => ({
         l,

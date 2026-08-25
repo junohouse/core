@@ -325,6 +325,9 @@ export type Room = {
   voice_wake?: boolean;
   /** A chosen icon. Empty or absent means the tree reads it off the name. */
   icon?: string;
+  /** Kept off the room lists in the apps people live with — webui, the OSD, mobile. Everywhere
+   *  else, including this screen, a hidden room is an ordinary one. */
+  hidden?: boolean;
   floor: string;
   aliases: string[];
   labels: string[];

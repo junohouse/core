@@ -81,21 +81,10 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
             {/* A rack cupboard, a plant room, the zone that is really a pair of speakers in a
                 corridor. It is a real room with real devices and it belongs here, on the plan,
                 in a rule and in a voice turn — it is only the list a resident scrolls with a
-                remote that it is noise on. */}
-            <tr>
-              <td className="k">On the room list</td>
-              <td className="v">
-                <select value={room.hidden ? "hidden" : "shown"}
-                        onChange={(e) => void save({ hidden: e.target.value === "hidden" })}>
-                  <option value="shown">Shown wherever rooms are listed</option>
-                  <option value="hidden">Hidden from the apps</option>
-                </select>
-                <p className="hint">
-                  Hidden keeps it out of the room lists on the wall panels, the on-screen display
-                  and the phone. Rules, scenes, voice and this screen are unaffected.
-                </p>
-              </td>
-            </tr>
+                remote that it is noise on. Off is the whole of what it does, so a switch: see
+                `SwitchRow`. */}
+            <SwitchRow label="On the room list" value={room.hidden !== true}
+                       onSave={(on) => void save({ hidden: !on })} />
           </tbody>
         </table>
 

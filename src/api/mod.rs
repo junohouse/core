@@ -1157,6 +1157,19 @@ async fn export_route(
 /// no auth and `Access-Control-Allow-Origin: *`. `Store::save_underlay` is what makes the stored
 /// type honest; this stops a browser from disagreeing with it and content-sniffing its way to
 /// treating the same bytes as HTML. Both halves, because either alone is a bypass.
+/// Say that a room's photograph is no longer the one a screen may already be showing.
+///
+/// The bytes live in `config.db` and the URL that serves them carries no version, so a screen
+/// that painted the picture once has nothing to tell it the installer has just chosen another —
+/// and on the OSD that is a background applied when the room opened and not read again. This is
+/// that number, kept on the room and riding out with the next snapshot. No save here: every
+/// non-GET route settles and persists.
+fn bump_background(rt: &Arc<Mutex<Runtime>>, room: u32) {
+    if let Some(r) = rt.lock().project.rooms.iter_mut().find(|r| r.id == room) {
+        r.background = r.background.wrapping_add(1);
+    }
+}
+
 /// The photograph drawn behind one room, on the screens people live with.
 ///
 /// Same shape as [`underlay_route`] and same reasoning about `nosniff`: these are bytes somebody
@@ -5796,8 +5809,14 @@ fn route(
                     )
                 });
             }
-            match store.lock().save_room_background(room, body) {
-                Ok(mime) => json!({ "ok": true, "bytes": body.len(), "mime": mime }),
+            // The store's lock released before the runtime's is taken, which is the order every
+            // other route holds them in.
+            let saved = store.lock().save_room_background(room, body);
+            match saved {
+                Ok(mime) => {
+                    bump_background(rt, room);
+                    json!({ "ok": true, "bytes": body.len(), "mime": mime })
+                }
                 Err(e) => json!({ "error": format!("{e:#}") }),
             }
         }
@@ -5808,10 +5827,16 @@ fn route(
             };
             match store {
                 None => json!({ "ok": true }),
-                Some(store) => match store.lock().clear_room_background(room) {
-                    Ok(()) => json!({ "ok": true }),
-                    Err(e) => json!({ "error": format!("{e:#}") }),
-                },
+                Some(store) => {
+                    let cleared = store.lock().clear_room_background(room);
+                    match cleared {
+                        Ok(()) => {
+                            bump_background(rt, room);
+                            json!({ "ok": true })
+                        }
+                        Err(e) => json!({ "error": format!("{e:#}") }),
+                    }
+                }
             }
         }
 
@@ -6489,6 +6514,10 @@ fn route(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect();
+            }
+            // Off the resident room lists, and nowhere else. See `Room::hidden`.
+            if let Some(v) = req.get("hidden").and_then(Value::as_bool) {
+                room.hidden = v;
             }
             if let Some(v) = req.get("facts").and_then(Value::as_object) {
                 room.context.facts = v
@@ -9016,6 +9045,13 @@ fn snapshot(rt: &Runtime) -> Value {
                 // What the room can be switched to, which is not the same list: the house's own
                 // screen is one of the two things somebody chooses between and is not a player.
                 "inputs": rt.room_inputs(r.id),
+                // Off the resident room lists. Sent rather than filtered out here, because this
+                // is also the feed a screen finds the room it is standing in from — a hidden
+                // room that vanished from the snapshot would take its devices with it.
+                "hidden": r.hidden,
+                // Which photograph, so a screen drawing `/room/background` can put a number on a
+                // URL that otherwise never changes. See `Room::background`.
+                "background": r.background,
             })
         })
         .collect();
@@ -9293,6 +9329,12 @@ fn project_json(rt: &Runtime) -> Value {
                 // Whether a spoken reply may wake this room's audio, or should come out of the
                 // endpoint that heard it.
                 "voice_wake": r.voice_wake,
+                // Off the room lists in the apps people live with, and nowhere else. Sent here
+                // because the configurator is where it is set, and is the one screen a hidden
+                // room must always be visible on.
+                "hidden": r.hidden,
+                // The icon, if somebody chose one. Absent means the tree reads it off the name.
+                "icon": r.icon,
             })
         })
         .collect();

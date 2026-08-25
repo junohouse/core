@@ -85,6 +85,12 @@
 /* ---- the lines --------------------------------------------------------------------------
    Four kinds, and the eye should be able to tell them apart at a glance. */
 .react-flow__edge.edge-signal .react-flow__edge-path { stroke:var(--accent); stroke-width:1.6; }
+/* The one path that is carrying right now — the television is on this input, and this is the
+   cable feeding it. Brighter and thicker rather than a different hue: it is the same kind of
+   line, and a second colour would read as a fifth kind of connection. The dashes move because
+   that is the one thing on this canvas that means "now" rather than "wired". */
+.react-flow__edge.edge-signal.live .react-flow__edge-path { stroke:var(--on); stroke-width:3;
+                                                            filter:drop-shadow(0 0 4px #5ad18e66); }
 /* A condition running into a gate. Dotted and blue: it is not a thing being driven, it is a
    fact being consulted, and the two must not read alike. */
 .react-flow__edge.edge-cond .react-flow__edge-path { stroke:#6ea8ff; stroke-width:1.3;
