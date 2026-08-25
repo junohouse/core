@@ -132,7 +132,9 @@
 /* The tree, in a dialog. Rooms as headings and one row per binding, because that is the shape
    the house is already drawn in three feet to the left — and because a `<select>` cannot show an
    icon, a kind and a state on one line, which is what tells two identical televisions apart. */
-.picker { width:min(560px, 92vw); max-height:min(70vh, 620px); display:flex;
+/* Scoped to the dialog: `.picker` alone also matched the color picker inside a control card,
+   which then inherited this 560px width and spilled out of the card it sits in. */
+.dlg.picker { width:min(560px, 92vw); max-height:min(70vh, 620px); display:flex;
           flex-direction:column; gap:8px; }
 .picker-search { background:var(--bg); color:var(--text); border:1px solid var(--line);
                  border-radius:6px; padding:6px 10px; font:inherit; }
