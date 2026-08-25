@@ -397,14 +397,27 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
 
         {step.step === "done" && (
           <>
+            {/* Nothing is being added when the answers are going onto a device already in the
+                tree — the same flow, ending somewhere else. Saying "Ready to add 1" over a
+                television that has been in the house for a month reads as a duplicate about to
+                appear, which is the one thing this path is careful not to do. */}
             <h3>
-              {step.devices.length === 0 ? "Nothing to add"
-                : `Ready to add ${step.devices.length}`}
+              {applyTo !== undefined
+                ? (step.devices.length === 0 ? "Nothing came back" : "Paired")
+                : step.devices.length === 0 ? "Nothing to add"
+                  : `Ready to add ${step.devices.length}`}
             </h3>
             {/* A flow can finish having found nothing — the hardware answered and had no
                 devices behind it. That is an answer, not a blank screen with a button. */}
             {step.devices.length === 0 && (
-              <p>The driver finished without offering anything to add.</p>
+              <p>
+                {applyTo === undefined
+                  ? "The driver finished without offering anything to add."
+                  : "The driver finished without anything to write onto this device."}
+              </p>
+            )}
+            {applyTo !== undefined && step.devices.length > 0 && (
+              <p>What it found goes onto the device already in the tree. Nothing is added.</p>
             )}
             <div className="wiz-list">
               {step.devices.map((d, i) => (
