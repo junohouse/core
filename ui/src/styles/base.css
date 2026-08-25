@@ -118,6 +118,17 @@ body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; over
 .tag.on { color: var(--on); border-color: var(--on); }
 .tag.warn { color: var(--warn); border-color: var(--warn); }
 
+.switch { all: unset; width: 34px; height: 20px; border-radius: 999px; background: var(--line);
+          position: relative; flex: none; cursor: pointer; transition: background .15s; }
+.switch:hover { background: #3a3f4a; }
+.switch[data-state="checked"] { background: var(--accent); }
+.switch[data-state="checked"]:hover { background: var(--accent); }
+.switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch:disabled { opacity: .5; cursor: not-allowed; }
+.switch-thumb { display: block; width: 16px; height: 16px; margin: 2px; border-radius: 50%;
+                background: #fff; transition: transform .15s; transform: translateX(0); }
+.switch[data-state="checked"] .switch-thumb { transform: translateX(14px); }
+
 button.act { font: inherit; background: #262932; color: var(--text); border: 1px solid var(--line);
              border-radius: 7px; padding: 6px 12px; cursor: pointer; }
 button.act:hover { border-color: var(--dim); }

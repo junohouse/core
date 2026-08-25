@@ -9,7 +9,7 @@ import { Channels, DPad, Transport } from "../../../components/blocks";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
 import { IconPicker } from "./NewRoom";
-import { Row } from "./PropertyRow";
+import { Field, Row, SelectRow, SwitchRow } from "./PropertyRow";
 
 export function RoomProperties({ room, project, refresh, onAddDriver }: {
   room: Room; project: Project; refresh: () => void;
@@ -74,11 +74,26 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
                 already on. */}
             <VoiceRows room={room} project={project} refresh={refresh} />
             <BackgroundRow room={room} />
+            <Field label="Icon">
+              <IconPicker title={room.title} icon={room.icon ?? ""}
+                          onPick={(icon) => save({ icon })} />
+            </Field>
+            {/* A rack cupboard, a plant room, the zone that is really a pair of speakers in a
+                corridor. It is a real room with real devices and it belongs here, on the plan,
+                in a rule and in a voice turn — it is only the list a resident scrolls with a
+                remote that it is noise on. */}
             <tr>
-              <td className="k">Icon</td>
+              <td className="k">On the room list</td>
               <td className="v">
-                <IconPicker title={room.title} icon={room.icon ?? ""}
-                            onPick={(icon) => save({ icon })} />
+                <select value={room.hidden ? "hidden" : "shown"}
+                        onChange={(e) => void save({ hidden: e.target.value === "hidden" })}>
+                  <option value="shown">Shown wherever rooms are listed</option>
+                  <option value="hidden">Hidden from the apps</option>
+                </select>
+                <p className="hint">
+                  Hidden keeps it out of the room lists on the wall panels, the on-screen display
+                  and the phone. Rules, scenes, voice and this screen are unaffected.
+                </p>
               </td>
             </tr>
           </tbody>
@@ -127,27 +142,24 @@ function SinkRow({ label, room, project, field, refresh }: {
     : ["receiver", "tv", "media_player"];
 
   return (
-    <tr>
-      <td className="k">{label}</td>
-      <td className="v">
-        <DevicePicker
-          project={project}
-          kinds={kinds}
-          label={label}
-          // Only bindings in this room. A sink outside it is a route the signal has no way of
-          // completing — core refuses it, and an option that cannot be chosen should not be in
-          // the list.
-          only={(binding) => room.bindings.includes(binding.id)
-            && (field !== "video_sink" || binding.capabilities?.is_video_sink === true)}
-          value={room[field] ?? null}
-          clearable
-          onPick={async (binding) => {
-            const r = await api.setRoomEndpoints(room.id, { [field]: binding });
-            if (r.error) toast.error(r.error); else refresh();
-          }}
-        />
-      </td>
-    </tr>
+    <Field label={label}>
+      <DevicePicker
+        project={project}
+        kinds={kinds}
+        label={label}
+        // Only bindings in this room. A sink outside it is a route the signal has no way of
+        // completing — core refuses it, and an option that cannot be chosen should not be in
+        // the list.
+        only={(binding) => room.bindings.includes(binding.id)
+          && (field !== "video_sink" || binding.capabilities?.is_video_sink === true)}
+        value={room[field] ?? null}
+        clearable
+        onPick={async (binding) => {
+          const r = await api.setRoomEndpoints(room.id, { [field]: binding });
+          if (r.error) toast.error(r.error); else refresh();
+        }}
+      />
+    </Field>
   );
 }
 
@@ -203,49 +215,32 @@ function VoiceRows({ room, project, refresh }: {
   return (
     <>
       {outputs.length > 0 && (
-        <tr>
-          <td className="k">Voice output</td>
-          <td className="v">
-            <select value={selected?.binding.id ?? ""}
-                    onChange={(e) => void choose(e.target.value)}>
-              <option value="">Speaker that heard it</option>
-              {outputs.map(({ device, binding }) => (
-                <option key={binding.id} value={binding.id}>
-                  {device.name}{binding.name === "Navigator" ? "" : ` — ${binding.name}`}
-                </option>
-              ))}
-            </select>
-          </td>
-        </tr>
+        <SelectRow label="Voice output" value={String(selected?.binding.id ?? "")}
+                   onSave={(v) => void choose(v)}
+                   options={[
+                     { value: "", label: "Speaker that heard it" },
+                     ...outputs.map(({ device, binding }) => ({
+                       value: String(binding.id),
+                       label: `${device.name}${binding.name === "Navigator" ? "" : ` — ${binding.name}`}`,
+                     })),
+                   ]} />
       )}
       {selected && (
-        <tr>
-          <td className="k">While media is playing</td>
-          <td className="v">
-            <select value={selected.binding.voice_out ?? defaultMode(selected.binding)}
-                    onChange={(e) => void mode(e.target.value as "duck" | "pause")}>
-              {selected.binding.capabilities?.has_mixing === true && (
-                <option value="duck">Duck it and speak over</option>
-              )}
-              {(selected.binding.capabilities?.has_pause === true
-                || selected.binding.capabilities?.has_mixing !== true) && (
-                <option value="pause">Pause it, then resume</option>
-              )}
-            </select>
-          </td>
-        </tr>
+        <SelectRow label="While media is playing"
+                   value={selected.binding.voice_out ?? defaultMode(selected.binding)}
+                   onSave={(v) => void mode(v)}
+                   options={[
+                     ...(selected.binding.capabilities?.has_mixing === true
+                       ? [{ value: "duck" as const, label: "Duck it and speak over" }] : []),
+                     ...(selected.binding.capabilities?.has_pause === true
+                       || selected.binding.capabilities?.has_mixing !== true
+                       ? [{ value: "pause" as const, label: "Pause it, then resume" }] : []),
+                   ]} />
       )}
       {outputs.length > 0 && (
-        <tr>
-          <td className="k">When the room is off</td>
-          <td className="v">
-            <select value={room.voice_wake ? "wake" : "endpoint"}
-                    onChange={(e) => void wake(e.target.value === "wake")}>
-              <option value="endpoint">Answer from the speaker that heard it</option>
-              <option value="wake">Turn the room on to answer</option>
-            </select>
-          </td>
-        </tr>
+        <SwitchRow label="Turn the room on to answer"
+                   hint="Off answers from the speaker that heard it, without turning anything on."
+                   value={room.voice_wake === true} onSave={(on) => void wake(on)} />
       )}
     </>
   );
@@ -435,34 +430,31 @@ function BackgroundRow({ room }: { room: Room }) {
   };
 
   return (
-    <tr>
-      <td className="k">Background</td>
-      <td className="v">
-        <div className="room-bg">
-          <img src={src} alt="" className={has === false ? "gone" : ""}
-               onLoad={() => setHas(true)} onError={() => setHas(false)} />
-          <div>
-            <input ref={file} type="file" accept="image/png,image/jpeg" hidden
-                   onChange={(e) => void pick(e.target.files?.[0])} />
-            <button className="act" disabled={busy} onClick={() => file.current?.click()}>
-              {busy ? "Sending…" : has ? "Replace" : "Choose a picture"}
-            </button>
-            {has && (
-              <button className="act" onClick={async () => {
-                const r = await api.clearRoomBackground(room.id);
-                if (r.error) { toast.error(r.error); return; }
-                setHas(false);
-                setVersion((v) => v + 1);
-              }}>Remove</button>
-            )}
-            <p className="hint">
-              PNG or JPEG, up to 4 MB. Shown behind this room on the wall panels and the
-              on-screen display.
-            </p>
-          </div>
+    <Field label="Background">
+      <div className="room-bg">
+        <img src={src} alt="" className={has === false ? "gone" : ""}
+             onLoad={() => setHas(true)} onError={() => setHas(false)} />
+        <div>
+          <input ref={file} type="file" accept="image/png,image/jpeg" hidden
+                 onChange={(e) => void pick(e.target.files?.[0])} />
+          <button className="act" disabled={busy} onClick={() => file.current?.click()}>
+            {busy ? "Sending…" : has ? "Replace" : "Choose a picture"}
+          </button>
+          {has && (
+            <button className="act" onClick={async () => {
+              const r = await api.clearRoomBackground(room.id);
+              if (r.error) { toast.error(r.error); return; }
+              setHas(false);
+              setVersion((v) => v + 1);
+            }}>Remove</button>
+          )}
+          <p className="hint">
+            PNG or JPEG, up to 4 MB. Shown behind this room on the wall panels and the
+            on-screen display.
+          </p>
         </div>
-      </td>
-    </tr>
+      </div>
+    </Field>
   );
 }
 
