@@ -479,8 +479,11 @@ table.pick .note { color:var(--dim); font-size:11.5px; margin-top:2px; }
    the OSD is drawn in fixed pixels for two metres away, and a 700px-wide one would be a screen
    nobody will ever see. */
 .osd-body { overflow:hidden; padding:0; }
+/* Centred while it fits, scrolled when it does not — the frame is as tall as the page inside
+   it, and a room with two rows of tiles is taller than a television. */
 .osd-pane { display:flex; align-items:center; justify-content:center; height:100%;
-            background:var(--bg); }
+            overflow-y:auto; background:var(--bg); }
+.osd-pane > .osd-frame { flex:none; margin:auto; }
 .osd-pane:fullscreen { background:#0b0d10; }
 /* Exactly the television, scaled. The frame hugging it is what lets the full-screen control sit
    on its corner rather than floating in the black beside it. */
