@@ -5278,6 +5278,25 @@ fn route(
             json!({ "tabs": rt.tabs_for(device) })
         }
 
+        // One declared pane, with its values filled in.
+        //
+        // Resolved on the controller rather than in the browser: the little path language behind
+        // `state.` / `property.` / `detail.` has one implementation with tests behind it, and
+        // what comes back is drawing instructions — labels and values, rows and columns — so a
+        // screen reading this interprets nothing.
+        ("GET", "/device/pane") => {
+            let (Some(device), Some(tab)) = (
+                param("device").and_then(|d| d.parse::<u32>().ok()),
+                param("tab"),
+            ) else {
+                return json!({ "error": "device and tab are required" });
+            };
+            match rt.lock().pane_for(device, &tab) {
+                Some(pane) => pane,
+                None => json!({ "error": format!("no pane `{tab}` on device {device}") }),
+            }
+        }
+
         // Does this house hold the device with this hardware address?
         //
         // Asked by devices about themselves, not by the configurator about them. A screen or a

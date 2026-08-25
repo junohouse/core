@@ -672,8 +672,13 @@ export const api = {
    *  large and only the open one is ever shown. */
   /** The panes this device's driver ships, resolved for it. See `Manifest::tab`. */
   deviceTabs: (device: number) =>
-    json<{ tabs: { id: string; title: string }[]; error?: string }>(
+    json<{ tabs: { id: string; title: string; block?: unknown[] }[]; error?: string }>(
       `/device/tabs?device=${device}`),
+
+  /** One declared pane, with its values resolved. See `Manifest::tab` and `BlockDecl`. */
+  devicePane: (device: number, tab: string) =>
+    json<{ id: string; title: string; blocks: unknown[]; error?: string }>(
+      `/device/pane?device=${device}&tab=${encodeURIComponent(tab)}`),
 
   adapterUi: (driver_id: string) =>
     json<{ html?: string; error?: string }>(

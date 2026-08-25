@@ -26,10 +26,14 @@ import { Switch } from "../../components/Switch";
  *  SDK's `Node` has no field for it, so core drops it on the floor. Add `Node.settings`, keep
  *  it on the device at adopt time, and filter here.
  */
-export function Actions({ device, settings, mode = "all", onRan, onRemoved }: {
+export function Actions({ device, settings, mode = "all", only, onRan, onRemoved }: {
   device: number; settings?: Record<string, unknown>; onRan?: () => void; onRemoved?: () => void;
   /** Mesh removal is deliberately last, after everyday settings and test events. */
   mode?: "all" | "regular" | "destructive";
+  /** Just these, in this order. A declared pane names the buttons it wants — see `DeclaredPane`
+   *  — because which one somebody reaches for first is a judgement the driver made, and every
+   *  action the device has is not the answer on a pane about one thing. */
+  only?: string[];
 }) {
   const [actions, setActions] = useState<DriverAction[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -49,11 +53,15 @@ export function Actions({ device, settings, mode = "all", onRan, onRemoved }: {
 
   if (actions === null) return <p className="empty">Reading…</p>;
   if (err) return <p className="err">{err}</p>;
-  const visible = actions.filter((action) => mode === "all"
-    ? true
-    : mode === "destructive"
-      ? action.name === "remove_node"
-      : action.name !== "remove_node");
+  // A named subset keeps the driver's order, not the manifest's: `only` is a list of buttons
+  // somebody arranged, and re-sorting it here would undo the arranging.
+  const visible = only
+    ? only.map((name) => actions.find((a) => a.name === name)).filter((a) => a !== undefined)
+    : actions.filter((action) => mode === "all"
+      ? true
+      : mode === "destructive"
+        ? action.name === "remove_node"
+        : action.name !== "remove_node");
 
   if (!visible.length) {
     return <p className="empty">This driver declares nothing beyond its contract.</p>;

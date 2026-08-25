@@ -13,6 +13,7 @@ import { Markdown } from "../../../components/Markdown";
 import { Tabs, titled } from "../../../components/Tabs";
 import { Actions } from "../Actions";
 import { AdapterTab, DriverUi } from "../AdapterTab";
+import { DeclaredPane } from "../DeclaredPane";
 import { Controls } from "../controls/Controls";
 import { ConnectionsGraph } from "../connections/ConnectionsGraph";
 import { ContextFields } from "./ContextFields";
@@ -119,7 +120,8 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   // from a radio under it, and both are the same driver. Read from the controller rather than
   // announced by the page at load, so the strip is right before four hundred kilobytes of
   // driver page has been fetched.
-  const [driverTabs, setDriverTabs] = useState<{ id: string; title: string }[]>([]);
+  const [driverTabs, setDriverTabs] =
+    useState<{ id: string; title: string; block?: unknown[] }[]>([]);
   useEffect(() => {
     let live = true;
     setDriverTabs([]);
@@ -139,6 +141,14 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   const hasControls = sensorBindings.length > 0 || commandBindings.length > 0
     || ((isCoordinator || isAdapter) && driverTabs.length === 0)
     || hasRegularActions || hasMeshRemoval;
+
+  // Which of the two a driver pane is. A tab that declared blocks is drawn by core; one that
+  // declared none means "render the page I shipped".
+  const pageTabs = driverTabs.filter((t) => !t.block?.length);
+  const openDriverTab = tab.startsWith("driver:") ? tab.slice("driver:".length) : null;
+  const declaredTab = driverTabs.find(
+    (t) => t.id === openDriverTab && (t.block?.length ?? 0) > 0)?.id ?? null;
+  const pageTab = pageTabs.some((t) => t.id === openDriverTab) ? openDriverTab : null;
 
   const tabs = [
     "properties",
@@ -179,15 +189,20 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
             }))} />
 
       <div className="panel-body">
-        {/* Mounted while the driver has any pane at all, and hidden rather than unmounted when
-            the strip is elsewhere. The frame holds a page the driver ships whole — the Zigbee
-            one is four hundred kilobytes of converters table — and re-mounting it per tab would
-            re-fetch and re-parse all of it on every click. Which pane it shows is a message. */}
-        {driverTabs.length > 0 && (
-          <div style={{ display: tab.startsWith("driver:") ? "block" : "none" }}>
+        {/* A driver's pane is one of two things, and the difference is the whole point of the
+            declarative path: a pane it *described* is drawn here in core's own components, and a
+            pane it *wrote* is its own page in a frame. Most drivers should never need the
+            second — it exists for the one whose screen is genuinely a program. */}
+        {declaredTab && <DeclaredPane device={device.id} tab={declaredTab} refresh={refresh} />}
+
+        {/* Mounted while the driver has a page pane at all, and hidden rather than unmounted
+            when the strip is elsewhere. The frame holds a page the driver ships whole — the
+            Zigbee one is four hundred kilobytes of converters table — and re-mounting it per
+            tab would re-fetch and re-parse all of it on every click. */}
+        {pageTabs.length > 0 && (
+          <div style={{ display: pageTab ? "block" : "none" }}>
             <DriverUi driverId={device.driver_id} device={device.id}
-                      pane={tab.startsWith("driver:") ? tab.slice("driver:".length)
-                                                      : driverTabs[0].id} />
+                      pane={pageTab ?? pageTabs[0].id} />
           </div>
         )}
         {tab === "properties" && (

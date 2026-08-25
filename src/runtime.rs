@@ -2795,6 +2795,117 @@ impl Runtime {
             .collect()
     }
 
+    /// A declared pane, with the values filled in.
+    ///
+    /// Resolved here rather than in the configurator, so the little path language has one
+    /// implementation with tests behind it instead of one per screen that reads it. What comes
+    /// back is drawing instructions: labels and values, rows and columns, and the actions
+    /// resolved for this device — nothing the browser has to interpret.
+    pub fn pane_for(&self, device: DeviceId, tab: &str) -> Option<Value> {
+        use serde_json::json;
+        let decl = self.tabs_for(device).into_iter().find(|t| t.id == tab)?;
+        let blocks: Vec<Value> = decl.block.iter().map(|b| self.block(device, b)).collect();
+        Some(json!({ "id": decl.id, "title": decl.title, "blocks": blocks }))
+    }
+
+    fn block(&self, device: DeviceId, block: &crate::driver::manifest::BlockDecl) -> Value {
+        use crate::driver::manifest::BlockDecl;
+        use serde_json::json;
+        match block {
+            BlockDecl::Stats { title, field } => json!({
+                "kind": "stats",
+                "title": title,
+                "fields": field.iter().map(|f| json!({
+                    "label": f.label,
+                    "value": self.source(device, &f.from),
+                    "unit": f.unit,
+                    "format": f.format,
+                })).collect::<Vec<_>>(),
+            }),
+            BlockDecl::Table { title, from, column } => {
+                // Absent and empty are the same drawing here — "nothing to list" — but they are
+                // not the same fault, so the count is what the pane shows and the reason is not
+                // invented. A radio that has not published yet has no array and no rows.
+                let rows: Vec<Value> = self
+                    .source(device, from)
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|row| {
+                                column
+                                    .iter()
+                                    .map(|c| Self::dig(row, &c.path).cloned().unwrap_or(Value::Null))
+                                    .collect::<Vec<_>>()
+                                    .into()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({
+                    "kind": "table",
+                    "title": title,
+                    "columns": column.iter().map(|c| json!({
+                        "label": c.label, "format": c.format,
+                    })).collect::<Vec<_>>(),
+                    "rows": rows,
+                })
+            }
+            // Resolved against this device, not the driver's whole list, so a pane cannot offer
+            // a button `Runtime::action` would then refuse.
+            BlockDecl::Actions { title, action } => {
+                let offered = self.actions_for(device);
+                json!({
+                    "kind": "actions",
+                    "title": title,
+                    "actions": action
+                        .iter()
+                        .filter_map(|name| offered.iter().find(|a| &a.name == name))
+                        .collect::<Vec<_>>(),
+                })
+            }
+            BlockDecl::Text { title, body } => json!({
+                "kind": "text", "title": title, "body": body,
+            }),
+        }
+    }
+
+    /// One `state.` / `property.` / `detail.` path, against this device.
+    ///
+    /// `Null` for anything that does not resolve, and that is the whole error handling: a
+    /// battery sensor that has not woken has no reading, and the pane draws a dash. A path that
+    /// could *never* resolve is a different thing and is refused at install — see
+    /// `Manifest::validate`.
+    fn source(&self, device: DeviceId, from: &str) -> Value {
+        let Some((source, path)) = from.split_once('.') else {
+            return Value::Null;
+        };
+        match source {
+            // The device's own binding. Its first: a device with several is a television with a
+            // remote in it, and the pane that names `state.on` means the thing it leads with.
+            "state" => self
+                .project
+                .bindings_of(device)
+                .next()
+                .and_then(|b| self.state_of(b.id))
+                .and_then(|state| state.get(path).cloned())
+                .unwrap_or(Value::Null),
+            // Resolved, not the device's own: a hop behind a bridge keeps only its own id, and
+            // the address it is reached on lives on the bridge.
+            "property" => self
+                .project
+                .resolved_properties(device)
+                .get(path)
+                .cloned()
+                .unwrap_or(Value::Null),
+            "detail" => self
+                .adapter_detail(device)
+                .as_ref()
+                .and_then(|d| Self::dig(d, path).cloned())
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
+
     /// Wire a device's control connection to a provider binding.
     pub fn wire(
         &mut self,
@@ -5490,7 +5601,15 @@ impl Runtime {
         self.record_driver_log(device, tracing::Level::DEBUG, &format!("raw {source} ← {payload}"));
     }
 
-    /// The module and its driver id for a device. Returns an `Arc` clone so the caller can
+    /// A dotted path into a JSON value. `counts.total`, `network.channel`.
+    ///
+    /// Objects only. An index into an array would need a syntax, and the one place a pane wants
+    /// a list is a table — which takes the whole array and walks it itself.
+    fn dig<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+        path.split('.').try_fold(value, |at, key| at.get(key))
+    }
+
+/// The module and its driver id for a device. Returns an `Arc` clone so the caller can
     /// then borrow `self` mutably to reach the instance.
     fn driver_for(&self, device: DeviceId) -> Option<(Arc<dyn DriverModule>, String)> {
         let driver_id = self.project.device(device)?.driver_id.clone();
