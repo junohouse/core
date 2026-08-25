@@ -7590,10 +7590,17 @@ fn route(
                     .is_some_and(|manifest| manifest.discovery.adopt_as.is_some())
             });
 
-            json!({
+            // `browse` is added below rather than here, and only when there is one. An
+            // `Option<DeviceId>` serialises to `null`, the client's own type says
+            // `browse?: number`, and the wizard tests `browse !== undefined` — which is the
+            // right thing to write against that type and read `null` as a device to go and
+            // browse. So every ordinary device adopted through the wizard finished by asking
+            // the controller to set up device `null`, and got "driver_id or device is
+            // required" over the top of the thing it had just added. Absent is the shape the
+            // client was promised.
+            let mut answer = json!({
                 "ok": problems.is_empty(),
                 "added": added,
-                "browse": browse,
                 // Rules brought over from the far side, all of them switched off. Named back so
                 // the wizard can say how many are waiting rather than leaving somebody to find
                 // them on the automations page by accident.
@@ -7609,7 +7616,13 @@ fn route(
                 //
                 // Advisory: a device really might be a light that does not dim.
                 "check": rt.driver_findings(driver),
-            })
+            });
+            if let Some(device) = browse
+                && let Some(object) = answer.as_object_mut()
+            {
+                object.insert("browse".into(), json!(device));
+            }
+            answer
         }
 
         // Every adapter this controller has installed, and how it is getting on.

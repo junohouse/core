@@ -166,11 +166,15 @@ export function SetupWizard({ driver, room: presetRoom, roomFixed, project, brow
         session.step.rules, session.step.scenes, connection,
       );
       if (r.error) setErr(r.error);
+      // `?? undefined` on both, because the controller is not the only thing that can put a
+      // `null` here and `browse === undefined` is the test this file makes of it — an older
+      // controller still sends `"browse": null` for every device that is not a bridge, and
+      // reading that as a device to browse ends the wizard by asking to set up device `null`.
       else if (quietly && !r.problems?.length) {
-        onDone(r.browse);
+        onDone(r.browse ?? undefined);
       } else {
         setAdded(r.added ?? []);
-        setBrowseAfter(r.browse);
+        setBrowseAfter(r.browse ?? undefined);
         setImported(r.imported ?? []);
         setScenes(r.scenes ?? []);
         if (r.problems?.length) setErr(r.problems.join("; "));

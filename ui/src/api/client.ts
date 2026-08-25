@@ -739,7 +739,10 @@ export const api = {
     post<{
       ok?: boolean;
       added?: { device: number; name: string; verified: string; room?: string }[];
-      browse?: number;
+      /** The bridge to go on and browse, when the thing just adopted is one. Absent
+       *  otherwise — and `null` from a controller older than that, which is why every
+       *  reader coerces rather than testing `!== undefined` alone. */
+      browse?: number | null;
       imported?: string[];
       scenes?: string[];
       problems?: string[];

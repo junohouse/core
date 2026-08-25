@@ -92,6 +92,7 @@ pub fn intersect(proxy_type: &str, members: &[&Resolved]) -> Resolved {
             caps: Default::default(),
             commands: Vec::new(),
             notifications: Vec::new(),
+            state: Vec::new(),
         };
     };
 
@@ -112,5 +113,9 @@ pub fn intersect(proxy_type: &str, members: &[&Resolved]) -> Resolved {
             .collect::<std::collections::BTreeMap<String, Value>>(),
         commands: keep(&first.commands, |m| &m.commands),
         notifications: keep(&first.notifications, |m| &m.notifications),
+        // A value the group reports is one every member has. Two bulbs where only one can be
+        // muted have no shared `mute` worth claiming — the same rule as the capabilities and
+        // the commands above.
+        state: keep(&first.state, |m| &m.state),
     }
 }
