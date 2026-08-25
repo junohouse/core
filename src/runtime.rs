@@ -484,6 +484,10 @@ pub struct Runtime {
     /// Empty until set, which is what a driver sees on a controller too old to send one; every
     /// driver reading it has to have an answer for that.
     install_id: String,
+    /// Devices that answered and refused us, and the status they said it with. See
+    /// [`Self::note_refused`]. Not persisted: it is a fact about right now, and a controller
+    /// coming up asks again within a poll.
+    refused: BTreeMap<DeviceId, u16>,
     pub(crate) next_session: u32,
     /// Requests and bytes waiting to go on the wire.
     ///
@@ -765,6 +769,7 @@ impl Runtime {
             control: tokio::sync::broadcast::channel(64).0,
             driver_dir: std::path::PathBuf::from("dist"),
             install_id: String::new(),
+            refused: BTreeMap::new(),
             next_session: 0,
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
@@ -3272,6 +3277,45 @@ impl Runtime {
     ///
     /// Every answer counts, including an HTTP error: a television replying 403 is a television
     /// that is plugged in and on the network, which is the only thing being asked here.
+    /// This device answered, and refused us. Recorded because nothing else can see it.
+    ///
+    /// A 401 or a 403 is the one failure that looks like success from every other angle: the
+    /// request reached the hardware and came back, so the device is reachable, the transport is
+    /// fine, and the driver is talking to the right box on the right port. What is wrong is the
+    /// credential — expired, revoked, or superseded by the same thing being paired somewhere
+    /// else — and until this the only trace was one warning line per request in the log.
+    ///
+    /// Recorded once. A television refusing a poll every ten seconds must not write a line every
+    /// ten seconds, and "since when" is the useful half anyway. Cleared by any reply that is not
+    /// a refusal, so a device works again the moment it is re-paired without anybody clearing a
+    /// flag by hand.
+    pub fn note_refused(&mut self, device: DeviceId, status: u16) {
+        if self.refused.insert(device, status).is_none() {
+            self.record_log(
+                Some(device),
+                "warn",
+                format!(
+                    "answering, but refusing this controller (HTTP {status}). Its credentials \
+                     are no longer accepted — run its setup again to pair it."
+                ),
+            );
+            self.touched();
+        }
+    }
+
+    /// A reply that was not a refusal. Clears [`Self::note_refused`].
+    pub fn note_accepted(&mut self, device: DeviceId) {
+        if self.refused.remove(&device).is_some() {
+            self.record_log(Some(device), "info", "accepting this controller again".to_string());
+            self.touched();
+        }
+    }
+
+    /// Why this device is refusing us, if it is. The HTTP status it answered with.
+    pub fn refused(&self, device: DeviceId) -> Option<u16> {
+        self.refused.get(&device).copied()
+    }
+
     pub fn note_reachable(&mut self, device: DeviceId) {
         if self.unreachable_since.remove(&device).is_some() {
             self.record_log(Some(device), "info", "reachable again".to_string());

@@ -908,6 +908,11 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // Whether each device answered at all, which is a different question from what it
         // said. An HTTP error counts as reached: a television replying 403 is plugged in.
         let mut reached: Vec<(DeviceId, bool)> = Vec::new();
+        // Answering and refusing. `reached` above deliberately counts a 401 as present — a
+        // television replying at all is plugged in — which is right and, on its own, silent:
+        // core drew no mark, the driver's own state went on reading as it last did, and the only
+        // sign was a warning line per request in the log. See `Runtime::note_refused`.
+        let mut refusing: Vec<(DeviceId, Option<u16>)> = Vec::new();
         // Every request's outcome, health-bearing or not. Reachability is one question — is this
         // device there — and pacing is another: a request that keeps failing should stop being
         // made every few seconds whether or not its failure condemns anything.
@@ -937,6 +942,14 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     if response.status >= 400 {
                         problems.push(format!("{url} answered {} to {method}", response.status));
                     }
+                    // 401 and 403 are the device saying it heard and will not do it — a
+                    // credential that has expired, been revoked, or been superseded by pairing
+                    // the same thing somewhere else. Nothing else on this path can tell that
+                    // apart from working, because the request *succeeded*: it reached the
+                    // hardware and came back. Anything else, 404 and 500 included, is one
+                    // request going wrong rather than the device shutting us out.
+                    refusing.push((device, matches!(response.status, 401 | 403)
+                        .then_some(response.status)));
                     let mut args = Args::new();
                     // Asked for bytes, answered in bytes — and never both, because a driver
                     // that wanted one has no use for the other and a ciphertext put through
@@ -1026,6 +1039,12 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     rt.note_request_answered(device);
                 } else {
                     rt.note_request_failed(device);
+                }
+            }
+            for (device, status) in refusing {
+                match status {
+                    Some(status) => rt.note_refused(device, status),
+                    None => rt.note_accepted(device),
                 }
             }
         }

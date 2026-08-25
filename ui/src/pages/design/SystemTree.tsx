@@ -313,6 +313,10 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
   // A device with one binding has no sub-row to carry it, so the device row is where it goes.
   const stoodDown = device.bindings.length === 1 ? stoodDownOn(device.bindings[0]) : null;
   const offline = device.reachable === false;
+  // Answering, and refusing us. Not the same as unreachable and drawn separately, because the
+  // fix is different: an unreachable device needs a cable or a power lead, and this one needs
+  // pairing again. It reads as perfectly healthy everywhere else — the request got through.
+  const refused = typeof device.refused === "number" ? device.refused : null;
   const disconnected = device.bindings.some((binding) => binding.connected === false);
   // What it is *doing*, read off the values rather than the prose. This tested the summary
   // for the words "off" and "—", so a television whose `tv` binding said off and whose
@@ -409,7 +413,14 @@ function DeviceNode({ device, project, depth, sel, marked, expanded, onExpand, o
             </span>
           </Tip>
         )}
-        {!offline && disconnected && (
+        {!offline && refused !== null && (
+          <Tip text={`Answering, but refusing this controller (HTTP ${refused}). Its credentials are no longer accepted — run its setup again to pair it.`}>
+            <span className="tw-off" aria-label="refusing this controller">
+              <TriangleAlert size={12} strokeWidth={2.2} />
+            </span>
+          </Tip>
+        )}
+        {!offline && refused === null && disconnected && (
           <Tip text="Not connected — this video source has no path to a room display.">
             <span className="tw-off" aria-label="not connected">
               <TriangleAlert size={12} strokeWidth={2.2} />

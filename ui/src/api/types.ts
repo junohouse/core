@@ -213,6 +213,11 @@ export type Device = {
    *  when a request to it failed at the transport, or when its driver says so itself (an
    *  adapter reports each Zigbee node's reachability). Absent from an older controller. */
   reachable?: boolean;
+  /** The HTTP status a device answered with while refusing this controller — 401 or 403.
+   *
+   *  Distinct from `reachable`, and it has to be: the request reached the hardware and came
+   *  back, so every other signal reads as health. What is wrong is the credential. */
+  refused?: number | null;
   /** Values reported by Hue `effects_v2.status.effect_values` during the bridge startup scan. */
   hue_effects_v2?: string[];
   /** What this device still needs before it can work — the driver's own names for the
