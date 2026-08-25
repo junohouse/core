@@ -266,6 +266,69 @@ impl DriverModule for Jukebox {
     }
 }
 
+/// A provider-owned search service. Unlike `Jukebox`, it has no room player surface: Core asks it
+/// for a stable URI now and may route that URI through whichever output the room has hours later.
+pub struct MusicSearch;
+
+impl MusicSearch {
+    pub const MANIFEST: &'static str = r#"
+[driver]
+id = "test.music_search"
+name = "Music Search"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "media_service"
+capabilities = { protocol = "test", is_pushed = false, has_search = true }
+"#;
+}
+
+impl DriverModule for MusicSearch {
+    fn on_command(
+        &self,
+        _inst: &mut Instance,
+        proxy: LocalId,
+        cmd: &str,
+        call: &Args,
+    ) -> Vec<HostCall> {
+        if cmd != "search" {
+            return vec![HostCall::warn(format!("music search: unknown `{cmd}`"))];
+        }
+        let query = call
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let token = call
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        vec![HostCall::Notify {
+            proxy,
+            name: "search_results".into(),
+            args: args(&[
+                ("token", json!(token)),
+                ("total", json!(1)),
+                (
+                    "items",
+                    json!([{
+                        "id": "spotify://track/good-morning",
+                        "uri": "spotify://track/good-morning",
+                        "name": "Good Morning",
+                        "title": "Good Morning",
+                        "artist": "Kanye West",
+                        "subtitle": "Kanye West",
+                        "query": query,
+                        "kind": "track",
+                        "playable": true,
+                    }]),
+                ),
+            ]),
+        }]
+    }
+}
+
 /// An occupancy sensor. `deliver`ing `motion` to its device makes it report — the same path a
 /// real one's network push takes, so anything it produces is attributed to the device rather
 /// than to whoever ran the test.

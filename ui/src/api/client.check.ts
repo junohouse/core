@@ -17,6 +17,22 @@ g.window = { location: { search: "", hostname: "127.0.0.1" } };
 
 const { api } = await import("./client.ts");
 
+// A conversation list changes without its URL changing. Voice can add a turn while Command
+// Tester is open, so neither the timer nor its Refresh button may accept a browser-cached copy.
+const realFetch = globalThis.fetch;
+let conversationReads = 0;
+globalThis.fetch = async (input, init) => {
+  if (input === "/conversations") {
+    assert.equal(init?.cache, "no-store", "conversation refreshes must bypass HTTP cache");
+    conversationReads += 1;
+    return Response.json({ conversations: [], count: conversationReads });
+  }
+  return realFetch(input, init);
+};
+assert.equal((await api.conversations()).count, 1);
+assert.equal((await api.conversations()).count, 2, "a later conversation response stays observable");
+globalThis.fetch = realFetch;
+
 // Core's own surface. Every call in the app goes through the same helper, so `/project` stands
 // for all of them.
 const started = Date.now();

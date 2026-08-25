@@ -215,6 +215,15 @@ impl Conversation {
                     .retain(|reference| !Self::same(reference, "scene", query));
                 continue;
             }
+            if name == "forget_memory" {
+                let query = arguments
+                    .get("memory")
+                    .or_else(|| result.get("forgotten"))
+                    .unwrap_or(&Value::Null);
+                self.references
+                    .retain(|reference| !Self::same(reference, "memory", query));
+                continue;
+            }
 
             let (kind, object_id, mut object_name) = match name {
                 "create_automation" | "update_automation" | "toggle_automation" => (
@@ -238,6 +247,15 @@ impl Conversation {
                             .to_string(),
                     )
                 }
+                "upsert_memory" => (
+                    "memory",
+                    result.get("memory").cloned().unwrap_or(Value::Null),
+                    arguments
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
                 _ => continue,
             };
             let object_id = object_id
@@ -338,6 +356,66 @@ mod tests {
                     tool_calls: vec![json!({"name":"delete_automation","arguments":{"automation":"41"},"result":{"ok":true,"removed":41}})],
                 }, 3,
             ).unwrap();
+        assert!(conversation.references.is_empty());
+    }
+
+    #[test]
+    fn memory_updates_keep_one_stable_reference_and_forget_removes_it() {
+        let mut conversation = Conversation::new("memory".into(), 1);
+        conversation
+            .remember(
+                ConversationWrite {
+                    conversation: "memory".into(),
+                    said: "we like this at night".into(),
+                    reply: String::new(),
+                    room: "Living Room".into(),
+                    person: "Sam".into(),
+                    surface: "test".into(),
+                    tool_calls: vec![json!({"name":"upsert_memory","arguments":{
+                        "key":"lighting.night_level","value":30
+                    },"result":{"ok":true,"memory":62}})],
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(conversation.references[0].kind, "memory");
+        assert_eq!(conversation.references[0].object_id, "62");
+        assert_eq!(conversation.references[0].name, "lighting.night_level");
+
+        conversation
+            .remember(
+                ConversationWrite {
+                    conversation: "memory".into(),
+                    said: "make that softer".into(),
+                    reply: String::new(),
+                    room: "Living Room".into(),
+                    person: "Sam".into(),
+                    surface: "test".into(),
+                    tool_calls: vec![json!({"name":"upsert_memory","arguments":{
+                        "id":62,"key":"lighting.night_level","value":20
+                    },"result":{"ok":true,"memory":62}})],
+                },
+                3,
+            )
+            .unwrap();
+        assert_eq!(conversation.references.len(), 1);
+
+        conversation
+            .remember(
+                ConversationWrite {
+                    conversation: "memory".into(),
+                    said: "forget that".into(),
+                    reply: String::new(),
+                    room: "Living Room".into(),
+                    person: "Sam".into(),
+                    surface: "test".into(),
+                    tool_calls: vec![json!({"name":"forget_memory","arguments":{
+                        "memory":62
+                    },"result":{"ok":true,"forgotten":62}})],
+                },
+                4,
+            )
+            .unwrap();
         assert!(conversation.references.is_empty());
     }
 }

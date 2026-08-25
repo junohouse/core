@@ -184,10 +184,7 @@ fn declared_port(rt: &Runtime, device: DeviceId) -> Option<u16> {
 /// Only a dialled one — a patched connection is an emitter or a relay somebody wired, and
 /// there is no socket to open for it. Cloned rather than borrowed because the two arms come
 /// from different devices and a borrow would have to outlive whichever one it picked.
-fn transport_for(
-    rt: &Runtime,
-    device: DeviceId,
-) -> Option<driver_sdk::manifest::ControlDecl> {
+fn transport_for(rt: &Runtime, device: DeviceId) -> Option<driver_sdk::manifest::ControlDecl> {
     // This unit's own answer, not its driver's first: a panel set up on the security protocol
     // and one set up on the automation protocol run the same driver and dial different ports.
     if let Some(own) = rt.connection_of(device).filter(|c| c.kind.is_dialled()) {
@@ -198,7 +195,6 @@ fn transport_for(
         .filter(|c| c.kind.is_dialled())
         .cloned()
 }
-
 
 /// Turn a device-relative request into an absolute one, or leave it alone.
 ///
@@ -1897,15 +1893,32 @@ mod stream_tests {
             ))
             .expect("the fixture manifest parses")
         };
-        let tv = rt.proxies.get("tv").expect("the tv contract is bundled").clone();
+        let tv = rt
+            .proxies
+            .get("tv")
+            .expect("the tv contract is bundled")
+            .clone();
         let spy = std::sync::Arc::new(crate::driver::dummy::Dummy::new("T".into(), tv, 1));
         for (id, extra) in [
-            ("t.plain", "\n[[transport]]\nkind = \"network\"\nport = 8060\n"),
-            ("t.tls", "\n[[transport]]\nkind = \"network\"\nport = 7345\ntls = true\n"),
-            ("t.hap", "\n[[transport]]\nkind = \"hap\"\n"),
-            ("t.bare", "\n[[transport]]\nkind = \"network\"\ntls = true\n"),
+            (
+                "t.plain",
+                "\n[[control]]\nid = 1\nname = \"Network\"\nkind = \"network\"\nport = 8060\n",
+            ),
+            (
+                "t.tls",
+                "\n[[control]]\nid = 1\nname = \"Network\"\nkind = \"network\"\nport = 7345\ntls = true\n",
+            ),
+            (
+                "t.hap",
+                "\n[[control]]\nid = 1\nname = \"HAP\"\nkind = \"hap\"\n",
+            ),
+            (
+                "t.bare",
+                "\n[[control]]\nid = 1\nname = \"Network\"\nkind = \"network\"\ntls = true\n",
+            ),
         ] {
-            rt.load_driver(manifest(id, extra), spy.clone()).expect("loads");
+            rt.load_driver(manifest(id, extra), spy.clone())
+                .expect("loads");
         }
 
         let device = |rt: &mut Runtime, driver: &str, props: &[(&str, Value)]| {
@@ -1916,32 +1929,55 @@ mod stream_tests {
             d
         };
         let url = |rt: &Runtime, d, path: &str| {
-            base_for(rt, d, &HttpRequest::new("GET", path)).ok().flatten().map(|r| r.url)
+            base_for(rt, d, &HttpRequest::new("GET", path))
+                .ok()
+                .flatten()
+                .map(|r| r.url)
         };
 
         let plain = device(&mut rt, "t.plain", &[("Address", json!("10.0.0.4"))]);
-        assert_eq!(url(&rt, plain, "/query/apps").as_deref(), Some("http://10.0.0.4:8060/query/apps"));
+        assert_eq!(
+            url(&rt, plain, "/query/apps").as_deref(),
+            Some("http://10.0.0.4:8060/query/apps")
+        );
 
         // `tls` is what picks the scheme, so a driver stops spelling `https` in every format!.
         let tls = device(&mut rt, "t.tls", &[("Address", json!("10.0.0.5"))]);
-        assert_eq!(url(&rt, tls, "/state/device").as_deref(), Some("https://10.0.0.5:7345/state/device"));
+        assert_eq!(
+            url(&rt, tls, "/state/device").as_deref(),
+            Some("https://10.0.0.5:7345/state/device")
+        );
 
         // The device's own `Port` beats the manifest's — a HAP accessory announces one at boot.
-        let hap = device(&mut rt, "t.hap", &[("Address", json!("10.0.0.6")), ("Port", json!(51826))]);
-        assert_eq!(url(&rt, hap, "/accessories").as_deref(), Some("hap://10.0.0.6:51826/accessories"));
+        let hap = device(
+            &mut rt,
+            "t.hap",
+            &[("Address", json!("10.0.0.6")), ("Port", json!(51826))],
+        );
+        assert_eq!(
+            url(&rt, hap, "/accessories").as_deref(),
+            Some("hap://10.0.0.6:51826/accessories")
+        );
 
         // Nothing said a port, so the scheme's own default stands in rather than telnet's 23.
         let bare = device(&mut rt, "t.bare", &[("Address", json!("10.0.0.7"))]);
         // 443 is https's own default, so it is left off — the string a driver would have
         // written, and the one Hue's per-bridge write pacing already buckets on.
-        assert_eq!(url(&rt, bare, "/clip/v2").as_deref(), Some("https://10.0.0.7/clip/v2"));
+        assert_eq!(
+            url(&rt, bare, "/clip/v2").as_deref(),
+            Some("https://10.0.0.7/clip/v2")
+        );
 
         // A child with no transport of its own is reached over its bridge's — the same
         // inheritance `Bridge address` already has. Without it a Hue bulb, whose own manifest
         // declares no transport at all, resolved to `http://<bridge>:80`.
-        rt.load_driver(manifest("t.child", ""), spy.clone()).expect("loads");
+        rt.load_driver(manifest("t.child", ""), spy.clone())
+            .expect("loads");
         let child = rt.add_device("t.child", "Bulb").expect("installs");
-        rt.project.device_mut(child).expect("the child exists").parent = Some(tls);
+        rt.project
+            .device_mut(child)
+            .expect("the child exists")
+            .parent = Some(tls);
         rt.set_property(child, "Bridge address", json!("10.0.0.5"));
         assert_eq!(
             url(&rt, child, "/clip/v2/resource/light").as_deref(),
@@ -1950,7 +1986,11 @@ mod stream_tests {
 
         // Absolute stays absolute: a setup flow runs before any of this exists, and an artwork
         // URL is dereferenced by a browser rather than by us.
-        assert!(base_for(&rt, plain, &HttpRequest::new("GET", "https://elsewhere/x")).unwrap().is_none());
+        assert!(
+            base_for(&rt, plain, &HttpRequest::new("GET", "https://elsewhere/x"))
+                .unwrap()
+                .is_none()
+        );
         // And a device with no address yet cannot be resolved against, rather than producing
         // `http://:8060/…` and a connection refused nobody can explain.
         let homeless = rt.add_device("t.plain", "T").expect("installs");

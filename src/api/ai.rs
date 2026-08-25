@@ -298,9 +298,9 @@ pub fn resolve_device(
                 norm(&binding.name) == norm(name) && norm(&binding.proxy_type) == norm(kind)
             })
             .map(|binding| {
-                let in_room = room.and_then(|room| rt.project.room(room)).is_some_and(|room| {
-                    room.bindings.contains(&binding.id)
-                });
+                let in_room = room
+                    .and_then(|room| rt.project.room(room))
+                    .is_some_and(|room| room.bindings.contains(&binding.id));
                 (
                     100 + u32::from(in_room),
                     format!("{} ({})", binding.name, binding.proxy_type),
@@ -792,6 +792,13 @@ pub fn outside_digest(rt: &Runtime) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
+fn get_weather(rt: &mut Runtime, _arguments: &Value, _context: &Ctx) -> Value {
+    match outside_digest(rt) {
+        Some(weather) => json!({ "ok": true, "reading": true, "weather": weather }),
+        None => json!({ "error": "this house has no current weather source" }),
+    }
+}
+
 pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
     // A device that has not reported yet is not broken — it just has not been read.
     let Some(state) = rt.state_of(binding) else {
@@ -919,9 +926,12 @@ fn model_events(events: &impl serde::Serialize) -> Value {
                         let Value::Array(pair) = header else { continue };
                         let sensitive = pair.first().and_then(Value::as_str).is_some_and(|name| {
                             let name = name.to_ascii_lowercase();
-                            name.contains("authorization") || name.contains("cookie")
-                                || name.contains("token") || name.contains("secret")
-                                || name.contains("api-key") || name.contains("application-key")
+                            name.contains("authorization")
+                                || name.contains("cookie")
+                                || name.contains("token")
+                                || name.contains("secret")
+                                || name.contains("api-key")
+                                || name.contains("application-key")
                         });
                         if sensitive && pair.len() > 1 {
                             pair[1] = Value::String("[redacted]".into());
@@ -1594,6 +1604,12 @@ pub const TOOLS: &[Tool] = &[
         run: get_room,
     },
     Tool {
+        name: "get_weather",
+        description: "Read the house's current outside conditions and available forecast. Use for weather, rain, wind, or outside-temperature questions. This is live house data; never guess weather from general knowledge.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        run: get_weather,
+    },
+    Tool {
         name: "list_apps",
         description: "What one room can watch. The room's shelf first — the services it is set                       up for — and then, per box, everything that box says it has installed.                       Use when the shelf does not have what was asked for, or to answer \"what                       can I watch in here\". launch_app does not need this: it searches the                       boxes itself.",
         schema: || {
@@ -1687,6 +1703,18 @@ pub const TOOLS: &[Tool] = &[
         run: browse_media,
     },
     Tool {
+        name: "search_media",
+        description: "Search the household music service for a named track, artist, album, or playlist. Use this before creating a music alarm: choose the best exact track/artist match, then pass that entire result as set_alarm.media. The first call may return pending; repeat it unchanged to collect the provider result.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "query": { "type": "string", "description": "Title and artist as spoken, for example Good Morning by Kanye West" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 25 },
+                "media_types": { "type": "array", "items": { "type": "string", "enum": ["track", "playlist", "album", "artist", "radio"] } }
+            }, "required": ["query"] })
+        },
+        run: search_media,
+    },
+    Tool {
         name: "room_command",
         description: "Act on a whole room at once, without needing to know what is in it. \
                       Lighting always uses all_lights_on (optional args.level) or \
@@ -1752,6 +1780,96 @@ pub const TOOLS: &[Tool] = &[
         run: cancel_scheduled_action,
     },
     Tool {
+        name: "set_alarm",
+        description: "Create a one-time wake alarm in a room. Use local wall-clock `at` such as 09:00 or an after_seconds delay. For a requested song, first call search_media and pass the chosen result as media. Without media, use one of the normal offline alarm sounds.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "room": { "type": "string", "description": "Defaults to the room where the request was spoken" },
+                "at": { "type": "string", "description": "Next local wall-clock time, such as 09:00 or 9am" },
+                "after_seconds": { "type": "integer", "minimum": 1, "maximum": 31622400 },
+                "label": { "type": "string" },
+                "sound": { "type": "string", "enum": ["classic", "bell", "digital", "gentle", "ascending"] },
+                "media": { "type": "object", "description": "One complete result returned by search_media" },
+                "volume": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "snooze_seconds": { "type": "integer", "minimum": 60, "maximum": 3600 }
+            } })
+        },
+        run: set_alarm,
+    },
+    Tool {
+        name: "set_timer",
+        description: "Start a one-time countdown timer. This is for elapsed-time requests such as a pasta timer, not a wall-clock alarm.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "room": { "type": "string", "description": "Defaults to the current room" },
+                "seconds": { "type": "integer", "minimum": 1, "maximum": 31622400 },
+                "label": { "type": "string" },
+                "sound": { "type": "string", "enum": ["classic", "bell", "digital", "gentle", "ascending"] },
+                "volume": { "type": "integer", "minimum": 0, "maximum": 100 }
+            }, "required": ["seconds"] })
+        },
+        run: set_timer,
+    },
+    Tool {
+        name: "set_sleep_timer",
+        description: "Turn things off after a countdown. Omit target to reuse this person's last selection in this room; the first-time default is the whole room, including media and lights. Target may instead be media, lights, or specifically named devices.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "room": { "type": "string", "description": "Defaults to the current room" },
+                "seconds": { "type": "integer", "minimum": 1, "maximum": 31622400 },
+                "label": { "type": "string" },
+                "target": { "type": "string", "enum": ["whole_room", "media", "lights", "devices"] },
+                "devices": { "type": "array", "items": { "type": "string" }, "description": "Device names when target is devices" }
+            }, "required": ["seconds"] })
+        },
+        run: set_sleep_timer,
+    },
+    Tool {
+        name: "list_scheduled_tasks",
+        description: "List alarms, countdown timers, sleep timers, and currently ringing alarms/timers. Defaults to the current room; pass all_rooms only when asked for the whole house.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+                "room": { "type": "string" },
+                "all_rooms": { "type": "boolean" }
+            } })
+        },
+        run: list_scheduled_tasks,
+    },
+    Tool {
+        name: "cancel_scheduled_task",
+        description: "Cancel a waiting alarm, countdown timer, or sleep timer. The task id comes from list_scheduled_tasks; if omitted, Core only proceeds when exactly one matching waiting task exists in the current room.",
+        schema: || json!({ "type": "object", "properties": { "task": { "type": "integer" } } }),
+        run: cancel_scheduled_task,
+    },
+    Tool {
+        name: "snooze_alarm",
+        description: "Snooze a ringing alarm. If task is omitted, Core uses the only ringing alarm in the current room. The alarm's remembered snooze duration defaults to nine minutes.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+            "task": { "type": "integer" },
+            "seconds": { "type": "integer", "minimum": 60, "maximum": 3600 }
+        } })
+        },
+        run: snooze_alarm,
+    },
+    Tool {
+        name: "dismiss_scheduled_task",
+        description: "Stop and dismiss a ringing alarm or completed timer. If task is omitted, Core only proceeds when exactly one item is ringing in the current room.",
+        schema: || json!({ "type": "object", "properties": { "task": { "type": "integer" } } }),
+        run: dismiss_scheduled_task,
+    },
+    Tool {
+        name: "add_timer_time",
+        description: "Add time to a countdown timer that has not finished. If task is omitted, Core only proceeds when exactly one countdown is waiting in the current room.",
+        schema: || {
+            json!({ "type": "object", "properties": {
+            "task": { "type": "integer" },
+            "seconds": { "type": "integer", "minimum": 1, "maximum": 31622400 }
+        }, "required": ["seconds"] })
+        },
+        run: add_timer_time,
+    },
+    Tool {
         name: "discover",
         description: "Find devices on the network that are not set up yet. Use before adopting anything.",
         schema: || json!({ "type": "object", "properties": {} }),
@@ -1781,11 +1899,13 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "list_scenes",
         description: "List compact scene summaries for the current room. To inspect exact light commands, world-model preview, or controller targets, request one scene by name/id with detail true.",
-        schema: || json!({ "type": "object", "properties": {
+        schema: || {
+            json!({ "type": "object", "properties": {
             "room": { "type": "string", "description": "Room to list; defaults to the current room" },
             "scene": { "type": "string", "description": "One exact scene name/id to inspect" },
             "detail": { "type": "boolean", "description": "Include full steps, preview and deployment for the one requested scene" }
-        } }),
+        } })
+        },
         run: list_scenes,
     },
     Tool {
@@ -2073,11 +2193,13 @@ pub fn is_reading_tool(name: &str) -> bool {
         name,
         "list_rooms"
             | "get_room"
+            | "get_weather"
             | "list_apps"
             | "get_world_model"
             | "preview_automation"
             | "verify_automation"
             | "browse_media"
+            | "search_media"
             | "discover"
             | "list_scenes"
             | "list_automations"
@@ -2085,6 +2207,7 @@ pub fn is_reading_tool(name: &str) -> bool {
             | "list_suggestions"
             | "query_history"
             | "list_scheduled_actions"
+            | "list_scheduled_tasks"
     )
 }
 
@@ -2283,35 +2406,51 @@ fn list_rooms(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
             if detailed {
                 // The private /rooms directory feeds deterministic parsing. Keep its contracts,
                 // but do not make a model asking for twelve room names ingest every device schema.
-                result["device_names"] = json!(room.bindings.iter().filter_map(|id| {
-                    rt.project.binding(*id).map(|binding| binding.name.clone())
-                }).collect::<Vec<_>>());
+                result["device_names"] = json!(
+                    room.bindings
+                        .iter()
+                        .filter_map(|id| {
+                            rt.project.binding(*id).map(|binding| binding.name.clone())
+                        })
+                        .collect::<Vec<_>>()
+                );
                 // Existing scene names are part of the deterministic speech directory too. A
                 // missing exact name must reach the model so it can decide whether to create a
                 // scene; a present exact name can be recalled without inference.
                 result["scenes"] = json!(crate::house::scene::titles(&rt.project, room.id));
-                result["device_directory"] = json!(room.bindings.iter().filter_map(|id| {
-                    let binding = rt.project.binding(*id)?;
-                    let device = rt.project.device(binding.device)?;
-                    let commands = rt.contract_of(*id)
-                        .map(|contract| contract.commands.clone())
-                        .unwrap_or_default();
-                    let members = rt.member_bindings_of(*id);
-                    let member_names = members.iter().filter_map(|member| {
-                        rt.project.binding(*member).map(|binding| binding.name.clone())
-                    }).collect::<Vec<_>>();
-                    Some(json!({
-                        "id": binding.id,
-                        "name": binding.name,
-                        "kind": binding.proxy_type,
-                        "aliases": device.context.aliases,
-                        "commands": commands,
-                        "is_group": rt.is_group(binding.device),
-                        "group": rt.group_binding_of(*id),
-                        "members": members,
-                        "member_names": member_names,
-                    }))
-                }).collect::<Vec<_>>());
+                result["device_directory"] = json!(
+                    room.bindings
+                        .iter()
+                        .filter_map(|id| {
+                            let binding = rt.project.binding(*id)?;
+                            let device = rt.project.device(binding.device)?;
+                            let commands = rt
+                                .contract_of(*id)
+                                .map(|contract| contract.commands.clone())
+                                .unwrap_or_default();
+                            let members = rt.member_bindings_of(*id);
+                            let member_names = members
+                                .iter()
+                                .filter_map(|member| {
+                                    rt.project
+                                        .binding(*member)
+                                        .map(|binding| binding.name.clone())
+                                })
+                                .collect::<Vec<_>>();
+                            Some(json!({
+                                "id": binding.id,
+                                "name": binding.name,
+                                "kind": binding.proxy_type,
+                                "aliases": device.context.aliases,
+                                "commands": commands,
+                                "is_group": rt.is_group(binding.device),
+                                "group": rt.group_binding_of(*id),
+                                "members": members,
+                                "member_names": member_names,
+                            }))
+                        })
+                        .collect::<Vec<_>>()
+                );
             }
             result
         })
@@ -2332,8 +2471,12 @@ fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
                 .filter_map(|binding| {
                     let named = rt.project.binding(binding)?;
                     let state = rt.state_of(binding);
-                    let on = state.and_then(|state| state.get("on")).and_then(Value::as_bool);
-                    let level = state.and_then(|state| state.get("level")).and_then(Value::as_u64);
+                    let on = state
+                        .and_then(|state| state.get("on"))
+                        .and_then(Value::as_bool);
+                    let level = state
+                        .and_then(|state| state.get("level"))
+                        .and_then(Value::as_u64);
                     let status = match (on, level) {
                         (Some(false), _) | (_, Some(0)) => "off",
                         (Some(true), _) | (_, Some(1..)) => "on",
@@ -2346,8 +2489,14 @@ fn get_room(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
                     }))
                 })
                 .collect::<Vec<_>>();
-            let on = lights.iter().filter(|light| light["status"] == "on").count();
-            let off = lights.iter().filter(|light| light["status"] == "off").count();
+            let on = lights
+                .iter()
+                .filter(|light| light["status"] == "on")
+                .count();
+            let off = lights
+                .iter()
+                .filter(|light| light["status"] == "off")
+                .count();
             let unknown = lights.len().saturating_sub(on + off);
             let state = match (lights.is_empty(), on, off, unknown) {
                 (true, _, _, _) => "none",
@@ -2822,6 +2971,136 @@ fn browse_media(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     }
 }
 
+/// Resolve provider-owned music without making the caller know which service device owns it.
+/// The result carries the stable Music Assistant URI that an alarm can safely persist.
+pub(super) fn search_media(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(query) = str_arg(a, "query").filter(|query| !query.trim().is_empty()) else {
+        return json!({ "error": "query is required" });
+    };
+    let mut services = rt
+        .project
+        .bindings
+        .iter()
+        .filter(|binding| binding.proxy_type == "media_service")
+        .filter(|binding| {
+            rt.contract_of(binding.id)
+                .is_some_and(|contract| contract.supports("search"))
+        })
+        .map(|binding| binding.id)
+        .collect::<Vec<_>>();
+    if services.len() > 1 {
+        let online = services
+            .iter()
+            .copied()
+            .filter(|binding| {
+                rt.state_of(*binding)
+                    .and_then(|state| state.get("online"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            })
+            .collect::<Vec<_>>();
+        if online.len() == 1 {
+            services = online;
+        }
+    }
+    let [binding] = services.as_slice() else {
+        if services.is_empty() {
+            return json!({
+                "error": "no searchable music service is configured; connect Music Assistant first"
+            });
+        }
+        return json!({
+            "error": "more than one music service is configured; leave only one online search provider",
+            "services": services.iter().filter_map(|id| rt.project.binding(*id).map(|binding| binding.name.clone())).collect::<Vec<_>>(),
+        });
+    };
+    let binding = *binding;
+    let limit = a
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 25);
+    let media_types = a
+        .get("media_types")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| {
+            vec![
+                json!("track"),
+                json!("playlist"),
+                json!("album"),
+                json!("artist"),
+            ]
+        });
+    let token = format!(
+        "media:{}:{}:{}",
+        query.trim().to_ascii_lowercase(),
+        limit,
+        serde_json::to_string(&media_types).unwrap_or_default()
+    );
+
+    if let Some(page) = rt.browse_results(binding)
+        && page.from_search
+        && (page.token == token || page.token.is_empty())
+    {
+        let items = page
+            .items
+            .as_str()
+            .and_then(|items| serde_json::from_str::<Value>(items).ok())
+            .unwrap_or_else(|| page.items.clone());
+        let count = items.as_array().map(Vec::len).unwrap_or(0);
+        return json!({
+            "service": rt.project.binding(binding).map(|binding| binding.name.clone()),
+            "query": query,
+            "items": items,
+            "count": count,
+            "total": page.total,
+        });
+    }
+
+    rt.clear_browse(binding);
+    let mut args = Args::new();
+    args.insert("query".into(), json!(query));
+    args.insert("token".into(), json!(token));
+    args.insert("limit".into(), json!(limit));
+    args.insert(
+        "media_types".into(),
+        json!(serde_json::to_string(&media_types).unwrap_or_else(|_| "[]".into())),
+    );
+    let issued = Issued::new(
+        Command::Device {
+            binding,
+            command: "search".into(),
+            args,
+        },
+        Cause::Person(cx.surface),
+        rt.now(),
+    );
+    match issued.apply(rt) {
+        Ok(outcome) => {
+            let refused = outcome
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    crate::runtime::Event::Log { level, msg, .. } if level == "warn" => {
+                        Some(msg.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if refused.is_empty() {
+                json!({
+                    "pending": true,
+                    "message": "searching the music providers — call search_media again unchanged to collect the results",
+                })
+            } else {
+                json!({ "error": refused.join("; ") })
+            }
+        }
+        Err(error) => json!({ "error": error }),
+    }
+}
+
 fn resolve_scene(rt: &Runtime, query: &str, room: Option<RoomId>) -> Result<u32, ResolveError> {
     if let Ok(id) = query.trim().parse::<u32>()
         && rt.project.scene(id).is_some()
@@ -2950,10 +3229,11 @@ fn list_scenes(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         .project
         .scenes
         .iter()
-        .filter(|scene| scene_id.is_some_and(|id| scene.id == id)
-            || (scene_id.is_none() && room.is_none_or(|id| {
-                scene.rooms.is_empty() || scene.rooms.contains(&id)
-            })))
+        .filter(|scene| {
+            scene_id.is_some_and(|id| scene.id == id)
+                || (scene_id.is_none()
+                    && room.is_none_or(|id| scene.rooms.is_empty() || scene.rooms.contains(&id)))
+        })
         .map(|scene| {
             if detailed {
                 scene_result(rt, scene)
@@ -3001,9 +3281,7 @@ fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
     // The terse voice form remains capture: "save this as Relax" does not need the assistant
     // to enumerate fixtures it can already read. An explicit edit, or a lights array, is a
     // composition and never changes a physical light while it is being designed.
-    if a.get("lights").is_none()
-        && existing.as_ref().is_none_or(|scene| scene.title == name)
-    {
+    if a.get("lights").is_none() && existing.as_ref().is_none_or(|scene| scene.title == name) {
         // The tool contract says an omitted lights array captures live state. For an existing
         // scene preserve its established cross-room scope unless the caller explicitly supplied
         // `rooms`. A singular `room` is often just where the voice came from, while `rooms` is a
@@ -3011,7 +3289,9 @@ fn save_scene(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         let rooms = if a.get("rooms").is_some() {
             requested_rooms.unwrap_or_default()
         } else {
-            existing.as_ref().map(|scene| scene.rooms.clone())
+            existing
+                .as_ref()
+                .map(|scene| scene.rooms.clone())
                 .unwrap_or_else(|| requested_rooms.unwrap_or_else(|| cx.room.into_iter().collect()))
         };
         return match rt.capture_scene(&rooms, &name) {
@@ -3178,7 +3458,10 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         .and_then(Value::as_str)
         .map(|source| source.trim().to_ascii_lowercase())
         .is_some_and(|source| {
-            matches!(source.as_str(), "tv" | "television" | "screen" | "screen (tv)")
+            matches!(
+                source.as_str(),
+                "tv" | "television" | "screen" | "screen (tv)"
+            )
         });
     if command == "watch"
         && display_as_source
@@ -3473,6 +3756,206 @@ fn cancel_scheduled_action(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
         json!({ "ok": true, "cancelled": id })
     } else {
         json!({ "error": format!("no scheduled action {id}") })
+    }
+}
+
+fn task_request(a: &Value, cx: &Ctx) -> Value {
+    let mut request = a.as_object().cloned().unwrap_or_default();
+    if !request.contains_key("room")
+        && !request.contains_key("room_id")
+        && let Some(room) = cx.room
+    {
+        request.insert("room".into(), json!(room));
+    }
+    if !request.contains_key("owner")
+        && let Some(person) = cx
+            .person
+            .as_deref()
+            .filter(|person| !person.trim().is_empty())
+    {
+        request.insert("owner".into(), json!(person));
+    }
+    Value::Object(request)
+}
+
+fn set_alarm(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    super::create_alarm(rt, &task_request(a, cx), cx.surface)
+}
+
+fn set_timer(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    super::create_countdown(rt, &task_request(a, cx), cx.surface)
+}
+
+fn set_sleep_timer(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let mut request = task_request(a, cx);
+    if request.get("target").and_then(Value::as_str) == Some("devices") {
+        let room = request
+            .get("room")
+            .and_then(Value::as_u64)
+            .and_then(|room| u32::try_from(room).ok())
+            .or_else(|| {
+                request
+                    .get("room")
+                    .and_then(Value::as_str)
+                    .and_then(|room| resolve_room(&rt.project, room).ok())
+            });
+        let Some(room) = room else {
+            return json!({ "error": "which room should the selected-device sleep timer control?" });
+        };
+        let Some(devices) = a.get("devices").and_then(Value::as_array) else {
+            return json!({ "error": "target devices needs a non-empty devices list" });
+        };
+        let mut bindings = Vec::new();
+        for device in devices {
+            let binding = if let Some(id) = device
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|id| rt.project.binding(*id).is_some())
+            {
+                Ok(id)
+            } else if let Some(name) = device.as_str() {
+                resolve_device(rt, name, Some(room)).map_err(|error| error.to_string())
+            } else {
+                Err("every selected device must be a device name or id".into())
+            };
+            match binding {
+                Ok(binding) => bindings.push(json!(binding)),
+                Err(error) => return json!({ "error": error }),
+            }
+        }
+        request["bindings"] = Value::Array(bindings);
+    }
+    super::create_sleep_timer(rt, cx.store, &request, cx.surface)
+}
+
+fn list_scheduled_tasks(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let room = if a.get("all_rooms").and_then(Value::as_bool) == Some(true) {
+        None
+    } else if let Some(room) = str_arg(a, "room") {
+        match resolve_room(&rt.project, &room) {
+            Ok(room) => Some(room),
+            Err(error) => return json!({ "error": error.to_string() }),
+        }
+    } else {
+        cx.room
+    };
+    let tasks = rt
+        .scheduled_tasks()
+        .iter()
+        .filter(|task| room.is_none_or(|room| task.room == room))
+        .map(|task| super::scheduled_task_json(rt, task))
+        .collect::<Vec<_>>();
+    json!({ "tasks": tasks, "count": tasks.len() })
+}
+
+fn selected_task(
+    rt: &Runtime,
+    a: &Value,
+    cx: &Ctx,
+    matches: impl Fn(&crate::house::scheduled::ScheduledTask) -> bool,
+) -> Result<u32, String> {
+    if let Some(id) = a
+        .get("task")
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+    {
+        return rt
+            .scheduled_tasks()
+            .iter()
+            .find(|task| task.id == id && matches(task))
+            .map(|task| task.id)
+            .ok_or_else(|| format!("scheduled task {id} is not eligible for that action"));
+    }
+    let candidates = rt
+        .scheduled_tasks()
+        .iter()
+        .filter(|task| cx.room.is_none_or(|room| task.room == room))
+        .filter(|task| matches(task))
+        .collect::<Vec<_>>();
+    match candidates.as_slice() {
+        [task] => Ok(task.id),
+        [] => Err("there is no matching scheduled task here".into()),
+        tasks => Err(format!(
+            "more than one task matches; use list_scheduled_tasks and name a task id ({})",
+            tasks
+                .iter()
+                .map(|task| task.id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn cancel_scheduled_task(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let id = match selected_task(rt, a, cx, |task| {
+        task.state == crate::house::scheduled::ScheduledTaskState::Scheduled
+    }) {
+        Ok(id) => id,
+        Err(error) => return json!({ "error": error }),
+    };
+    if rt.cancel_scheduled_task(id) {
+        json!({ "ok": true, "cancelled": id })
+    } else {
+        json!({ "error": format!("no scheduled task {id}") })
+    }
+}
+
+fn snooze_alarm(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let id = match selected_task(rt, a, cx, |task| {
+        task.state == crate::house::scheduled::ScheduledTaskState::Ringing
+            && matches!(
+                &task.task,
+                crate::house::scheduled::ScheduledTaskKind::Alarm { .. }
+            )
+    }) {
+        Ok(id) => id,
+        Err(error) => return json!({ "error": error }),
+    };
+    let seconds = a
+        .get("seconds")
+        .and_then(Value::as_u64)
+        .and_then(|seconds| u32::try_from(seconds).ok());
+    match rt.snooze_alarm(id, seconds) {
+        Ok(due) => json!({ "ok": true, "snoozed": id, "due": due }),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
+fn dismiss_scheduled_task(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let id = match selected_task(rt, a, cx, |task| {
+        task.state == crate::house::scheduled::ScheduledTaskState::Ringing
+    }) {
+        Ok(id) => id,
+        Err(error) => return json!({ "error": error }),
+    };
+    if rt.dismiss_scheduled_task(id) {
+        json!({ "ok": true, "dismissed": id })
+    } else {
+        json!({ "error": format!("scheduled task {id} is not ringing") })
+    }
+}
+
+fn add_timer_time(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
+    let Some(seconds) = a
+        .get("seconds")
+        .and_then(Value::as_u64)
+        .and_then(|seconds| u32::try_from(seconds).ok())
+    else {
+        return json!({ "error": "seconds is required" });
+    };
+    let id = match selected_task(rt, a, cx, |task| {
+        task.state == crate::house::scheduled::ScheduledTaskState::Scheduled
+            && matches!(
+                &task.task,
+                crate::house::scheduled::ScheduledTaskKind::Timer { .. }
+            )
+    }) {
+        Ok(id) => id,
+        Err(error) => return json!({ "error": error }),
+    };
+    match rt.add_time_to_timer(id, seconds) {
+        Ok(due) => json!({ "ok": true, "task": id, "due": due }),
+        Err(error) => json!({ "error": error }),
     }
 }
 
@@ -4062,16 +4545,22 @@ fn memory_subject(
         } else if resolve_scene(rt, name, cx.room).is_ok() {
             "scene".into()
         } else {
-            return Err("subject is not an exact room, device, or scene; include subject_kind"
-                .into());
+            return Err(
+                "subject is not an exact room, device, or scene; include subject_kind".into(),
+            );
         }
     } else if cx.room.is_some_and(|room| {
-        let Some(room) = rt.project.room(room) else { return false };
-        let text = format!(" {} ", norm(&format!(
-            "{} {}",
-            str_arg(a, "key").unwrap_or_default(),
-            str_arg(a, "summary").unwrap_or_default(),
-        )));
+        let Some(room) = rt.project.room(room) else {
+            return false;
+        };
+        let text = format!(
+            " {} ",
+            norm(&format!(
+                "{} {}",
+                str_arg(a, "key").unwrap_or_default(),
+                str_arg(a, "summary").unwrap_or_default(),
+            ))
+        );
         let title = norm(&room.title);
         !title.is_empty() && text.contains(&format!(" {title} "))
     }) {
@@ -4144,9 +4633,21 @@ fn canonical_memory_key_for_subject(
     let mut words = canonical_memory_key(key);
     let subject_words = match subject {
         MemorySubject::House => norm(&rt.project.settings.name),
-        MemorySubject::Room(id) => rt.project.room(*id).map(|room| norm(&room.title)).unwrap_or_default(),
-        MemorySubject::Device(id) => rt.project.device(*id).map(|device| norm(&device.name)).unwrap_or_default(),
-        MemorySubject::Scene(id) => rt.project.scene(*id).map(|scene| norm(&scene.title)).unwrap_or_default(),
+        MemorySubject::Room(id) => rt
+            .project
+            .room(*id)
+            .map(|room| norm(&room.title))
+            .unwrap_or_default(),
+        MemorySubject::Device(id) => rt
+            .project
+            .device(*id)
+            .map(|device| norm(&device.name))
+            .unwrap_or_default(),
+        MemorySubject::Scene(id) => rt
+            .project
+            .scene(*id)
+            .map(|scene| norm(&scene.title))
+            .unwrap_or_default(),
         MemorySubject::Person(person) => norm(person),
     };
     for word in subject_words.split_whitespace() {
@@ -4158,7 +4659,10 @@ fn canonical_memory_key_for_subject(
 fn broad_dayparts_from_evidence(cx: &Ctx) -> Vec<String> {
     use crate::house::working_memory::EvidenceRole;
     let Some(said) = cx.evidence.as_ref().and_then(|evidence| {
-        evidence.messages.iter().rev()
+        evidence
+            .messages
+            .iter()
+            .rev()
             .find(|message| message.role == EvidenceRole::User)
             .map(|message| message.content.as_str())
     }) else {
@@ -4167,7 +4671,13 @@ fn broad_dayparts_from_evidence(cx: &Ctx) -> Vec<String> {
     let said = said
         .to_lowercase()
         .chars()
-        .map(|character| if character.is_alphanumeric() { character } else { ' ' })
+        .map(|character| {
+            if character.is_alphanumeric() {
+                character
+            } else {
+                ' '
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -4188,18 +4698,25 @@ fn broad_dayparts_from_evidence(cx: &Ctx) -> Vec<String> {
 fn evidence_states_a_clock(cx: &Ctx) -> bool {
     use crate::house::working_memory::EvidenceRole;
     let Some(said) = cx.evidence.as_ref().and_then(|evidence| {
-        evidence.messages.iter().rev()
+        evidence
+            .messages
+            .iter()
+            .rev()
             .find(|message| message.role == EvidenceRole::User)
             .map(|message| message.content.to_ascii_lowercase())
     }) else {
         return false;
     };
     let has_number = said.chars().any(|character| character.is_ascii_digit())
-        || ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-            "ten", "eleven", "twelve"]
-            .iter()
-            .any(|number| said.split(|character: char| !character.is_ascii_alphabetic())
-                .any(|word| word == *number));
+        || [
+            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+            "eleven", "twelve",
+        ]
+        .iter()
+        .any(|number| {
+            said.split(|character: char| !character.is_ascii_alphabetic())
+                .any(|word| word == *number)
+        });
     has_number || said.contains("noon") || said.contains("midnight")
 }
 
@@ -4370,16 +4887,25 @@ fn upsert_memory(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
         .map(|id| id as u32)
         .or_else(|| {
             let canonical = canonical_memory_key_for_subject(rt, &key, &subject);
-            (!canonical.is_empty()).then(|| {
-                rt.project.memories.iter().find(|memory| {
-                    memory.scope == scope
-                        && memory.person == person
-                        && memory.subject == subject
-                        && memory.kind == kind
-                        && canonical_memory_key_for_subject(rt, &memory.key, &memory.subject)
-                            == canonical
-                }).map(|memory| memory.id)
-            }).flatten()
+            (!canonical.is_empty())
+                .then(|| {
+                    rt.project
+                        .memories
+                        .iter()
+                        .find(|memory| {
+                            memory.scope == scope
+                                && memory.person == person
+                                && memory.subject == subject
+                                && memory.kind == kind
+                                && canonical_memory_key_for_subject(
+                                    rt,
+                                    &memory.key,
+                                    &memory.subject,
+                                ) == canonical
+                        })
+                        .map(|memory| memory.id)
+                })
+                .flatten()
         });
     let mut value = a.get("value").cloned().unwrap_or(Value::Null);
     let mut summary = str_arg(a, "summary").unwrap_or_default();
@@ -5357,20 +5883,23 @@ fn memory_digest(
         let relevant = whole_house
             || match &memory.subject {
                 MemorySubject::House | MemorySubject::Person(_) => true,
-                MemorySubject::Room(id) => Some(*id) == current_room
-                    || rt.project.room(*id).is_some_and(|room| {
-                        mentioned(&[vec![room.title.clone()], room.aliases.clone()].concat())
-                    }),
-                MemorySubject::Device(id) => current_room.is_some_and(|room| {
-                    rt.project.bindings.iter().any(|binding| {
-                        binding.device == *id && rt.project.room_of(binding.id) == Some(room)
+                MemorySubject::Room(id) => {
+                    Some(*id) == current_room
+                        || rt.project.room(*id).is_some_and(|room| {
+                            mentioned(&[vec![room.title.clone()], room.aliases.clone()].concat())
+                        })
+                }
+                MemorySubject::Device(id) => {
+                    current_room.is_some_and(|room| {
+                        rt.project.bindings.iter().any(|binding| {
+                            binding.device == *id && rt.project.room_of(binding.id) == Some(room)
+                        })
+                    }) || rt.project.device(*id).is_some_and(|device| {
+                        mentioned(
+                            &[vec![device.name.clone()], device.context.aliases.clone()].concat(),
+                        )
                     })
-                }) || rt.project.device(*id).is_some_and(|device| {
-                    mentioned(&[
-                        vec![device.name.clone()],
-                        device.context.aliases.clone(),
-                    ].concat())
-                }),
+                }
                 MemorySubject::Scene(id) => rt.project.scene(*id).is_some_and(|scene| {
                     scene.rooms.is_empty()
                         || current_room.is_some_and(|room| scene.rooms.contains(&room))
@@ -6080,7 +6609,10 @@ mod resolve_tests {
 
         let safe = model_events(&events);
 
-        assert_eq!(safe[0]["Http"]["request"]["headers"][0][1], "application/json");
+        assert_eq!(
+            safe[0]["Http"]["request"]["headers"][0][1],
+            "application/json"
+        );
         assert_eq!(safe[0]["Http"]["request"]["headers"][1][1], "[redacted]");
         assert_eq!(safe[0]["Http"]["request"]["headers"][2][1], "[redacted]");
         assert!(!safe.to_string().contains("private-value"));

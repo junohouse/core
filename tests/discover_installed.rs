@@ -629,6 +629,120 @@ fn a_device_that_misses_one_window_stays_listed() {
     );
 }
 
+/// Removing a driver changes the meaning of a row that is still answering.
+///
+/// The survey cache deliberately carries claims across incomplete listening windows, but an
+/// explicit registry candidate is not an incomplete answer: `describe_scan` only emits one
+/// when the matching driver is absent from the live runtime. Keeping the old installed claim
+/// made the configurator skip installation, then fail with "is not installed on this
+/// controller" for every device whose package had just been removed.
+#[test]
+fn an_uninstalled_driver_becomes_the_catalogs_newest_offer() {
+    use junod::discovery::survey::SurveyCache;
+
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"test.finder","name":"Finder (test)","manufacturer":"Test",
+             "repo":"junohouse/test-finder","discovery":{"mdns":["_test-finder._tcp"]},
+             "versions":[
+               {"version":"2.0.0","core":"","url":"https://x/test-finder-2.junodrv","sha256":"b","size":2},
+               {"version":"1.0.0","core":"","url":"https://x/test-finder-1.junodrv","sha256":"a","size":1}
+             ]}
+        ]}"#,
+    )
+    .expect("the registry catalog parses");
+    let heard = || junod::discovery::survey::RawScan {
+        mdns: vec![junod::discovery::mdns::Found {
+            name: "thing._test-finder._tcp.local.".into(),
+            service: "_test-finder._tcp".into(),
+            address: "192.168.1.50".into(),
+            port: 1234,
+            txt: Default::default(),
+        }],
+        ..Default::default()
+    };
+
+    let mut rt = rt();
+    let mut cache = SurveyCache::default();
+    cache.merge(rt.describe_scan(&index, heard()));
+    assert_eq!(
+        cache.found[0].installed.as_deref(),
+        Some("test.finder"),
+        "the loaded driver owns the first sighting",
+    );
+    assert!(cache.found[0].candidates.is_empty());
+    // A claim learned through another service, or an older catalog window, can sit beside the
+    // installed mark. It must not come back behind the current offer when this driver is
+    // removed — one row must not advertise two releases of the same package.
+    cache.found[0]
+        .candidates
+        .push(junod::discovery::survey::Candidate {
+            driver_id: "test.finder".into(),
+            name: "Finder (test)".into(),
+            manufacturer: "Test".into(),
+            version: "1.0.0".into(),
+            repo: "junohouse/test-finder".into(),
+            size: 1,
+        });
+
+    rt.remove_driver("test.finder")
+        .expect("the unused driver can be uninstalled");
+    cache.merge(rt.describe_scan(&index, heard()));
+
+    let row = &cache.found[0];
+    assert_eq!(
+        row.installed, None,
+        "a fresh catalog offer must clear the cached installed claim",
+    );
+    assert_eq!(row.candidates.len(), 1, "one matching driver is offered");
+    assert_eq!(row.candidates[0].driver_id, "test.finder");
+    assert_eq!(
+        row.candidates[0].version, "2.0.0",
+        "Discovery offers the newest compatible release, independent of catalog order",
+    );
+}
+
+/// A different driver's offer is not evidence that the installed one disappeared.
+///
+/// Televisions commonly answer several services in different listening windows. One can be
+/// claimed by the installed integration while another resembles a different product. The
+/// cache must retain the installed claim unless the registry is offering that same driver id.
+#[test]
+fn another_drivers_offer_does_not_erase_an_installed_claim() {
+    use junod::discovery::survey::SurveyCache;
+
+    let index = Index::parse(
+        r#"{"schema":1,"drivers":[
+            {"id":"test.other","name":"Other (test)","manufacturer":"Test",
+             "repo":"junohouse/test-other","discovery":{"mdns":["_test-other._tcp"]},
+             "versions":[
+               {"version":"1.0.0","core":"","url":"https://x/test-other.junodrv","sha256":"a","size":1}
+             ]}
+        ]}"#,
+    )
+    .expect("the registry catalog parses");
+    let heard = |service: &str| junod::discovery::survey::RawScan {
+        mdns: vec![junod::discovery::mdns::Found {
+            name: format!("thing.{service}.local."),
+            service: service.into(),
+            address: "192.168.1.50".into(),
+            port: 1234,
+            txt: Default::default(),
+        }],
+        ..Default::default()
+    };
+
+    let rt = rt();
+    let mut cache = SurveyCache::default();
+    cache.merge(rt.describe_scan(&index, heard("_test-finder._tcp")));
+    cache.merge(rt.describe_scan(&index, heard("_test-other._tcp")));
+
+    let row = &cache.found[0];
+    assert_eq!(row.installed.as_deref(), Some("test.finder"));
+    assert_eq!(row.candidates.len(), 1);
+    assert_eq!(row.candidates[0].driver_id, "test.other");
+}
+
 #[test]
 fn authenticated_setup_replaces_a_weak_discovery_name() {
     use driver_sdk::host::Candidate;

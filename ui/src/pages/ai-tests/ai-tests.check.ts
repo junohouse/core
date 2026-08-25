@@ -226,6 +226,27 @@ const representationChecks = evaluateExpectations([
 } }], { beforeMemories: [], afterMemories: [remembered], beforeGraph: graph, afterGraph: graph });
 assert.ok(representationChecks.every((check) => check.passed), representationChecks);
 
+const timestampCollision: WorkingMemory = {
+  ...remembered,
+  id: 64,
+  value: 10,
+  summary: "Bedroom at 10 at night",
+  created_at: 1787643008,
+  updated_at: 1787643030,
+  evidence: [{ at: 1787643008, surface: "ui",
+    messages: [{ role: "user", content: "It used to be 30" }] }],
+};
+const activeValueCheck = evaluateExpectations([
+  { id: "revised", type: "memory", scope: "household", subject_kind: "room",
+    subject: "Bedroom", contains: ["10", "night"], excludes: ["30"], projected: true },
+], snapshot(0), snapshot(0), [], { afterMemories: [timestampCollision], afterGraph: {
+  ...graph,
+  nodes: graph.nodes.map((node) => node.kind === "memory" ? { ...node, id: "memory:64" } : node),
+  edges: graph.edges.map((edge) => edge.from === "memory:9" ? { ...edge, from: "memory:64" } : edge),
+} });
+assert.equal(activeValueCheck[0].passed, true,
+  "memory checks ignore numeric collisions in record metadata and audit evidence");
+
 const browserStorage = new Map<string, string>();
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
   getItem: (key: string) => browserStorage.get(key) ?? null,

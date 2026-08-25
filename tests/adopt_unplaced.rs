@@ -279,6 +279,24 @@ type = "string"
     .expect("test manifest parses")
 }
 
+fn variable_light_manifest() -> Manifest {
+    Manifest::parse(
+        r#"
+[driver]
+id = "test.variable.light"
+name = "Variable-capability test light"
+version = "1.0.0"
+runtime = "native"
+
+[[proxy]]
+id = 1
+type = "light"
+capabilities = { dimmer = true }
+"#,
+    )
+    .expect("test manifest parses")
+}
+
 /// Re-running a bridge's recognition must narrow the configured driver's contract in place.
 /// Binding ids are the references used by rooms, world placement, rules and scenes, while the
 /// device carries installer-authored context; replacing either object would quietly erase work.
@@ -430,13 +448,16 @@ fn an_existing_bridge_child_is_reclassified_without_replacing_project_state() {
 #[test]
 fn a_candidate_says_what_that_one_device_can_do() {
     let mut rt = rt_with_virtual_drivers();
+    rt.load_driver(variable_light_manifest(), Arc::new(common::Lamp))
+        .expect("variable-capability driver loads");
 
     let mut color = a_light("Reading Lamp");
+    color.driver_id = "test.variable.light".into();
     color
         .capabilities
         .insert("supports_color".into(), json!(true));
     let color = rt
-        .adopt_under(&color, "juno.virtual.light", None, None, None)
+        .adopt_under(&color, "test.variable.light", None, None, None)
         .expect("adopts");
     let binding = rt.project.bindings_of(color.device).next().unwrap().id;
     assert!(
@@ -460,8 +481,10 @@ fn a_candidate_says_what_that_one_device_can_do() {
     );
 
     // The plain one on the same manifest, which is the whole point of doing this per device.
+    let mut plain = a_light("Hall");
+    plain.driver_id = "test.variable.light".into();
     let plain = rt
-        .adopt_under(&a_light("Hall"), "juno.virtual.light", None, None, None)
+        .adopt_under(&plain, "test.variable.light", None, None, None)
         .expect("adopts");
     let binding = rt.project.bindings_of(plain.device).next().unwrap().id;
     assert!(
@@ -497,7 +520,9 @@ fn adopting_a_television_gives_its_room_a_video_endpoint() {
         .adopt_under(&set, "juno.virtual.tv", Some(living), None, None)
         .expect("adopts into the room");
 
-    let sink = rt.room_video_sink(living).expect("the room has a display now");
+    let sink = rt
+        .room_video_sink(living)
+        .expect("the room has a display now");
     assert_eq!(
         rt.project.binding(sink).map(|b| b.device),
         Some(adopted.device),

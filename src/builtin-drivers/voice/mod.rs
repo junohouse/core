@@ -167,30 +167,52 @@ impl DriverModule for VoiceEndpoint {
             //
             // Addressed to the switch rather than to the speaker — the speaker does not hold its own
             // audio, the thing at the other end of its socket does.
-            "listen" | "stop_listening" => {
+            "listen" | "stop_listening" | "alarm" | "dismiss_alarm" => {
                 let Some(api) = switch_api(inst) else {
                     return vec![HostCall::Log {
                         level: "warn".into(),
                         msg: "set this speaker's `Listen API` property to the voice switch's \
-                              control address before listening in"
+                              control address before using switched audio"
                             .into(),
                     }];
-                };
-                let minutes = if cmd == "listen" {
-                    args.get("minutes").and_then(Value::as_u64).unwrap_or(5)
-                } else {
-                    // Zero closes it. One command shape for both directions, so the switch has one
-                    // route to serve and one thing to get right.
-                    0
                 };
                 let device = inst
                     .property("Device")
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                let body = json!({ "device": device, "minutes": minutes }).to_string();
+                let (path, body) = match cmd {
+                    "listen" | "stop_listening" => {
+                        let minutes = if cmd == "listen" {
+                            args.get("minutes").and_then(Value::as_u64).unwrap_or(5)
+                        } else {
+                            // Zero closes it. One command shape for both directions, so the switch
+                            // has one route to serve and one thing to get right.
+                            0
+                        };
+                        ("session", json!({ "device": device, "minutes": minutes }))
+                    }
+                    "alarm" => (
+                        "alarm",
+                        json!({
+                            "device": device,
+                            "task": args.get("task").cloned().unwrap_or(json!(0)),
+                            "sound": args.get("sound").cloned().unwrap_or(json!("classic")),
+                            "volume": args.get("volume").cloned().unwrap_or(json!(70)),
+                            "durationSeconds": args.get("duration_seconds").cloned().unwrap_or(json!(600)),
+                        }),
+                    ),
+                    "dismiss_alarm" => (
+                        "alarm/dismiss",
+                        json!({
+                            "device": device,
+                            "task": args.get("task").cloned().unwrap_or(json!(0)),
+                        }),
+                    ),
+                    _ => unreachable!(),
+                };
                 vec![HostCall::Http(
-                    HttpRequest::new("POST", format!("{api}/session")).json(body),
+                    HttpRequest::new("POST", format!("{api}/{path}")).json(body.to_string()),
                 )]
             }
             _ => vec![HostCall::Log {
@@ -465,6 +487,56 @@ mod tests {
         );
         // Unrouting leaves it to find core over mDNS again.
         assert_eq!(body(""), json!({ "server": "" }));
+    }
+
+    #[test]
+    fn alarm_commands_keep_the_task_identity_and_switch_route() {
+        let module = VoiceEndpoint;
+        let mut inst = Instance::default();
+        inst.properties
+            .insert("Address".into(), json!("bedroom-voice.local"));
+        inst.properties
+            .insert("Listen API".into(), json!("switch.local:9010/"));
+        inst.properties
+            .insert("Device".into(), json!("bedroom-voice"));
+
+        let calls = module.on_command(
+            &mut inst,
+            1,
+            "alarm",
+            &Args::from([
+                ("task".into(), json!(42)),
+                ("sound".into(), json!("ascending")),
+                ("volume".into(), json!(65)),
+                ("duration_seconds".into(), json!(300)),
+            ]),
+        );
+        let Some(HostCall::Http(request)) = calls.into_iter().next() else {
+            panic!("expected an alarm HTTP call");
+        };
+        assert_eq!(request.url, "http://switch.local:9010/alarm");
+        assert_eq!(
+            serde_json::from_str::<Value>(&request.body.unwrap_or_default()).unwrap(),
+            json!({
+                "device": "bedroom-voice", "task": 42, "sound": "ascending",
+                "volume": 65, "durationSeconds": 300,
+            })
+        );
+
+        let calls = module.on_command(
+            &mut inst,
+            1,
+            "dismiss_alarm",
+            &Args::from([("task".into(), json!(42))]),
+        );
+        let Some(HostCall::Http(request)) = calls.into_iter().next() else {
+            panic!("expected a dismiss HTTP call");
+        };
+        assert_eq!(request.url, "http://switch.local:9010/alarm/dismiss");
+        assert_eq!(
+            serde_json::from_str::<Value>(&request.body.unwrap_or_default()).unwrap(),
+            json!({ "device": "bedroom-voice", "task": 42 })
+        );
     }
 
     #[test]

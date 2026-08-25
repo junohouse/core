@@ -154,6 +154,7 @@ fn decl() -> AdapterDecl {
         args: vec!["tests/fixtures/echo-adapter.py".into()],
         single: false,
         docker: None,
+        web_port: None,
     }
 }
 
@@ -200,6 +201,7 @@ fn a_failing_adapter_backs_off_rather_than_spinning() {
         args: vec![],
         single: false,
         docker: None,
+        web_port: None,
     };
 
     assert!(

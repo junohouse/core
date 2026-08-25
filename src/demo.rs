@@ -634,29 +634,39 @@ impl Virtual {
                 } else {
                     transport
                 };
-                let volume = Self::num(inst, proxy, "volume", 20.0).round() as u64;
                 calls.push(HostCall::notify(
                     proxy,
                     "transport_changed",
                     pair("state", transport),
                 ));
-                calls.push(HostCall::notify(
-                    proxy,
-                    "volume_changed",
-                    pair("level", json!(volume)),
-                ));
-                calls.push(HostCall::Notify {
-                    proxy,
-                    name: "apps_changed".into(),
-                    args: [
-                        ("apps".to_string(), json!(APPS)),
-                        // One entry per app, as the contract requires, all empty — there is
-                        // no device to fetch a picture from.
-                        ("app_icons".to_string(), json!(vec![""; APPS.len()])),
-                    ]
-                    .into_iter()
-                    .collect(),
-                });
+                // The stand-alone virtual speaker owns volume. A TV's player binding and a
+                // receiver's player binding do not declare it; their screen/receiver binding is
+                // the actual volume control.
+                if self.proxies.len() == 1 {
+                    let volume = Self::num(inst, proxy, "volume", 20.0).round() as u64;
+                    calls.push(HostCall::notify(
+                        proxy,
+                        "volume_changed",
+                        pair("level", json!(volume)),
+                    ));
+                }
+                // A television player advertises apps; a plain speaker and receiver do not.
+                // Sending apps_changed for every media_player violates the capability-gated
+                // contract and makes otherwise valid virtual speakers fail to bind.
+                if self.proxies.iter().any(|(_, kind)| *kind == "tv") {
+                    calls.push(HostCall::Notify {
+                        proxy,
+                        name: "apps_changed".into(),
+                        args: [
+                            ("apps".to_string(), json!(APPS)),
+                            // One entry per app, as the contract requires, all empty — there is
+                            // no device to fetch a picture from.
+                            ("app_icons".to_string(), json!(vec![""; APPS.len()])),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    });
+                }
             }
             "thermostat" => {
                 let temp = Self::num(inst, proxy, "temperature", 20.5);
@@ -958,6 +968,7 @@ capabilities = { audio_consumer_count = 4, video_consumer_count = 4, has_discret
 [[proxy]]
 id = 2
 type = "media_player"
+capabilities = { has_transport = true }
 "#,
     },
     Kind {
@@ -1565,10 +1576,7 @@ mod tests {
                 .iter()
                 .find(|device| device.name == name)
                 .unwrap_or_else(|| panic!("missing {name}"));
-            let binding = rt
-                .project
-                .binding_of(device.id, 1)
-                .expect("sensor binding");
+            let binding = rt.project.binding_of(device.id, 1).expect("sensor binding");
             assert_eq!(
                 rt.contract_of(binding).unwrap().cap("kind").as_str(),
                 Some(sensor_kind)
@@ -1590,10 +1598,7 @@ mod tests {
                 .iter()
                 .find(|device| device.name == name)
                 .unwrap_or_else(|| panic!("missing {name}"));
-            let binding = rt
-                .project
-                .binding_of(device.id, 1)
-                .expect("switch binding");
+            let binding = rt.project.binding_of(device.id, 1).expect("switch binding");
             let contract = rt.contract_of(binding).unwrap();
             assert!(contract.supports("on"));
             assert!(contract.supports("off"));

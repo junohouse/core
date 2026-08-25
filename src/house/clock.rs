@@ -197,7 +197,11 @@ fn weekday_in(zone: &Zone, unix: i64) -> u8 {
 /// habit and one busy evening. Across a DST boundary the days either side are 23 and 25 hours
 /// long, and counting by dividing seconds gets that wrong — this does not.
 pub fn local_day(unix: i64) -> i64 {
-    let date = civil_at(unix).date();
+    local_day_in(&zone(), unix)
+}
+
+fn local_day_in(zone: &Zone, unix: i64) -> i64 {
+    let date = civil_at_in(zone, unix).date();
     date.since(civil::Date::new(1970, 1, 1).unwrap_or_default())
         .map(|span| span.get_days() as i64)
         .unwrap_or(0)
@@ -227,19 +231,57 @@ pub fn offset_minutes(unix: i64) -> i64 {
 /// not exist on that day — 02:30 on a spring-forward morning — which is the honest answer and
 /// better than silently firing an hour off.
 pub fn at_local_time(near: i64, hour: u32, minute: u32) -> Option<i64> {
-    let date = civil_at(near).date();
+    at_local_time_in(&zone(), near, hour, minute)
+}
+
+fn at_local_time_in(zone: &Zone, near: i64, hour: u32, minute: u32) -> Option<i64> {
+    let date = civil_at_in(zone, near).date();
     let time = civil::Time::new(hour as i8, minute as i8, 0, 0).ok()?;
     let wanted = date.to_datetime(time);
-    match &zone() {
-        Zone::Named(tz) => tz
-            .to_zoned(wanted)
-            .ok()
-            .map(|zoned| zoned.timestamp().as_second()),
+    match zone {
+        Zone::Named(tz) => {
+            let zoned = tz.to_zoned(wanted).ok()?;
+            // Jiff's compatible conversion moves a civil time in a DST gap forward by the gap.
+            // That is useful for calendar arithmetic, but an alarm for 02:30 must not become a
+            // surprise 03:30 alarm. Reject any conversion that changed the requested wall time.
+            (zoned.datetime() == wanted).then(|| zoned.timestamp().as_second())
+        }
         Zone::Fixed(minutes) => {
-            let day = local_day(near);
+            let day = local_day_in(zone, near);
             Some(day * 86_400 + (hour as i64) * 3600 + (minute as i64) * 60 - *minutes * 60)
         }
     }
+}
+
+/// The next occurrence of a local wall-clock time after `now`.
+///
+/// A spoken “at 9” means today when 9 has not happened and tomorrow otherwise. Walking local
+/// dates through [`at_local_time`] also gives DST its honest behavior: a nonexistent spring-forward
+/// time is skipped, while an ambiguous fall-back time resolves the same way as ordinary schedules.
+pub fn next_local_time(now: i64, hour: u32, minute: u32) -> Option<i64> {
+    next_local_time_in(&zone(), now, hour, minute)
+}
+
+fn next_local_time_in(zone: &Zone, now: i64, hour: u32, minute: u32) -> Option<i64> {
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    // Anchor later probes at local noon. Adding one elapsed day to noon lands at 11:00–13:00 on
+    // the next local date even across DST, so it cannot accidentally skip tomorrow near midnight.
+    let noon = at_local_time_in(zone, now, 12, 0).unwrap_or(now);
+    for days in 0..=2 {
+        let near = if days == 0 {
+            now
+        } else {
+            noon.saturating_add(i64::from(days) * 86_400)
+        };
+        if let Some(candidate) = at_local_time_in(zone, near, hour, minute)
+            && candidate > now
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// What the house calls its own timezone, for showing back to whoever configured it.
@@ -364,5 +406,38 @@ mod tests {
         assert_eq!(minute_of_day_in(&ny, utc(2026, 1, 15, 12)), 7 * 60);
         // July is EDT, four. The whole reason a named zone beats a fixed offset.
         assert_eq!(minute_of_day_in(&ny, utc(2026, 7, 15, 12)), 8 * 60);
+    }
+
+    #[test]
+    fn next_wall_clock_time_uses_today_then_tomorrow() {
+        let ny = Zone::Named(TimeZone::get(DEFAULT_ZONE).unwrap());
+
+        // 08:00 EDT: today's 09:00 is one hour away.
+        let morning = utc(2026, 8, 25, 12);
+        assert_eq!(
+            next_local_time_in(&ny, morning, 9, 0),
+            Some(utc(2026, 8, 25, 13))
+        );
+
+        // 10:00 EDT: 09:00 now means tomorrow morning.
+        let late = utc(2026, 8, 25, 14);
+        assert_eq!(
+            next_local_time_in(&ny, late, 9, 0),
+            Some(utc(2026, 8, 26, 13))
+        );
+        assert_eq!(next_local_time_in(&ny, morning, 24, 0), None);
+    }
+
+    #[test]
+    fn next_wall_clock_time_skips_a_nonexistent_dst_time() {
+        let ny = Zone::Named(TimeZone::get(DEFAULT_ZONE).unwrap());
+        // Saturday evening before the 2026 spring-forward. Sunday 02:30 never exists, so the
+        // next honest 02:30 is Monday (06:30 UTC at UTC-4).
+        let saturday_evening = utc(2026, 3, 8, 1);
+        let expected = utc(2026, 3, 9, 6) + 30 * 60;
+        assert_eq!(
+            next_local_time_in(&ny, saturday_evening, 2, 30),
+            Some(expected)
+        );
     }
 }

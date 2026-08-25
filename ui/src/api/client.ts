@@ -522,8 +522,11 @@ export const api = {
    * tool validation; it only talks to the AI server's `POST /ask` front door. */
   askAi,
   forgetAiConversation,
+  // This is a live management feed, not a document. Core intentionally keeps the URL stable as
+  // turns arrive, so a browser may otherwise satisfy both the five-second poll and the manual
+  // refresh from its HTTP cache and make a newly retained Voice turn look as though it was lost.
   conversations: () => json<{ conversations: AiConversation[]; count: number; error?: string }>(
-    "/conversations",
+    "/conversations", { cache: "no-store" },
   ),
   contextGraph: (person?: string) => json<ContextGraph>(
     `/context/graph${person ? `?person=${encodeURIComponent(person)}` : ""}`,

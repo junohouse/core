@@ -313,7 +313,9 @@ fn matching_preference_memories(
                 && memory_subject_matches(rt, &memory.subject, room, person, calls)
                 && (memory.applies_to.is_empty()
                     || memory.applies_to.iter().any(|applies| {
-                        calls.iter().any(|call| memory_applies(call, applies, daypart))
+                        calls
+                            .iter()
+                            .any(|call| memory_applies(call, applies, daypart))
                     }))
         })
         .map(|memory| {
@@ -767,8 +769,14 @@ async fn serve_async(
         // not match an empty one, which is exactly the case the redirect in there is about.
         // Three, because `{*rest}` will not match an empty one: `/adapter/web/1` redirects,
         // `/adapter/web/1/` is the page itself, and the wildcard is everything the page asks for.
-        .route("/adapter/web/{device}", axum::routing::any(adapter_web::page))
-        .route("/adapter/web/{device}/", axum::routing::any(adapter_web::page))
+        .route(
+            "/adapter/web/{device}",
+            axum::routing::any(adapter_web::page),
+        )
+        .route(
+            "/adapter/web/{device}/",
+            axum::routing::any(adapter_web::page),
+        )
         .route(
             "/adapter/web/{device}/ws",
             axum::routing::get(adapter_web::socket),
@@ -1362,7 +1370,7 @@ fn housekeeping_loop(
             rt.tick_timers();
             // A person-requested one-shot action has the same clock owner, but is durable and
             // deliberately not represented as a standing automation.
-            let scheduled_changed = rt.tick_scheduled_actions();
+            let scheduled_changed = rt.tick_scheduled_actions() | rt.tick_scheduled_tasks();
             // Reconcile the project's media outputs into Music Assistant. Doing this here rather
             // than only on project changes also repairs an endpoint that comes back online.
             rt.publish_services();
@@ -1394,9 +1402,16 @@ fn housekeeping_loop(
         }
 
         if scheduled_changed && let Some(store) = store.as_ref() {
-            let scheduled = rt.lock().durable_scheduled_actions().to_vec();
-            if let Err(error) = store.lock().save_scheduled_actions(&scheduled) {
+            let guard = rt.lock();
+            let scheduled = guard.durable_scheduled_actions().to_vec();
+            let tasks = guard.durable_scheduled_tasks().to_vec();
+            drop(guard);
+            let store = store.lock();
+            if let Err(error) = store.save_scheduled_actions(&scheduled) {
                 tracing::error!("scheduled actions: could not save completed queue: {error:#}");
+            }
+            if let Err(error) = store.save_scheduled_tasks(&tasks) {
+                tracing::error!("scheduled tasks: could not save completed queue: {error:#}");
             }
         }
 
@@ -1589,7 +1604,9 @@ impl Housekeeping {
             // changed — more, since it is the sentence — so it must not outlive it.
             match store.prune_intents_before(cutoff) {
                 Ok(0) => {}
-                Ok(n) => tracing::debug!("history: pruned {n} request(s) past the retention window"),
+                Ok(n) => {
+                    tracing::debug!("history: pruned {n} request(s) past the retention window")
+                }
                 Err(e) => tracing::error!("history: could not prune requests: {e:#}"),
             }
             match store.prune_resolutions_before(cutoff) {
@@ -2130,9 +2147,8 @@ fn configured_prompt(
         config.room_template.as_deref()
     }
     .unwrap_or(&default);
-    let fields = ai::prompt_template_fields_for(
-        rt, current_room, daypart, person, said, whole_house,
-    );
+    let fields =
+        ai::prompt_template_fields_for(rt, current_room, daypart, person, said, whole_house);
     ai::render_prompt_template(template, &fields)
 }
 
@@ -3331,7 +3347,9 @@ fn route(
             };
             match store.lock().learned_intents() {
                 Ok(intents) => json!({ "intents": intents, "count": intents.len() }),
-                Err(error) => json!({ "error": format!("could not list learned intents: {error}") }),
+                Err(error) => {
+                    json!({ "error": format!("could not list learned intents: {error}") })
+                }
             }
         }
 
@@ -3344,10 +3362,25 @@ fn route(
                 return json!({ "error": "said is required" });
             }
             let context = crate::house::learned_intent::ResolutionContext {
-                room: req.get("room").and_then(Value::as_str).unwrap_or_default().into(),
-                person: req.get("person").and_then(Value::as_str).unwrap_or_default().into(),
-                daypart: req.get("daypart").and_then(Value::as_str).unwrap_or_default().into(),
-                standalone: req.get("standalone").and_then(Value::as_bool).unwrap_or(true),
+                room: req
+                    .get("room")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                person: req
+                    .get("person")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                daypart: req
+                    .get("daypart")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                standalone: req
+                    .get("standalone")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             };
             if !context.standalone {
                 return json!({ "hit": null, "shadow": null });
@@ -3367,7 +3400,9 @@ fn route(
                         "id": intent.id, "score": score,
                     })),
                 }),
-                Err(error) => json!({ "error": format!("could not match learned intent: {error}") }),
+                Err(error) => {
+                    json!({ "error": format!("could not match learned intent: {error}") })
+                }
             }
         }
 
@@ -3378,10 +3413,25 @@ fn route(
             let requested_id = req.get("id").and_then(Value::as_i64);
             let said = req.get("said").and_then(Value::as_str).unwrap_or_default();
             let context = crate::house::learned_intent::ResolutionContext {
-                room: req.get("room").and_then(Value::as_str).unwrap_or_default().into(),
-                person: req.get("person").and_then(Value::as_str).unwrap_or_default().into(),
-                daypart: req.get("daypart").and_then(Value::as_str).unwrap_or_default().into(),
-                standalone: req.get("standalone").and_then(Value::as_bool).unwrap_or(true),
+                room: req
+                    .get("room")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                person: req
+                    .get("person")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                daypart: req
+                    .get("daypart")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                standalone: req
+                    .get("standalone")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             };
             if said.trim().is_empty() || !context.standalone {
                 return json!({ "error": "an exact standalone phrase is required" });
@@ -3420,7 +3470,10 @@ fn route(
             };
             let call = ai::ToolCall {
                 name: name.into(),
-                arguments: call_value.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                arguments: call_value
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
             };
             let room = req
                 .get("room")
@@ -3444,10 +3497,7 @@ fn route(
             );
             record_intent(Some(&held), &call, &result, room, &req);
             if result.get("ok").and_then(Value::as_bool) == Some(true) {
-                let _ = held.mark_learned_intent_used(
-                    id,
-                    crate::house::automation::unix_now(),
-                );
+                let _ = held.mark_learned_intent_used(id, crate::house::automation::unix_now());
             }
             json!({
                 "ok": result.get("ok").and_then(Value::as_bool).unwrap_or(false),
@@ -3469,14 +3519,16 @@ fn route(
             };
             match store.lock().forget_learned_intent(id) {
                 Ok(removed) => json!({ "ok": true, "removed": removed }),
-                Err(error) => json!({ "error": format!("could not forget learned intent: {error}") }),
+                Err(error) => {
+                    json!({ "error": format!("could not forget learned intent: {error}") })
+                }
             }
         }
 
         ("POST", "/resolutions/record") => {
-            let Ok(mut record) = serde_json::from_slice::<
-                crate::house::learned_intent::ResolutionRecord,
-            >(body) else {
+            let Ok(mut record) =
+                serde_json::from_slice::<crate::house::learned_intent::ResolutionRecord>(body)
+            else {
                 return json!({ "error": "body must be a resolution record" });
             };
             if record.said.trim().is_empty() {
@@ -3512,9 +3564,9 @@ fn route(
         }
 
         ("POST", "/resolutions/review") => {
-            let Ok(review) = serde_json::from_slice::<
-                crate::house::learned_intent::ResolutionReview,
-            >(body) else {
+            let Ok(review) =
+                serde_json::from_slice::<crate::house::learned_intent::ResolutionReview>(body)
+            else {
                 return json!({ "error": "body must be a resolution review" });
             };
             let Some(store) = store else {
@@ -3824,6 +3876,154 @@ fn route(
                 .and_then(|s| crate::house::insight::regrets(&rt, &s.lock()).ok())
                 .unwrap_or_default();
             json!({ "automations": automations_json(&rt), "regrets": regrets })
+        }
+
+        ("GET", "/scheduled-tasks") => {
+            let rt = rt.lock();
+            let owner = param("owner").unwrap_or_default();
+            let room = param("room").and_then(|value| value.parse::<u32>().ok());
+            let preference = room.and_then(|room| {
+                store
+                    .and_then(|store| store.lock().load_sleep_preferences().ok())
+                    .and_then(|preferences| preferences.get(&owner, room).cloned())
+                    .map(|target| {
+                        crate::house::scheduled::sanitize_sleep_target(&rt, room, &target)
+                    })
+            });
+            json!({
+                "tasks": scheduled_tasks_json(&rt),
+                "sounds": crate::house::scheduled::BUILTIN_SOUNDS.iter().map(|(id, label)| {
+                    json!({ "id": id, "label": label })
+                }).collect::<Vec<_>>(),
+                "sleep_preference": preference,
+            })
+        }
+
+        ("POST", "/alarm") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            create_alarm(&mut rt.lock(), &req, surface_of(&req))
+        }
+
+        ("POST", "/timer") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            create_countdown(&mut rt.lock(), &req, surface_of(&req))
+        }
+
+        ("POST", "/sleep-timer") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let mut house = rt.lock();
+            let held = store.map(|store| store.lock());
+            create_sleep_timer(&mut house, held.as_deref(), &req, surface_of(&req))
+        }
+
+        ("POST", "/scheduled-task/cancel") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req
+                .get("task")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                return json!({ "error": "task is required" });
+            };
+            if rt.lock().cancel_scheduled_task(id) {
+                json!({ "ok": true, "cancelled": id })
+            } else {
+                json!({ "error": format!("no scheduled task {id}") })
+            }
+        }
+
+        ("POST", "/scheduled-task/dismiss") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req
+                .get("task")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                return json!({ "error": "task is required" });
+            };
+            if rt.lock().dismiss_scheduled_task(id) {
+                json!({ "ok": true, "dismissed": id })
+            } else {
+                json!({ "error": format!("scheduled task {id} is not ringing") })
+            }
+        }
+
+        ("POST", "/scheduled-task/snooze") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req
+                .get("task")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                return json!({ "error": "task is required" });
+            };
+            let seconds = req
+                .get("seconds")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            match rt.lock().snooze_alarm(id, seconds) {
+                Ok(due) => json!({ "ok": true, "snoozed": id, "due": due }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
+        ("POST", "/scheduled-task/add-time") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req
+                .get("task")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                return json!({ "error": "task is required" });
+            };
+            let Some(seconds) = req
+                .get("seconds")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+            else {
+                return json!({ "error": "seconds is required" });
+            };
+            match rt.lock().add_time_to_timer(id, seconds) {
+                Ok(due) => json!({ "ok": true, "task": id, "due": due }),
+                Err(error) => json!({ "error": error }),
+            }
+        }
+
+        ("POST", "/alarm/preview") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let mut rt = rt.lock();
+            let room = match requested_room(&rt, &req) {
+                Ok(room) => room,
+                Err(error) => return json!({ "error": error }),
+            };
+            let sound = req
+                .get("sound")
+                .and_then(Value::as_str)
+                .unwrap_or("classic");
+            let volume = req.get("volume").and_then(Value::as_u64).unwrap_or(70);
+            let Ok(volume) = u8::try_from(volume) else {
+                return json!({ "error": "volume must be between 0 and 100" });
+            };
+            match rt.preview_alarm_sound(room, sound, volume) {
+                Ok(()) => json!({ "ok": true, "sound": sound, "room": room }),
+                Err(error) => json!({ "error": error }),
+            }
         }
 
         // The compact, durable explanation of how a rule got here. Raw state history remains on
@@ -5070,9 +5270,11 @@ fn route(
                 .into_iter()
                 .map(|d| {
                     let mut out = serde_json::to_value(&d).unwrap_or(Value::Null);
-                    if let (Some(obj), Some(release), Some(core)) =
-                        (out.as_object_mut(), offered.get(&d.driver_id), core.as_ref())
-                    {
+                    if let (Some(obj), Some(release), Some(core)) = (
+                        out.as_object_mut(),
+                        offered.get(&d.driver_id),
+                        core.as_ref(),
+                    ) {
                         obj.insert("latest_version".into(), json!(release.version));
                         obj.insert("latest_commit".into(), json!(release.commit));
                         obj.insert(
@@ -5120,7 +5322,8 @@ fn route(
                 });
             };
             let core = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
-            let mut releases: Vec<&crate::driver::catalog::Release> = entry.versions.iter().collect();
+            let mut releases: Vec<&crate::driver::catalog::Release> =
+                entry.versions.iter().collect();
             releases.sort_by(|a, b| b.semver().cmp(&a.semver()));
             let releases: Vec<Value> = releases
                 .into_iter()
@@ -5159,8 +5362,7 @@ fn route(
             let Ok(req) = serde_json::from_slice::<Value>(body) else {
                 return json!({ "error": "body must be JSON" });
             };
-            let Some(binding) = req.get("binding").and_then(Value::as_u64).map(|b| b as u32)
-            else {
+            let Some(binding) = req.get("binding").and_then(Value::as_u64).map(|b| b as u32) else {
                 return json!({ "error": "binding is required" });
             };
             let Some(want) = req.get("proxy_type").and_then(Value::as_str) else {
@@ -6855,6 +7057,27 @@ fn route(
             json!({ "sessions": sessions })
         }
 
+        // Provider-backed search is asynchronous for the same reason driver browse is: the
+        // WebSocket result returns as a notification after this request releases the house lock.
+        // Repeating the same request collects the token-matched page.
+        ("POST", "/media/search") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let surface = surface_of(&req);
+            ai::search_media(
+                &mut rt.lock(),
+                &req,
+                &ai::Ctx {
+                    room: None,
+                    surface,
+                    store: None,
+                    person: None,
+                    evidence: None,
+                },
+            )
+        }
+
         // Play something, in one room or several together. `rooms` are names or ids, because the
         // callers are a screen holding ids and an assistant holding the word somebody said.
         ("POST", "/media/play") => {
@@ -7313,10 +7536,7 @@ fn route(
             // mistake somebody is one click from making, and the devices behind it are the ones
             // they would miss. Asked for explicitly, it is the only sane answer — the caller has
             // been shown what goes.
-            let cascade = req
-                .get("cascade")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let cascade = req.get("cascade").and_then(Value::as_bool).unwrap_or(false);
             let mut rt = rt.lock();
             let device = device as u32;
             // Removing a bridge would strand everything behind it.
@@ -7680,9 +7900,14 @@ fn route(
             // got to, so this is the next turn of it, run the same way.
             let session: crate::discovery::Session = session;
             let about = session.driver_id.clone();
-            setup_job(rt, survey, jobs, &about, Some(session.id), move |rt, say, stop| {
-                crate::discovery::resume(rt, session, &input, say, stop)
-            })
+            setup_job(
+                rt,
+                survey,
+                jobs,
+                &about,
+                Some(session.id),
+                move |rt, say, stop| crate::discovery::resume(rt, session, &input, say, stop),
+            )
         }
 
         // Adopt what a finished flow confirmed.
@@ -8303,7 +8528,9 @@ pub(crate) fn settle(
         if let Err(e) = rt.save(&store) {
             // Losing a pairing key silently is the failure this whole path exists to avoid,
             // so it is said out loud even though the request itself succeeded.
-            tracing::error!("could not save the project — changes will not survive a restart: {e:#}");
+            tracing::error!(
+                "could not save the project — changes will not survive a restart: {e:#}"
+            );
         }
         // What this request just changed, written now rather than at the next background pass. The
         // background thread would get to it, but a person watching the history pane after
@@ -9100,6 +9327,314 @@ fn accept_suggestion(rt: &mut Runtime, store: &crate::house::store::Store, id: i
             );
             json!({ "error": problems.join("; ") })
         }
+    }
+}
+
+fn scheduled_task_json(rt: &Runtime, task: &crate::house::scheduled::ScheduledTask) -> Value {
+    let mut value = serde_json::to_value(task).unwrap_or_else(|_| json!({ "id": task.id }));
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "room_title".into(),
+            json!(
+                rt.project
+                    .room(task.room)
+                    .map(|room| room.title.as_str())
+                    .unwrap_or("Unknown room")
+            ),
+        );
+        object.insert(
+            "in_seconds".into(),
+            json!(task.due.saturating_sub(rt.now()).max(0)),
+        );
+    }
+    value
+}
+
+fn scheduled_tasks_json(rt: &Runtime) -> Vec<Value> {
+    rt.scheduled_tasks()
+        .iter()
+        .map(|task| scheduled_task_json(rt, task))
+        .collect()
+}
+
+fn requested_room(rt: &Runtime, req: &Value) -> Result<crate::house::project::RoomId, String> {
+    let value = req
+        .get("room")
+        .or_else(|| req.get("room_id"))
+        .ok_or_else(|| "room is required".to_string())?;
+    if let Some(room) = value.as_u64().and_then(|room| u32::try_from(room).ok()) {
+        return rt
+            .project
+            .room(room)
+            .map(|_| room)
+            .ok_or_else(|| format!("no room {room}"));
+    }
+    let room = value
+        .as_str()
+        .ok_or_else(|| "room must be a room id or name".to_string())?;
+    ai::resolve_room(&rt.project, room).map_err(|error| error.to_string())
+}
+
+fn parse_local_clock(value: &str) -> Result<(u32, u32), String> {
+    let compact = value.trim().to_ascii_lowercase().replace(' ', "");
+    let (clock, meridiem) = if let Some(clock) = compact.strip_suffix("am") {
+        (clock, Some(false))
+    } else if let Some(clock) = compact.strip_suffix("pm") {
+        (clock, Some(true))
+    } else {
+        (compact.as_str(), None)
+    };
+    let (hour, minute) = match clock.split_once(':') {
+        Some((hour, minute)) => (hour, minute),
+        None => (clock, "0"),
+    };
+    let mut hour = hour
+        .parse::<u32>()
+        .map_err(|_| "time must look like 07:30 or 9am".to_string())?;
+    let minute = minute
+        .parse::<u32>()
+        .map_err(|_| "time must look like 07:30 or 9am".to_string())?;
+    if minute > 59 {
+        return Err("time minute must be between 00 and 59".into());
+    }
+    match meridiem {
+        Some(pm) if (1..=12).contains(&hour) => {
+            hour = (hour % 12) + if pm { 12 } else { 0 };
+        }
+        Some(_) => return Err("12-hour times must use an hour from 1 to 12".into()),
+        None if hour > 23 => return Err("time hour must be between 0 and 23".into()),
+        None => {}
+    }
+    Ok((hour, minute))
+}
+
+fn requested_due(rt: &Runtime, req: &Value) -> Result<i64, String> {
+    if let Some(due) = req.get("due").and_then(Value::as_i64) {
+        return Ok(due);
+    }
+    if let Some(seconds) = req
+        .get("after_seconds")
+        .or_else(|| req.get("seconds"))
+        .and_then(Value::as_u64)
+        .and_then(|seconds| u32::try_from(seconds).ok())
+    {
+        return Ok(rt.now().saturating_add(i64::from(seconds)));
+    }
+    if let Some(at) = req.get("at").and_then(Value::as_str) {
+        let (hour, minute) = parse_local_clock(at)?;
+        return crate::house::clock::next_local_time(rt.now(), hour, minute)
+            .ok_or_else(|| format!("could not resolve the next local time for {at}"));
+    }
+    Err("provide `at`, `due`, or `after_seconds`".into())
+}
+
+fn requested_alarm_sound(
+    req: &Value,
+    default: &str,
+) -> Result<crate::house::scheduled::AlarmSound, String> {
+    use crate::house::scheduled::AlarmSound;
+    if let Some(media) = req.get("media") {
+        return Ok(AlarmSound::Media {
+            media: crate::house::scheduled::source_from_value(media)?,
+        });
+    }
+    Ok(AlarmSound::BuiltIn {
+        sound: req
+            .get("sound")
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .trim()
+            .to_ascii_lowercase(),
+    })
+}
+
+pub(super) fn create_alarm(
+    rt: &mut Runtime,
+    req: &Value,
+    surface: crate::runtime::Surface,
+) -> Value {
+    use crate::house::scheduled::{DEFAULT_SNOOZE_SECONDS, ScheduledTaskKind};
+    let room = match requested_room(rt, req) {
+        Ok(room) => room,
+        Err(error) => return json!({ "error": error }),
+    };
+    let due = match requested_due(rt, req) {
+        Ok(due) => due,
+        Err(error) => return json!({ "error": error }),
+    };
+    let sound = match requested_alarm_sound(req, "classic") {
+        Ok(sound) => sound,
+        Err(error) => return json!({ "error": error }),
+    };
+    let volume = req.get("volume").and_then(Value::as_u64).unwrap_or(70);
+    let Some(volume) = u8::try_from(volume).ok() else {
+        return json!({ "error": "volume must be between 0 and 100" });
+    };
+    let snooze_seconds = req
+        .get("snooze_seconds")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(DEFAULT_SNOOZE_SECONDS);
+    let owner = req.get("owner").and_then(Value::as_str).unwrap_or_default();
+    let default_label = match &sound {
+        crate::house::scheduled::AlarmSound::Media { media } if !media.title.is_empty() => {
+            media.title.as_str()
+        }
+        _ => "Alarm",
+    };
+    let label = req
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(default_label);
+    match rt.add_scheduled_task(
+        due,
+        room,
+        owner.into(),
+        label.into(),
+        ScheduledTaskKind::Alarm {
+            sound,
+            volume,
+            snooze_seconds,
+        },
+        surface,
+    ) {
+        Ok(task) => json!({ "ok": true, "task": scheduled_task_json(rt, &task) }),
+        Err(problems) => json!({ "error": problems.join("; "), "problems": problems }),
+    }
+}
+
+pub(super) fn create_countdown(
+    rt: &mut Runtime,
+    req: &Value,
+    surface: crate::runtime::Surface,
+) -> Value {
+    use crate::house::scheduled::ScheduledTaskKind;
+    let room = match requested_room(rt, req) {
+        Ok(room) => room,
+        Err(error) => return json!({ "error": error }),
+    };
+    let Some(seconds) = req
+        .get("seconds")
+        .or_else(|| req.get("after_seconds"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+    else {
+        return json!({ "error": "seconds is required" });
+    };
+    let sound = match requested_alarm_sound(req, "digital") {
+        Ok(sound) => sound,
+        Err(error) => return json!({ "error": error }),
+    };
+    let volume = req.get("volume").and_then(Value::as_u64).unwrap_or(70);
+    let Some(volume) = u8::try_from(volume).ok() else {
+        return json!({ "error": "volume must be between 0 and 100" });
+    };
+    let owner = req.get("owner").and_then(Value::as_str).unwrap_or_default();
+    let label = req.get("label").and_then(Value::as_str).unwrap_or("Timer");
+    match rt.add_scheduled_task(
+        rt.now().saturating_add(i64::from(seconds)),
+        room,
+        owner.into(),
+        label.into(),
+        ScheduledTaskKind::Timer { sound, volume },
+        surface,
+    ) {
+        Ok(task) => json!({ "ok": true, "task": scheduled_task_json(rt, &task) }),
+        Err(problems) => json!({ "error": problems.join("; "), "problems": problems }),
+    }
+}
+
+fn requested_sleep_target(
+    req: &Value,
+) -> Result<Option<crate::house::scheduled::SleepTarget>, String> {
+    use crate::house::scheduled::SleepTarget;
+    let Some(value) = req.get("target") else {
+        return Ok(None);
+    };
+    let target = match value.as_str() {
+        Some("whole_room") => SleepTarget::WholeRoom,
+        Some("media") => SleepTarget::Media,
+        Some("lights") => SleepTarget::Lights,
+        Some("devices") => SleepTarget::Devices {
+            bindings: req
+                .get("bindings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .filter_map(|value| u32::try_from(value).ok())
+                .collect(),
+        },
+        Some(other) => return Err(format!("unknown sleep target `{other}`")),
+        None => serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid sleep target: {error}"))?,
+    };
+    Ok(Some(target))
+}
+
+pub(super) fn create_sleep_timer(
+    rt: &mut Runtime,
+    store: Option<&crate::house::store::Store>,
+    req: &Value,
+    surface: crate::runtime::Surface,
+) -> Value {
+    use crate::house::scheduled::{ScheduledTaskKind, SleepTarget};
+    let room = match requested_room(rt, req) {
+        Ok(room) => room,
+        Err(error) => return json!({ "error": error }),
+    };
+    let Some(seconds) = req
+        .get("seconds")
+        .or_else(|| req.get("after_seconds"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+    else {
+        return json!({ "error": "seconds is required" });
+    };
+    let owner = req.get("owner").and_then(Value::as_str).unwrap_or_default();
+    let requested = match requested_sleep_target(req) {
+        Ok(target) => target,
+        Err(error) => return json!({ "error": error }),
+    };
+    let mut preferences = store
+        .and_then(|store| store.load_sleep_preferences().ok())
+        .unwrap_or_default();
+    let target = requested
+        .clone()
+        .or_else(|| preferences.get(owner, room).cloned())
+        .unwrap_or(SleepTarget::WholeRoom);
+    let target = crate::house::scheduled::sanitize_sleep_target(rt, room, &target);
+    let label = req
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("Sleep timer");
+    match rt.add_scheduled_task(
+        rt.now().saturating_add(i64::from(seconds)),
+        room,
+        owner.into(),
+        label.into(),
+        ScheduledTaskKind::Sleep {
+            target: target.clone(),
+        },
+        surface,
+    ) {
+        Ok(task) => {
+            // No explicit choice means no preference write was needed; report success rather than
+            // making clients treat the remembered/default path as a persistence failure.
+            let mut preference_saved = true;
+            if requested.is_some() {
+                preferences.set(owner, room, target);
+                preference_saved = store
+                    .map(|store| store.save_sleep_preferences(&preferences).is_ok())
+                    .unwrap_or(true);
+            }
+            json!({
+                "ok": true,
+                "task": scheduled_task_json(rt, &task),
+                "preference_saved": preference_saved,
+            })
+        }
+        Err(problems) => json!({ "error": problems.join("; "), "problems": problems }),
     }
 }
 
