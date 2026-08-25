@@ -7,6 +7,9 @@
 # http://localhost:7421/ui. Two ports because two processes: `junod` serves the API and no
 # pages at all, and `juno-ui` serves the configurator and forwards everything else to it.
 #
+# The build context is the directory holding the repos, not `core/` — `driver-sdk` and `osd`
+# are built from it too. Both have to be checked out beside `core` for a build to succeed.
+#
 # Drivers are not baked in. Normally the controller fetches its own from the registry:
 #
 #   docker exec <container> junod install roku.tv
@@ -26,6 +29,25 @@ WORKDIR /ui
 COPY core/ui/package.json core/ui/package-lock.json ./
 RUN npm ci
 COPY core/ui ./
+RUN npm run build
+
+# --------------------------------------------------------------------------------------
+# The on-screen display
+# --------------------------------------------------------------------------------------
+# Not for a Pi — that ships as its own card image, from `pi-osd-os`. This copy is for the
+# configurator: its Navigator pane frames the real navigator so a room's launcher can be
+# arranged in front of the screen it will appear on, and the only thing that looks like that
+# screen is that screen. Built here rather than copied from a `dist` on somebody's disk, for
+# the same reason the configurator is: a bundle nobody can see the age of is the expensive
+# kind of wrong.
+#
+# From the build context like `driver-sdk`, so the whole image comes out of one checkout of
+# the repos side by side.
+FROM node:24-bookworm-slim AS osd
+WORKDIR /osd
+COPY osd/package.json osd/package-lock.json ./
+RUN npm ci
+COPY osd ./
 RUN npm run build
 
 # --------------------------------------------------------------------------------------
@@ -81,6 +103,12 @@ COPY core/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # a legible complaint rather than a blank page.
 COPY --from=ui /ui/dist /app/ui
 ENV JUNO_UI=/app/ui
+
+# And the on-screen display, which `juno-ui` serves at `/osd` for the Navigator pane to frame.
+# Without it that pane is an empty rectangle, and nothing on it says why — the pane is the
+# screen and has no chrome to complain in.
+COPY --from=osd /osd/dist /app/osd
+ENV JUNO_OSD=/app/osd
 
 # Which catalog this controller follows. Anonymous by default — no token in someone's house.
 # Override to point at a staging catalog without rebuilding:

@@ -40,7 +40,8 @@
 //!   JUNO_LISTEN   where to listen             (default 127.0.0.1:7421)
 //!   JUNO_CORE     the controller              (default http://127.0.0.1:7420)
 //!   JUNO_UI       the configurator build dir  (default ui/dist, like junod's own defaults)
-//!   JUNO_OSD      the on-screen display build   (default ../osd/dist — the sibling checkout)
+//!   JUNO_OSD      the on-screen display build   (default ../osd/dist — the sibling checkout;
+//!                 the image builds one and sets this, see core/Dockerfile)
 //!   JUNO_CONTROL  where `/` and the app's "Control →" link go — point it at webui
 //!                 (default /ui/, which is not a dead end but is not the resident screen)
 //! ```
@@ -210,9 +211,10 @@ fn router(
     // frame — same origin, so its own relative `/snapshot` reaches the controller through the
     // forwarder below exactly as the configurator's does.
     //
-    // A separate build from a separate repo, because it ships separately: onto a Pi, in an
-    // image, not into this container. `JUNO_OSD` is how a deployment says where it put one, and
-    // a missing one is an ordinary installation rather than an error.
+    // A separate build from a separate repo, because it also ships separately: onto a Pi, in a
+    // card image, from `pi-osd-os`. The container builds its own copy for this pane and points
+    // `JUNO_OSD` at it — see `core/Dockerfile`. A deployment that has not is an ordinary
+    // installation rather than an error, and the Navigator tab simply does not appear.
     let osd_index = osd.join("index.html");
     let osd_files = tower_http::services::ServeDir::new(osd)
         .fallback(tower_http::services::ServeFile::new(osd_index));
