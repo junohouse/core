@@ -182,6 +182,11 @@ fn image_of(name: &str) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// Whether this machine already has the image.
+fn present(image: &str) -> bool {
+    run(&["image", "inspect", "-f", "{{.Id}}", image], Some(QUICK)).is_ok_and(|id| !id.is_empty())
+}
+
 fn running(name: &str) -> bool {
     run(&["inspect", "-f", "{{.State.Running}}", name], Some(QUICK))
         .map(|s| s == "true")
@@ -225,13 +230,27 @@ fn converge(driver_id: &str, decl: &DockerDecl, set: &dyn Fn(Status)) {
         None => {}
     }
 
-    // Pulled explicitly rather than left to `run`, so "downloading Music Assistant" is a status
-    // somebody can read instead of a controller that looks stuck. No timeout: a first pull on a
-    // domestic connection is minutes, and killing it halfway is how a house never installs.
-    set(Status::Starting(format!("downloading {}", decl.image)));
-    if let Err(why) = run(&["pull", &decl.image], None) {
-        set(Status::Failed(format!("could not fetch {}: {why}", decl.image)));
-        return;
+    // Only when it is not already here.
+    //
+    // The tag is pinned, so there is nothing newer to find under it, and asking anyway costs a
+    // round trip to a registry on every controller start. Which would be merely wasteful if it
+    // failed quickly — it does not. A `docker pull` against an unreachable or rate-limiting
+    // registry sits there, and with the image already on disk that is an adapter that never
+    // starts, on a controller that could have started it, for a reason nothing shows. Measured at
+    // over two minutes and still going on an image already present.
+    //
+    // Moving an image is therefore editing the tag in the manifest, which is what pinning means.
+    if !present(&decl.image) {
+        // Explicitly rather than leaving it to `run`, so "downloading Music Assistant" is a status
+        // somebody can read instead of a controller that looks stuck.
+        set(Status::Starting(format!("downloading {}", decl.image)));
+        // Long, because a first pull of three gigabytes on a domestic connection is minutes and
+        // killing it halfway is how a house never installs. Finite, because a pull that will never
+        // finish has to become a sentence somebody can read.
+        if let Err(why) = run(&["pull", &decl.image], Some(Duration::from_secs(45 * 60))) {
+            set(Status::Failed(format!("could not fetch {}: {why}", decl.image)));
+            return;
+        }
     }
 
     let mut args: Vec<String> = vec![

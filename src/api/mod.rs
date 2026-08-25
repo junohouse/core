@@ -90,6 +90,7 @@
 //! turns off the SDK's own host check for the same reason, so the two move together.
 //! - [`ai`] the assistant's tool surface, and [`mcp`] the same surface as MCP.
 
+pub mod adapter_web;
 pub mod ai;
 mod geocode;
 pub mod job;
@@ -761,6 +762,21 @@ async fn serve_async(
         // Core relays it to `netmon` because a browser cannot set that agent's Authorization
         // header — see `terminal`.
         .route("/terminal", axum::routing::get(terminal::route))
+        // An adapter's own screen, carried by the controller. Bytes and a websocket rather than
+        // one JSON object, so it cannot live in `route` — and two paths because `{*rest}` will
+        // not match an empty one, which is exactly the case the redirect in there is about.
+        // Three, because `{*rest}` will not match an empty one: `/adapter/web/1` redirects,
+        // `/adapter/web/1/` is the page itself, and the wildcard is everything the page asks for.
+        .route("/adapter/web/{device}", axum::routing::any(adapter_web::page))
+        .route("/adapter/web/{device}/", axum::routing::any(adapter_web::page))
+        .route(
+            "/adapter/web/{device}/ws",
+            axum::routing::get(adapter_web::socket),
+        )
+        .route(
+            "/adapter/web/{device}/{*rest}",
+            axum::routing::any(adapter_web::asset),
+        )
         // Tagged browser reads carry a custom header and therefore preflight. Their OPTIONS
         // request must reach the same CORS responder as the catch-all routes.
         .route(

@@ -5116,7 +5116,26 @@ impl Runtime {
             Up::Config { coord, config } => {
                 // Stored verbatim and never read here — see `Up::Config`. It comes straight
                 // back on the next `Open`.
-                self.set_property(coord, "adapter config", config);
+                //
+                // And written to disk, which is the whole point of the frame and was missing:
+                // `set_property` changes the project in memory and nothing marked it dirty, so a
+                // network key or a service credential lived exactly as long as the controller
+                // did. The symptom is the one that frame's own documentation warns about — a mesh
+                // that cannot be restored onto a replacement radio, every device paired again on
+                // foot with the label in hand.
+                //
+                // Only when it differs. This arrives on every open and on every reconnect, and
+                // rewriting the project for an answer identical to the one already held would put
+                // a disk write on the reconnect path of a radio that is flapping.
+                let unchanged = self
+                    .project
+                    .device(coord)
+                    .and_then(|d| d.properties.get("adapter config"))
+                    == Some(&config);
+                if !unchanged {
+                    self.set_property(coord, "adapter config", config);
+                    self.project_dirty = true;
+                }
             }
             Up::Present { coord, nodes } => self.present_nodes(coord, nodes, events),
             Up::Push { coord, node, calls } => {
