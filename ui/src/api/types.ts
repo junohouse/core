@@ -447,6 +447,10 @@ export type HistoryRow = {
   actor: number | null;
   binding: number | null;
   room: number | null;
+  /** Which room it happened in, on every row rather than only the rows that are *about* a room:
+   *  a light's row names no room, but the light is in one. Empty for whatever belongs to no room
+   *  — a bridge in a cupboard, a rule about the whole house. */
+  room_name: string;
   subject: string;
 };
 

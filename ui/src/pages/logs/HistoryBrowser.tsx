@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type HistoryRow } from "../../api";
 import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
+import { Select } from "../../components/Select";
 import { useHouseEvents } from "../../lib/ui";
 
 /** One row as the sheet holds it: the entry, plus the display time it would otherwise recompute
@@ -24,6 +25,7 @@ const column = gridColumns<Line>();
 export function HistoryBrowser() {
   const [rows, setRows] = useState<HistoryRow[]>([]);
   const [kind, setKind] = useState<"all" | "room" | "state" | "event" | "fired">("all");
+  const [where, setWhere] = useState("all");
   const [query, setQuery] = useState("");
   const [err, setErr] = useState<string | null>(null);
 
@@ -44,14 +46,31 @@ export function HistoryBrowser() {
     what: row.key ?? (typeof row.value === "string" ? row.value : ""),
   })), [rows]);
 
-  const shown = useMemo(
-    () => (kind === "all" ? lines : lines.filter((line) => line.kind === kind)),
-    [kind, lines],
+  // The rooms this history actually mentions, rather than every room in the house: a menu
+  // offering a room nothing has happened in is a filter that can only empty the sheet.
+  const rooms = useMemo(
+    () => [...new Set(lines.map((line) => line.room_name).filter(Boolean))].sort(),
+    [lines],
   );
+
+  const shown = useMemo(() => lines.filter((line) =>
+    (kind === "all" || line.kind === kind)
+    && (where === "all" || line.room_name === where)), [kind, lines, where]);
 
   const columns = useMemo<GridColumns<Line>>(() => [
     column.accessor("time", { header: "When", size: 150, sortFn: "text" }),
     column.accessor("kind", { header: "Kind", size: 68 }),
+    // Where it happened, which is how somebody actually reads a house's history — "what went on
+    // in the bedroom" rather than "what did binding 41 do". Sortable, so every row for one room
+    // can be brought together whatever order they arrived in.
+    column.accessor("room_name", {
+      // Named for the column rather than the field behind it: the grid builds "Sort by {id}"
+      // into every header, and `room_name` is the wire's word for this, not a person's.
+      id: "room",
+      header: "Room", size: 130, sortFn: "text",
+      // A row belonging to no room says so rather than leaving a blank somebody reads as a bug.
+      cell: (info) => info.getValue() || <span className="dim">—</span>,
+    }),
     // What it was about — a device, a room, or the house. Core worked this out.
     column.accessor("subject", { header: "Subject", size: 190 }),
     column.accessor("what", { header: "What", size: 150 }),
@@ -73,6 +92,15 @@ export function HistoryBrowser() {
           {LABELS[k]}
         </button>
       ))}
+      {/* Beside the kind pills rather than among them: a kind and a room are two questions, and
+          a row of nine buttons where five mean one thing reads as one list of nine. */}
+      {rooms.length > 1 && (
+        <Select value={where} onValueChange={setWhere} label="Filter by room"
+                options={[
+                  { value: "all", label: "Every room" },
+                  ...rooms.map((room) => ({ value: room, label: room })),
+                ]} />
+      )}
       <input aria-label="Filter history" placeholder="Find in any column" value={query}
              onChange={(event) => setQuery(event.target.value)} />
     </div>
@@ -84,7 +112,8 @@ export function HistoryBrowser() {
       getRowId={(line, index) => `${line.at}-${index}-${line.subject}`}
       detail={(line) => <>
         <span className="grid-formula-key">
-          {line.time} · {line.subject} · {line.kind}{line.cause ? ` · ${line.cause}` : ""}
+          {line.time}{line.room_name ? ` · ${line.room_name}` : ""} · {line.subject} · {line.kind}
+          {line.cause ? ` · ${line.cause}` : ""}
         </span>
         <pre>{line.what}{line.what && line.value !== null ? " → " : ""}{show(line.value, 2)}</pre>
       </>} />

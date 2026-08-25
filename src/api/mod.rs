@@ -4199,6 +4199,16 @@ fn route(
                     "history": rows.iter().map(|row| {
                         let binding = row.binding.and_then(|b| rt.project.binding(b));
                         let device = binding.and_then(|b| rt.project.device(b.device));
+                        // Which room this happened in, for every row rather than only the rows
+                        // that are *about* a room: a light's row names no room, but the light is
+                        // in one, and "what happened in the bedroom" is the question somebody
+                        // brings to a history. Resolved here because the binding→room direction
+                        // is a scan of every room's binding list — see `Project::room_of` — and
+                        // doing it in the browser is that scan once per row.
+                        let room = row
+                            .room
+                            .or_else(|| row.binding.and_then(|b| rt.project.room_of(b)))
+                            .and_then(|r| rt.project.room(r));
                         json!({
                             "at": row.at,
                             "kind": row.kind,
@@ -4208,9 +4218,13 @@ fn route(
                             "actor": row.actor,
                             "binding": row.binding,
                             "room": row.room,
+                            // Empty rather than absent for a row belonging to no room — a bridge
+                            // in a cupboard, a rule that fired about the whole house. A column
+                            // sorts and filters on a string; it cannot do either on a hole.
+                            "room_name": room.map(|r| r.title.clone()).unwrap_or_default(),
                             // What to call it: the device and, where a device has more than one
                             // binding, which of them. A room row names the room.
-                            "subject": match (device, row.room.and_then(|r| rt.project.room(r))) {
+                            "subject": match (device, room) {
                                 (Some(device), _) => match binding {
                                     Some(b) if b.name != device.name =>
                                         format!("{} · {}", device.name, b.name),
