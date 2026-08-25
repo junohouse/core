@@ -9797,6 +9797,11 @@ fn snapshot(rt: &Runtime) -> Value {
                 // thing somebody asked for, so a room nobody had touched had no volume, drew no
                 // control, and could not be given one.
                 "volume": rt.room_volume(r.id),
+                // What the screen is showing when nothing else in Juno can name it — a set on
+                // AirPlay, or on a jack nobody drew a cable to. Showable, not pickable: it is
+                // deliberately not in `inputs`, because nothing switches a television to
+                // AirPlay and a tile for it could only disappoint. See `Runtime::room_showing`.
+                "showing": rt.room_showing(r.id),
                 "devices": devices,
                 // What this room can play, merged across every player that can reach it —
                 // including the ones in a rack that are in no room at all. `devices` above is

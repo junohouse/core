@@ -136,3 +136,61 @@ fn what_is_connected_is_reported_and_offered_with_the_source() {
          and the picture follows",
     );
 }
+
+/// A television on something the room cannot be switched to still says what it is showing.
+///
+/// A set on AirPlay, or on an HDMI port nobody drew a cable to, is showing something real — and
+/// every screen in the house said "Nothing playing", because the only things they could name
+/// were sources the room can be switched to. Showable, not pickable: it never appears in
+/// `room_inputs`, because nothing switches a television to AirPlay and a tile for it could only
+/// disappoint.
+#[test]
+fn a_set_on_an_unconnected_input_says_what_it_is_showing() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().expect("bundled proxies parse"));
+    junod::builtin_drivers::load_all(&mut rt).expect("the built-ins load");
+    rt.load_driver(Manifest::parse(SET).expect("parses"), Arc::new(Nothing))
+        .expect("loads");
+
+    let room = rt.project.add_room("den", "Den");
+    let set = rt.add_device("test.set", "Television").expect("adds");
+    let screen = rt.project.bindings_of(set).next().expect("one binding").id;
+    rt.project.assign(room, screen);
+    rt.infer_room_endpoints(room);
+
+    // Off is showing nothing, and naming an input on a dark television is worse than saying so.
+    let _ = rt.simulate_report(screen, "connection", serde_json::json!(1003), None);
+    assert_eq!(rt.room_showing(room), None, "a dark set shows nothing");
+
+    let _ = rt.simulate_report(screen, "on", serde_json::json!(true), None);
+    assert_eq!(
+        rt.room_showing(room).as_deref(),
+        Some("HDMI 3"),
+        "on a jack with no cable drawn to it, the jack is the answer",
+    );
+
+    // With a cable, it is not: the box on the far end is, and the pool already names it.
+    let console = rt
+        .add_device(junod::builtin_drivers::input::DRIVER_ID, "PlayStation")
+        .expect("adds");
+    rt.project.signal_links.push(SignalLink {
+        from_device: console,
+        from_connection: 1,
+        to_device: set,
+        to_connection: 1003,
+    });
+    assert_eq!(rt.room_showing(room), None, "something else answers now");
+
+    // One of the set's own beats the jack it is nominally on — that is what the set is showing.
+    let _ = rt.simulate_report(screen, "source", serde_json::json!("AirPlay"), None);
+    assert_eq!(rt.room_showing(room).as_deref(), Some("AirPlay"));
+
+    // And it is never offered as something to switch to.
+    assert!(
+        !rt.room_inputs(room).iter().any(|i| i.name == "AirPlay"),
+        "showable, not pickable",
+    );
+
+    // Back on a jack, and the set stops claiming AirPlay.
+    let _ = rt.simulate_report(screen, "source", serde_json::json!(""), None);
+    assert_eq!(rt.room_showing(room), None);
+}

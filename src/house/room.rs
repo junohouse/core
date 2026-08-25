@@ -1050,6 +1050,64 @@ impl Runtime {
         navigable(screen)
     }
 
+    /// What the room's screen is showing, when it is not showing one of the room's sources.
+    ///
+    /// The set's own answer to "what is on", for the cases where nothing else in Juno has one.
+    /// A television on AirPlay, or on an HDMI port nobody has drawn a cable to, is showing
+    /// something real — and every screen in the house said "Nothing playing", because the only
+    /// things they knew how to name were sources the room could be switched to.
+    ///
+    /// `None` where something else already answers: a routed box is named by the pool, and a
+    /// jack with a cable in it resolves through the wiring to whatever is on the far end. This
+    /// is only the gap.
+    ///
+    /// **Showable, not pickable.** It deliberately does not go through `room_inputs`: nothing is
+    /// wired to AirPlay and no command switches a set to it, so offering it as a source would be
+    /// a tile that can only disappoint. What somebody wants from it is the answer to "what am I
+    /// looking at", which is a label.
+    pub fn room_showing(&self, room: RoomId) -> Option<String> {
+        let sink = self.room_video_sink(room)?;
+        // Off is showing nothing, and naming an input on a dark television is worse than saying
+        // so — the same test `showing_on_sink` opens with.
+        if self.state_of(sink)?.get("on").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+
+        // One of the set's own — AirPlay, a built-in free-TV app. The set names it; this does
+        // not keep a list. See the `tv` contract's `built_in_sources`.
+        if let Some(source) = self
+            .state_of(sink)
+            .and_then(|s| s.get("source"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(source.to_string());
+        }
+
+        // Otherwise the jack it is on, but only where nothing is wired to it: with a cable
+        // drawn, the box on the far end is the answer and the pool already gives its name.
+        let on = self
+            .state_of(sink)
+            .and_then(|s| s.get("connection"))
+            .and_then(Value::as_u64)
+            .filter(|c| *c > 0)?;
+        let screen = self.project.binding(sink)?.device;
+        let wired = self
+            .project
+            .signal_links
+            .iter()
+            .any(|link| link.to_device == screen && u64::from(link.to_connection) == on);
+        if wired {
+            return None;
+        }
+        // Its name as the set reported it — "HDMI 3", not the number a project wired against.
+        self.connections_of(screen)
+            .iter()
+            .find(|c| u64::from(c.id) == on)
+            .map(|c| c.name.clone())
+    }
+
     /// Run a room command. The single entry point for keypads, the UI, automations, and the
     /// assistant.
     ///
