@@ -430,9 +430,14 @@ function installable(update?: Offered): boolean {
 /** Shipped inside the controller rather than fetched.
  *
  *  A built-in has no package behind it and no registry entry to compare against, so it is never
- *  stale and there is nothing to refetch: it changes when core does. */
+ *  stale and there is nothing to refetch: it changes when core does.
+ *
+ *  `bundled` is the same thing wearing a package. Zigbee, Z-Wave and Media Core ship inside the
+ *  controller — see `--bundled-drivers` — so there is nothing here to update, nothing to remove,
+ *  and a row offering both is three rows of buttons that all refuse. This page is what somebody
+ *  *manages*; a stack that arrives with the controller is not managed, it is part of it. */
 function isBuiltIn(d: Driver): boolean {
-  return d.origin === "built-in";
+  return d.origin === "built-in" || d.origin === "bundled";
 }
 
 /** The build, short enough to read and long enough to tell two apart.

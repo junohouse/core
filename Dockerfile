@@ -109,9 +109,15 @@ RUN cd core-zigbee && npm ci --omit=dev --no-audit --no-fund
 COPY core-zwave ./core-zwave
 RUN cd core-zwave && npm ci --omit=dev --no-audit --no-fund
 
+# Media Core is the third of them: one house has one, beside Zigbee Core and Z-Wave Core. It
+# depends on nothing off npm — the thing it drives is a container the controller runs — so there
+# is no install step here, only the pack below.
+COPY core-media ./core-media
+
 RUN mkdir -p /pkg \
  && junodrv pack core-zigbee --out /pkg \
  && junodrv pack core-zwave --out /pkg \
+ && junodrv pack core-media --out /pkg \
  && ls -la /pkg
 
 # --------------------------------------------------------------------------------------

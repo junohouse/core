@@ -5361,6 +5361,14 @@ fn route(
             let control: Vec<Value> = manifest
                 .control
                 .iter()
+                // A connection nothing in a house can be plugged into is not a connection to
+                // offer. `network` is the case: a bridge reaches its hardware over the LAN, and
+                // there is no device in the project that provides a network the way an IR blaster
+                // provides an emitter port — `provider_proxy` says so by answering nothing. Drawn
+                // anyway it was a row with an empty menu and no way to fill it, which is what put
+                // a Connections tab on Zigbee Core and on the Hue bridge: two devices with
+                // nothing to wire, and a pane that could not say so.
+                .filter(|c| c.kind.provider_proxy().is_some())
                 .map(|c| {
                     let want = c.kind.provider_proxy();
                     // Every binding of the right provider proxy, anywhere in the house — an
@@ -9434,6 +9442,10 @@ fn project_json(rt: &Runtime) -> Value {
                 // unplugged at the wall reported "off" for the same reason one that is simply
                 // switched off does, and nothing anywhere said which.
                 "reachable": rt.reachable(d.id),
+                // Answering, and refusing us. Reachability cannot say this — the request got
+                // through and came back, which is what makes a stale credential the one failure
+                // that looks like health from every other angle. See `Runtime::note_refused`.
+                "refused": rt.refused(d.id),
                 // Which way in this unit uses, and every way its driver offers. Both, because
                 // the pane has to show the choice as a choice: a panel on the security
                 // protocol and one on the automation protocol are the same driver, and only

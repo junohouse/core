@@ -59,7 +59,7 @@ has --demo || has --channel || args+=(--channel beta)
 # Absent is not a complaint. A checkout without its siblings is a legitimate checkout — it simply
 # has no radio support, which is what the line below says rather than leaving somebody to notice.
 if ! has --bundled-drivers; then
-    for stack in ../core-zigbee ../core-zwave; do
+    for stack in ../core-zigbee ../core-zwave ../core-media; do
         if [ -f "$stack/manifest.toml" ]; then
             args+=(--bundled-drivers "$stack")
             # An interpreted adapter cannot start without its dependencies, and the link core
