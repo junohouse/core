@@ -162,6 +162,13 @@ pub struct Sighting {
 /// reach — it holds no lock and touches no shared state.
 fn absorb(previous: &mut Sighting, incoming: Sighting) {
     let was = std::mem::replace(previous, incoming);
+    // Whether a driver claimed each of the two, read before the merging below blurs it. A
+    // Caséta bridge answers `_lutron._tcp`, which its driver claims, and `_hap._tcp`, which
+    // nothing here does — and the unclaimed half of the same box calls itself something else.
+    let claimed = |sighting: &Sighting| {
+        sighting.installed.is_some() || !sighting.candidates.is_empty()
+    };
+    let (was_claimed, now_claimed) = (claimed(&was), claimed(previous));
 
     // A driver being installed is not something a silent window disproves.
     if previous.installed.is_none() {
@@ -182,8 +189,11 @@ fn absorb(previous: &mut Sighting, incoming: Sighting) {
             previous.candidates.push(candidate);
         }
     }
-    // The better of the two names, by the same test used within one scan.
-    if !named_well(&previous.name) && named_well(&was.name) {
+    // The better of the two names, by the same test used within one scan — and, failing that,
+    // the one from the service a driver recognised. Which service replies in a four-second
+    // window is a sample rather than a census, so without this a bridge alternates between the
+    // name its driver's own protocol gave it and whatever the other one calls the same box.
+    if (!named_well(&previous.name) && named_well(&was.name)) || (was_claimed && !now_claimed) {
         previous.name = was.name;
     }
     if previous.port == 0 {
@@ -242,6 +252,29 @@ fn named_well(name: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether an announced name is the vendor talking rather than the owner.
+///
+/// A companion to [`named_well`], for the other way a name can fail to be one. That test
+/// catches an identifier wearing a name's clothes; this catches a *product* wearing one.
+/// `_lutron._tcp` answers to `Lutron Status` on every Caséta bridge ever sold — a service
+/// label, the same string in every house — and there is no serial number in it to give it
+/// away. What gives it away is that it says the manufacturer's own name back: somebody who
+/// names a bridge calls it `Hallway`, not `Lutron` anything. So a name sharing a word with the
+/// manufacturer of the driver that claims it is the vendor's, and the driver's own name for
+/// the product beats it. Everything else — `Living Room` over AirPlay — is somebody's and
+/// survives untouched.
+fn vendor_named(name: &str, manufacturer: &str) -> bool {
+    // Short words are dropped on both sides: `TV` and `Co` are not evidence of anything.
+    let words = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.chars().count() > 2)
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let theirs = words(manufacturer);
+    !theirs.is_empty() && words(name).iter().any(|word| theirs.contains(word))
 }
 
 /// The JSON portion of a vendor discovery reply.
@@ -1300,6 +1333,33 @@ impl Runtime {
             }
             sighting.candidates = by_package.into_iter().map(|(_, c)| c).collect();
         }
+        // A product label rather than a name somebody chose — see `vendor_named`. The driver
+        // that claims it knows what the thing is called; a row reading `Lutron Status` does not
+        // tell anybody what is on their network.
+        let claimed_as = installed_match
+            .map(|manifest| {
+                (
+                    manifest.driver.name.clone(),
+                    manifest.driver.manufacturer.clone(),
+                )
+            })
+            .or_else(|| {
+                sighting
+                    .candidates
+                    .first()
+                    .map(|entry| (entry.name.clone(), entry.manufacturer.clone()))
+            });
+        if let Some((name, manufacturer)) = claimed_as
+            && !name.is_empty()
+            // Not over the deliberately weak `manufacturer + MAC` above: that one is the
+            // vendor's name by construction, and it is there precisely to tell two otherwise
+            // identical boxes apart until a driver can say which is which.
+            && named_well(&sighting.name)
+            && vendor_named(&sighting.name, &manufacturer)
+        {
+            sighting.name = name;
+        }
+
         // What the row will be drawn as: the class of whichever driver it would actually use.
         //
         // Resolved here rather than in the browser because only core holds the manifests — a

@@ -1307,3 +1307,37 @@ fn with_nothing_declared_everything_counts_as_asked_for() {
         "with no drivers and no catalog, everything heard is worth showing"
     );
 }
+
+/// What a Caséta bridge does, with the vendor swapped for the test one.
+///
+/// `_lutron._tcp` answers to `Lutron Status` in every house that has one — a service label, not
+/// a name — and a row reading that says nothing about what is on the network. A name that
+/// repeats the manufacturer back is the vendor talking, and the driver that claims it knows
+/// what the product is called. A name somebody actually chose has to survive that.
+#[test]
+fn a_product_label_gives_way_to_the_claiming_drivers_name_and_a_chosen_name_does_not() {
+    let rt = rt();
+    let empty = Index::parse("{\"schema\":1,\"drivers\":[]}").expect("an empty catalog");
+    let announcing = |instance: &str| junod::discovery::survey::RawScan {
+        mdns: vec![junod::discovery::mdns::Found {
+            name: format!("{instance}._test-finder._tcp.local."),
+            service: "_test-finder._tcp".into(),
+            address: "192.168.1.50".into(),
+            port: 1234,
+            txt: Default::default(),
+        }],
+        ..Default::default()
+    };
+
+    let seen = rt.describe_scan(&empty, announcing("Test Status"));
+    assert_eq!(
+        seen[0].name, "Finder (test)",
+        "a name that says the manufacturer back is the product talking, not somebody naming it",
+    );
+
+    let seen = rt.describe_scan(&empty, announcing("Living Room"));
+    assert_eq!(
+        seen[0].name, "Living Room",
+        "the name somebody chose is the whole reason to read the instance name at all",
+    );
+}
