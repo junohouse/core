@@ -78,6 +78,42 @@ COPY core/src ./src
 RUN touch src/main.rs src/lib.rs \
  && cargo build --release --bin junod --bin juno-ui
 
+# The packager, for the stage below. It validates every manifest against the real proxy
+# contracts and refuses to write an archive that would not install, so a protocol stack that has
+# drifted from the contracts fails the image build rather than a house.
+RUN cargo install --locked --features pack --path /driver-sdk --bin junodrv --root /usr/local
+
+# --------------------------------------------------------------------------------------
+# The protocol stacks that ship with the controller
+# --------------------------------------------------------------------------------------
+#
+# Zigbee and Z-Wave are not optional extras, and a controller that arrives without them is a
+# controller somebody has to go and find two packages for. Worse, they were removable: the
+# Drivers page's Trash button deletes the package, and a house lost both stacks and every device
+# behind them in one afternoon with nothing but seven fewer files to show for it. Installed from
+# here they are `bundled`, which `Runtime::remove_driver` refuses — and there would be nothing to
+# delete anyway, because the file is in the image rather than in the house.
+#
+# From the build context, exactly as `driver-sdk` already is, so there are no submodules to
+# forget to update: whatever is checked out beside `core` is what ships. A build without those
+# checkouts fails here rather than producing a controller that quietly has no radio support.
+FROM node:24-bookworm-slim AS drivers
+WORKDIR /build
+COPY --from=build /usr/local/bin/junodrv /usr/local/bin/junodrv
+
+# `bundledDependencies` in its package.json is what carries herdsman into the archive — see
+# `Package::build`. Without the install the adapter ships as source that cannot start.
+COPY core-zigbee ./core-zigbee
+RUN cd core-zigbee && npm ci --omit=dev --no-audit --no-fund
+
+COPY core-zwave ./core-zwave
+RUN cd core-zwave && npm ci --omit=dev --no-audit --no-fund
+
+RUN mkdir -p /pkg \
+ && junodrv pack core-zigbee --out /pkg \
+ && junodrv pack core-zwave --out /pkg \
+ && ls -la /pkg
+
 # --------------------------------------------------------------------------------------
 # Run
 # --------------------------------------------------------------------------------------
@@ -109,6 +145,12 @@ ENV JUNO_UI=/app/ui
 # screen and has no chrome to complain in.
 COPY --from=osd /osd/dist /app/osd
 ENV JUNO_OSD=/app/osd
+
+# The stacks the controller ships with. Owned by the image and outside the house volume, so a
+# container replacement brings the current build and a house that has been through the Drivers
+# page still has Zigbee. `--bundled-drivers` reads this directory before the one in the volume,
+# and `Runtime::remove_driver` refuses anything that came from it.
+COPY --from=drivers /pkg /usr/lib/juno/drivers
 
 # Which catalog this controller follows. Anonymous by default — no token in someone's house.
 # Override to point at a staging catalog without rebuilding:

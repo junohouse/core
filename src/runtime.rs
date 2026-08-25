@@ -2424,6 +2424,21 @@ impl Runtime {
             return Err(format!("`{driver_id}` is not installed"));
         }
 
+        // A driver that ships with the controller is not somebody's to remove. It would come
+        // back at the next restart anyway — the file is in the image, not in the house — so the
+        // only thing a removal achieves is a controller with no Zigbee until it is restarted,
+        // and a project full of devices whose driver has gone. Refused with the reason, because
+        // a disabled button that does not say why is a bug report.
+        if let Some(bundled) = going.iter().find(|id| {
+            self.drivers
+                .get(*id)
+                .is_some_and(|d| d.origin == crate::driver::BUNDLED_ORIGIN)
+        }) {
+            return Err(format!(
+                "`{bundled}` ships with this controller and cannot be removed from it"
+            ));
+        }
+
         let in_use: Vec<(String, usize)> = going
             .iter()
             .map(|id| {

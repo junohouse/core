@@ -14,6 +14,33 @@
 //! that is process-global.
 
 use driver_sdk::proxy::ProxyRegistry;
+
+/// A driver small enough to build in a test, and real enough to install.
+const MANIFEST: &str = r#"
+[driver]
+id = "test.bundled"
+name = "Bundled"
+manufacturer = "Test"
+version = "1.0.0"
+runtime = "declarative"
+
+[[proxy]]
+id = 1
+type = "switch"
+primary = true
+
+[[control]]
+id = 1
+kind = "network"
+name = "Thing"
+port = 23
+"#;
+
+const COMMANDS: &str = r#"
+command.on  = { control = 1, invoke = "write", args = { data = "PWR ON" } }
+command.off = { control = 1, invoke = "write", args = { data = "PWR OFF" } }
+"#;
+
 use junod::api;
 use parking_lot::Mutex;
 use std::io::{Read, Write};
@@ -177,4 +204,40 @@ fn asking_twice_does_not_start_a_second_download() {
         id_of(&again),
         "the second ask started its own download of the same package into the same directory"
     );
+}
+
+/// A driver that ships with the controller cannot be removed from it.
+///
+/// The failure this exists for is not hypothetical. A house went from eight packages to one in
+/// an afternoon — Zigbee, Z-Wave and every device behind them — and the only trace was seven
+/// fewer files in a directory, because removal deletes the package and logs nothing. A protocol
+/// stack is not an optional extra, and the Trash button is one click.
+#[test]
+fn a_bundled_driver_is_not_somebodys_to_remove() {
+    let tmp = std::env::temp_dir().join(format!("juno-bundled-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let src = tmp.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("manifest.toml"), MANIFEST).unwrap();
+    std::fs::write(src.join("commands.toml"), COMMANDS).unwrap();
+    let built = junod::driver::Package::build(&src, &tmp.join("out")).expect("packages");
+
+    let mut rt = junod::runtime::Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.set_plugin_dir(tmp.join("plugins"));
+    let id = rt
+        .install_package(&built, junod::driver::BUNDLED_ORIGIN)
+        .expect("installs");
+
+    let refused = rt.remove_driver(&id).expect_err("removal is refused");
+    assert!(refused.contains("ships with this controller"), "{refused}");
+    // And it is still there, which is the half that matters: a refusal that unloaded the driver
+    // anyway would be the same outage with a message.
+    assert!(rt.available_drivers().iter().any(|d| d.driver_id == id));
+
+    // The same package installed the ordinary way is ordinary. Nothing about the driver makes
+    // it protected — it is where the controller found it.
+    let mut ordinary = junod::runtime::Runtime::new(ProxyRegistry::bundled().unwrap());
+    ordinary.set_plugin_dir(tmp.join("plugins2"));
+    let id = ordinary.install_package(&built, "package").expect("installs");
+    assert!(ordinary.remove_driver(&id).is_ok());
 }

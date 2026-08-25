@@ -124,6 +124,15 @@ enum Cmd {
         /// Driver packages to install at start.
         #[arg(long, default_value = "dist")]
         drivers: PathBuf,
+        /// Driver packages that ship *with* the controller and cannot be removed from it.
+        ///
+        /// A protocol stack is not an optional extra. Zigbee and Z-Wave arrive in the image, so
+        /// a controller has them on the day it is unboxed and still has them after somebody has
+        /// been through the Drivers page — which is how a house lost both of them and every
+        /// device behind them in one afternoon. Missing directory, nothing loaded, no complaint:
+        /// a build that carries none is a legitimate build.
+        #[arg(long, default_value = "/usr/lib/juno/drivers")]
+        bundled_drivers: PathBuf,
         /// Run a dummy house: virtual devices with no hardware behind them.
         ///
         /// Seeds a small flat the first time, into whatever `--data` points at, and then
@@ -520,6 +529,7 @@ fn main() -> Result<()> {
             addr,
             data,
             drivers,
+            bundled_drivers,
             demo,
             offline,
             no_ui,
@@ -562,6 +572,21 @@ fn main() -> Result<()> {
             // group and a speaker, and `restore` refuses a project whose drivers are missing.
             if let Err(e) = junod::builtin_drivers::load_all(&mut rt) {
                 bail!("could not load the built-in drivers: {e}");
+            }
+
+            // What ships with the controller, before what somebody installed on it: a driver
+            // present in both directories should be the copy that was chosen deliberately, and
+            // `install_dir` lets the later one win.
+            if bundled_drivers.is_dir() {
+                let (loaded, failed) =
+                    rt.install_dir(&bundled_drivers, junod::driver::BUNDLED_ORIGIN);
+                for problem in &failed {
+                    tracing::error!("bundled driver failed to load: {problem}");
+                }
+                tracing::info!(
+                    "{} driver(s) bundled with this controller",
+                    loaded.len()
+                );
             }
 
             // Drivers first — `restore` refuses a project whose drivers are missing, and it is

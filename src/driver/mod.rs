@@ -61,5 +61,13 @@ impl driver_sdk::DriverModule for Inert {
         ))]
     }
 }
+/// The origin of a driver that ships inside the controller's own image.
+///
+/// Not a label. `Runtime::remove_driver` refuses one, because a protocol stack is not an
+/// optional extra and the Drivers page's Trash button is one click: a house lost Zigbee, Z-Wave
+/// and every device behind them that way, and the only trace was seven fewer files in a
+/// directory. There is also nothing to delete — the file is in the image, not in the house.
+pub const BUNDLED_ORIGIN: &str = "bundled";
+
 pub use plugin::Plugin;
 pub use wasm::WasmDriver;
