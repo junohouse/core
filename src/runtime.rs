@@ -5024,6 +5024,12 @@ impl Runtime {
     /// its own would be a driver core cannot route.
     pub const NODE_PROPERTY: &'static str = "node";
 
+    /// Where an adapter's own state is kept on its device — see `Up::Config`.
+    ///
+    /// Named here rather than spelled in three places, because one of them is the one that keeps
+    /// it out of what a screen is sent.
+    pub const ADAPTER_CONFIG_PROPERTY: &'static str = "adapter config";
+
     /// The property a node's per-device settings are kept under.
     ///
     /// The adapter is the only thing that knows which knobs a given model has — the answer lives
@@ -5362,7 +5368,7 @@ impl Runtime {
                 let config = self
                     .project
                     .device(*coord)
-                    .and_then(|d| d.properties.get("adapter config").cloned());
+                    .and_then(|d| d.properties.get(Self::ADAPTER_CONFIG_PROPERTY).cloned());
                 // Resolved, so a coordinator behind a bridge inherits what it should. The
                 // adapter takes what it needs and ignores the rest — which properties matter
                 // is the thing its own manifest declared.
@@ -5440,7 +5446,7 @@ impl Runtime {
             .ok_or("that device's driver does not run a container")?;
         self.adapters.forget_credentials(&driver_id, &decl)?;
         if let Some(record) = self.project.devices.iter_mut().find(|d| d.id == device) {
-            record.properties.remove("adapter config");
+            record.properties.remove(Self::ADAPTER_CONFIG_PROPERTY);
             self.project_dirty = true;
         }
         self.refresh_properties(device);
@@ -5707,10 +5713,10 @@ impl Runtime {
                 let unchanged = self
                     .project
                     .device(coord)
-                    .and_then(|d| d.properties.get("adapter config"))
+                    .and_then(|d| d.properties.get(Self::ADAPTER_CONFIG_PROPERTY))
                     == Some(&config);
                 if !unchanged {
-                    self.set_property(coord, "adapter config", config);
+                    self.set_property(coord, Self::ADAPTER_CONFIG_PROPERTY, config);
                     self.project_dirty = true;
                 }
             }

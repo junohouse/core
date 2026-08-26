@@ -134,6 +134,17 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
     return () => { live = false; };
   }, [device.id]);
 
+  // A declared pane called `properties` is not a tab of its own — it goes under the property
+  // table, which is where somebody already looks for facts about a device.
+  //
+  // The case is a driver that has one or two things to show and no screen: an account a
+  // controller created for itself, a firmware version, an address a service reported. A tab
+  // apiece for those is a tab somebody has to find, next to a tab called Properties that is
+  // exactly where they went looking. Only a declared one — a driver's own *page* on this pane
+  // would be a document inside a form.
+  const propertyBlocks = driverTabs.find((t) => t.id === "properties" && (t.block?.length ?? 0) > 0);
+  const paneTabs = driverTabs.filter((t) => t.id !== "properties");
+
   const hasMeshRemoval = actionNames.includes("remove_node");
   // A keypad has no commands and no readings — it only reports. Its Controls tab held the test
   // events and nothing else, so with those gone it would open onto an empty pane, which reads
@@ -142,20 +153,20 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   // one that ships panes has them in the strip, and drawing the fallback underneath as well was
   // how the Zigbee coordinator said the same three things twice.
   const hasControls = sensorBindings.length > 0 || commandBindings.length > 0
-    || ((isCoordinator || isAdapter) && driverTabs.length === 0)
+    || ((isCoordinator || isAdapter) && paneTabs.length === 0)
     || hasRegularActions || hasMeshRemoval;
 
   // Which of the two a driver pane is. A tab that declared blocks is drawn by core; one that
   // declared none means "render the page I shipped".
-  const pageTabs = driverTabs.filter((t) => !t.block?.length);
+  const pageTabs = paneTabs.filter((t) => !t.block?.length);
   const openDriverTab = tab.startsWith("driver:") ? tab.slice("driver:".length) : null;
-  const declaredTab = driverTabs.find(
+  const declaredTab = paneTabs.find(
     (t) => t.id === openDriverTab && (t.block?.length ?? 0) > 0)?.id ?? null;
   const pageTab = pageTabs.some((t) => t.id === openDriverTab) ? openDriverTab : null;
 
   const tabs = [
     "properties",
-    ...driverTabs.map((t) => `driver:${t.id}`),
+    ...paneTabs.map((t) => `driver:${t.id}`),
     ...(hasControls ? ["controls"] as const : []),
     ...(device.bindings.length > 0 ? ["activity"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
@@ -254,6 +265,13 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
                 })}
               </tbody>
             </table>
+
+            {/* What the driver has to say about this device, in core's own components. Under the
+                table rather than above it: the rows above are what somebody set, and these are
+                what came back. */}
+            {propertyBlocks && (
+              <DeclaredPane device={device.id} tab="properties" refresh={refresh} />
+            )}
 
             {device.is_group && <NativeGroup device={device} />}
 

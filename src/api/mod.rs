@@ -10146,7 +10146,17 @@ fn project_json(rt: &Runtime) -> Value {
                 "facts": d.context.facts,
                 // A child shows its own properties; the inherited ones belong to the bridge
                 // and are shown there, so nobody edits a copy that is not the real one.
-                "properties": d.properties,
+                //
+                // Minus the adapter's own state. `Up::Config` is opaque by design — a network key,
+                // a service credential — and core stores it as a property because that is where a
+                // device's durable facts live, not because it is one anybody sets. Sent to a
+                // screen it became an editable row of raw JSON containing a password, which is
+                // both a control that does nothing and a credential handed to every browser that
+                // opens the page. A driver that wants some of it seen says so in a declared pane.
+                "properties": d.properties.iter()
+                    .filter(|(name, _)| name.as_str() != Runtime::ADAPTER_CONFIG_PROPERTY)
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect::<serde_json::Map<String, Value>>(),
                 "inherited": rt.project.resolved_properties(d.id),
                 // Hue's startup light collection is the one-time effects_v2 capability scan.
                 // Expose only the non-secret values each bulb reported so the scene editor never
