@@ -57,11 +57,18 @@ wasmtime = { version = "47.0.3", default-features = false, features = [
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 zip = "8.6.0"
 rustls = { version = "0.23.42", features = ["ring"] }
-# The platform's own TLS, for the one kind of device rustls cannot reach: hardware whose only
-# cipher suites are the RSA key-exchange ones, which rustls does not implement because they have
-# no forward secrecy. A connection asks for this explicitly — see `ControlDecl::legacy_tls` —
-# and everything else keeps rustls.
-native-tls = "0.2"
+# A second TLS stack, for the one kind of device rustls cannot reach: hardware whose only cipher
+# suites are the RSA key-exchange ones, which rustls does not implement because they have no
+# forward secrecy. A connection asks for it explicitly — see `ControlDecl::legacy_tls` — and
+# everything else keeps rustls.
+#
+# OpenSSL rather than the platform's own, and `vendored` so it is this one everywhere. macOS
+# ruled the alternative out: Security.framework can only use a client key that has been imported
+# into a keychain, and using it then puts a password prompt on somebody's screen — which a
+# controller in a cupboard cannot answer and a developer should not have to. Unanswered, the
+# handshake fails `errSSLInternal` (-9810) and retries for ever. Vendored also means one build of
+# it, the same on a Mac and in a Pi image, rather than whatever the host happens to have.
+openssl = { version = "0.10", features = ["vendored"] }
 rustls-pki-types = { version = "1.15.1", features = ["std"] }
 webpki-roots = "1.0.9"
 mdns-sd = "0.20.3"

@@ -53,10 +53,10 @@ enum Inner {
         connection: rustls::Connection,
         socket: TcpStream,
     },
-    /// The platform's TLS, for a device whose cipher suites predate forward secrecy — see
+    /// OpenSSL, for a device whose cipher suites predate forward secrecy — see
     /// `ControlDecl::legacy_tls`. It owns its socket, which is the only reason this is an enum
     /// of two shapes rather than one shape with two crates in it.
-    Legacy(Box<native_tls::TlsStream<TcpStream>>),
+    Legacy(Box<openssl::ssl::SslStream<TcpStream>>),
 }
 
 /// Accepts any certificate. Only ever used for a literal device IP or a Tailscale MagicDNS
@@ -227,13 +227,17 @@ impl Tls {
         })
     }
 
-    /// The same handshake on the platform's own TLS, for a device that offers rustls nothing
-    /// it will speak.
+    /// The same handshake on OpenSSL, for a device that offers rustls nothing it will speak.
     ///
     /// An IQ Panel's MQTT broker accepts only the RSA key-exchange suites. rustls implements
     /// none of them — deliberately, they have no forward secrecy — so its ClientHello contains
     /// nothing the panel will take and the panel replies `HandshakeFailure`, before the client
     /// certificate is looked at. It reads as a rejected certificate and is not one.
+    ///
+    /// Not the platform's stack: on macOS that means importing the client key into a keychain,
+    /// and the first use of it raises a password prompt. A controller cannot answer one, so the
+    /// handshake fails `errSSLInternal` and the reconnect loop asks again for ever. OpenSSL
+    /// reads the key from memory, which is where it already is.
     ///
     /// Only for a connection whose manifest declares it. See `ControlDecl::legacy_tls`.
     pub fn connect_mutual_legacy(
@@ -242,30 +246,45 @@ impl Tls {
         cert_pem: &str,
         key_pem: &str,
     ) -> Result<Tls, String> {
-        // RSA, in practice. The platform's importer refuses an ECDSA identity here — "Unknown
-        // format in import" — and the hardware this path exists for issues RSA anyway; see
-        // `make_identity`, which asks for RSA for the same reason from the other end.
-        let identity = native_tls::Identity::from_pkcs8(cert_pem.as_bytes(), key_pem.as_bytes())
+        use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+        let cert = openssl::x509::X509::from_pem(cert_pem.as_bytes())
+            .map_err(|e| format!("bad client certificate: {e}"))?;
+        let key = openssl::pkey::PKey::private_key_from_pem(key_pem.as_bytes())
+            .map_err(|e| format!("bad client key: {e}"))?;
+        let mut builder = SslConnector::builder(SslMethod::tls_client())
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        // Everything about this device is below OpenSSL's floor, and the floor is right for
+        // anything with a choice. This one has none: the panel signs with a digest OpenSSL
+        // calls too weak — it refuses the certificate outright, before any of it reaches the
+        // wire — and offers only key exchange without forward secrecy. Set once, on the one
+        // connection whose manifest asked for it.
+        builder.set_security_level(0);
+        builder
+            .set_certificate(&cert)
             .map_err(|e| format!("client certificate rejected: {e}"))?;
-        let mut builder = native_tls::TlsConnector::builder();
-        builder.identity(identity);
+        builder
+            .set_private_key(&key)
+            .map_err(|e| format!("client key rejected: {e}"))?;
+        // The suites this whole path exists for are in the default list; what kept them out was
+        // the security level above.
+        builder
+            .set_cipher_list("DEFAULT")
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        let connector = builder.build();
+        let mut session = connector
+            .configure()
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
         // The same trade the modern path makes, and only where it makes it: a device on your
         // own network presents a certificate no CA has heard of, issued to a name that is not
         // the address you dialled, and the pairing secret is what says who it is. See `Tls`.
         if is_local_device(host) {
-            builder.danger_accept_invalid_certs(true);
-            builder.danger_accept_invalid_hostnames(true);
+            session.set_verify(SslVerifyMode::NONE);
+            session.set_verify_hostname(false);
         }
-        let connector = builder
-            .build()
-            .map_err(|e| format!("TLS setup failed: {e}"))?;
-        let stream = connector
+        let stream = session
             .connect(host, socket)
-            // Debug rather than Display: the platform's own message for half of these is
-            // "Internal error", which is nothing anybody can act on or look up. The `OSStatus`
-            // beside it is, and it is the only thing that tells a refused cipher list apart
-            // from a key the process could not use.
-            .map_err(|e| format!("TLS handshake failed: {e:?}"))?;
+            .map_err(|e| format!("TLS handshake failed: {e}"))?;
         Ok(Tls {
             inner: Inner::Legacy(Box::new(stream)),
         })

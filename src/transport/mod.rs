@@ -98,7 +98,21 @@ pub struct Io {
     /// runtime to ask — it runs without the project lock on purpose, and reading a manifest
     /// there would put one back.
     binary: std::collections::BTreeSet<DeviceId>,
+    /// When a dropped MQTT connection may be dialled again, and how long the wait is now.
+    ///
+    /// Redialling on every pass is what a pump does with anything it finds missing, and for a
+    /// broker that is simply restarting it is right. For one that is refusing — a certificate
+    /// it will not accept, a panel that has stopped listening — it is twenty-five handshakes in
+    /// fifteen seconds, which is not more likely to work and is heavy enough to be the reason
+    /// it keeps failing: an IQ Panel stops accepting connections entirely at around ten held at
+    /// once. So each failure doubles the wait, and a success forgets it.
+    mqtt_retry: BTreeMap<DeviceId, (std::time::Instant, Duration)>,
 }
+
+/// How long to wait before dialling a refused broker again, and the ceiling on it. The first
+/// wait is short because most drops are a device rebooting, which comes back in seconds.
+const MQTT_RETRY_FIRST: Duration = Duration::from_secs(2);
+const MQTT_RETRY_MOST: Duration = Duration::from_secs(60);
 
 /// Bytes off a framed connection, as the single `rx` the driver will frame itself.
 ///
@@ -601,6 +615,8 @@ impl Io {
                 client.subscribe(&topic)?;
             }
             self.mqtt.insert(device, client);
+            // Connected: whatever the last failure was, it is not the state of things now.
+            self.mqtt_retry.remove(&device);
         }
         let client = self
             .mqtt
@@ -640,11 +656,26 @@ impl Io {
     /// arrives unprompted, so a dropped connection nobody redials is a house that has gone quiet
     /// without anything reporting a fault.
     fn dropped_mqtt(&self) -> Vec<DeviceId> {
+        let now = std::time::Instant::now();
         self.subscribed
             .keys()
             .copied()
             .filter(|d| !self.mqtt.contains_key(d))
+            // Not the ones still serving out a wait — see `mqtt_retry`.
+            .filter(|d| self.mqtt_retry.get(d).is_none_or(|(when, _)| now >= *when))
             .collect()
+    }
+
+    /// A redial did not work. Wait longer before the next one.
+    fn mqtt_failed(&mut self, device: DeviceId) {
+        let wait = self
+            .mqtt_retry
+            .get(&device)
+            .map_or(MQTT_RETRY_FIRST, |(_, held)| {
+                (*held * 2).min(MQTT_RETRY_MOST)
+            });
+        self.mqtt_retry
+            .insert(device, (std::time::Instant::now() + wait, wait));
     }
 
     /// Everything the MQTT connections have pushed, and a keepalive on each if one is due.
@@ -787,10 +818,10 @@ mod tests {
 
     /// The same, keyed with RSA.
     ///
-    /// `generate_simple_self_signed` produces ECDSA, and the platform's certificate importer
-    /// refuses an ECDSA identity outright — "Unknown format in import" — so the legacy path
-    /// can only be exercised with the kind of key the hardware it exists for issues anyway.
-    /// See `make_identity`, which picks RSA for the same reason.
+    /// `generate_simple_self_signed` produces ECDSA, and the hardware this path exists for
+    /// wants RSA — an IQ Panel signs an ECDSA request and then rejects the certificate it just
+    /// issued. See `make_identity`, which picks RSA for that reason. Exercising the path with
+    /// the kind of key it will actually carry is the point.
     fn self_signed_rsa() -> (String, String, rustls_pki_types::CertificateDer<'static>) {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
@@ -947,6 +978,47 @@ tls = true
         // for a certificate nothing has is how a working device stops connecting.
         let alone = rt.add_device("test.paired_child", "Orphan").expect("another child");
         assert!(!wants_client_cert(&rt, alone));
+    }
+
+    /// A broker that refuses is not dialled again on the very next pass.
+    ///
+    /// Without this a panel that would not accept the handshake took twenty-five attempts in
+    /// fifteen seconds — and an IQ Panel stops accepting connections at around ten held at
+    /// once, so the storm was a fair part of why it kept failing.
+    #[test]
+    fn a_refused_broker_is_given_a_rest() {
+        let mut io = Io::new();
+        io.subscribed.insert(7, vec!["topic".into()]);
+        assert_eq!(io.dropped_mqtt(), vec![7], "a dropped connection is redialled");
+
+        io.mqtt_failed(7);
+        assert!(
+            io.dropped_mqtt().is_empty(),
+            "and not again on the pass immediately after it failed"
+        );
+        assert_eq!(io.mqtt_retry[&7].1, MQTT_RETRY_FIRST);
+        io.mqtt_failed(7);
+        assert_eq!(
+            io.mqtt_retry[&7].1,
+            MQTT_RETRY_FIRST * 2,
+            "each failure waits longer than the last"
+        );
+
+        // With a ceiling, or a panel switched off for a week ends up dialled once a fortnight.
+        for _ in 0..20 {
+            io.mqtt_failed(7);
+        }
+        assert_eq!(io.mqtt_retry[&7].1, MQTT_RETRY_MOST);
+
+        // And a wait that has run out is over.
+        io.mqtt_retry.insert(
+            7,
+            (
+                std::time::Instant::now() - Duration::from_secs(1),
+                MQTT_RETRY_MOST,
+            ),
+        );
+        assert_eq!(io.dropped_mqtt(), vec![7]);
     }
 
     /// The legacy stack carries a real session, not just a handshake.
@@ -1562,6 +1634,7 @@ fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
             if let Ok(spec) = spec
                 && let Err(e) = io.mqtt_send(device, spec, &client_id, &topic, None)
             {
+                io.mqtt_failed(device);
                 tracing::warn!(device, "reopening the MQTT connection: {e}");
             }
         }
