@@ -240,6 +240,26 @@ pub fn line(device: Option<DeviceId>, level: Level, message: &str) {
     }
 }
 
+/// Core's own line *about* a named driver.
+///
+/// Between [`line`] and [`driver_line`], and it has to be: the controller says things about a
+/// driver that the driver did not say and is not responsible for — that it was updated, that
+/// two packages here provide it. Those are core's voice, so no driver threshold applies (the
+/// way to stop being told a package is duplicated must not be to turn that driver down), but
+/// they are *about* one, and a line with nothing in its `driver` field cannot be found from the
+/// driver it names. A device's Logs tab opened empty for exactly that reason, with four lines
+/// about that driver sitting in the buffer.
+pub fn about(driver: &str, device: Option<DeviceId>, level: Level, message: &str) {
+    let device = device.map(u64::from);
+    match level {
+        Level::ERROR => tracing::error!(target: CORE_TARGET, driver, device, "{message}"),
+        Level::WARN => tracing::warn!(target: CORE_TARGET, driver, device, "{message}"),
+        Level::INFO => tracing::info!(target: CORE_TARGET, driver, device, "{message}"),
+        Level::DEBUG => tracing::debug!(target: CORE_TARGET, driver, device, "{message}"),
+        Level::TRACE => tracing::trace!(target: CORE_TARGET, driver, device, "{message}"),
+    }
+}
+
 /// The house doing something: a light on, a sensor reporting, a transport stopping.
 ///
 /// Core's own observation rather than a driver's line, so no driver level applies to it — a

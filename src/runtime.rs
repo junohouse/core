@@ -2098,7 +2098,8 @@ impl Runtime {
                     .filter(|id| self.drivers.contains_key(id))
                     .collect::<Vec<_>>()
                 {
-                    self.record_log(
+                    self.record_log_about(
+                        &id,
                         None,
                         "warn",
                         format!(
@@ -3915,6 +3916,23 @@ impl Runtime {
     ) {
         let level = crate::log::parse(&level.into()).unwrap_or(tracing::Level::INFO);
         crate::log::line(device, level, &message.into());
+    }
+
+    /// Core's own line about a named driver — see [`crate::log::about`].
+    ///
+    /// Not [`Self::record_driver_log`]: that one is the driver speaking and is held to the
+    /// driver's level. This is the controller speaking *about* it, which somebody turning a
+    /// driver down has not asked to stop hearing.
+    pub(crate) fn record_log_about(
+        &mut self,
+        driver: &str,
+        device: Option<DeviceId>,
+        level: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let level = crate::log::parse(&level.into()).unwrap_or(tracing::Level::INFO);
+        crate::log::about(driver, device, level, &message.into());
+        self.bump_revision();
     }
 
     /// A line the *driver* said, held to that driver's level.

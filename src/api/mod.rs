@@ -8520,7 +8520,9 @@ fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
         .and_then(|fetched| rt.lock().install_fetched(fetched))
         {
             Ok(installed) => {
-                tracing::info!("updated {driver_id} to {version}");
+                // Named in the `driver` field as well as in the sentence: a line about a
+                // driver that carries no attribution cannot be found from that driver.
+                tracing::info!(driver = %driver_id, "updated {driver_id} to {version}");
                 done.extend(installed);
             }
             // Loud, but not fatal: the rest of the drivers still get their turn, and a house

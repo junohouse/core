@@ -108,17 +108,14 @@ export function SystemLogs({ project, only }: { project: Project; only?: OnlyThi
     // behind it — a bridge going quiet is core talking about the bridge, not the driver, and a
     // tab that dropped it would show a healthy log for a dead hub.
     //
-    // And lines that name the driver without being attributed to it. Core says several things
-    // about a driver with no device to hang them on — that it was updated, that two packages
-    // here provide it — and those arrive with no `driver` field at all, so the first thing this
-    // tab showed on a freshly restarted controller was nothing, beside four lines about that
-    // exact driver sitting in the buffer. A driver id is a distinctive dotted token, so this
-    // over-matches only when one driver's line mentions another by name, and for a diagnostic
-    // sheet that is far cheaper than the silence. The real fix is upstream: those lines should
-    // carry the driver they are about.
+    // Attribution only. This matched the driver id in the message text for a while, because
+    // core said several things about a driver — that it was updated, that two packages here
+    // provide it — with no `driver` field to find them by, and the tab opened empty beside four
+    // lines about that exact driver. Those lines carry their driver now (`log::about`), so the
+    // substring is gone with them: a sheet that keeps a text match once the real field arrives
+    // is a sheet that quietly shows one driver's lines under another's name.
     const wanted = !only
       || line.driver === only.driver
-      || line.message.includes(only.driver)
       || (line.device !== undefined && only.devices.includes(line.device));
     return wanted
       && (filter === "all" || (filter === "raw" ? isRaw : line.level === filter))
