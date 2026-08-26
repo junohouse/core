@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Bug, Info, Radio, SlidersHorizontal, XCircle } from "lucide-react";
-import { api, type DriverLogLevel, type LogEntry, type Project } from "../../api";
+import { api, type LogEntry, type Project } from "../../api";
 import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
 import { Tabs } from "../../components/Tabs";
 import { useHouseEvents } from "../../lib/ui";
+import { DriverLevelPicker, DriverLevelsDialog, useDriverLevels } from "./DriverLevels";
 import { HistoryBrowser } from "./HistoryBrowser";
 
 type Filter = "all" | "error" | "warn" | "info" | "debug" | "trace" | "raw";
 
-const LEVELS = ["error", "warn", "info", "debug", "trace"] as const;
+/** One device's sheet rather than the house's: everything this driver said, plus core's own
+ *  account of this device and anything behind it. What a bridge's own Logs tab passes in. */
+export type OnlyThis = { driver: string; devices: number[] };
 
 /** One log line as the sheet holds it: the entry, plus the two things that take the whole
  *  project to work out and would otherwise be recomputed per cell, per render, per row. */
@@ -48,13 +51,17 @@ export function LogsPage({ project }: { project: Project }) {
  * State changes are not here and are not meant to be. The house keeps a timestamped history of
  * every one of those, durably, and it answers a different question — what happened — where this
  * answers why the controller thinks so. That history is the tab beside this one. */
-function SystemLogs({ project }: { project: Project }) {
+export function SystemLogs({ project, only }: { project: Project; only?: OnlyThis }) {
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [filter, setFilter] = useState<Filter>("all");
   const [source, setSource] = useState("all");
   const [query, setQuery] = useState("");
-  const [drivers, setDrivers] = useState<DriverLogLevel[]>([]);
   const [tuning, setTuning] = useState(false);
+  const { drivers, reload: readLevels } = useDriverLevels();
+  // The one driver this sheet is about, when it is about one. Its level is offered inline
+  // rather than behind the popup: somebody on a bridge's own Logs tab is already looking at
+  // the driver whose level they want to turn up. Same value either way — see `useDriverLevels`.
+  const mine = only && drivers.find((driver) => driver.driver_id === only.driver);
 
   const refresh = useCallback(async () => {
     const result = await api.logs();
@@ -62,15 +69,6 @@ function SystemLogs({ project }: { project: Project }) {
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
   useHouseEvents(refresh);
-
-  // Separately, and not on the house's event stream: levels change when somebody changes one,
-  // which is a few times an hour at the very most, and re-reading the driver list on every
-  // sensor report would be a request per frame for an answer that has not moved.
-  const readLevels = useCallback(async () => {
-    const result = await api.logLevels();
-    if (!result.error) setDrivers(result.drivers);
-  }, []);
-  useEffect(() => { void readLevels(); }, [readLevels]);
 
   const driverNames = useMemo(
     () => new Map(drivers.map((driver) => [driver.driver_id, driver.name])), [drivers]);
@@ -106,9 +104,26 @@ function SystemLogs({ project }: { project: Project }) {
   // free-text filter and is not repeated here.
   const rows = useMemo(() => lines.filter((line) => {
     const isRaw = line.message.startsWith("raw ");
-    return (filter === "all" || (filter === "raw" ? isRaw : line.level === filter))
+    // A device's own sheet is its driver's lines plus core's account of it and of anything
+    // behind it — a bridge going quiet is core talking about the bridge, not the driver, and a
+    // tab that dropped it would show a healthy log for a dead hub.
+    //
+    // And lines that name the driver without being attributed to it. Core says several things
+    // about a driver with no device to hang them on — that it was updated, that two packages
+    // here provide it — and those arrive with no `driver` field at all, so the first thing this
+    // tab showed on a freshly restarted controller was nothing, beside four lines about that
+    // exact driver sitting in the buffer. A driver id is a distinctive dotted token, so this
+    // over-matches only when one driver's line mentions another by name, and for a diagnostic
+    // sheet that is far cheaper than the silence. The real fix is upstream: those lines should
+    // carry the driver they are about.
+    const wanted = !only
+      || line.driver === only.driver
+      || line.message.includes(only.driver)
+      || (line.device !== undefined && only.devices.includes(line.device));
+    return wanted
+      && (filter === "all" || (filter === "raw" ? isRaw : line.level === filter))
       && (source === "all" || (source === "core" ? line.driver === undefined : line.driver === source));
-  }), [filter, lines, source]);
+  }), [filter, lines, only, source]);
 
   const columns = useMemo<GridColumns<Line>>(() => [
     column.accessor("time", { header: "Time", size: 92, sortFn: "text" }),
@@ -126,26 +141,38 @@ function SystemLogs({ project }: { project: Project }) {
 
   return <>
     <div className="logs-controls">
+      {/* What each driver is allowed to *say*, which is a different question from what this
+          page is currently *showing*. Beside the filters rather than at the far end of the row:
+          it is the control somebody reaches for the moment the answer to "why is this quiet" is
+          that the driver was never allowed to speak, and it was the last thing on the line, past
+          a search box, where nobody found it. No Refresh beside it either — the sheet is on the
+          house's event stream. */}
+      {only
+        ? mine && <span className="logs-levels-inline">
+            <SlidersHorizontal size={12} /> This driver logs
+            <DriverLevelPicker driver={mine} onChange={readLevels} />
+          </span>
+        : <button className="logs-levels-toggle" title="What each driver logs"
+                  onClick={() => setTuning(true)}>
+            <SlidersHorizontal size={12} /> Driver levels
+          </button>}
       {(["all", "raw", "error", "warn", "info", "debug", "trace"] as Filter[]).map((level) => <button key={level}
         className={filter === level ? "on" : ""} onClick={() => setFilter(level)}>
         {mark(level)}{label(level)}
       </button>)}
-      <select aria-label="Filter by source" value={source} onChange={(event) => setSource(event.target.value)}>
+      {/* Absent on a device's own tab: the source is the device, and a menu whose answer is
+          already decided is a menu to explain rather than use. */}
+      {!only && <select aria-label="Filter by source" value={source}
+                        onChange={(event) => setSource(event.target.value)}>
         <option value="all">Everything</option>
         <option value="core">Core only</option>
         {drivers.map((driver) => <option key={driver.driver_id} value={driver.driver_id}>{driver.name}</option>)}
-      </select>
+      </select>}
       <input aria-label="Filter logs" placeholder="Find in any column" value={query}
              onChange={(event) => setQuery(event.target.value)} />
-      {/* What each driver is allowed to *say*, which is a different question from what this
-          page is currently *showing* — hence a control of its own rather than another pill.
-          No Refresh beside it: the sheet is on the house's event stream. */}
-      <button className={`logs-levels-toggle${tuning ? " on" : ""}`} title="What each driver logs"
-              onClick={() => setTuning((open) => !open)}>
-        <SlidersHorizontal size={12} /> Driver levels
-      </button>
     </div>
-    {tuning && <DriverLevels drivers={drivers} onChange={readLevels} />}
+    {tuning && <DriverLevelsDialog drivers={drivers} onChange={readLevels}
+                                   onClose={() => setTuning(false)} />}
 
     <DataGrid rows={rows} columns={columns} query={query}
       empty="No matching recent logs."
@@ -161,64 +188,6 @@ function SystemLogs({ project }: { project: Project }) {
         <pre>{line.message}</pre>
       </>} />
   </>;
-}
-
-/** How much each driver is allowed to say.
- *
- *  Only the drivers that declared a level in their manifest get a control. The rest are listed
- *  at the level they sit at and left alone: a menu that silently changes nothing is worse than
- *  no menu, and the honest thing to say is that this driver never offered the choice. */
-function DriverLevels({ drivers, onChange }: { drivers: DriverLogLevel[]; onChange: () => Promise<void> }) {
-  const [saving, setSaving] = useState<string | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
-
-  const set = async (driver: string, level: string | null) => {
-    setSaving(driver);
-    setFailed(null);
-    try {
-      const result = await api.setLogLevel(driver, level);
-      if (result.error) setFailed(result.error);
-      await onChange();
-    } catch (e) {
-      setFailed(String(e));
-    } finally {
-      setSaving(null);
-    }
-  };
-
-  if (drivers.length === 0) return <div className="log-levels"><p className="empty">No drivers installed.</p></div>;
-
-  return <div className="log-levels">
-    <p className="small dim">
-      What each driver is allowed to say about itself. Anything it prints rather than logs is
-      taken as <b>debug</b>. Core's own account of a device — that it stopped answering, that a
-      command failed — is not a driver's line and is always kept.
-    </p>
-    {failed && <p className="log-levels-failed">{failed}</p>}
-    <div className="log-levels-rows">
-      {drivers.map((driver) => <div key={driver.driver_id} className="log-level-row">
-        <span className="log-level-name" title={driver.driver_id}>{driver.name}</span>
-        <span className="small dim">{driver.devices === 1 ? "1 device" : `${driver.devices} devices`}</span>
-        {driver.adjustable
-          ? <>
-              <select aria-label={`${driver.name} log level`} value={driver.level}
-                      disabled={saving === driver.driver_id}
-                      onChange={(event) => void set(driver.driver_id, event.target.value)}>
-                {LEVELS.map((level) => <option key={level} value={level}>{level}</option>)}
-              </select>
-              {/* Only when there is something to undo. Clearing hands the driver back to its
-                  manifest rather than pinning that value as a choice somebody made. */}
-              <button className="link" disabled={!driver.chosen || saving === driver.driver_id}
-                      onClick={() => void set(driver.driver_id, null)}>
-                {driver.chosen ? "Reset" : "Default"}
-              </button>
-            </>
-          : <span className="small dim log-level-fixed" title="This driver's manifest does not declare a log level">
-              {driver.level} · fixed
-            </span>}
-      </div>)}
-    </div>
-  </div>;
 }
 
 function normalLevel(level: string): Exclude<Filter, "all" | "raw"> {

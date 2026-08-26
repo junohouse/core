@@ -11,6 +11,7 @@ import { classIcon } from "../../../components/icons";
 import { overWhat } from "../../../lib/items";
 import { Markdown } from "../../../components/Markdown";
 import { Tabs, titled } from "../../../components/Tabs";
+import { SystemLogs } from "../../logs/LogsPage";
 import { Actions } from "../Actions";
 import { AdapterTab, DriverUi } from "../AdapterTab";
 import { DeclaredPane } from "../DeclaredPane";
@@ -156,6 +157,12 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
     ...(hasControls ? ["controls"] as const : []),
     ...(device.bindings.length > 0 ? ["activity"] as const : []),
     ...(hasWiring ? ["connections"] as const : []),
+    // Its own sheet for the things somebody actually debugs: a bridge, and anything reached
+    // over IP on its own — a television, a receiver, an account. Not a bulb or a Pico behind a
+    // hub, where the interesting log is the hub's and a tab on each of forty children is forty
+    // tabs nobody opens. The level set here is the one the Logs page shows, because it is the
+    // same value in core rather than a second copy — see `useDriverLevels`.
+    ...(device.parent === null ? ["logs"] as const : []),
     // The driver's own documentation — how to pair it, what its properties mean, what it does
     // not do. It was a wall of unrendered Markdown at the bottom of Info, which is where
     // documentation goes to not be read.
@@ -518,6 +525,16 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
               </div>
             )}
           </>
+        )}
+
+        {tab === "logs" && (
+          <SystemLogs project={project} only={{
+            driver: device.driver_id,
+            // This device and whatever hangs off it: a bridge's tab has to carry core's account
+            // of its children, which is where "the bulb stopped answering" is said.
+            devices: [device.id, ...project.devices.filter((d) => d.parent === device.id)
+                                                   .map((d) => d.id)],
+          }} />
         )}
 
         {tab === "docs" && driver?.readme && <Markdown text={driver.readme} />}

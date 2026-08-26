@@ -4,8 +4,15 @@
 .logs-controls input { margin-left:auto; min-width:200px; max-width:320px; }
 /* Beside the search rather than among the pills: it changes what the drivers *emit*, which is
    a different question from what this page is currently showing. */
-.logs-levels-toggle { flex:none; }
-.logs-levels-toggle.on { color:var(--text); border-color:var(--accent); background:#6ea8ff19; }
+/* First on the row, beside the level filters, with a rule after it: it is a different question
+   from the pills — what a driver may *say*, not what this sheet is *showing* — and reads as a
+   different kind of control rather than an eighth pill. */
+.logs-levels-toggle { flex:none; margin-right:4px; padding-right:10px;
+                      border-right:1px solid var(--line); border-radius:5px; }
+/* The same control on a device's own Logs tab, where the driver is already decided. */
+.logs-levels-inline { display:inline-flex; align-items:center; gap:7px; flex:none;
+                      margin-right:4px; padding-right:10px; border-right:1px solid var(--line);
+                      color:var(--dim); font-size:11px; }
 /* The level, as a word in its own column rather than an icon in a gutter — it is a value in
    the sheet, so it sorts and it filters like one. */
 .log-level { font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:.05em; }
@@ -30,11 +37,20 @@
 /* The level panel, above the filters and below the heading — where it reads as a setting for
    the page rather than another filter on it. */
 .logs-controls select { border:1px solid var(--line); background:transparent; color:var(--dim); border-radius:5px; padding:4px 8px; font:inherit; font-size:11.5px; }
-.log-levels { flex:none; padding:11px 14px 12px; border-bottom:1px solid var(--line); background:var(--bar); }
-.log-levels > p.small { margin:0 0 10px; max-width:70ch; }
+/* Inside its own dialog now rather than unfolded under the filter bar, where it pushed the
+   sheet down the screen — the one thing somebody setting a level is watching. Wider than the
+   ordinary modal because it is a page of drivers, not a question. */
+.log-levels-modal { max-width:640px; width:min(640px,100%); padding:0; }
+.log-levels { flex:none; padding:14px 18px 18px; }
+.log-levels > p.small { margin:0 0 12px; max-width:70ch; }
+.log-levels .empty { margin:0; color:var(--dim); font-size:12.5px; }
 .log-levels-failed { margin:0 0 10px; color:#ff7c7c; font-size:12px; }
-.log-levels-rows { display:flex; flex-direction:column; gap:2px; max-height:230px; overflow:auto; }
-.log-level-row { display:grid; grid-template-columns:minmax(120px,1fr) 80px 110px 64px; gap:10px; align-items:center; padding:4px 0; }
+/* Tall enough to read a whole house's drivers without the list becoming its own scroll trap,
+   and short enough that the dialog never outgrows a laptop. */
+.log-levels-rows { display:flex; flex-direction:column; max-height:min(52vh,420px); overflow:auto; }
+.log-level-row { display:grid; grid-template-columns:minmax(120px,1fr) 80px 132px 64px; gap:12px;
+                 align-items:center; padding:7px 0; border-top:1px solid var(--line); }
+.log-level-row:first-child { border-top:0; }
 .log-level-name { font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .log-level-row select { border:1px solid var(--line); background:transparent; color:var(--text); border-radius:5px; padding:3px 6px; font:inherit; font-size:11.5px; }
 .log-level-row button.link { border:0; background:none; color:var(--dim); font:inherit; font-size:11.5px; cursor:pointer; text-align:left; padding:0; }
