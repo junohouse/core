@@ -1,5 +1,6 @@
 import {
   Armchair, Bath, BedDouble, Blinds, Briefcase, Car, ChefHat, ChevronDown, ChevronRight,
+  Fan,
   Camera, Cast, CircleDot, Compass, Cpu, Disc, Dumbbell, Gamepad, Gamepad2,
   Gauge, Lamp, Lightbulb, Link2, Lock, Mic, MonitorSpeaker, PanelsTopLeft, RadioTower, Router,
   Laptop, Plug, Radio, Sofa, ShieldCheck, Speaker, Thermometer, Trees, Tv, UtensilsCrossed,
@@ -41,6 +42,7 @@ export function classIcon(kind: string, size = 14) {
     // case here they fell to the default and were drawn as speakers on the shelf.
     case "lock": return <Lock {...p} />;
     case "blind": return <Blinds {...p} />;
+    case "fan": return <Fan {...p} />;
     case "voice_speaker": return <Mic {...p} />;
     case "serial_port": return <Cpu {...p} />;
     // Something with no control path — see the `input` contract. The plug is the fallback and

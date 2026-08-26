@@ -96,8 +96,11 @@ export function canSource(b: Binding): boolean {
 }
 
 /** Proxies a button can drive. Deliberately short: this is for the everyday link, and a keypad
- *  that has to set a thermostat is a rule somebody should read before it runs. */
-export const DRIVABLE = new Set(["light", "switch", "blind", "lock"]);
+ *  that has to set a thermostat is a rule somebody should read before it runs.
+ *
+ *  A fan belongs here for the same reason a blind does — a wall keypad turning the ceiling fan
+ *  off on the way out of the room is the everyday link, not a rule anybody needs to read. */
+export const DRIVABLE = new Set(["light", "switch", "blind", "lock", "fan"]);
 
 /** What the key did. `clicked` is the one every keypad has; the rest need the hardware to be
  *  able to tell them apart, which its capabilities say. */
