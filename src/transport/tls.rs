@@ -261,7 +261,11 @@ impl Tls {
             .map_err(|e| format!("TLS setup failed: {e}"))?;
         let stream = connector
             .connect(host, socket)
-            .map_err(|e| format!("TLS handshake failed: {e}"))?;
+            // Debug rather than Display: the platform's own message for half of these is
+            // "Internal error", which is nothing anybody can act on or look up. The `OSStatus`
+            // beside it is, and it is the only thing that tells a refused cipher list apart
+            // from a key the process could not use.
+            .map_err(|e| format!("TLS handshake failed: {e:?}"))?;
         Ok(Tls {
             inner: Inner::Legacy(Box::new(stream)),
         })

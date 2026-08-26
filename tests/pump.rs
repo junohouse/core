@@ -291,7 +291,7 @@ fn a_driver_that_never_stops_is_cut_off_out_loud() {
     let problems = junod::transport::pump(&rt, &io);
 
     assert!(
-        problems.iter().any(|p| p.contains("gave up after")),
+        problems.iter().any(|p| p.what.contains("gave up after")),
         "the pump abandoned queued requests and said nothing about it: {problems:?}"
     );
     assert!(
@@ -338,7 +338,7 @@ fn a_backlog_is_reported_as_load_rather_than_as_a_looping_driver() {
     let problems = junod::transport::pump(&rt, &io);
 
     assert!(
-        !problems.iter().any(|p| p.contains("answering its own replies")),
+        !problems.iter().any(|p| p.what.contains("answering its own replies")),
         "a plain backlog was blamed on the driver: {problems:?}"
     );
 }
@@ -346,3 +346,59 @@ fn a_backlog_is_reported_as_load_rather_than_as_a_looping_driver() {
 /// `MAX_ROUNDS` is private to the transport. Four here is the same four, and a change to one
 /// without the other only makes this test queue more work than it needs to.
 const MAX_ROUNDS_FOR_TEST: usize = 4;
+
+/// A line about a device belongs to that device's driver.
+///
+/// Every transport failure used to be recorded with no device and no driver, with the id
+/// printed into the sentence — "transport: device 61: TLS handshake failed". A number in a
+/// string cannot be filtered on, so the Logs page filed all of them in a system pile and a
+/// device's own Logs tab showed nothing about the one thing that had gone wrong with it.
+#[test]
+fn a_transport_problem_is_filed_under_the_device_s_driver() {
+    junod::log::init();
+
+    // A port with nothing behind it: the request fails, which is the problem being reported.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = dead.local_addr().unwrap().port();
+    drop(dead);
+
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(
+        Manifest::parse(CHAINER).unwrap(),
+        Arc::new(Chainer {
+            port,
+            most: 0,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        }),
+    )
+    .unwrap();
+    let device = rt.add_device("test.chainer", "Chainer").unwrap();
+    let binding = rt.project.binding_of(device, 1).unwrap();
+    rt.command(binding, "on", &Args::new()).expect("dispatched");
+
+    let rt = Mutex::new(rt);
+    let io = Mutex::new(junod::transport::Io::new());
+    let problems = junod::transport::pump(&rt, &io);
+
+    let mine = problems
+        .iter()
+        .find(|p| p.device == Some(device))
+        .unwrap_or_else(|| panic!("no problem carried the device it was about: {problems:?}"));
+    assert!(
+        !mine.what.contains(&format!("device {device}")),
+        "the device travels beside the sentence, not inside it: {:?}",
+        mine.what
+    );
+
+    // What the API does with it — see `report_transport`.
+    rt.lock()
+        .record_log(mine.device, "warn", format!("transport: {}", mine.what));
+
+    let newest = junod::log::recent(1);
+    assert_eq!(
+        newest[0].driver.as_deref(),
+        Some("test.chainer"),
+        "a transport failure should name the driver it happened to: {newest:?}"
+    );
+    assert_eq!(newest[0].device, Some(device));
+}

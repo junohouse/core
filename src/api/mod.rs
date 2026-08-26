@@ -8547,7 +8547,7 @@ fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
             // whose update failed is a house running the build it was already running.
             Err(e) => rt
                 .lock()
-                .record_log(None, "warn", format!("could not update {name}: {e}")),
+                .record_log_about(&name, None, "warn", format!("could not update {name}: {e}")),
         }
     }
 
@@ -8595,12 +8595,18 @@ fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
 /// One call rather than a log line beside a `record_log`: since [`crate::log`], recording a
 /// line *is* putting it on stderr, so the pair that used to be "tell the terminal, tell the
 /// page" printed everything twice.
-fn report_transport(rt: &Mutex<Runtime>, problems: Vec<String>) {
+fn report_transport(rt: &Mutex<Runtime>, problems: Vec<crate::transport::Problem>) {
     let mut said = std::collections::BTreeSet::new();
     for problem in problems {
-        if said.insert(problem.clone()) {
-            rt.lock()
-                .record_log(None, "warn", format!("transport: {problem}"));
+        if said.insert((problem.device, problem.what.clone())) {
+            // With the device rather than about it in words: `record_log` files a line under
+            // whichever driver owns the device, so a handshake that failed is on the panel's
+            // Logs tab instead of in a system pile that names no driver at all.
+            rt.lock().record_log(
+                problem.device,
+                "warn",
+                format!("transport: {}", problem.what),
+            );
         }
     }
 }

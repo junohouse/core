@@ -1032,6 +1032,36 @@ const MAX_ROUNDS: u32 = 4;
 /// house: at a three-second connect timeout, one unplugged thermostat used to stall every
 /// other room until it gave up.
 ///
+/// What a pass could not do, and whose device it was about.
+///
+/// The device travels beside the sentence rather than inside it. A line reading "device 61:
+/// TLS handshake failed" cannot be found from the panel it is about: the Logs page files a
+/// line under the driver that owns the device, and that lookup needs the id, not a number
+/// printed in a string. Some problems belong to no device — work abandoned when the rounds ran
+/// out — and those keep `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub device: Option<DeviceId>,
+    pub what: String,
+}
+
+impl Problem {
+    fn of(device: DeviceId, what: impl Into<String>) -> Problem {
+        Problem {
+            device: Some(device),
+            what: what.into(),
+        }
+    }
+
+    /// About the pass rather than about any one device.
+    fn general(what: impl Into<String>) -> Problem {
+        Problem {
+            device: None,
+            what: what.into(),
+        }
+    }
+}
+
 /// So each round is three phases with the lock released in the middle:
 ///
 /// 1. **Take** — under the runtime lock, for microseconds: what did dispatch queue?
@@ -1040,8 +1070,8 @@ const MAX_ROUNDS: u32 = 4;
 /// 3. **Deliver** — under the runtime lock again, to feed the answers back in.
 ///
 /// Anything the answers ask for lands on the outbox and is taken by the next round.
-pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Vec<String> {
-    let mut problems = Vec::new();
+pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = Vec::new();
 
     let mut rounds = 0;
     // Whether the *last* round's replies queued more work. That is the whole difference between
@@ -1102,7 +1132,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // already awake.
         for (device, mac) in wols {
             if let Err(e) = wol::send(mac) {
-                problems.push(format!("device {device}: {e}"));
+                problems.push(Problem::of(device, e.to_string()));
             }
         }
 
@@ -1126,7 +1156,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                 // has given an address is misconfigured rather than unplugged, and reporting it
                 // as offline is how a setup somebody never finished reads as hardware at fault.
                 Err(why) => {
-                    problems.push(format!("device {device}: {why} ({})", request.url));
+                    problems.push(Problem::of(*device, format!("{why} ({})", request.url)));
                     None
                 }
             })
@@ -1187,7 +1217,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                 Err(e) => {
                     // Named rather than dropped: a driver waiting on a picture that never comes
                     // has no way to tell "still fetching" from "that URL is a 404".
-                    problems.push(format!("{tag}: {e}"));
+                    problems.push(Problem::of(device, format!("{tag}: {e}")));
                     args.insert("error".into(), json!(e));
                 }
             }
@@ -1198,7 +1228,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
             match result {
                 Ok(response) => {
                     if response.status >= 400 {
-                        problems.push(format!("{url} answered {} to {method}", response.status));
+                        problems.push(Problem::of(device, format!("{url} answered {} to {method}", response.status)));
                     }
                     // 401 and 403 are the device saying it heard and will not do it — a
                     // credential that has expired, been revoked, or been superseded by pairing
@@ -1235,7 +1265,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     }
                 }
                 Err(e) => {
-                    problems.push(format!("{url}: {e}"));
+                    problems.push(Problem::of(device, format!("{url}: {e}")));
                     // Refused, timed out, no route: the device is not there. Most drivers have
                     // no `online` key of their own, so without this a television unplugged at
                     // the wall goes on reading exactly like one that is switched off.
@@ -1264,7 +1294,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                             replies.push((device, "rx", args));
                         }
                     }
-                    Err(e) => problems.push(format!("device {device}: {e}")),
+                    Err(e) => problems.push(Problem::of(device, e)),
                 }
             }
         }
@@ -1274,7 +1304,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
             for ((device, topic, payload), (spec, client_id)) in says.into_iter().zip(mqtt_specs) {
                 match spec.and_then(|spec| io.mqtt_send(device, spec, &client_id, topic, payload)) {
                     Ok(()) => {}
-                    Err(e) => problems.push(format!("device {device}: {e}")),
+                    Err(e) => problems.push(Problem::of(device, e)),
                 }
             }
         }
@@ -1329,7 +1359,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                         at,
                     );
                     if let Err(e) = issued.apply(&mut rt) {
-                        problems.push(format!("device {target}: {e}"));
+                        problems.push(Problem::of(target, e));
                     }
                 }
             }
@@ -1345,7 +1375,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
     // than one pass, which is a fact about load and not something to go fixing.
     let left = rt.lock().outbox_len();
     if left > 0 && rounds == MAX_ROUNDS {
-        problems.push(if chained > 0 {
+        problems.push(Problem::general(if chained > 0 {
             format!(
                 "gave up after {rounds} rounds with {left} request(s) unsent — a driver is \
                  answering its own replies without finishing"
@@ -1355,7 +1385,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                 "{left} request(s) still queued after {rounds} rounds — more arrived than one \
                  pass could drain. Load, not a driver looping; the next pass takes them."
             )
-        });
+        }));
     }
 
     problems

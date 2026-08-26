@@ -3908,6 +3908,13 @@ impl Runtime {
     ///
     /// Always core's own voice, even when it names a device. No driver level applies: the way
     /// to stop hearing that a bridge has gone offline must not be to turn its driver down.
+    ///
+    /// It is still filed under whichever driver owns the device, when there is one. A line
+    /// about a device belongs to that device's driver whoever said it — somebody reading the
+    /// Logs page filtered to a panel, or opening a device's own Logs tab, is asking "what has
+    /// happened to this thing", and a handshake that failed is the answer. Leaving the field
+    /// empty put every one of them in a system pile with nothing naming the driver they were
+    /// about.
     fn push_log(
         &self,
         device: Option<DeviceId>,
@@ -3915,7 +3922,11 @@ impl Runtime {
         message: impl Into<String>,
     ) {
         let level = crate::log::parse(&level.into()).unwrap_or(tracing::Level::INFO);
-        crate::log::line(device, level, &message.into());
+        let message = message.into();
+        match device.and_then(|id| self.project.device(id)) {
+            Some(d) => crate::log::about(&d.driver_id.clone(), device, level, &message),
+            None => crate::log::line(device, level, &message),
+        }
     }
 
     /// Core's own line about a named driver — see [`crate::log::about`].
