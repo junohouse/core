@@ -10093,6 +10093,12 @@ fn project_json(rt: &Runtime) -> Value {
                             "title": proxy.and_then(|p| p.commands.get(cmd))
                                 .map(|sig| sig.label(cmd))
                                 .unwrap_or_else(|| driver_sdk::proxy::schema::humanize(cmd)),
+                            // Driven by the house rather than by a person — see `internal` on
+                            // the contract. Carried rather than filtered out here, because it is
+                            // still how core drives the device and a screen that wanted to say so
+                            // should be able to.
+                            "internal": proxy.and_then(|p| p.commands.get(cmd))
+                                .is_some_and(|sig| sig.internal),
                         })).collect::<Vec<_>>()).unwrap_or_default(),
                         "room": assigned_room.map(|room| room.title.clone()),
                         // Only meaningful for a declared video source. False is not an outage:

@@ -54,7 +54,12 @@ export function Controls({
     }
   }
 
-  const commands = binding.commands.filter((c) => !hiddenCommands.includes(c.name));
+  // `internal` is the contract's own answer to "is this a button" — see the proxy schema.
+  // `hiddenCommands` is the narrower case beside it: a command a *driver* has superseded with an
+  // action of its own, which the contract cannot know about.
+  const commands = binding.commands.filter(
+    (c) => !c.internal && !hiddenCommands.includes(c.name),
+  );
 
   // A binding that only reports still has something to show, and showing nothing is how a
   // freshly paired sensor looks identical to a broken one. Its readings are the whole surface.

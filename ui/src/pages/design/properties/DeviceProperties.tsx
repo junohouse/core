@@ -114,7 +114,9 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   );
   const sensorBindings = device.bindings.filter((binding) => binding.kind === "sensor");
   const commandBindings = device.bindings.filter((binding) =>
-    binding.commands.some((command) => !hiddenCommands.includes(command.name)),
+    binding.commands.some(
+      (command) => !command.internal && !hiddenCommands.includes(command.name),
+    ),
   );
   const hasRegularActions = actionNames.some((name) => name !== "remove_node");
   // The panes the driver ships, resolved for *this* device — an adapter offers different ones

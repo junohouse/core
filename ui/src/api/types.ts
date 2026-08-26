@@ -137,6 +137,10 @@ export type Command = {
   /** `set_level(level=0-100,ramp_ms?)` — empty parens mean it takes nothing. */
   signature: string;
   params: Param[];
+  /** Driven by the house, never by a person at a screen — see `internal` on the proxy contract.
+   *  A media service's `play` takes a JSON array of its own private player ids, which is
+   *  something a room works out and nobody can type. Not drawn as a control. */
+  internal?: boolean;
 };
 
 export type Binding = {
