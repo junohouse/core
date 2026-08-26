@@ -287,6 +287,35 @@ fn a_room_command_that_did_nothing_is_not_reported_as_success() {
 }
 
 #[test]
+fn ai_everything_off_includes_room_lights() {
+    let mut rt = house();
+    let room = rt.project.add_room("living-room", "Living Room");
+    let light = rt.project.bindings[0].id;
+    rt.project.assign(room, light);
+    rt.command(light, "on", &Default::default()).expect("light on");
+
+    let out = ai::execute(
+        &mut rt,
+        &ai::ToolCall {
+            name: "room_command".into(),
+            arguments: serde_json::json!({
+                "room": "Living Room",
+                "command": "off",
+            }),
+        },
+        &ai::Ctx::room_only(Some(room)),
+    );
+
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["did"][0], "Hall Light: off", "{out}");
+    assert_eq!(
+        rt.state_of(light).and_then(|state| state.get("on")),
+        Some(&Value::Bool(false)),
+        "the AI-facing Everything off action must include the room's lights",
+    );
+}
+
+#[test]
 fn ai_can_switch_every_light_in_the_house_with_one_command() {
     let mut rt = house();
     rt.add_device("test.lamp", "Kitchen Light")

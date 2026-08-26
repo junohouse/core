@@ -1734,8 +1734,9 @@ pub const TOOLS: &[Tool] = &[
         name: "room_command",
         description: "Act on a whole room at once, without needing to know what is in it. \
                       Lighting always uses all_lights_on (optional args.level) or \
-                      all_lights_off, never off or individual device calls. off tears down \
-                      everything in the room, including media. watch/listen select a source; \
+                      all_lights_off, never individual device calls. off is the whole-room \
+                      all-off action: it turns off lighting and tears down media. \
+                      watch/listen select a source; \
                       for bare 'watch TV' with no source named, turn on the room's Screen with \
                       device_command instead. A watch source is an originating Player/Roku, \
                       never the television/display itself. \
@@ -3516,6 +3517,54 @@ fn room_command(rt: &mut Runtime, a: &Value, cx: &Ctx) -> Value {
             }
             Err(e) => return json!({ "error": e.to_string() }),
         }
+    }
+
+    // Runtime's `off` deliberately means AV-only because a physical remote power key must not
+    // darken the room when somebody merely stops watching television. The AI/API tool is the
+    // explicitly labelled whole-room "Everything off" action, so its contract is broader: stop
+    // AV and turn out the lights. Keep that policy at this boundary instead of changing the
+    // runtime command shared by remotes, keypads, automations, and media controls.
+    if command == "off" {
+        let mut combined = crate::house::room::Outcome::default();
+        for actual in ["off", "all_lights_off"] {
+            let issued = Issued::new(
+                Command::Room {
+                    room,
+                    command: actual.into(),
+                    args: Args::new(),
+                },
+                Cause::Person(cx.surface),
+                rt.now(),
+            );
+            match issued.apply(rt) {
+                Ok(outcome) => {
+                    combined.steps.extend(outcome.steps);
+                    combined.events.extend(outcome.events);
+                    combined.problems.extend(outcome.problems);
+                    combined.fired.extend(outcome.fired);
+                    combined.volume = outcome.volume.or(combined.volume);
+                }
+                Err(error) => combined.problems.push(error),
+            }
+        }
+        if combined.steps.is_empty() {
+            return json!({
+                "error": if combined.problems.is_empty() {
+                    "no device in that room accepted `off`".into()
+                } else {
+                    combined.problems.join("; ")
+                },
+                "problems": combined.problems,
+            });
+        }
+        return json!({
+            "ok": true,
+            "did": combined.steps,
+            "events": model_events(&combined.events),
+            "problems": combined.problems,
+            "fired": combined.fired,
+            "volume": combined.volume,
+        });
     }
 
     // The same door as a device command, for the same reason — and here it matters more: one
