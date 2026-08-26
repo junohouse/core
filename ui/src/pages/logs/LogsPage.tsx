@@ -6,6 +6,7 @@ import { Tabs } from "../../components/Tabs";
 import { useHouseEvents } from "../../lib/ui";
 import { DriverLevelPicker, DriverLevelsDialog, useDriverLevels } from "./DriverLevels";
 import { HistoryBrowser } from "./HistoryBrowser";
+import { ConversationViewer } from "./ConversationViewer";
 
 type Filter = "all" | "error" | "warn" | "info" | "debug" | "trace" | "raw";
 
@@ -24,19 +25,23 @@ const column = gridColumns<Line>();
  *  What the controller *observed while doing something* is a ring buffer that forgets, is pruned
  *  by nothing but its own capacity, and is read while bringing a driver up. What the house *did*
  *  is durable, kept on a retention window, and is what the miner and the assistant read. This
- *  page's own doc comment has said they are different for as long as it has existed; they are two
- *  tabs now rather than one sheet with a note about it.
+ *  page's own doc comment has said they are different for as long as it has existed; they are
+ *  separate tabs rather than one sheet with a note about it. Retained assistant execution is a
+ *  third question, and gets the conversation trace beside them.
  *
  *  Separate components rather than one with a branch in it, so the tab nobody is looking at is
  *  not also polling. */
 export function LogsPage({ project }: { project: Project }) {
-  const [tab, setTab] = useState<"system" | "history">("system");
+  const [tab, setTab] = useState<"system" | "history" | "conversations">("system");
   return <div className="logs-page">
     <Tabs value={tab} onChange={setTab} className="detail-tabs" tabs={[
       { id: "system", label: "System logs" },
       { id: "history", label: "History" },
+      { id: "conversations", label: "Conversations" },
     ]} />
-    {tab === "system" ? <SystemLogs project={project} /> : <HistoryBrowser />}
+    {tab === "system" && <SystemLogs project={project} />}
+    {tab === "history" && <HistoryBrowser />}
+    {tab === "conversations" && <ConversationViewer />}
   </div>;
 }
 

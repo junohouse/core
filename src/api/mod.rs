@@ -35,7 +35,7 @@
 //!   POST /calls/guarded         preference-check and execute one deterministic batch atomically
 //!   POST /conversation/context  durable, relevance-bounded prompt history and live references
 //!   POST /conversation/turn     append one exchange; /forget deliberately removes the thread
-//!   GET  /conversations         full retained transcripts for the management command tester
+//!   GET  /conversations         full retained transcripts and observable processing traces
 //!   POST /learned-intents/match|execute  reviewed phrase shortcuts; every execution revalidates
 //!   POST /resolutions/record|review      background evidence and conservative compilation
 //!   POST /tests/sessions        fork one isolated in-memory test session
@@ -3851,6 +3851,7 @@ fn route(
                 calls
                     .iter()
                     .map(|c| {
+                        let started = std::time::Instant::now();
                         let Some(name) = c.get("name").and_then(Value::as_str) else {
                             return json!({ "error": "each call needs a name" });
                         };
@@ -3873,7 +3874,11 @@ fn route(
                         // Carry the name back. The caller has to pair each result with the
                         // `tool_call_id` the model gave it, and position alone is a bug waiting
                         // for the first time someone filters this list.
-                        json!({ "name": name, "result": result })
+                        json!({
+                            "name": name,
+                            "result": result,
+                            "seconds": started.elapsed().as_secs_f64(),
+                        })
                     })
                     .collect()
             });

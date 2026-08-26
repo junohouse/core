@@ -488,6 +488,10 @@ export type AiToolCall = {
   name: string;
   arguments: Record<string, unknown>;
   result: Record<string, unknown>;
+  /** Core execution wall time. Absent on receipts retained before timing was recorded. */
+  seconds?: number;
+  /** Internal supporting reads/actions are visible in an audit trace but not user-facing work. */
+  internal?: boolean;
 };
 
 export type AiSystemField = {
@@ -527,7 +531,7 @@ export type AiTurn = {
   seconds: number;
   /** Older running AI servers omit this; current cascade servers identify the winning tier. */
   route?: "nlp" | "small" | "large" | string;
-  timing?: { parse?: number; small?: number; large?: number; rounds?: number };
+  timing?: { parse?: number; small?: number; large?: number; review?: number; rounds?: number };
   /** Observable routing diagnostics. These explain which execution path was selected without
    * exposing or pretending to expose a model's private chain-of-thought. */
   tier?: string;
@@ -536,7 +540,7 @@ export type AiTurn = {
 };
 
 /** A full Core-retained transcript. Unlike prompt history this management shape is not truncated;
- * it is what lets the command tester inspect and turn any client conversation into a test. */
+ * it lets the Logs viewer audit any client conversation and the command tester import it. */
 export type AiConversationTurn = {
   at: number;
   said: string;
@@ -545,6 +549,13 @@ export type AiConversationTurn = {
   person?: string;
   surface?: string;
   tool_calls?: AiToolCall[];
+  /** Observable processing diagnostics. Older retained turns legitimately omit these fields. */
+  seconds?: number;
+  route?: "nlp" | "small" | "large" | string;
+  tier?: string;
+  escalated?: boolean;
+  escalation_reason?: string;
+  timing?: { parse?: number; small?: number; large?: number; review?: number; rounds?: number };
 };
 
 export type AiConversation = {

@@ -449,10 +449,22 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
             "reply": "Done.",
             "room": "Kitchen",
             "surface": "expo",
+            "seconds": 0.342,
+            "route": "small",
+            "tier": "local",
+            "escalated": false,
+            "timing": {
+                "parse": 0.012,
+                "small": 0.330,
+                "large": 0.0,
+                "review": 0.0,
+                "rounds": 1
+            },
             "tool_calls": [{
                 "name": "create_automation",
                 "arguments": {"name": "Kitchen Night"},
-                "result": {"ok": true, "automation": 41}
+                "result": {"ok": true, "automation": 41},
+                "seconds": 0.018
             }]
         }),
     );
@@ -489,6 +501,18 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
     assert_eq!(
         conversations["conversations"][0]["turns"][0]["tool_calls"][0]["name"],
         "create_automation"
+    );
+    assert_eq!(
+        conversations["conversations"][0]["turns"][0]["route"],
+        "small"
+    );
+    assert_eq!(
+        conversations["conversations"][0]["turns"][0]["timing"]["small"],
+        0.330
+    );
+    assert_eq!(
+        conversations["conversations"][0]["turns"][0]["tool_calls"][0]["seconds"],
+        0.018
     );
 
     assert_eq!(
@@ -913,6 +937,10 @@ fn the_whole_surface_answers_over_http() {
     assert_eq!(results[1]["name"], "list_devices");
     assert!(results[0]["result"]["rooms"].is_array());
     assert!(results[1]["result"]["devices"].is_array());
+    assert!(
+        results.iter().all(|result| result["seconds"].is_f64()),
+        "each tool receipt carries its own execution time: {results:?}"
+    );
 
     // A bad call inside a batch fails alone. Taking the whole batch down would lose the
     // results of calls that did work, and the model would have to redo them.

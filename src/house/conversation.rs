@@ -38,6 +38,36 @@ pub struct ConversationTurn {
     /// projection deliberately ignores it; conversation continuity needs words, not tool traces.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<Value>,
+    /// End-to-end latency and the observable routing trace for this exchange. Older retained
+    /// turns predate diagnostics, so absence means "not recorded", not zero seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub route: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub escalated: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub escalation_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<ConversationTiming>,
+}
+
+/// Timings reported by the reasoning cascade. These are operational diagnostics, never private
+/// chain-of-thought: parser, model and completion-review wall-clock durations plus model rounds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConversationTiming {
+    #[serde(default)]
+    pub parse: f64,
+    #[serde(default)]
+    pub small: f64,
+    #[serde(default)]
+    pub large: f64,
+    #[serde(default)]
+    pub review: f64,
+    #[serde(default)]
+    pub rounds: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +83,7 @@ pub struct ConversationReference {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConversationWrite {
     pub conversation: String,
     pub said: String,
@@ -67,6 +97,22 @@ pub struct ConversationWrite {
     pub surface: String,
     #[serde(default)]
     pub tool_calls: Vec<Value>,
+    #[serde(default)]
+    pub seconds: Option<f64>,
+    #[serde(default)]
+    pub route: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub escalated: bool,
+    #[serde(default)]
+    pub escalation_reason: String,
+    #[serde(default)]
+    pub timing: Option<ConversationTiming>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn clean(value: &str, max: usize, label: &str, required: bool) -> Result<String, String> {
@@ -160,6 +206,9 @@ impl Conversation {
         let room = clean(&write.room, 120, "room", false)?;
         let person = clean(&write.person, 120, "person", false)?;
         let surface = clean(&write.surface, 80, "surface", false)?;
+        let route = clean(&write.route, 80, "route", false)?;
+        let tier = clean(&write.tier, 80, "tier", false)?;
+        let escalation_reason = clean(&write.escalation_reason, 1_000, "escalation_reason", false)?;
         self.turns.push(ConversationTurn {
             at: now,
             said: said.clone(),
@@ -168,6 +217,12 @@ impl Conversation {
             person,
             surface,
             tool_calls: write.tool_calls.clone(),
+            seconds: write.seconds.map(|seconds| seconds.max(0.0)),
+            route,
+            tier,
+            escalated: write.escalated,
+            escalation_reason,
+            timing: write.timing,
         });
         self.updated_at = now;
         self.learn_references(&write.tool_calls, &said, &room, now);
@@ -322,6 +377,7 @@ mod tests {
                         person: String::new(),
                         surface: String::new(),
                         tool_calls: vec![],
+                        ..ConversationWrite::default()
                     },
                     index,
                 )
@@ -344,6 +400,7 @@ mod tests {
                     room: "Kitchen".into(), person: String::new(),
                     surface: "test".into(),
                     tool_calls: vec![json!({"name":"create_automation","arguments":{"name":"Night"},"result":{"ok":true,"automation":41}})],
+                    ..ConversationWrite::default()
                 }, 2,
             ).unwrap();
         assert_eq!(conversation.references[0].object_id, "41");
@@ -354,6 +411,7 @@ mod tests {
                     room: "Kitchen".into(), person: String::new(),
                     surface: "test".into(),
                     tool_calls: vec![json!({"name":"delete_automation","arguments":{"automation":"41"},"result":{"ok":true,"removed":41}})],
+                    ..ConversationWrite::default()
                 }, 3,
             ).unwrap();
         assert!(conversation.references.is_empty());
@@ -374,6 +432,7 @@ mod tests {
                     tool_calls: vec![json!({"name":"upsert_memory","arguments":{
                         "key":"lighting.night_level","value":30
                     },"result":{"ok":true,"memory":62}})],
+                    ..ConversationWrite::default()
                 },
                 2,
             )
@@ -394,6 +453,7 @@ mod tests {
                     tool_calls: vec![json!({"name":"upsert_memory","arguments":{
                         "id":62,"key":"lighting.night_level","value":20
                     },"result":{"ok":true,"memory":62}})],
+                    ..ConversationWrite::default()
                 },
                 3,
             )
@@ -412,6 +472,7 @@ mod tests {
                     tool_calls: vec![json!({"name":"forget_memory","arguments":{
                         "memory":62
                     },"result":{"ok":true,"forgotten":62}})],
+                    ..ConversationWrite::default()
                 },
                 4,
             )
