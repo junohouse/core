@@ -384,6 +384,25 @@ impl Tls {
         out
     }
 
+    /// Whether the far side has hung up.
+    ///
+    /// Peeked rather than read: the byte stays in the socket for the next real read, so asking
+    /// costs nothing. `Ok(0)` from a peek is an orderly shutdown and nothing else — a quiet
+    /// socket answers `WouldBlock`, and a socket with something waiting answers with a length.
+    ///
+    /// Asked of the socket rather than of rustls on purpose. A Caséta bridge closes an idle
+    /// connection at TCP level without a `close_notify`, which is exactly the case a TLS-layer
+    /// answer would miss.
+    pub fn is_closed(&mut self) -> bool {
+        let socket = match &self.inner {
+            Inner::Modern { socket, .. } => socket,
+            Inner::Legacy(stream) => stream.get_ref(),
+        };
+        socket.set_read_timeout(Some(Duration::from_millis(1))).ok();
+        let mut probe = [0u8; 1];
+        matches!(socket.peek(&mut probe), Ok(0))
+    }
+
     /// Set the read deadline for the reads a borrowed `Read` impl will do.
     pub fn set_read_timeout(&mut self, wait: Duration) {
         match &self.inner {

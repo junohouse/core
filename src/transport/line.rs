@@ -106,6 +106,24 @@ impl Line {
         }
     }
 
+    /// Whether the far side has hung up — the same question [`super::ws::Ws::is_closed`]
+    /// answers for a websocket, and for the same reason: a connection left half-open is not
+    /// dialled again, and a device behind it goes quiet for ever with nothing to say so.
+    ///
+    /// A read cannot answer it. An orderly shutdown and a socket with nothing on it both read
+    /// as no bytes, so `read_available` returning empty means "nothing right now" either way.
+    /// A peek separates them without consuming anything.
+    pub fn is_closed(&mut self) -> bool {
+        match self {
+            Line::Plain(stream) => {
+                stream.set_read_timeout(Some(Duration::from_millis(1))).ok();
+                let mut probe = [0u8; 1];
+                matches!(stream.peek(&mut probe), Ok(0))
+            }
+            Line::Tls(tls) => tls.is_closed(),
+        }
+    }
+
     /// Read whatever is waiting, as bytes.
     ///
     /// [`Self::read_available`] is line-oriented and returns a `String`, which is right for

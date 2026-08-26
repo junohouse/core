@@ -638,13 +638,29 @@ impl Io {
                     continue;
                 };
                 let data = line.read_bytes_available(Duration::from_millis(50));
+                let gone = line.is_closed();
                 heard.extend(bytes_heard(data).into_iter().map(|args| (device, args)));
+                if gone {
+                    self.lines.remove(&device);
+                }
                 continue;
             }
             let Some(line) = self.lines.get_mut(&device) else {
                 continue;
             };
             let data = line.read_available(Duration::from_millis(50));
+            // Dropped rather than left half-open, so `dropped_streams` dials it again — the
+            // same thing the websocket loop above does, and the thing this one never did.
+            //
+            // A Caséta bridge hangs up an idle connection. Core kept the dead socket in
+            // `lines`, which is the collection `dropped_streams` decides from, so it was never
+            // redialled: the entry was still there, so nothing was missing. `netstat` showed
+            // it plainly — CLOSE_WAIT, the peer's FIN received and never answered — and every
+            // button press after that went into a socket nobody was on the other end of. A
+            // connection that is up and carrying nothing looks exactly like one that is up.
+            if line.is_closed() {
+                self.lines.remove(&device);
+            }
             if data.is_empty() {
                 continue;
             }
@@ -916,6 +932,45 @@ tls = true
         let reply = line.read_available(Duration::from_millis(1500));
         assert!(reply.contains("ok"), "heard {reply:?}");
         server.join().unwrap();
+    }
+
+    /// The bug this pins: a read cannot tell "nothing right now" from "the far side hung up",
+    /// because both are no bytes. A Caséta bridge hangs up an idle connection, core kept the
+    /// dead socket in `lines` — the collection `dropped_streams` decides from — and so never
+    /// redialled it. `netstat` said CLOSE_WAIT and every button press after that went nowhere.
+    #[test]
+    fn a_hung_up_line_is_told_apart_from_a_quiet_one() {
+        let (listener, port) = listen();
+        let hang_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiting = hang_up.clone();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            while !waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(stream); // FIN
+        });
+
+        let mut line = Line::connect("127.0.0.1", port).unwrap();
+        assert!(line.read_available(Duration::from_millis(20)).is_empty());
+        assert!(
+            !line.is_closed(),
+            "a socket with nothing on it is not a socket that has gone",
+        );
+
+        hang_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+
+        // The FIN is in flight, not instantaneous; a fixed sleep is how this test would start
+        // failing on a loaded machine at four in the morning.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !line.is_closed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(line.is_closed(), "a hung-up line has to say so, or it is never dialled again");
+        // And still reads as empty, which is the whole reason a read cannot be the test.
+        assert!(line.read_available(Duration::from_millis(20)).is_empty());
     }
 
     /// Presenting a client certificate is core's job — a bridge's authenticated port refuses
