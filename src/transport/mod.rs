@@ -1539,9 +1539,21 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
         // the normal notification, journal, automation, and live-log paths immediately.
         let buttons = hue_bridge && reconcile_hue_buttons(&mut rt, &dispatched);
         if !claimed && !reconciled && !buttons {
-            eprintln!(
-                "device {device}: nothing behind this stream recognized a frame: {}",
-                summarize(&args)
+            // Through the log rather than out of the process. This was an `eprintln!` while
+            // everything else in this function recorded properly, so the one line about a
+            // frame nobody wanted arrived on stderr with no timestamp, no level, no device
+            // and no way to see it from the Logs page — printed *past* the controller's
+            // logging rather than through it, and impossible to filter or turn up.
+            //
+            // `debug`, not `warn`: unclaimed frames are the ordinary case on a chatty
+            // protocol. A Caséta bridge acknowledges every subscription and volunteers a
+            // deprecated zone feed, none of which any driver notifies on, so a warning per
+            // frame would bury the Logs page in normal traffic. Attached to the device, so
+            // turning that one driver up is what shows it — see `log_level` on a manifest.
+            rt.record_log(
+                Some(device),
+                "debug",
+                format!("nothing recognized this frame ← {}", summarize(&args)),
             );
         }
     }
