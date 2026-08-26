@@ -5406,6 +5406,43 @@ impl Runtime {
         self.adapters.container_log(&driver_id, lines)
     }
 
+    /// Clear the accounts a service is holding, keeping everything else it knows.
+    ///
+    /// The recovery to reach for first — see [`Self::reset_adapter_container`] for the one that
+    /// throws the library away with them, and `DockerDecl::credentials` for why a driver has to
+    /// say which files these are.
+    ///
+    /// The credential the *project* holds is dropped in the same breath. Leaving it would mean an
+    /// adapter that comes back, tries a password for an account that no longer exists, is refused,
+    /// and reports the same dead end it was just brought out of.
+    pub fn forget_adapter_credentials(&mut self, device: DeviceId) -> Result<String, String> {
+        let driver_id = self
+            .project
+            .device(device)
+            .map(|d| d.driver_id.clone())
+            .ok_or("no such device")?;
+        let decl = self
+            .drivers
+            .get(&driver_id)
+            .and_then(|d| d.manifest.adapter.as_ref())
+            .and_then(|a| a.docker.clone())
+            .ok_or("that device's driver does not run a container")?;
+        self.adapters.forget_credentials(&driver_id, &decl)?;
+        if let Some(record) = self.project.devices.iter_mut().find(|d| d.id == device) {
+            record.properties.remove("adapter config");
+            self.project_dirty = true;
+        }
+        self.refresh_properties(device);
+        self.notify_user(
+            "adapter_signin_cleared",
+            Some(device),
+            format!("{driver_id} was signed in again"),
+            "Its accounts were cleared and the controller made itself a new one. Everything else \
+             the service knows — its library, and anything signed in to it — is untouched.",
+        );
+        Ok(driver_id)
+    }
+
     /// Throw away the container behind one adapter, and everything it had learned.
     ///
     /// Offered because the alternative is a driver that is installed, correct and silent for ever

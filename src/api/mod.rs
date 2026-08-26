@@ -8268,6 +8268,24 @@ fn route(
             }
         }
 
+        // Clear the accounts a service is holding, keeping the rest of what it knows.
+        //
+        // The one to reach for before the reset below. A service that has locked the controller
+        // out is holding an account in a file; its library is in the same volume and has nothing
+        // to do with it.
+        ("POST", "/adapter/container/forget-signin") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(device) = req.get("device").and_then(Value::as_u64) else {
+                return json!({ "error": "device is required" });
+            };
+            match rt.lock().forget_adapter_credentials(device as u32) {
+                Ok(driver_id) => json!({ "ok": true, "driver_id": driver_id }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+
         // Throw away the container behind an adapter, and everything it had learned.
         //
         // A button rather than a paragraph telling somebody to run `docker volume rm`. It is the

@@ -867,6 +867,25 @@ impl Adapters {
         self.containers.log(driver_id, lines)
     }
 
+    /// Clear only the service's own accounts. See [`docker::Containers::forget_credentials`].
+    ///
+    /// The adapter is stopped first and started again by the next tick: it is holding a token for
+    /// an account that is about to stop existing, and the container it talks to restarts under it.
+    pub fn forget_credentials(
+        &mut self,
+        driver_id: &str,
+        decl: &crate::driver::manifest::DockerDecl,
+    ) -> Result<(), String> {
+        let removed = self.running.lock().remove(driver_id);
+        if let Some(adapter) = removed {
+            adapter.lock().stop();
+        }
+        self.open.remove(driver_id);
+        self.backoff.remove(driver_id);
+        self.blocked.remove(driver_id);
+        self.containers.forget_credentials(driver_id, decl)
+    }
+
     /// Throw an adapter's container and its data away. See [`docker::Containers::reset`].
     ///
     /// The adapter is stopped first: it is talking to the thing about to be deleted, and the next

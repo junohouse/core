@@ -377,6 +377,76 @@ impl Containers {
         })
     }
 
+    /// Remove what holds the service's own accounts, and nothing else.
+    ///
+    /// The gentle half of the dead end below. A service that has locked the controller out is
+    /// holding an account in a file; the library, the provider credentials and the scan of
+    /// somebody's music are in the same volume and have nothing to do with it. Deleting the volume
+    /// to fix a password is the wrong trade when the driver can say which files to remove.
+    ///
+    /// Done from a second container rather than `docker exec`, because this one is stopped for it:
+    /// a service holding its own database open does not take kindly to the file going out from
+    /// under it, and the point of stopping is that it comes back up finding no accounts at all.
+    pub fn forget_credentials(&self, driver_id: &str, decl: &DockerDecl) -> Result<(), String> {
+        if decl.credentials.is_empty() {
+            return Err("that service has not said where it keeps its accounts".into());
+        }
+        // Every path must sit under a declared volume. One outside them is in a layer that is
+        // discarded when the container is replaced anyway, so naming it is a mistake rather than a
+        // permission — and it is the check that stops this being "delete any path in the image".
+        let mounts: Vec<(String, String)> = decl
+            .volumes
+            .iter()
+            .filter_map(|v| {
+                let arg = volume_arg(driver_id, v).ok()?;
+                let (name, path) = arg.split_once(':')?;
+                Some((name.to_string(), path.to_string()))
+            })
+            .collect();
+        let mut targets = Vec::new();
+        for path in &decl.credentials {
+            let under = mounts
+                .iter()
+                .find(|(_, mount)| path == mount || path.starts_with(&format!("{mount}/")));
+            match under {
+                Some(_) if !path.contains("..") => targets.push(path.clone()),
+                _ => {
+                    return Err(format!(
+                        "`{path}` is not inside anything this container keeps, so removing it                          would change nothing"
+                    ));
+                }
+            }
+        }
+
+        let name = container_name(driver_id);
+        let _ = run(&["stop", &name], Some(Duration::from_secs(30)));
+
+        // `rm -f` on each, and the shell is the image's own: every image this could run against
+        // has one, and the alternative is a `docker cp` dance to remove a file.
+        let script = targets
+            .iter()
+            .map(|p| format!("rm -f '{p}' '{p}-wal' '{p}-shm'"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
+        for (volume, mount) in &mounts {
+            args.push("-v".into());
+            args.push(format!("{volume}:{mount}"));
+        }
+        args.push("--entrypoint".into());
+        args.push("sh".into());
+        args.push(decl.image.clone());
+        args.push("-c".into());
+        args.push(script);
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let removed = run(&borrowed, Some(Duration::from_secs(60)));
+
+        // Started again either way: leaving it stopped because the removal failed would turn a
+        // recoverable state into a silent one.
+        let _ = run(&["start", &name], Some(Duration::from_secs(30)));
+        removed.map(|_| ()).map_err(|e| format!("could not clear the sign-in: {e}"))
+    }
+
     /// Throw this adapter's container and its data away, so the next tick builds a new one.
     ///
     /// The way out of one specific dead end. A service the controller runs usually keeps an
