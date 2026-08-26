@@ -113,6 +113,16 @@ export function DeviceNode({ id, data }: NodeProps) {
   const mark = (s: Socket) =>
     !drawing || d.preview ? "" : canJoin(drawing, s) ? " ok" : " no";
 
+  // A socket wired to something that is not on this drawing — the matrix output already
+  // cabled to the room next door. Crossed out and told where it went: drawn plain it reads as
+  // one of the free ones, which is exactly backwards. See `awaySockets`.
+  const off = (handle: string) => d.away?.[handle];
+  const gone = (handle: string) => (off(handle) ? " away" : "");
+  const went = (handle: string) => {
+    const room = off(handle);
+    return room ? `Connected in ${room}` : undefined;
+  };
+
   return (
     <div className={"gnode" + (d.focused ? " focused" : "")}>
       <div className="gnode-head">
@@ -122,7 +132,9 @@ export function DeviceNode({ id, data }: NodeProps) {
       <div className="gnode-body">
         <div className="gnode-col">
           {ins.map((s) => (
-            <div className={"gport in" + mark(sig(device, s, "sig-in"))} key={`i${s.id}`}>
+            <div className={"gport in" + mark(sig(device, s, "sig-in"))
+                           + gone(`sig-in-${s.id}`)}
+                 title={went(`sig-in-${s.id}`)} key={`i${s.id}`}>
               {grip("target", `sig-in-${s.id}`)}
               {port({ device, kind: "sig-in", id: s.id, name: s.name, cls: s.class }, "",
                     <><ClassIcon cls={s.class} /><span>{s.name}</span>
@@ -131,8 +143,9 @@ export function DeviceNode({ id, data }: NodeProps) {
           ))}
           {d.control.map((c) => (
             <div className={"gport in ctl" + (c.required ? " needed" : "")
-                           + mark({ device, kind: "ctl", id: c.id, name: c.name, cls: c.kind })}
-                 key={`c${c.id}`}>
+                           + mark({ device, kind: "ctl", id: c.id, name: c.name, cls: c.kind })
+                           + gone(`ctl-${c.id}`)}
+                 title={went(`ctl-${c.id}`)} key={`c${c.id}`}>
               {grip("target", `ctl-${c.id}`)}
               {port({ device, kind: "ctl", id: c.id, name: c.name, cls: c.kind }, "",
                     <><ClassIcon cls={c.kind} /><span>{c.name}</span>
@@ -141,8 +154,9 @@ export function DeviceNode({ id, data }: NodeProps) {
           ))}
           {d.loads.map((l) => (
             <div className={"gport in load"
-                           + mark({ device, kind: "load", id: l.id, name: l.name, cls: l.kind })}
-                 key={`l${l.id}`}>
+                           + mark({ device, kind: "load", id: l.id, name: l.name, cls: l.kind })
+                           + gone(`load-${l.id}`)}
+                 title={went(`load-${l.id}`)} key={`l${l.id}`}>
               {grip("target", `load-${l.id}`)}
               {port({ device, kind: "load", id: l.id, name: l.name, cls: l.kind }, "",
                     <><ClassIcon cls={l.kind} /><span>{l.name}</span>
@@ -152,7 +166,9 @@ export function DeviceNode({ id, data }: NodeProps) {
         </div>
         <div className="gnode-col right">
           {outs.map((s) => (
-            <div className={"gport out" + mark(sig(device, s, "sig-out"))} key={`o${s.id}`}>
+            <div className={"gport out" + mark(sig(device, s, "sig-out"))
+                           + gone(`sig-out-${s.id}`)}
+                 title={went(`sig-out-${s.id}`)} key={`o${s.id}`}>
               {port({ device, kind: "sig-out", id: s.id, name: s.name, cls: s.class }, "",
                     <><i className="gclass">{s.class}</i><span>{s.name}</span>
                       <ClassIcon cls={s.class} /></>)}
@@ -161,8 +177,9 @@ export function DeviceNode({ id, data }: NodeProps) {
           ))}
           {d.ports.map((p) => (
             <div className={"gport out ctl"
-                           + mark({ device, kind: "port", id: p.id, name: p.name, cls: p.kind })}
-                 key={`p${p.id}`}>
+                           + mark({ device, kind: "port", id: p.id, name: p.name, cls: p.kind })
+                           + gone(`port-${p.id}`)}
+                 title={went(`port-${p.id}`)} key={`p${p.id}`}>
               {port({ device, kind: "port", id: p.id, name: p.name, cls: p.kind }, "",
                     <><i className="gclass">{p.kind}</i><span>{p.name}</span>
                       <ClassIcon cls={p.kind} /></>)}
@@ -175,8 +192,9 @@ export function DeviceNode({ id, data }: NodeProps) {
           {d.keys.map((k) => (
             <div className={"gport out btn"
                            + mark({ device, kind: "btn", id: k.key, name: k.label,
-                                    cls: String(k.binding) })}
-                 key={`k${k.binding}-${k.key}`}>
+                                    cls: String(k.binding) })
+                           + gone(`btn-${k.binding}-${k.key}`)}
+                 title={went(`btn-${k.binding}-${k.key}`)} key={`k${k.binding}-${k.key}`}>
               {port({ device, kind: "btn", id: k.key, name: k.label, cls: String(k.binding) },
                     "", <><i className="gclass">key</i><span>{k.label}</span>
                           <CircleDot size={11} strokeWidth={1.9} className="gicon" /></>)}
@@ -193,7 +211,9 @@ export function DeviceNode({ id, data }: NodeProps) {
           {d.edges.filter(shown).map((e) => (
             <div className={"gport out btn"
                            + mark({ device, kind: "edge", id: e.binding, name: e.label,
-                                    cls: `${e.key}:${e.to ? 1 : 0}` })}
+                                    cls: `${e.key}:${e.to ? 1 : 0}` })
+                           + gone(`edge-${e.binding}-${e.key}-${e.to ? 1 : 0}`)}
+                 title={went(`edge-${e.binding}-${e.key}-${e.to ? 1 : 0}`)}
                  key={`e${e.binding}-${e.key}-${e.to}`}>
               {port({ device, kind: "edge", id: e.binding, name: e.label,
                       cls: `${e.key}:${e.to ? 1 : 0}` }, "",

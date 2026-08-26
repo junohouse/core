@@ -9,7 +9,7 @@ import type { Device, Project } from "../../../api/types.ts";
 import type { Link } from "../../../lib/links.ts";
 import { liveSignals } from "./live.ts";
 import type { Wiring } from "./build.ts";
-import { inRoom } from "./scope.ts";
+import { awaySockets, inRoom } from "./scope.ts";
 
 const device = (id: number, name: string, values: Record<string, unknown>): Device => ({
   id, name, bindings: [{ id: id * 10, name, kind: "tv", state: "", values }],
@@ -64,24 +64,29 @@ const bare = { devices: [
 ] } as unknown as Project;
 assert.deepEqual([...liveSignals(bare, wiring)], []);
 
-/** A room's drawing: the kitchen keypad drives the den lamp, and the den keypad drives it too.
+/** A room's drawing: who is on it, and which of their sockets go somewhere it does not reach.
  *
- *  ┌ Kitchen ┐        ┌──── Den ────┐
- *  │ keypad 1├───────▶│ lamp 3      │
- *  └─────────┘  ┌────▶│             │
- *    ┌ Den ─────┴┐    └─────────────┘
- *    │ keypad 2  │
+ *  ┌ Kitchen ┐        ┌──── Den ────┐      ┌─ Rack ─┐       ┌ Study ┐
+ *  │ keypad 1├───────▶│ lamp 3      │      │ matrix ├──41──▶│       │
+ *  └─────────┘  ┌────▶│             │      │   4    ├──42──▶│ tv 6  │
+ *    ┌ Den ─────┴┐    │ tv 5 ◀──────┼──41──┤        │       └───────┘
+ *    │ keypad 2  │    └─────────────┘      └────────┘
  *    └───────────┘
  */
 const house = {
   rooms: [
     { id: 1, title: "Kitchen", bindings: [10] },
-    { id: 2, title: "Den", bindings: [20, 30] },
+    { id: 2, title: "Den", bindings: [20, 30, 50] },
+    { id: 3, title: "Rack", bindings: [40] },
+    { id: 4, title: "Study", bindings: [60] },
   ],
   devices: [
     { id: 1, name: "Kitchen keypad", bindings: [{ id: 10, kind: "keypad" }] },
     { id: 2, name: "Den keypad", bindings: [{ id: 20, kind: "keypad" }] },
     { id: 3, name: "Den lamp", bindings: [{ id: 30, kind: "light" }] },
+    { id: 4, name: "Matrix", bindings: [{ id: 40, kind: "matrix" }] },
+    { id: 5, name: "Den television", bindings: [{ id: 50, kind: "tv" }] },
+    { id: 6, name: "Study television", bindings: [{ id: 60, kind: "tv" }] },
   ],
 } as unknown as Project;
 
@@ -108,5 +113,42 @@ assert.equal(inRoom(house, racked, across, 2, 3), true);
 
 // And a device is never on another room's drawing, however it is wired.
 assert.equal(inRoom(house, racked, inside, 1, 3), false);
+
+/** The matrix in the rack feeds the den television and the study one. */
+const cabled: Wiring = { ...unwired, signal_links: [
+  { from_device: 4, from_connection: 41, to_device: 5, to_connection: 51 },
+  { from_device: 4, from_connection: 42, to_device: 6, to_connection: 61 },
+] };
+
+// A cable is the exception to the rule above: the television belongs on the den's drawing
+// because `buildGraph` brings the rack it is fed from along with it.
+assert.equal(inRoom(house, cabled, [], 2, 5), true);
+
+// So the den's drawing is the television and the matrix — and the matrix's other output, the
+// one cabled to the study, is crossed out rather than drawn as a socket going spare.
+assert.deepEqual(awaySockets(house, cabled, [], new Set([4, 5])), new Map([
+  [4, { "sig-out-42": "Study" }],
+]));
+
+// The output feeding this room is not crossed out on either end.
+assert.equal(awaySockets(house, cabled, [], new Set([4, 5])).get(5), undefined);
+
+// It is the socket that is crossed out, not the box: on the study's drawing the same matrix
+// has its den output marked instead.
+assert.deepEqual(awaySockets(house, cabled, [], new Set([4, 6])), new Map([
+  [4, { "sig-out-41": "Den" }],
+]));
+
+// A button link reads the same way, from the load's end — this is what the den lamp would say
+// if something else kept it on the drawing.
+assert.deepEqual(awaySockets(house, unwired, across, new Set([3])), new Map([
+  [3, { "load-30": "Kitchen" }],
+]));
+
+// One key driving a lamp in here and a lamp next door is wired, not gone: half its lines are
+// on this drawing.
+assert.equal(
+  awaySockets(house, unwired, [link(20, 30), link(20, 99)], new Set([2, 3])).get(2),
+  undefined);
 
 console.log("build.check: ok");

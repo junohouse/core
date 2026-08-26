@@ -47,6 +47,10 @@ export type DeviceData = {
   signal: { id: number; dir: "provider" | "consumer"; class: string; name: string }[];
   control: { id: number; kind: string; name: string; required: boolean }[];
   ports: { id: number; name: string; kind: string }[];
+  /** Sockets whose every line leaves this drawing, as `handle → the room the far end is in`.
+   *  Crossed out rather than left looking free: a matrix output already cabled to another room
+   *  is the one socket you cannot use. See `awaySockets`. */
+  away: Record<string, string>;
   /** Drawn in the palette rather than on the canvas: same box, no handles to drag from and
    *  nothing to click. */
   preview?: boolean;

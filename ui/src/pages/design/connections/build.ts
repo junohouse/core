@@ -18,7 +18,7 @@ import {
 import { CONTROL_PROXIES, roomName, sourceEdges } from "../../../lib/project";
 import { grid, type Spot } from "../../../lib/layout";
 import { gateEdgeId, roomKey, splitRoomKey, targetTag } from "./handles";
-import { joined } from "./scope";
+import { awaySockets, joined } from "./scope";
 import { liveSignals } from "./live";
 import { termLabel, type DeviceData, type Socket } from "./sockets";
 
@@ -68,6 +68,8 @@ export function deviceData(
     onPick: (s: Socket) => void; focused?: boolean; preview?: boolean;
     /** Edges a line already runs from — see `DeviceData.linked`. */
     linked?: Set<string>;
+    /** Sockets wired to something off this drawing — see `DeviceData.away`. */
+    away?: Record<string, string>;
   },
 ): DeviceData {
   return {
@@ -95,6 +97,7 @@ export function deviceData(
     control: wired?.control ?? [],
     ports: d.bindings.filter((b) => CONTROL_PROXIES.has(b.kind))
       .map((b) => ({ id: b.id, name: b.name, kind: b.kind })),
+    away: opts.away ?? {},
     ...(opts.preview ? { preview: true } : {}),
   };
 }
@@ -129,18 +132,29 @@ export function buildGraph({
     const p = d.bindings.filter((b) => CONTROL_PROXIES.has(b.kind));
     if (p.length) ports.set(d.id, p.map((b) => ({ id: b.id, name: b.name, kind: b.kind })));
   }
-  // A device with nothing but control ports is still worth drawing when something in scope is
-  // wired to it — otherwise the line runs off the edge of the picture.
-  const linkedTo = new Set(
-    wiring.control_links
-      .filter((l) => shown.some((d) => d.id === l.device))
-      .map((l) => project.devices.find((d) => d.bindings.some((b) => b.id === l.to))?.id)
-      .filter((id): id is number => id !== undefined),
-  );
+  // Whatever is physically wired to something in scope is drawn with it, wherever it lives:
+  // the matrix feeding the television in this room sits in a rack two floors down, and a
+  // drawing that stopped at the door was a drawing of a cable going nowhere. One hop, not the
+  // chain — the matrix's other seven outputs are crossed out rather than followed, or a room's
+  // picture is the whole house.
+  const inside = new Set(shown.map((d) => d.id));
+  const pulled = new Set<number>();
+  const pull = (a: number | undefined, b: number | undefined) => {
+    if (a === undefined || b === undefined) return;
+    if (inside.has(a) && !inside.has(b)) pulled.add(b);
+    if (inside.has(b) && !inside.has(a)) pulled.add(a);
+  };
+  for (const l of wiring.signal_links) pull(l.from_device, l.to_device);
+  for (const l of wiring.control_links) {
+    pull(l.device, project.devices.find((d) => d.bindings.some((b) => b.id === l.to))?.id);
+  }
   const all = [
     ...shown,
-    ...project.devices.filter((d) => linkedTo.has(d.id) && !shown.includes(d)),
+    ...project.devices.filter((d) => pulled.has(d.id) && !inside.has(d.id)),
   ];
+  const here = new Set(all.map((d) => d.id));
+  // Which of their sockets are wired to something that is not on this drawing.
+  const away = awaySockets(project, wiring, links, here);
 
   // Where each box goes. A saved position wins; anything nobody has moved gets the next free
   // slot on a grid — *free* meaning not on top of a box that was moved there, which is how a
@@ -153,13 +167,12 @@ export function buildGraph({
   // Rooms are boxes too, one per command: "Cinema · all lights on" is the thing a line is
   // drawn to. They arrive the same way anything else does — added by hand, or already driven
   // by a line.
-  const drawn = new Set(all.map((d) => d.id));
   const wantRooms = new Set<string>([
     ...addedRooms,
     // Only rooms something on this canvas actually drives. Every room a link anywhere in the
     // house reaches would put a box on every drawing with no line going to it.
     ...links
-      .filter((l) => drawn.has(project.devices
+      .filter((l) => here.has(project.devices
         .find((d) => d.bindings.some((b) => b.id === l.source.binding))?.id ?? -1))
       .flatMap((l) => l.targets.flatMap((t) =>
         t.kind === "room" ? [roomKey(t.id, l.command)] : [])),
@@ -199,11 +212,11 @@ export function buildGraph({
     id: String(d.id),
     type: "device",
     position: wiring.layout[String(d.id)] ?? nextFree(),
-    data: deviceData(project, wired.get(d.id), d,
-                     { onPick, focused: focus?.id === d.id, linked: linkedEdges }),
+    data: deviceData(project, wired.get(d.id), d, {
+      onPick, focused: focus?.id === d.id, linked: linkedEdges, away: away.get(d.id),
+    }),
   }));
 
-  const here = new Set(all.map((d) => d.id));
   const deviceOf = (binding: number) =>
     project.devices.find((d) => d.bindings.some((b) => b.id === binding))?.id;
 
