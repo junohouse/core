@@ -552,3 +552,68 @@ fn every_device_contract_has_a_virtual_driver() {
         "these proxy contracts have no virtual driver, so `run --demo` cannot show one: {missing:?}"
     );
 }
+
+/// A driver may say where its maker's logo is; one that says nothing carries nothing.
+///
+/// The empty default is the half that matters. Almost no driver names a logo, and `icon` has to be
+/// absent-friendly — `deny_unknown_fields` on `DriverMeta` means a manifest is parsed strictly, so
+/// a field that were required would refuse every driver written before it existed.
+#[test]
+fn a_driver_may_name_its_makers_logo() {
+    let with = Manifest::parse(
+        r#"
+[driver]
+id = "acme.box"
+name = "Acme Box"
+manufacturer = "Acme"
+icon = "https://acme.example/logo.svg"
+version = "0.1.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "light"
+"#,
+    )
+    .expect("a manifest naming a logo should parse");
+    assert_eq!(with.driver.icon, "https://acme.example/logo.svg");
+
+    let without = Manifest::parse(
+        r#"
+[driver]
+id = "acme.plain"
+name = "Acme Plain"
+version = "0.1.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "light"
+"#,
+    )
+    .expect("a manifest naming no logo should still parse");
+    assert!(without.driver.icon.is_empty(), "got `{}`", without.driver.icon);
+}
+
+/// A driver may say where its maker's logo is, and a controller will only ever fetch it over TLS.
+///
+/// The field is a *link*, never a copy — see `DriverMeta::icon`. What is worth a test is the
+/// refusal: a manifest arrives through the registry, authored by whoever wrote the driver, so the
+/// URL in it is one a controller will fetch on somebody's home network. `http://`, a file path, or
+/// an address on the LAN must not be followed.
+#[test]
+fn a_driver_logo_must_be_an_https_link() {
+    use junod::transport::Http;
+
+    for refused in [
+        "http://192.168.1.10/logo.png",
+        "file:///etc/passwd",
+        "//example.com/logo.png",
+        "",
+    ] {
+        assert!(
+            Http::fetch_published_binary(refused).is_err(),
+            "`{refused}` should not be fetchable"
+        );
+    }
+}

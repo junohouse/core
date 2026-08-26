@@ -169,6 +169,8 @@ fn manifest(id: &str, name: &str, proxy: &str, capabilities: BTreeMap<String, Va
             id: format!("dummy.{id}"),
             name: name.to_string(),
             manufacturer: "Juno (dev)".into(),
+            // A test fixture has no maker to link to.
+            icon: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             // Nearest of the four to the truth: there is no compiled payload, and what it does
             // follows from the contract rather than from code anybody shipped.

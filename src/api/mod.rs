@@ -8892,13 +8892,28 @@ async fn artwork_route(
     // Not an open proxy either way. What a caller supplies is a service's name and a position in
     // a list some device published; the URLs are ours and the device's, never theirs.
     let app_name = q.get("app").cloned();
+    // The third kind: the *make*. A Roku's own logo, from the driver's manifest — see
+    // `DriverMeta::icon`, which holds a link to the maker's published artwork and never a copy of
+    // it. Distinct from `app` on purpose: a service is a fact about what is playing and a make is
+    // a fact about the box, and a television showing Netflix wants the first while a tile standing
+    // for the box itself wants the second.
+    let driver_id = q.get("driver").cloned();
 
     let fetched = in_the_house(move || {
         // Resolve under the lock, fetch outside it. Holding the runtime across a network call
         // would stop the whole house every time a slow device is asked for a picture.
         let published = app_name
             .as_deref()
-            .and_then(|name| app.rt.lock().app_catalog().icon(name).map(str::to_string));
+            .and_then(|name| app.rt.lock().app_catalog().icon(name).map(str::to_string))
+            .or_else(|| {
+                driver_id.as_deref().and_then(|id| {
+                    app.rt
+                        .lock()
+                        .manifest_of_driver(id)
+                        .map(|m| m.driver.icon.trim().to_string())
+                        .filter(|icon| !icon.is_empty())
+                })
+            });
         let (url, published) = match published {
             Some(url) => (url, true),
             None => (
