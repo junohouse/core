@@ -246,6 +246,23 @@ pub struct HouseSettings {
     /// configured/default zone, which preserves projects made before this setting existed.
     #[serde(default)]
     pub timezone: String,
+    /// What a resident's home screen shows, in the order it shows it.
+    ///
+    /// The same shape and the same rules as [`Room::tiles`], one level up: ids in the vocabulary
+    /// the screens already speak (`scene:<id>`, `device:<binding>`, `room:<id>`), an id the house
+    /// can no longer offer is dropped by whoever draws it, and `None` is a house nobody has
+    /// arranged — which draws a sensible default rather than nothing.
+    ///
+    /// It differs from `Room::tiles` in one way that matters: this one *is* a guest list as well
+    /// as an order. A room screen shows everything in the room because that is what a room is; a
+    /// home screen showing every device in the house is not a dashboard, it is an inventory. So
+    /// an empty list here means "nothing chosen", and it is a decision.
+    ///
+    /// On the house rather than on each phone, because a household's favourites are a fact about
+    /// the household. Two phones with different home screens is two people disagreeing about what
+    /// their own house is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard: Option<Vec<String>>,
 }
 
 fn default_house_name() -> String {
@@ -259,6 +276,7 @@ impl Default for HouseSettings {
             description: String::new(),
             address: String::new(),
             timezone: String::new(),
+            dashboard: None,
         }
     }
 }

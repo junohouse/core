@@ -2424,3 +2424,41 @@ fn alarm_timer_and_sleep_timer_routes_share_one_visible_task_list() {
         Some(2),
     );
 }
+
+/// The home screen's arrangement is a fact about the house, not about a phone.
+///
+/// Three states, and they are all different: absent is a house nobody has arranged and draws a
+/// default; an empty list is somebody choosing to show nothing; a list is an order. A screen that
+/// cannot tell the first two apart shows an empty dashboard to every new household.
+#[test]
+fn a_house_remembers_what_its_home_screen_shows() {
+    let port = start_demo();
+
+    let before = get_json(port, "/house-settings");
+    assert!(
+        before["dashboard"].is_null(),
+        "a house nobody has arranged should not claim an arrangement: {before}"
+    );
+
+    let saved = post_json(
+        port,
+        "/house-settings",
+        json!({ "dashboard": ["scene:1", "device:7", "scene:1", "room:2"] }),
+    );
+    assert!(saved["error"].is_null(), "{saved}");
+
+    let read = get_json(port, "/house-settings");
+    assert_eq!(
+        read["dashboard"],
+        json!(["scene:1", "device:7", "room:2"]),
+        "the order is kept and the duplicate dropped: {read}"
+    );
+
+    // Emptying it is a decision and must survive as one.
+    post_json(port, "/house-settings", json!({ "dashboard": [] }));
+    assert_eq!(get_json(port, "/house-settings")["dashboard"], json!([]));
+
+    // Null is the way back to "nobody has arranged this".
+    post_json(port, "/house-settings", json!({ "dashboard": null }));
+    assert!(get_json(port, "/house-settings")["dashboard"].is_null());
+}

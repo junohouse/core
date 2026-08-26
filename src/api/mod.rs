@@ -2801,6 +2801,37 @@ fn route(
                 settings.address = address.to_string();
             }
 
+            // The home screen's arrangement. `null` clears it back to "nobody has arranged this",
+            // which is a different state from an empty list — see `HouseSettings::dashboard`.
+            match req.get("dashboard") {
+                None => {}
+                Some(Value::Null) => settings.dashboard = None,
+                Some(Value::Array(tiles)) => {
+                    if tiles.len() > 200 {
+                        return json!({ "error": "a home screen may hold at most 200 tiles" });
+                    }
+                    let mut clean = Vec::with_capacity(tiles.len());
+                    for tile in tiles {
+                        let Some(id) = tile.as_str().map(str::trim).filter(|id| !id.is_empty())
+                        else {
+                            return json!({ "error": "every dashboard tile must be a non-empty id" });
+                        };
+                        if id.chars().count() > 120 {
+                            return json!({ "error": "a dashboard tile id is at most 120 characters" });
+                        }
+                        // Deduplicated here rather than where it is drawn: the same tile twice is
+                        // two tiles that move together, and every screen would have to notice.
+                        if !clean.iter().any(|seen: &String| seen == id) {
+                            clean.push(id.to_string());
+                        }
+                    }
+                    settings.dashboard = Some(clean);
+                }
+                Some(_) => {
+                    return json!({ "error": "dashboard must be a list of tile ids, or null" });
+                }
+            }
+
             let timezone = match req.get("timezone") {
                 None => None,
                 Some(value) => match value.as_str() {
@@ -9240,6 +9271,7 @@ fn house_settings_json(rt: &Runtime) -> Value {
         "name": rt.project.settings.name,
         "description": rt.project.settings.description,
         "address": rt.project.settings.address,
+        "dashboard": rt.project.settings.dashboard,
         "timezone": crate::house::clock::describe(),
         "timezone_configured": !rt.project.settings.timezone.trim().is_empty(),
         "position": rt.project.position,
