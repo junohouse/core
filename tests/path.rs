@@ -1014,3 +1014,155 @@ fn a_screen_nobody_has_plugged_in_yet_still_draws_its_room() {
         "an unwired screen standing in the room beats reporting no screen at all"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Control resolution: routable is not the same as drivable. See `path::Plan::resolved`.
+// ---------------------------------------------------------------------------------------
+
+const IR_RECEIVER: &str = r#"
+[driver]
+id = "test.ir_receiver"
+name = "IR Receiver"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "receiver"
+capabilities = { has_discrete_power = true, has_discrete_input = true, video_consumer_count = 1, video_provider_count = 1 }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "consumer"
+class = "HDMI"
+name = "HDMI 1"
+
+[[connection]]
+id = 10
+proxy = 1
+dir = "provider"
+class = "HDMI"
+name = "HDMI Out"
+
+[[control]]
+id = 1
+kind = "ir_out"
+name = "IR In"
+"#;
+
+const IR_BLASTER: &str = r#"
+[driver]
+id = "test.blaster"
+name = "IR Blaster"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "ir_out"
+"#;
+
+#[test]
+fn a_matrix_behind_ir_routes_before_its_codes_are_taught() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    for src in [SOURCE, IR_RECEIVER, TV, IR_BLASTER] {
+        rt.load_driver(Manifest::parse(src).unwrap(), Arc::new(Obedient))
+            .unwrap();
+    }
+    let roku = rt.add_device("test.source", "Roku").unwrap();
+    let receiver = rt.add_device("test.ir_receiver", "Onkyo").unwrap();
+    let tv = rt.add_device("test.tv", "Living Room TV").unwrap();
+    let blaster = rt.add_device("test.blaster", "iTach").unwrap();
+
+    rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: roku,
+        from_connection: 1,
+        to_device: receiver,
+        to_connection: 1,
+    });
+    rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: receiver,
+        from_connection: 10,
+        to_device: tv,
+        to_connection: 1,
+    });
+
+    let room = rt.project.add_room("living_room", "Living Room");
+    let tv_binding = rt.project.binding_of(tv, 1).unwrap();
+    rt.project.assign(room, tv_binding);
+    if let Some(r) = rt.project.rooms.iter_mut().find(|r| r.id == room) {
+        r.video_sink = Some(tv_binding);
+    }
+    let roku_binding = rt.project.binding_of(roku, 1).unwrap();
+
+    // The graph is a straight line, Roku to TV, and topologically that is a route. But nobody
+    // has told core how to actually turn the receiver's crosspoint — the IR blaster is sitting
+    // in the rack, unwired.
+    let plan = path::route(&rt, roku, room, Signal::Video).expect("wiring alone is a route");
+    assert!(
+        !plan.resolved,
+        "IR is unmapped, so this cannot really be switched yet"
+    );
+    assert!(
+        !rt.video_source_connected(room, roku_binding),
+        "the room should not offer a source it cannot actually reach"
+    );
+
+    // Run the setup step an installer would: point the receiver's IR input at the blaster.
+    let blaster_binding = rt.project.binding_of(blaster, 1).unwrap();
+    rt.wire(receiver, 1, blaster_binding)
+        .expect("a real ir_out satisfies the control");
+
+    let plan = path::route(&rt, roku, room, Signal::Video).unwrap();
+    assert!(
+        plan.resolved,
+        "the control is mapped now, so the same route is drivable"
+    );
+    assert!(rt.video_source_connected(room, roku_binding));
+}
+
+#[test]
+fn room_source_paths_lists_hops_and_can_be_hidden_without_unwiring() {
+    let mut r = rack();
+
+    let sources = r.rt.room_source_paths(r.room);
+    let roku = sources
+        .iter()
+        .find(|s| s.name == "Roku")
+        .expect("Roku should be offered");
+    assert!(roku.enabled);
+    let video = roku.video.as_ref().expect("Roku has a video path");
+    assert_eq!(
+        video.iter().map(|h| h.device.as_str()).collect::<Vec<_>>(),
+        ["Roku", "Denon", "Living Room TV"],
+    );
+    assert_eq!(video[0].via.as_deref(), Some("HDMI Out"));
+    assert_eq!(video[0].class.as_deref(), Some("HDMI"));
+
+    // Hide it: still a working path — nothing about the wiring changed — just not one this
+    // room offers to switch to.
+    let roku_binding = r.rt.project.binding_of(r.roku, 1).unwrap();
+    assert!(r.rt.set_source_hidden(r.room, roku_binding, true));
+    assert!(
+        !r.rt
+            .room_inputs(r.room)
+            .iter()
+            .any(|i| i.binding == roku_binding),
+        "a hidden source drops off the room's own input list"
+    );
+    let sources = r.rt.room_source_paths(r.room);
+    let roku = sources
+        .iter()
+        .find(|s| s.binding == roku_binding)
+        .expect("still on the sheet — that's the only way back to re-enable it");
+    assert!(!roku.enabled);
+
+    // And back.
+    assert!(r.rt.set_source_hidden(r.room, roku_binding, false));
+    assert!(
+        r.rt.room_inputs(r.room)
+            .iter()
+            .any(|i| i.binding == roku_binding)
+    );
+}

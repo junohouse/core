@@ -358,6 +358,23 @@ export type Room = {
   bindings: number[];
 };
 
+/** One device a routed signal passes through, and the cable it leaves that device on. `via` and
+ *  `class` are absent at the sink, where the path ends. See `GET /room/sources`. */
+export type PathHop = { device: string; via?: string; class?: string };
+
+/** One source with a resolved, drivable path into a room — video, audio, or both. See
+ *  `Runtime::room_source_paths`; `enabled` reflects `Room::hidden_sources` and is what
+ *  `POST /room/sources` flips. */
+export type SourceRoute = {
+  binding: number;
+  device: number;
+  name: string;
+  kind: "navigator" | "input" | "media_player";
+  enabled: boolean;
+  video?: PathHop[];
+  audio?: PathHop[];
+};
+
 export type WorldPoint = { x: number; y: number };
 export type WorldRect = { x: number; y: number; w: number; h: number };
 export type WorldOpening = {

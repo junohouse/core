@@ -93,6 +93,14 @@
 pub mod adapter_web;
 pub mod ai;
 pub mod assistant;
+
+/// Where this controller's own name is kept.
+///
+/// The store's `meta`, not the project's settings, and the distinction is the point: a project can
+/// be carried to another controller or shared between two, and a name that travelled with it would
+/// arrive on a box it does not describe. This is a fact about *this machine* — the same category
+/// as which port it listens on.
+pub const CONTROLLER_NAME: &str = "controller.name";
 mod geocode;
 pub mod job;
 pub mod mcp;
@@ -2761,8 +2769,14 @@ fn route(
         // document because name, timezone and coordinates describe the same installation; a
         // partial POST keeps fields a panel did not edit.
         ("GET", "/house-settings") => {
-            let rt = rt.lock();
-            house_settings_json(&rt)
+            let mut answer = house_settings_json(&rt.lock());
+            // What this controller is called, beside what the *house* is called. Two different
+            // things that a settings page shows together: "Home" is the house, and the name in a
+            // picker is the box in the cupboard.
+            if let Some(obj) = answer.as_object_mut() {
+                obj.insert("controller".into(), json!(controller_name(store)));
+            }
+            answer
         }
 
         ("POST", "/house-settings") => {
@@ -2799,6 +2813,40 @@ fn route(
                     return json!({ "error": "address must be at most 200 characters" });
                 }
                 settings.address = address.to_string();
+            }
+
+            // What this controller is called, which is not a house setting and is deliberately
+            // handled before them: it lands in the store rather than the project — see
+            // `CONTROLLER_NAME` — and it re-announces immediately, because a name nobody can see
+            // until the controller is restarted is a name somebody will assume did not save.
+            if let Some(value) = req.get("controller") {
+                let Some(name) = value.as_str().map(str::trim) else {
+                    return json!({ "error": "controller must be text" });
+                };
+                if name.chars().count() > 63 {
+                    return json!({
+                        "error": "a controller name is at most 63 characters — it is a Bonjour \
+                                  instance label, and a longer one cannot be announced",
+                    });
+                }
+                let Some(store) = store else {
+                    return json!({
+                        "error": "this controller is running without a store, so there is nowhere \
+                                  to keep its name",
+                    });
+                };
+                // Empty means "go back to the machine's own name" rather than "call it nothing":
+                // an unnamed controller in a picker is a row nobody can identify.
+                let name = if name.is_empty() {
+                    crate::discovery::default_controller_name()
+                } else {
+                    name.to_string()
+                };
+                if let Err(error) = store.lock().set_meta(CONTROLLER_NAME, &name) {
+                    return json!({ "error": format!("could not save the name: {error}") });
+                }
+                crate::discovery::reannounce(&name);
+                return json!({ "ok": true, "controller": name });
             }
 
             // The home screen's arrangement. `null` clears it back to "nobody has arranged this",
@@ -7091,6 +7139,39 @@ fn route(
             })
         }
 
+        // Every source with a resolved path into this room, video and audio, with the exact
+        // hops core would switch — see `Runtime::room_source_paths`.
+        ("GET", "/room/sources") => {
+            let Some(id) = param("room").and_then(|r| r.parse::<u32>().ok()) else {
+                return json!({ "error": "room is required" });
+            };
+            let rt = rt.lock();
+            json!({ "sources": rt.room_source_paths(id) })
+        }
+
+        // Show or hide one source from a room's own input list — see `Room::hidden_sources`.
+        // The wiring is untouched; this only decides whether the room offers it.
+        ("POST", "/room/sources") => {
+            let Ok(req) = serde_json::from_slice::<Value>(body) else {
+                return json!({ "error": "body must be JSON" });
+            };
+            let Some(id) = req.get("room").and_then(Value::as_u64).map(|r| r as u32) else {
+                return json!({ "error": "room is required" });
+            };
+            let Some(binding) = req.get("binding").and_then(Value::as_u64).map(|b| b as u32)
+            else {
+                return json!({ "error": "binding is required" });
+            };
+            let Some(hidden) = req.get("hidden").and_then(Value::as_bool) else {
+                return json!({ "error": "hidden is required" });
+            };
+            let mut rt = rt.lock();
+            if !rt.set_source_hidden(id, binding, hidden) {
+                return json!({ "error": format!("no room {id}") });
+            }
+            json!({ "ok": true, "sources": rt.room_source_paths(id) })
+        }
+
         // What is playing, and where. Live state rather than project — see `Runtime::media`.
         ("GET", "/media") => {
             let rt = rt.lock();
@@ -9305,6 +9386,19 @@ fn mentioned_bindings(a: &crate::house::automation::Automation) -> Vec<u32> {
 /// Rooms and what is in them, plus where the house is — enough to tell a hall from a sitting room
 /// and to know whether "after dark" means anything here. Not the device state: a review is about
 /// whether a routine is sensible, not about what the lamps are doing this second.
+/// This controller's name: what somebody chose, or the machine's own.
+///
+/// Resolved on every read rather than written once at startup, so a controller whose store has
+/// never been named still answers with something a person recognises — and so the answer cannot
+/// drift from what `main` announced.
+fn controller_name(store: Option<&Arc<Mutex<crate::house::store::Store>>>) -> String {
+    store
+        .and_then(|s| s.lock().meta(CONTROLLER_NAME).ok().flatten())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(crate::discovery::default_controller_name)
+}
+
 fn house_settings_json(rt: &Runtime) -> Value {
     let minute = crate::house::clock::minute_of_day(crate::house::automation::unix_now());
     let sun = rt

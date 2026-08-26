@@ -193,8 +193,8 @@ export function DeviceProperties({ device, project, refresh, room, onBrowse, onP
   return (
     <>
       <div className="crumbs">
-        Project <span>›</span>
-        {bridge && <>{bridge.name} <span>›</span> </>}
+        <a onClick={onGone}>Project</a> <span>›</span>
+        {bridge && <><a onClick={() => onOpenDevice(bridge.id)}>{bridge.name}</a> <span>›</span> </>}
         <b>{device.name}</b>
         {device.dummy
           ? <span className="tag">simulated</span>

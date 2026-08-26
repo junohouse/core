@@ -796,21 +796,85 @@ fn wait_for(accept: &Accept, read_ms: u32) -> Result<(Line, String), String> {
 /// without a second round trip. Empty `route` is honest rather than absent: it means core is
 /// here but has nowhere to send voice yet, which is a different state from unreachable.
 ///
-/// Returns `None` when mDNS will not start — a blocked multicast network is not a reason to
-/// refuse to run, and an address can still be set by hand.
-pub fn announce_controller(port: u16, route: &str) -> Option<Advert> {
+/// `name` is what a person sees in a picker — see [`default_controller_name`], and
+/// [`reannounce`] for changing it without a restart.
+///
+/// False when mDNS will not start: a blocked multicast network is not a reason to refuse to run,
+/// and an address can still be set by hand.
+pub fn announce_controller(name: &str, port: u16, route: &str) -> bool {
+    *announcement().lock() = Some(Announcement {
+        advert: None,
+        port,
+        route: route.to_string(),
+    });
+    reannounce(name)
+}
+
+/// What this controller is currently publishing, so a rename can replace it.
+///
+/// A global rather than a handle threaded from `main` into the API: the advert is one fact about
+/// one process, `mdns::shared_daemon` beside it is already the same shape, and the alternative was
+/// carrying an `Arc<Mutex<Option<Advert>>>` through the router's state to be touched by exactly
+/// one route.
+struct Announcement {
+    /// Dropping this withdraws the advert, which is how a rename retires the old name — there is
+    /// no way to edit an instance name in place, and leaving the old one up would put two of this
+    /// controller in every picker on the network.
+    advert: Option<Advert>,
+    port: u16,
+    route: String,
+}
+
+fn announcement() -> &'static parking_lot::Mutex<Option<Announcement>> {
+    static ANNOUNCED: std::sync::OnceLock<parking_lot::Mutex<Option<Announcement>>> =
+        std::sync::OnceLock::new();
+    ANNOUNCED.get_or_init(|| parking_lot::Mutex::new(None))
+}
+
+/// Publish this controller under a new name, retiring whatever it was called before.
+///
+/// False when there is nothing to re-announce — a controller started before this was called, or
+/// one on a network where mDNS would not start at all.
+pub fn reannounce(name: &str) -> bool {
+    let mut held = announcement().lock();
+    let Some(current) = held.as_mut() else {
+        return false;
+    };
     let txt = [
         ("proto", "1".to_string()),
-        ("api", port.to_string()),
-        ("route", route.to_string()),
+        ("api", current.port.to_string()),
+        ("route", current.route.clone()),
     ];
-    match advertise_with_txt("_junocore._tcp", "juno-core", port, &txt) {
-        Ok(a) => Some(a),
+    // Dropped *before* the new one is registered. Two adverts for one controller, even for a
+    // moment, is two rows in a picker that a person then has to choose between.
+    current.advert = None;
+    match advertise_with_txt("_junocore._tcp", name, current.port, &txt) {
+        Ok(a) => {
+            current.advert = Some(a);
+            true
+        }
         Err(e) => {
             tracing::warn!("not announcing over mDNS: {e}");
-            None
+            false
         }
     }
+}
+
+/// What to call this controller when nobody has said.
+///
+/// The machine's own name, because that is the one thing about a controller a person already
+/// recognises — "Joeys-MacBook-Pro" beside "juno-core (3)" is the difference between picking your
+/// house out of a list and guessing. Every controller used to announce itself as `juno-core`, so
+/// the responder numbered them and the numbering was in arrival order, which changes.
+///
+/// The instance label is a DNS-SD name rather than a hostname: spaces and apostrophes are fine in
+/// it, so the machine's name goes in as it is written. `host_record` beside this is the one that
+/// has to be sanitised.
+pub fn default_controller_name() -> String {
+    hostname()
+        .map(|h| h.trim_end_matches(".local").to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "juno-core".into())
 }
 
 /// Say a service is here, for as long as the returned handle lives.

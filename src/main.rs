@@ -741,10 +741,23 @@ fn main() -> Result<()> {
                 .next()
                 .and_then(|p| p.parse::<u16>().ok())
                 .unwrap_or(7420);
-            let _advert = junod::discovery::announce_controller(api_port, &voice_route);
-            if _advert.is_some() {
+            // What this controller is called. Somebody's choice if they have made one, and the
+            // machine's own name if not — see `default_controller_name`. Read from the store
+            // rather than the project: a name is a fact about *this box*, and two controllers
+            // sharing a project would otherwise fight over one field.
+            let controller_name = store
+                .lock()
+                .meta(junod::api::CONTROLLER_NAME)
+                .ok()
+                .flatten()
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(junod::discovery::default_controller_name);
+            let announced =
+                junod::discovery::announce_controller(&controller_name, api_port, &voice_route);
+            if announced {
                 tracing::info!(
-                    "announcing _junocore._tcp on {api_port}{}",
+                    "announcing `{controller_name}` as _junocore._tcp on {api_port}{}",
                     if voice_route.is_empty() {
                         " — no voice route set (JUNO_VOICE_ROUTE)".to_string()
                     } else {

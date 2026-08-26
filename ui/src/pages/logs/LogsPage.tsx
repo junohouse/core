@@ -133,13 +133,17 @@ export function SystemLogs({ project, only }: { project: Project; only?: OnlyThi
       header: "Level", size: 68,
       cell: (info) => <b className={`log-level ${info.getValue()}`}>{info.getValue()}</b>,
     }),
-    column.accessor("source", { header: "Source", size: 168 }),
-    column.accessor("driverName", { header: "Driver", size: 128 }),
+    // Absent on a device's own tab, same as the source menu above: the source and its driver
+    // are already decided, and a column whose answer never changes is width spent on nothing.
+    ...(only ? [] : [
+      column.accessor("source", { header: "Source", size: 168 }),
+      column.accessor("driverName", { header: "Driver", size: 128 }),
+    ]),
     // What `JUNO_LOG` filters on, which is the reason it is worth a column at all — it is the
     // string somebody copies into an environment variable to see more of this.
     column.accessor("target", { header: "Module", size: 176 }),
     column.accessor("message", { header: "Message", size: 640 }),
-  ], []);
+  ], [only]);
 
   // Its own column rather than a fragment: the sheet has to be told to fill whatever is holding
   // it, or the grid sizes to its rows and the footer — the row count and Copy as CSV — floats

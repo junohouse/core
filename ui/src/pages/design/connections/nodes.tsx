@@ -1,12 +1,13 @@
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useState, type ReactElement } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import {
-  Antenna, AudioLines, Blinds, Braces, Cable, CircleDot, CircuitBoard, Cpu, House, Lamp,
-  Lightbulb, Lock, MonitorPlay, Network, Parentheses, Plug, RadioTower, Slash, Speaker,
-  Plus, ToggleRight, Waves,
+  Antenna, Blinds, Braces, CircleDot, CircuitBoard, House, Lamp,
+  Lightbulb, Lock, Network, Parentheses, Plug, RadioTower, Slash, Speaker,
+  Plus, ToggleRight,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { Gate } from "../../../lib/doc";
+import { HdmiGlyph, OpticalGlyph, RcaGlyph, SerialGlyph } from "../../../components/connectors";
 import {
   canJoin, sig, type DeviceData, type GateData, type RoomData, type Socket,
 } from "./sockets";
@@ -29,6 +30,23 @@ import {
  */
 export const Drawing = createContext<Socket | null>(null);
 
+/** The signal classes drawn as their own connector rather than borrowed from lucide's set — see
+ *  `components/connectors` for the glyphs themselves. Its own map rather than folded into
+ *  `CLASS_ICONS` below: a `LucideIcon` is a `forwardRef` with a stricter shape than a plain
+ *  function component, so the two kinds cannot share one type. */
+const CLASS_GLYPHS: Record<string, (p: { size?: number; className?: string }) => ReactElement> = {
+  HDMI: HdmiGlyph,
+  HDMI_ARC: HdmiGlyph,
+  STEREO: (p) => <RcaGlyph colors={["#e5e5e5", "#ef4444"]} {...p} />,
+  DIGITAL_OPTICAL: OpticalGlyph,
+  DIGITAL_COAX: (p) => <RcaGlyph colors={["#f97316"]} {...p} />,
+  COMPONENT: (p) => <RcaGlyph colors={["#22c55e", "#3b82f6", "#ef4444"]} {...p} />,
+  COMPOSITE: (p) => <RcaGlyph colors={["#eab308", "#e5e5e5", "#ef4444"]} {...p} />,
+  // A control kind, not a cable class, but it has as real a connector as HDMI does and belongs
+  // beside it rather than in `CLASS_ICONS` under a borrowed lucide symbol.
+  serial_port: SerialGlyph,
+};
+
 /** An icon per connection class and per control kind.
  *
  *  A node is a column of a dozen sockets whose names are all "HDMI 3" — the class is the thing
@@ -37,22 +55,17 @@ export const Drawing = createContext<Socket | null>(null);
  *  nothing here is obvious enough to stand alone.
  */
 export const CLASS_ICONS: Record<string, LucideIcon> = {
-  // Signal — the classes in §2 of the architecture.
-  HDMI: MonitorPlay,
-  HDMI_ARC: MonitorPlay,
-  STEREO: AudioLines,
-  DIGITAL_OPTICAL: Waves,
-  DIGITAL_COAX: Waves,
-  COMPONENT: Cable,
-  COMPOSITE: Cable,
-  RF_CABLE: Antenna,
+  // Signal classes without a distinctive connector of their own — see `CLASS_GLYPHS` above for
+  // the ones drawn as themselves.
   SPEAKER: Speaker,
   DANTE: Network,
+  // A cable, not the wireless kind, but the same aerial icon reads faster than "RF" does.
+  RF_CABLE: Antenna,
+  RF_UHF_VHF: Antenna,
   // Control — what a driver asks for rather than what a cable carries.
   relay: ToggleRight,
   contact: CircuitBoard,
   ir_out: RadioTower,
-  serial_port: Cpu,
   // A load a button drives, keyed by its proxy.
   light: Lightbulb,
   switch: Lamp,
@@ -61,6 +74,8 @@ export const CLASS_ICONS: Record<string, LucideIcon> = {
 };
 
 export function ClassIcon({ cls }: { cls: string }) {
+  const Glyph = CLASS_GLYPHS[cls];
+  if (Glyph) return <Glyph size={11} className="gicon" />;
   const Icon = CLASS_ICONS[cls] ?? Plug;
   return <Icon size={11} strokeWidth={1.9} className="gicon" />;
 }

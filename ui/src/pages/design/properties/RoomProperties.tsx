@@ -11,14 +11,18 @@ import { ContextFields } from "./ContextFields";
 import { IconPicker } from "./NewRoom";
 import { NavigatorTab } from "./NavigatorTab";
 import { Field, Row, SelectRow, SwitchRow } from "./PropertyRow";
+import { RoomSources } from "./RoomSources";
 
-export function RoomProperties({ room, project, refresh, onAddDriver }: {
+export function RoomProperties({ room, project, refresh, onAddDriver, onGone }: {
   room: Room; project: Project; refresh: () => void;
   onAddDriver: (driverId: string, room: Room | null) => void;
+  /** Back to the project pane — the crumb's own click, not just the room disappearing. */
+  onGone: () => void;
 }) {
   const dialog = useDialog();
   const [tab, setTab] =
-    useState<"properties" | "controls" | "apps" | "navigator" | "connections">("properties");
+    useState<"properties" | "controls" | "channels" | "navigator" | "connections" | "sources">(
+      "properties");
   // Only where there is a screen to arrange. A tab that opens an empty frame is a tab that
   // looks broken, and most rooms in most houses have no on-screen display at all.
   const hasNavigator = typeof room.navigator === "number";
@@ -32,9 +36,11 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
 
   return (
     <>
-      <div className="crumbs">Project <span>›</span> <b>{room.title}</b></div>
+      <div className="crumbs">
+        <a onClick={onGone}>Project</a> <span>›</span> <b>{room.title}</b>
+      </div>
       <Tabs value={tab} onChange={setTab}
-            tabs={(["properties", "controls", "apps", "navigator", "connections"] as const)
+            tabs={(["properties", "controls", "channels", "navigator", "connections", "sources"] as const)
               .filter((t) => t !== "navigator" || hasNavigator)
               .map((t) => ({ id: t, label: titled(t) }))} />
       {/* Driving the room, rather than describing it. A room has had a command surface for as
@@ -48,7 +54,7 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
       {/* What this room offers to watch. Its own tab rather than a row in the table: it is a
           grid of eighty-seven logos with a search box, and a properties table can hold the
           answer but was never going to be a way to give one. */}
-      {tab === "apps" && (
+      {tab === "channels" && (
         <div className="panel-body">
           <AppShelf room={room} />
         </div>
@@ -67,6 +73,14 @@ export function RoomProperties({ room, project, refresh, onAddDriver }: {
         <div className="panel-body">
           <ConnectionsGraph project={project} room={room}
                             onAddDriver={(driverId) => onAddDriver(driverId, room)} />
+        </div>
+      )}
+      {/* What this room can actually be switched to right now, and the exact hops each one
+          takes — distributed sources behind an HDMI matrix chief among them. See
+          `RoomSources`. */}
+      {tab === "sources" && (
+        <div className="panel-body">
+          <RoomSources room={room} />
         </div>
       )}
       <div className="panel-body" hidden={tab !== "properties"}>

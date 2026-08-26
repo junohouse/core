@@ -2490,3 +2490,46 @@ fn a_house_remembers_what_its_home_screen_shows() {
     post_json(port, "/house-settings", json!({ "dashboard": null }));
     assert!(get_json(port, "/house-settings")["dashboard"].is_null());
 }
+
+/// A controller has a name of its own, and it defaults to something a person recognises.
+///
+/// Every controller used to announce itself as `juno-core`, so a network with two of them showed
+/// `juno-core` and `juno-core (2)` — numbered by the responder, in arrival order, which changes.
+/// The machine's own name is the one thing about a controller somebody already knows.
+///
+/// The name is stored beside the controller rather than in the project: a project can be carried
+/// to another box or shared between two, and a name that travelled with it would arrive on a
+/// machine it does not describe.
+#[test]
+fn a_controller_is_named_after_its_machine_until_somebody_says_otherwise() {
+    // A store, because a name is kept beside the controller rather than in the project — which
+    // is the whole point of the field, and a controller without one says so rather than
+    // pretending to have saved.
+    let store = Arc::new(Mutex::new(Store::memory().expect("a controller store")));
+    let port = start_with(Some(Arc::clone(&store)));
+
+    let before = get_json(port, "/house-settings");
+    let default = before["controller"].as_str().unwrap_or_default().to_string();
+    assert!(!default.is_empty(), "a controller should always answer with a name: {before}");
+    assert_eq!(
+        default,
+        junod::discovery::default_controller_name(),
+        "an unnamed controller should be called after its machine"
+    );
+
+    let named = post_json(port, "/house-settings", json!({ "controller": "  Hall Cupboard  " }));
+    assert_eq!(named["controller"], json!("Hall Cupboard"), "trimmed: {named}");
+    assert_eq!(get_json(port, "/house-settings")["controller"], json!("Hall Cupboard"));
+
+    // The house's own name is a different field and must not have moved.
+    assert_eq!(get_json(port, "/house-settings")["name"], before["name"]);
+
+    // Empty means "back to the machine's name", not "call it nothing" — an unnamed row in a
+    // picker is one nobody can identify.
+    post_json(port, "/house-settings", json!({ "controller": "" }));
+    assert_eq!(get_json(port, "/house-settings")["controller"], json!(default));
+
+    let long: String = std::iter::repeat('a').take(64).collect();
+    let refused = post_json(port, "/house-settings", json!({ "controller": long }));
+    assert!(refused["error"].is_string(), "63 is the Bonjour label limit: {refused}");
+}

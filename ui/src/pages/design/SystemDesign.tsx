@@ -97,6 +97,10 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
   const items = usePanelRef();
   const [treeShut, setTreeShut] = useState(false);
   const [itemsShut, setItemsShut] = useState(false);
+  // Same bump-not-set shape as `showDiscovery` above, for the rail's own "Discovery" row —
+  // collapsed Items has no mounted tab state to flip, so reopening it has to carry the request
+  // the way the bell's does.
+  const [railDiscovery, setRailDiscovery] = useState(0);
   // Where the dividers were left, per browser. An installer sets these once for the screen
   // they work on and should not set them again every morning.
   const layout = useDefaultLayout({ id: "composer", storage: localStorage });
@@ -733,7 +737,8 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
         {err && <p className="err" style={{ padding: "10px 14px 0" }}>{err}</p>}
         {sel.kind === "room" && selectedRoom
           ? <RoomProperties room={selectedRoom} project={project} refresh={refresh}
-                            onAddDriver={addTo} />
+                            onAddDriver={addTo}
+                            onGone={() => setSel({ kind: "project" })} />
           : selectedDevice
             ? <DeviceProperties device={selectedDevice}
                                 project={project} refresh={refresh}
@@ -757,10 +762,16 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
              defaultSize={288} minSize={210} maxSize={520} panelRef={items}
              onResize={(size) => setItemsShut(size.inPixels < 40)}>
       {itemsShut
-        ? <button className="composer-rail" title="Show items"
-                  onClick={() => items.current?.expand()}>
-            <PanelRightOpen size={13} /><span>Items</span>
-          </button>
+        ? <div className="composer-rail">
+            <button className="composer-rail-btn" title="Show items"
+                    onClick={() => items.current?.expand()}>
+              <PanelRightOpen size={13} /><span>Items</span>
+            </button>
+            <button className="composer-rail-btn" title="Show discovery"
+                    onClick={() => { setRailDiscovery((n) => n + 1); items.current?.expand(); }}>
+              <PanelRightOpen size={13} /><span>Discovery</span>
+            </button>
+          </div>
         : <div className="panel items">
         {/* Mirrored, not copied: the tree on the far left reads title-then-controls because
             its controls are on the inside edge, and this panel's are on the other one. Both
@@ -776,7 +787,8 @@ export function SystemDesign({ project, refresh, adoptFrom, onAdoptOpened, showD
           <span className="panel-title">Items</span>
         </div>
         <ItemsBrowser project={project} picked={pickedDriver} setPicked={setPicked}
-                      refresh={refresh} onMenu={menu.show} showDiscovery={showDiscovery}
+                      refresh={refresh} onMenu={menu.show}
+                      showDiscovery={(showDiscovery ?? 0) + railDiscovery}
                       onPlus={(driverId) => addTo(driverId, selectedRoom)}
                       onAdd={async (driverId, foundAt) => {
                         // Read again when it is not in the copy this render is holding: a

@@ -15,7 +15,7 @@ import type {
   WorldModel, HouseSnapshot, AiTestScenarioRevision, AiTestScenarioGeneration,
   WorkingMemory, Scene, SceneStep,
   Sighted, SystemStats, Agents, Person, Peer, AccessCode, AccessCodes, AiHealth, ReasoningHealth, VoicePosition,
-  NativeGroupResponse,
+  NativeGroupResponse, SourceRoute,
 } from "./types";
 // By filename: `client.check.ts` runs this under node, which needs the extension. See
 // `allowImportingTsExtensions` in `tsconfig.json`.
@@ -863,6 +863,16 @@ export const api = {
 
   updateRoom: (room: number, patch: Record<string, unknown>) =>
     post<{ ok?: boolean; error?: string }>("/room/update", { room, ...patch }),
+
+  /** Every source with a working path into this room, video and audio, with the exact hops
+   *  core would switch — the sheet an installer reads to see what a room can actually reach. */
+  roomSources: (room: number) =>
+    json<{ sources: SourceRoute[]; error?: string }>(`/room/sources?room=${room}`),
+
+  /** Show or hide one source from this room's own input list, without touching a cable. */
+  setSourceHidden: (room: number, binding: number, hidden: boolean) =>
+    post<{ ok?: boolean; sources?: SourceRoute[]; error?: string }>(
+      "/room/sources", { room, binding, hidden }),
 
   /** Every service the catalog knows, plus what this room already offers and what its boxes
    *  could actually open. One request, because a picker that draws before it knows what is

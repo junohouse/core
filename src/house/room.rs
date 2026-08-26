@@ -163,6 +163,38 @@ pub struct RoomInput {
     pub app: Option<String>,
 }
 
+/// One device a routed signal passes through, and the cable it leaves that device on — the
+/// same information [`crate::house::path::Hop`] carries, spelled with names instead of ids so a
+/// client can print it without a second lookup.
+#[derive(Debug, Clone, Serialize)]
+pub struct PathHop {
+    pub device: String,
+    /// The connection this hop sends the signal out on, and its class. `None` at the sink,
+    /// where the signal arrives and this path ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+}
+
+/// One source [`Runtime::room_source_paths`] found for a room, resolved for whichever of video
+/// and audio it actually carries there.
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceRoute {
+    pub binding: BindingId,
+    pub device: DeviceId,
+    pub name: String,
+    /// `navigator`, `input`, or `media_player` — see the three groups in `room_source_paths`.
+    pub kind: String,
+    /// Off this room's own input list — see `Room::hidden_sources` — but still listed here,
+    /// switched off, so turning it back on does not mean remembering what it used to be called.
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<Vec<PathHop>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Vec<PathHop>>,
+}
+
 /// One app a room can play, however many boxes in the pool happen to have it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomApp {
@@ -728,7 +760,10 @@ impl Runtime {
         root(left) == root(right)
     }
 
-    /// Whether one declared video source has a real path to this room's display.
+    /// Whether one declared video source has a real, *drivable* path to this room's display —
+    /// not just a wired one. See [`path::Plan::resolved`]: a matrix or receiver behind IR or
+    /// serial can be topologically routable long before core has been taught the codes to
+    /// actually switch it, and offering that as a working input is worse than not listing it.
     ///
     /// Integrated smart-TV launchers are the one no-cable case: their player and display are two
     /// bindings on the same physical device, and `open_app_launcher` is the driver's declaration
@@ -754,7 +789,8 @@ impl Runtime {
             && self
                 .contract_of(source)
                 .is_some_and(|contract| contract.supports("open_app_launcher"));
-        integrated || path::route(self, binding.device, room, Signal::Video).is_ok()
+        integrated
+            || path::route(self, binding.device, room, Signal::Video).is_ok_and(|p| p.resolved)
     }
 
     /// Reach the television over CEC when the room's own route could not do it.
@@ -2420,7 +2456,111 @@ impl Runtime {
                 app: player.app,
             });
         }
+        // An installer's own call, not a wiring fact — see `Room::hidden_sources`.
+        if let Some(hidden) = self.project.room(room).map(|r| &r.hidden_sources) {
+            out.retain(|i| !hidden.contains(&i.binding));
+        }
         out
+    }
+
+    /// Every source with a working, *drivable* path into this room — the sheet an installer
+    /// reads to answer "why can't this room see the den's Apple TV," with the exact hops core
+    /// would switch and the cable class each one leaves on.
+    ///
+    /// Deliberately not [`Self::room_inputs`] filtered down: that list is video-only, because it
+    /// is what a remote offers to *watch*, and drops a source reached purely through a
+    /// distributed audio matrix — a zone with no picture at all, which still belongs on this
+    /// sheet. The three groups of candidate binding are the same ones `room_inputs` considers,
+    /// kept separate here rather than shared because the two filter on different signals.
+    ///
+    /// `enabled` reflects `Room::hidden_sources`, but unlike `room_inputs` a hidden source is
+    /// still returned — switched off — because this list *is* the control for that flag; hiding
+    /// the row would remove the only way to find it again.
+    pub fn room_source_paths(&self, room: RoomId) -> Vec<SourceRoute> {
+        let Some(room_obj) = self.project.room(room) else {
+            return Vec::new();
+        };
+        let hidden = room_obj.hidden_sources.clone();
+        let here = room_obj.bindings.clone();
+
+        let mut candidates: Vec<(BindingId, DeviceId, String, &'static str)> = Vec::new();
+        for b in &here {
+            let Some(binding) = self.project.binding(*b) else {
+                continue;
+            };
+            if binding.proxy_type != "navigator" {
+                continue;
+            }
+            if !self.contract_of(*b).is_some_and(|c| c.supports("dpad")) {
+                continue;
+            }
+            candidates.push((*b, binding.device, binding.name.clone(), "navigator"));
+        }
+        for b in &self.project.bindings {
+            if b.proxy_type == "input" {
+                candidates.push((b.id, b.device, b.name.clone(), "input"));
+            }
+        }
+        for player in self.room_players(room) {
+            candidates.push((player.binding, player.device, player.name, "media_player"));
+        }
+
+        let mut out = Vec::new();
+        for (binding, device, name, kind) in candidates {
+            let plans = path::route_both(self, device, room);
+            let resolved = |signal: &str| {
+                plans
+                    .get(signal)
+                    .and_then(|r| r.as_ref().ok())
+                    .filter(|p| p.resolved)
+                    .map(|p| self.hop_details(&p.hops))
+            };
+            let video = resolved("video");
+            let audio = resolved("audio");
+            if video.is_none() && audio.is_none() {
+                continue;
+            }
+            out.push(SourceRoute {
+                binding,
+                device,
+                name,
+                kind: kind.to_string(),
+                enabled: !hidden.contains(&binding),
+                video,
+                audio,
+            });
+        }
+        out
+    }
+
+    fn hop_details(&self, hops: &[path::Hop]) -> Vec<PathHop> {
+        hops.iter()
+            .map(|h| {
+                let outgoing = h
+                    .output
+                    .and_then(|id| self.connections_of(h.device).iter().find(|c| c.id == id));
+                PathHop {
+                    device: h.name.clone(),
+                    via: outgoing.map(|c| c.name.clone()),
+                    class: outgoing.map(|c| c.class.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Show or hide one source from this room's own input list without touching a single cable
+    /// — see `Room::hidden_sources`. `false` means the room does not exist.
+    pub fn set_source_hidden(&mut self, room: RoomId, binding: BindingId, hidden: bool) -> bool {
+        let Some(r) = self.project.rooms.iter_mut().find(|r| r.id == room) else {
+            return false;
+        };
+        let has = r.hidden_sources.contains(&binding);
+        if hidden && !has {
+            r.hidden_sources.push(binding);
+        } else if !hidden && has {
+            r.hidden_sources.retain(|b| *b != binding);
+        }
+        true
     }
 
     /// Everything this room could play, shelf or no shelf.

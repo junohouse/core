@@ -333,6 +333,17 @@ pub struct Room {
     /// Where video and audio are supposed to end up. The AV router's targets.
     pub video_sink: Option<BindingId>,
     pub audio_sink: Option<BindingId>,
+    /// A source with a real, working path into this room that somebody has chosen to keep off
+    /// its input list anyway — see [`crate::house::room::Runtime::room_source_paths`].
+    ///
+    /// Not a wiring fact. The cable and the control both still work; this is purely "don't offer
+    /// it here" — a distributed deck three rooms down the hall that this bedroom has no business
+    /// switching to. Kept as an allow-to-hide list rather than an allow-to-show one for the same
+    /// reason [`Self::shelf`] defaults to everything: a source that becomes reachable after this
+    /// room was set up — a matrix input somebody just wired — should show up on its own, not
+    /// wait for somebody to remember to opt it in room by room.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_sources: Vec<BindingId>,
     /// This room's AV is routed by somebody else, and this is the handle.
     ///
     /// Set to an [`crate::house::room`]-delegating binding of the `av_zone` proxy and `watch`,
@@ -783,6 +794,7 @@ impl Project {
             bindings: Vec::new(),
             video_sink: None,
             audio_sink: None,
+            hidden_sources: Vec::new(),
             av_zone: None,
             voice_wake: false,
             hidden: false,

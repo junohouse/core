@@ -102,6 +102,17 @@ pub struct Plan {
     /// that can actually set one.
     pub volume: Option<BindingId>,
     pub cost: u32,
+    /// Whether `steps` actually has a command for every hop that needs one to select an input.
+    ///
+    /// The graph only knows what is wired, not what core can drive. An IR-blaster or serial
+    /// matrix routes the moment it is cabled — the cost search sees a crosspoint whether or not
+    /// anybody has ever taught core its codes — so a route can come back `Ok` with a hop in the
+    /// middle that has no `set_input`/`set_output_input` behind it. `steps` for that hop is
+    /// simply short one command, which `route`'s callers used to take as success. This is the
+    /// honest answer: a plan that is topologically real but not yet something core can execute
+    /// end to end. An IP-driven device is resolved from the moment it exists, because its driver
+    /// implements the command directly; this is almost always about the other two.
+    pub resolved: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -489,7 +500,7 @@ pub fn route(
     chain.reverse();
 
     let hops = to_hops(rt, &chain);
-    let steps = to_steps(rt, &hops, signal);
+    let (steps, resolved) = to_steps(rt, &hops, signal);
     let volume = volume_owner(rt, &hops);
 
     Ok(Plan {
@@ -498,6 +509,7 @@ pub fn route(
         steps,
         volume,
         cost,
+        resolved,
     })
 }
 
@@ -530,8 +542,36 @@ fn to_hops(rt: &Runtime, chain: &[Node]) -> Vec<Hop> {
     hops
 }
 
-/// Turn a path into an ordered command list: power on, wait, switch inputs.
-fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> Vec<Step> {
+/// Whether a device's own required wiring is in place to actually be driven — as opposed to
+/// merely declaring the command that would drive it.
+///
+/// `set_input` is unconditional on the `receiver`/`tv` contracts: every driver of that shape
+/// claims it, on the honest grounds that it always *can* switch, once whatever carries the
+/// command is connected. For an IP driver that is true immediately — it dials the device itself,
+/// see [`crate::driver::manifest::ControlKind`]'s dialled kinds. For one behind an IR blaster or
+/// a serial lead it is not true until an installer has run `/device/wire` and pointed this
+/// device's control connection at a real port; before that, `supports("set_input")` is honest
+/// about the interface and silent about the fact that nothing is listening on the other end.
+fn control_resolved(rt: &Runtime, device: DeviceId) -> bool {
+    let Some(manifest) = rt.manifest_of(device) else {
+        return true;
+    };
+    manifest
+        .control
+        .iter()
+        .filter(|c| c.required && c.kind.provider_proxy().is_some())
+        .all(|c| {
+            rt.project
+                .control_links
+                .iter()
+                .any(|l| l.device == device && l.control == c.id)
+        })
+}
+
+/// Turn a path into an ordered command list: power on, wait, switch inputs. The second half of
+/// the return is whether every hop that needed a switch command actually got one, on a device
+/// that is actually wired to send it — see [`Plan::resolved`].
+fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> (Vec<Step>, bool) {
     let mut steps = Vec::new();
 
     for hop in hops {
@@ -561,9 +601,11 @@ fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> Vec<Step> {
         }
     }
 
+    let mut resolved = true;
     for hop in hops {
         let Some(input) = hop.input else { continue };
         // The source has no input to select, and neither does a device we only pass out of.
+        let mut switched = false;
         for binding in rt.project.bindings_of(hop.device) {
             let Some(contract) = rt.contract_of(binding.id) else {
                 continue;
@@ -580,6 +622,7 @@ fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> Vec<Step> {
                     args,
                     delay_ms: contract.cap("switch_delay_ms").as_u64().unwrap_or(0) as u32,
                 });
+                switched = true;
                 break;
             }
             if contract.supports("set_input") {
@@ -597,12 +640,16 @@ fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> Vec<Step> {
                     args,
                     delay_ms: contract.cap("switch_delay_ms").as_u64().unwrap_or(0) as u32,
                 });
+                switched = true;
                 break;
             }
         }
+        if !switched || !control_resolved(rt, hop.device) {
+            resolved = false;
+        }
         let _ = signal;
     }
-    steps
+    (steps, resolved)
 }
 
 /// The room's volume is the last thing on the path that can actually set one.
