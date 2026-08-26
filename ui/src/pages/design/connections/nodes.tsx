@@ -105,8 +105,14 @@ export function DeviceNode({ id, data }: NodeProps) {
   const [picking, setPicking] = useState(false);
   const edgeKey = (e: { binding: number; key: string; to: boolean }) =>
     `${e.binding}:${e.key}:${e.to ? 1 : 0}`;
+  // `on` and `detected` are drawn without being asked for, because they are what the device is
+  // for. A lamp is a thing that goes on and off; a sensor is a thing that detects — a motion
+  // that has to be found in a menu before it can be wired is a sensor whose one purpose is the
+  // hidden option. Everything else stays behind the menu: a television has half a dozen boolean
+  // states and drawing them all is a wall of sockets nobody wired.
   const shown = (e: { binding: number; key: string; to: boolean }) =>
-    e.key === "on" || d.linked.has(edgeKey(e)) || added.has(edgeKey(e));
+    e.key === "on" || e.key === "detected"
+    || d.linked.has(edgeKey(e)) || added.has(edgeKey(e));
   const hidden = d.edges.filter((e) => !shown(e));
 
   // The label is a button, so a socket can be reached with Tab and opened with Enter — the

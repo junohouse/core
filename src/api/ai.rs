@@ -870,7 +870,23 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
         }
         "sensor" => {
             if let Some(d) = get("detected").and_then(Value::as_bool) {
-                parts.push(if d { "detected" } else { "clear" }.into());
+                // A contact does not detect. It is open or shut, which is the word on the
+                // sensor, on the panel and in what anybody says out loud — and "clear" for a
+                // closed front door reads as a zone somebody checked rather than a door.
+                let contact = matches!(
+                    rt.contract_of(binding)
+                        .as_ref()
+                        .and_then(|c| c.caps.get("kind"))
+                        .and_then(Value::as_str),
+                    Some("door" | "window")
+                );
+                parts.push(match (contact, d) {
+                    (true, true) => "open",
+                    (true, false) => "closed",
+                    (false, true) => "detected",
+                    (false, false) => "clear",
+                }
+                .into());
             }
             if let Some(v) = get("value").and_then(Value::as_f64) {
                 parts.push(format!("{v}"));

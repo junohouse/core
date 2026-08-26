@@ -5154,14 +5154,20 @@ impl Runtime {
     /// strictly, created if it is genuinely new — and everything else lands where the caller
     /// said. See [`crate::driver::adapter::Node::room`] for why a suggestion is safe and a
     /// driver making rooms whenever it liked would not be.
+    /// `room` is where to put it when the node does not say — and `None` is a real answer.
+    ///
+    /// Nothing invents one further down. A house's first room is not a guess, it is the order
+    /// somebody happened to add rooms in, and a security partition or a panel's own zones filed
+    /// into whichever bedroom sorts first is worse than a device sitting unplaced with a label
+    /// saying so.
     pub fn adopt_node(
         &mut self,
         driver_id: &str,
         coord: DeviceId,
         node: &crate::driver::Node,
-        room: crate::house::project::RoomId,
+        room: Option<crate::house::project::RoomId>,
     ) -> Result<DeviceId, String> {
-        self.adopt_presented_node(driver_id, coord, node, Some(room), true)
+        self.adopt_presented_node(driver_id, coord, node, room, true)
     }
 
     /// The device that *is* an adapter — the process, not a radio it talks to.

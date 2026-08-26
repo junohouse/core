@@ -27,6 +27,30 @@ assert.deepEqual(
   ["VIZIO · Muted", "VIZIO · Not muted", "Screen · Muted", "Screen · Not muted"],
 );
 
+// A contact is open or closed. "Not detected" for a shut front door is a line an installer
+// cannot check at a glance, and the panel, the sensor's own label and everybody in the house
+// call it the other thing.
+const door = {
+  id: 3, name: "Front Door", kind: "sensor",
+  capabilities: { kind: "door" },
+  states: [{ key: "detected", title: "Detected", type: "bool" }],
+} as never;
+assert.deepEqual(
+  sourceEdges(door).map((e) => [e.label, e.to]),
+  [["Open", true], ["Closed", false]],
+);
+
+// A motion does detect, and keeps the contract's word.
+const motion = {
+  id: 4, name: "Hall", kind: "sensor",
+  capabilities: { kind: "motion" },
+  states: [{ key: "detected", title: "Detected", type: "bool" }],
+} as never;
+assert.deepEqual(
+  sourceEdges(motion).map((e) => e.label),
+  ["Detected", "Not detected"],
+);
+
 // A keypad's presses are keys, not state edges.
 assert.deepEqual(sourceEdges({ id: 3, name: "K", kind: "keypad", states: [] } as never), []);
 

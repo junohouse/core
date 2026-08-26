@@ -32,6 +32,10 @@ export const bindingOf = (project: Project, id: number): Binding | undefined =>
  *  house, so filing it under one room says something untrue about where its lights are. */
 export const isBridge = (d: Device) => d.bindings.some((b) => b.kind === "bridge");
 
+/** A panel's own division of the house, rather than anything standing in a room. */
+export const isPartition = (d: Device) =>
+  d.bindings.some((b) => b.kind === "security_partition");
+
 /** Drawn only under the device that owns it, never at a room's top level or in "Not in a room".
  *
  *  A screen's CEC link is the case: a wire is not in a room, it belongs to the machine at its
@@ -40,10 +44,18 @@ export const isBridge = (d: Device) => d.bindings.some((b) => b.kind === "bridge
  *
  *  Not every child. A bridge's children are things in their own right — a Hue bulb is in the
  *  kitchen, and somebody filing one looks for it in the room or in the unplaced list — so this is
- *  narrowed to a parent that is *not* a bridge, which is a device that owns its child outright. */
+ *  narrowed to a parent that is *not* a bridge, which is a device that owns its child outright.
+ *
+ *  A security partition is the exception that proves it. It hangs off a panel, which is a bridge,
+ *  but it is not furniture: it is how that panel divides the house, and it covers as many rooms
+ *  as somebody programmed into it. Filing it in one of them says something untrue, and the room
+ *  it landed in was whichever the house happened to list first. Its zones are ordinary things in
+ *  ordinary rooms and keep their own. */
 export const ownedByItsParent = (project: Project, d: Device) =>
   d.parent !== null
-  && !!project.devices.find((p) => p.id === d.parent && !isBridge(p));
+  && !!project.devices.find(
+    (p) => p.id === d.parent && (!isBridge(p) || isPartition(d)),
+  );
 
 /** A load's name, qualified by its device when the device has more than one. */
 export function loadName(project: Project, binding: number): string {
@@ -66,6 +78,19 @@ export const CONTROL_PROXIES = new Set(["relay", "contact", "ir_out", "serial_po
  *
  *  Deliberately state rather than notification: `detected_changed` fires on both edges and
  *  carries which in a parameter, so it cannot be a socket at all. */
+/** What a state's two edges are called on this particular binding.
+ *
+ *  The contract's word for a sensor is `detected`, and for a motion or a glass break that is
+ *  exactly right. A contact does not detect: it is open or closed. That is the word on the
+ *  sensor, on the alarm panel and in what anybody says out loud, so a rule reading "Not
+ *  detected" against a shut front door is one nobody can check at a glance. */
+function edgeWords(b: Binding, key: string, title: string): [string, string] {
+  if (key === "detected" && ["door", "window"].includes(String(b.capabilities?.kind ?? ""))) {
+    return ["Open", "Closed"];
+  }
+  return [title, `Not ${title.toLowerCase()}`];
+}
+
 export function sourceEdges(b: Binding, qualify = false): {
   key: string; to: boolean; label: string; binding: number;
 }[] {
@@ -77,10 +102,13 @@ export function sourceEdges(b: Binding, qualify = false): {
   const of = (title: string) => (qualify ? `${b.name} · ${title}` : title);
   return (b.states ?? [])
     .filter((st) => st.type === "bool" && st.key !== "online")
-    .flatMap((st) => [
-      { key: st.key, to: true, label: of(st.title), binding: b.id },
-      { key: st.key, to: false, label: of(`Not ${st.title.toLowerCase()}`), binding: b.id },
-    ]);
+    .flatMap((st) => {
+      const [on, off] = edgeWords(b, st.key, st.title);
+      return [
+        { key: st.key, to: true, label: of(on), binding: b.id },
+        { key: st.key, to: false, label: of(off), binding: b.id },
+      ];
+    });
 }
 
 /** Numbers should stay numbers: the contracts range-check them, and a string is refused. */

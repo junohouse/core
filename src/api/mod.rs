@@ -5245,10 +5245,10 @@ fn route(
                 let Some((coord, node)) = offered else {
                     return json!({ "error": format!("`{key}` is no longer offered") });
                 };
-                let Some(room_id) = room_id.or_else(|| rt.project.rooms.first().map(|r| r.id))
-                else {
-                    return json!({ "error": "there are no rooms to put it in yet" });
-                };
+                // No room named is not the same as "put it anywhere". What it used to do was
+                // take the project's first room, which is the order somebody added rooms in
+                // rather than anything about the device — so a panel's partition and its zones
+                // arrived filed in whichever room sorted first.
                 return match rt.adopt_node(&driver, coord, &node, room_id) {
                     Ok(device) => json!({ "device": device }),
                     Err(e) => json!({ "error": e }),
@@ -8493,7 +8493,7 @@ fn route(
 
             let (mut added, mut problems) = (Vec::new(), Vec::new());
             for node in &offers {
-                match rt.adopt_node(&driver, coord, node, fallback) {
+                match rt.adopt_node(&driver, coord, node, Some(fallback)) {
                     Ok(device) => added.push(json!({ "device": device, "name": node.name })),
                     Err(e) => problems.push(format!("{}: {e}", node.name)),
                 }
