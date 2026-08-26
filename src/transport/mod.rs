@@ -429,7 +429,21 @@ impl Io {
 
         let keepalive =
             spec.as_ref().is_some_and(|s| s.keepalive) || self.reopen.contains_key(&device);
-        if let Some(spec) = spec {
+        // Only when there is not already one. The same guard `mqtt_send` states below, for the
+        // same reason and in the same words: the spec is resolved for every queued call at once,
+        // before any of them runs, so every call in a round arrives saying "open one" — none of
+        // them can have seen the connection an earlier one in the same round opened.
+        //
+        // Without it a driver that writes more than once on being bound gets a fresh socket per
+        // write, each replacing the last in `lines`. A Caséta Pico subscribes once per button,
+        // so five subscriptions went out down five connections and four of them were dropped on
+        // the floor as they were replaced — leaving one live subscription, to whichever button
+        // happened to be written last. On a three-button remote reporting as a five-button one,
+        // that is a key with no plastic over it, and the house hears nothing at all, for ever,
+        // with a connection that is up and a driver that looks bound.
+        if let Some(spec) = spec.filter(|_| {
+            !self.lines.contains_key(&device) && !self.sockets.contains_key(&device)
+        }) {
             if spec.binary {
                 self.binary.insert(device);
             }
