@@ -34,6 +34,14 @@ const STREAM_READ_BUFFER_BYTES: usize = 64 * 1024;
 ///   key, the client certificate — to say who we are talking to. That is the same trade every
 ///   Hue and Lutron integration makes.
 pub struct Tls {
+    inner: Inner,
+}
+
+/// Which stack is underneath. Held here rather than at every caller, because nothing above
+/// this file has any business knowing — a `Line` is a `Line`.
+enum Inner {
+    /// rustls, for everything that is not ancient.
+    ///
     /// Either direction. `rustls::Connection` is the enum over both, and both work with
     /// `rustls::Stream`, so holding it here is what lets `Line` — and everything above it —
     /// stay unaware of which end of the handshake this was.
@@ -41,8 +49,14 @@ pub struct Tls {
     /// Core is the client for every device it dials. It is the *server* for exactly one thing:
     /// a pairing flow where the device connects to us, which is how a Qolsys panel pairs a
     /// touchscreen. See `SetupStep`'s `Accept`.
-    connection: rustls::Connection,
-    socket: TcpStream,
+    Modern {
+        connection: rustls::Connection,
+        socket: TcpStream,
+    },
+    /// The platform's TLS, for a device whose cipher suites predate forward secrecy — see
+    /// `ControlDecl::legacy_tls`. It owns its socket, which is the only reason this is an enum
+    /// of two shapes rather than one shape with two crates in it.
+    Legacy(Box<native_tls::TlsStream<TcpStream>>),
 }
 
 /// Accepts any certificate. Only ever used for a literal device IP or a Tailscale MagicDNS
@@ -182,8 +196,10 @@ impl Tls {
             rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
                 .map_err(|e| format!("TLS setup failed: {e}"))?;
         Ok(Tls {
-            connection: connection.into(),
-            socket,
+            inner: Inner::Modern {
+                connection: connection.into(),
+                socket,
+            },
         })
     }
 
@@ -204,8 +220,50 @@ impl Tls {
             rustls::ClientConnection::new(std::sync::Arc::new(config), server_name(host)?)
                 .map_err(|e| format!("TLS setup failed: {e}"))?;
         Ok(Tls {
-            connection: connection.into(),
-            socket,
+            inner: Inner::Modern {
+                connection: connection.into(),
+                socket,
+            },
+        })
+    }
+
+    /// The same handshake on the platform's own TLS, for a device that offers rustls nothing
+    /// it will speak.
+    ///
+    /// An IQ Panel's MQTT broker accepts only the RSA key-exchange suites. rustls implements
+    /// none of them — deliberately, they have no forward secrecy — so its ClientHello contains
+    /// nothing the panel will take and the panel replies `HandshakeFailure`, before the client
+    /// certificate is looked at. It reads as a rejected certificate and is not one.
+    ///
+    /// Only for a connection whose manifest declares it. See `ControlDecl::legacy_tls`.
+    pub fn connect_mutual_legacy(
+        socket: TcpStream,
+        host: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<Tls, String> {
+        // RSA, in practice. The platform's importer refuses an ECDSA identity here — "Unknown
+        // format in import" — and the hardware this path exists for issues RSA anyway; see
+        // `make_identity`, which asks for RSA for the same reason from the other end.
+        let identity = native_tls::Identity::from_pkcs8(cert_pem.as_bytes(), key_pem.as_bytes())
+            .map_err(|e| format!("client certificate rejected: {e}"))?;
+        let mut builder = native_tls::TlsConnector::builder();
+        builder.identity(identity);
+        // The same trade the modern path makes, and only where it makes it: a device on your
+        // own network presents a certificate no CA has heard of, issued to a name that is not
+        // the address you dialled, and the pairing secret is what says who it is. See `Tls`.
+        if is_local_device(host) {
+            builder.danger_accept_invalid_certs(true);
+            builder.danger_accept_invalid_hostnames(true);
+        }
+        let connector = builder
+            .build()
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        let stream = connector
+            .connect(host, socket)
+            .map_err(|e| format!("TLS handshake failed: {e}"))?;
+        Ok(Tls {
+            inner: Inner::Legacy(Box::new(stream)),
         })
     }
 
@@ -228,18 +286,26 @@ impl Tls {
         let connection = rustls::ServerConnection::new(std::sync::Arc::new(config))
             .map_err(|e| format!("TLS setup failed: {e}"))?;
         Ok(Tls {
-            connection: connection.into(),
-            socket,
+            inner: Inner::Modern {
+                connection: connection.into(),
+                socket,
+            },
         })
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        // Through the connection's own writer and `complete_io` rather than `rustls::Stream`,
-        // because `Stream` is generic over one direction and this holds either. `complete_io`
-        // is what drives the handshake as well as the flush, so a first write is also the
-        // handshake — which is exactly what it was before.
-        self.connection.writer().write_all(data)?;
-        self.connection.complete_io(&mut self.socket).map(|_| ())
+        match &mut self.inner {
+            // Through the connection's own writer and `complete_io` rather than
+            // `rustls::Stream`, because `Stream` is generic over one direction and this holds
+            // either. `complete_io` is what drives the handshake as well as the flush, so a
+            // first write is also the handshake — which is exactly what it was before.
+            Inner::Modern { connection, socket } => {
+                connection.writer().write_all(data)?;
+                connection.complete_io(socket).map(|_| ())
+            }
+            // Handshaken already: the platform's connector does it while connecting.
+            Inner::Legacy(stream) => stream.write_all(data),
+        }
     }
 
     /// Read whatever is waiting, up to a short deadline — a persistent LEAP connection stays
@@ -257,11 +323,38 @@ impl Tls {
         let mut out = Vec::new();
         let mut buf = [0u8; STREAM_READ_BUFFER_BYTES];
         let mut heard = false;
+        // The same shape as below — wait for the first byte, then drain what is behind it —
+        // without rustls's buffer to check first, because the platform's stream keeps its own.
+        if let Inner::Legacy(stream) = &mut self.inner {
+            loop {
+                stream
+                    .get_ref()
+                    .set_read_timeout(Some(if heard {
+                        Duration::from_millis(1)
+                    } else {
+                        wait
+                    }))
+                    .ok();
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        heard = true;
+                    }
+                    // A deadline, or a closed socket. Either way nothing more is waiting.
+                    Err(_) => break,
+                }
+            }
+            return out;
+        }
+        let Inner::Modern { connection, socket } = &mut self.inner else {
+            return out;
+        };
         loop {
             // Wait for the first byte, then only drain what is already following it. Using the
             // full listen window after an SSE event was complete added that window to every
             // button automation while asking a quiet socket a question it had just answered.
-            self.socket
+            socket
                 .set_read_timeout(Some(if heard {
                     Duration::from_millis(1)
                 } else {
@@ -271,7 +364,7 @@ impl Tls {
             // Pull whatever rustls already has decrypted before touching the socket: after a
             // handshake there is usually a record sitting in its buffer, and going to the socket
             // first would block for the whole deadline to find that out.
-            match self.connection.reader().read(&mut buf) {
+            match connection.reader().read(&mut buf) {
                 Ok(0) => {}
                 Ok(n) => {
                     out.extend_from_slice(&buf[..n]);
@@ -281,7 +374,7 @@ impl Tls {
                 Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break,
                 Err(_) => {}
             }
-            match self.connection.complete_io(&mut self.socket) {
+            match connection.complete_io(socket) {
                 // Nothing moved in either direction: the deadline passed with the socket quiet.
                 Ok((0, 0)) => break,
                 Ok(_) => continue,
@@ -293,7 +386,10 @@ impl Tls {
 
     /// Set the read deadline for the reads a borrowed `Read` impl will do.
     pub fn set_read_timeout(&mut self, wait: Duration) {
-        self.socket.set_read_timeout(Some(wait)).ok();
+        match &self.inner {
+            Inner::Modern { socket, .. } => socket.set_read_timeout(Some(wait)).ok(),
+            Inner::Legacy(stream) => stream.get_ref().set_read_timeout(Some(wait)).ok(),
+        };
     }
 }
 
@@ -305,15 +401,19 @@ impl Tls {
 /// public CA has heard of.
 impl Read for Tls {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let (connection, socket) = match &mut self.inner {
+            Inner::Modern { connection, socket } => (connection, socket),
+            Inner::Legacy(stream) => return stream.read(buf),
+        };
         // `rustls::Stream` is generic over one direction and this holds either, so the pumping
         // it would have done is done here: fill from what rustls has already decrypted, and go
         // to the socket only when that is empty.
         loop {
-            match self.connection.reader().read(buf) {
+            match connection.reader().read(buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 other => return other,
             }
-            if self.connection.complete_io(&mut self.socket)? == (0, 0) {
+            if connection.complete_io(socket)? == (0, 0) {
                 return Ok(0);
             }
         }
@@ -322,13 +422,21 @@ impl Read for Tls {
 
 impl Write for Tls {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.connection.writer().write(buf)?;
-        self.connection.complete_io(&mut self.socket)?;
+        let (connection, socket) = match &mut self.inner {
+            Inner::Modern { connection, socket } => (connection, socket),
+            Inner::Legacy(stream) => return stream.write(buf),
+        };
+        let n = connection.writer().write(buf)?;
+        connection.complete_io(socket)?;
         Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.connection.writer().flush()?;
-        self.connection.complete_io(&mut self.socket).map(|_| ())
+        let (connection, socket) = match &mut self.inner {
+            Inner::Modern { connection, socket } => (connection, socket),
+            Inner::Legacy(stream) => return stream.flush(),
+        };
+        connection.writer().flush()?;
+        connection.complete_io(socket).map(|_| ())
     }
 }

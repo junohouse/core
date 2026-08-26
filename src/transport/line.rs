@@ -43,6 +43,20 @@ impl Line {
         )?))
     }
 
+    /// The same, over the platform's TLS, for a device whose cipher suites predate forward
+    /// secrecy — see `ControlDecl::legacy_tls` and [`Tls::connect_mutual_legacy`].
+    pub fn connect_tls_legacy(
+        host: &str,
+        port: u16,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<Line, String> {
+        let stream = connect_tcp(host, port)?;
+        Ok(Line::Tls(Tls::connect_mutual_legacy(
+            stream, host, cert_pem, key_pem,
+        )?))
+    }
+
     /// Wrap a socket somebody else accepted. For a pairing flow where the device dialled us.
     pub fn from_stream(stream: TcpStream) -> Line {
         stream.set_read_timeout(Some(READ_TIMEOUT)).ok();

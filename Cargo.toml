@@ -57,6 +57,11 @@ wasmtime = { version = "47.0.3", default-features = false, features = [
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 zip = "8.6.0"
 rustls = { version = "0.23.42", features = ["ring"] }
+# The platform's own TLS, for the one kind of device rustls cannot reach: hardware whose only
+# cipher suites are the RSA key-exchange ones, which rustls does not implement because they have
+# no forward secrecy. A connection asks for this explicitly — see `ControlDecl::legacy_tls` —
+# and everything else keeps rustls.
+native-tls = "0.2"
 rustls-pki-types = { version = "1.15.1", features = ["std"] }
 webpki-roots = "1.0.9"
 mdns-sd = "0.20.3"

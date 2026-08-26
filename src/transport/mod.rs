@@ -131,6 +131,9 @@ struct LineSpec {
     keepalive: bool,
     /// This connection carries framed bytes, not lines of text. See [`Io::send_and_hear`].
     binary: bool,
+    /// The far end's TLS predates forward secrecy, so this one connection goes over the
+    /// platform's stack instead of rustls — see [`driver_sdk::manifest::ControlDecl::legacy_tls`].
+    legacy_tls: bool,
     /// Fixed MQTT CONNECT credentials off the manifest — see
     /// [`driver_sdk::manifest::TransportDecl::username`]. Ignored by every other kind of
     /// connection [`LineSpec`] describes.
@@ -373,6 +376,8 @@ impl Io {
         };
         let keepalive = transport.is_some_and(|t| t.keepalive);
         let binary = transport.is_some_and(|t| t.binary);
+        // Declared, never guessed — see `ControlDecl::legacy_tls`.
+        let legacy_tls = transport.is_some_and(|t| t.legacy_tls);
         let mqtt_auth = transport.and_then(|t| Some((t.username.clone()?, t.password.clone()?)));
         Ok(Some(LineSpec {
             host,
@@ -380,6 +385,7 @@ impl Io {
             secure,
             keepalive,
             binary,
+            legacy_tls,
             mqtt_auth,
         }))
     }
@@ -412,6 +418,9 @@ impl Io {
                 self.binary.insert(device);
             }
             let line = match &spec.secure {
+                Secure::Mutual(cert, key) if spec.legacy_tls => {
+                    Line::connect_tls_legacy(&spec.host, spec.port, cert, key)?
+                }
                 Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
                 Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
                 Secure::No => Line::connect(&spec.host, spec.port)?,
@@ -499,6 +508,9 @@ impl Io {
         // broker that thinks the client reconnected and drops the session out from under us.
         if let Some(spec) = spec.filter(|_| !self.mqtt.contains_key(&device)) {
             let line = match &spec.secure {
+                Secure::Mutual(cert, key) if spec.legacy_tls => {
+                    Line::connect_tls_legacy(&spec.host, spec.port, cert, key)?
+                }
                 Secure::Mutual(cert, key) => Line::connect_tls(&spec.host, spec.port, cert, key)?,
                 Secure::Server => Line::connect_secure(&spec.host, spec.port)?,
                 Secure::No => Line::connect(&spec.host, spec.port)?,
@@ -679,6 +691,24 @@ mod tests {
         (ck.cert.pem(), ck.key_pair.serialize_pem(), cert_der)
     }
 
+    /// The same, keyed with RSA.
+    ///
+    /// `generate_simple_self_signed` produces ECDSA, and the platform's certificate importer
+    /// refuses an ECDSA identity outright — "Unknown format in import" — so the legacy path
+    /// can only be exercised with the kind of key the hardware it exists for issues anyway.
+    /// See `make_identity`, which picks RSA for the same reason.
+    fn self_signed_rsa() -> (String, String, rustls_pki_types::CertificateDer<'static>) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "127.0.0.1");
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der().clone();
+        (cert.pem(), key.serialize_pem(), der)
+    }
+
     fn listen() -> (TcpListener, u16) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -823,6 +853,53 @@ tls = true
         // for a certificate nothing has is how a working device stops connecting.
         let alone = rt.add_device("test.paired_child", "Orphan").expect("another child");
         assert!(!wants_client_cert(&rt, alone));
+    }
+
+    /// The legacy stack carries a real session, not just a handshake.
+    ///
+    /// What it is *for* cannot be tested here — no server in this repository will speak the RSA
+    /// key-exchange suites, which is the whole reason the path exists — so this covers the part
+    /// that would rot without noticing: the plumbing under `Tls`, where a write, a read with a
+    /// deadline, and a drain all have to work against a stream that owns its own socket.
+    /// Reaching an IQ Panel's broker with it was verified by hand against the hardware.
+    #[test]
+    fn the_legacy_stack_carries_a_session() {
+        crypto_provider();
+        let (_server_cert_pem, server_key_pem, server_cert_der) = self_signed();
+        let (client_cert_pem, client_key_pem, client_cert_der) = self_signed_rsa();
+        let server_key_der =
+            <rustls_pki_types::PrivateKeyDer as rustls_pki_types::pem::PemObject>::from_pem_slice(
+                server_key_pem.as_bytes(),
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(client_cert_der).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        let (listener, port) = listen();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![server_cert_der], server_key_der)
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+            let mut buf = [0u8; 256];
+            let n = tls.read(&mut buf).unwrap_or(0);
+            if n > 0 {
+                tls.write_all(b"ok\n").unwrap();
+            }
+        });
+
+        let mut line =
+            Line::connect_tls_legacy("127.0.0.1", port, &client_cert_pem, &client_key_pem).unwrap();
+        line.send(b"hello\n").unwrap();
+        let reply = line.read_available(Duration::from_millis(1500));
+        assert!(reply.contains("ok"), "heard {reply:?}");
+        server.join().unwrap();
     }
 
     /// Presenting a client certificate is core's job — a bridge's authenticated port refuses
