@@ -4,8 +4,14 @@ import {
   actionsFor, commandsFor, type Link, type Source,
 } from "../../../lib/links";
 import {
-  ColorField, kelvinRange, LevelField, Segmented, type Color,
+  ColorField, kelvinRange, LevelField, Picker, Segmented, type Color,
 } from "../../../components/fields";
+
+/** Past this many choices a row of chips stops being a row: it wraps into ragged groups, each
+ *  with its own border, and the one that is selected is somewhere in the middle of them. A
+ *  colour bulb offers eight commands, which is the case `Picker` was written for — see its own
+ *  note about a television's inputs. Under it, chips are quicker and show every option at once. */
+const TOO_MANY_FOR_CHIPS = 5;
 
 /** What a line carries. Both ends are already drawn, so this asks only what the press does —
  *  which action of the key, and what to send. */
@@ -155,10 +161,15 @@ export function LinkSettings({ link, source, from, to, project, automations, roo
               ? <p className="hint" style={{ padding: 0 }}>
                   These loads have nothing in common to send.
                 </p>
-              : <Segmented label="Send" value={draft.command}
-                           onChange={(command) => set({ command, args: {} })}
-                           options={commands.map((c) => ({ id: c.name, label: c.title,
-                                                           hint: c.signature }))} />}
+              : commands.length >= TOO_MANY_FOR_CHIPS
+                ? <Picker value={draft.command} width={240}
+                          onChange={(command) => set({ command, args: {} })}
+                          options={commands.map((c) => ({ id: c.name, label: c.title,
+                                                          hint: c.signature }))} />
+                : <Segmented label="Send" value={draft.command}
+                             onChange={(command) => set({ command, args: {} })}
+                             options={commands.map((c) => ({ id: c.name, label: c.title,
+                                                             hint: c.signature }))} />}
           </div>
 
           {/* Whatever that command takes, drawn from its own declaration. The color field can
