@@ -899,16 +899,12 @@ pub fn host_record(port: u16) -> String {
 fn hostname() -> Option<String> {
     // 256 is the POSIX maximum plus room for the terminator; `gethostname` truncates rather than
     // failing on a longer one, which is fine — it is truncated again below.
-    let mut buffer = [0i8; 256];
+    let mut buffer = [0u8; 256];
     // SAFETY: the buffer outlives the call and its length is passed honestly.
-    if unsafe { libc::gethostname(buffer.as_mut_ptr(), buffer.len()) } != 0 {
+    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast::<libc::c_char>(), buffer.len()) } != 0 {
         return None;
     }
-    let bytes: Vec<u8> = buffer
-        .iter()
-        .take_while(|c| **c != 0)
-        .map(|c| *c as u8)
-        .collect();
+    let bytes: Vec<u8> = buffer.iter().take_while(|c| **c != 0).copied().collect();
     String::from_utf8(bytes).ok().filter(|h| !h.is_empty())
 }
 
