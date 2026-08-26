@@ -100,8 +100,12 @@ export async function commitGate(
   }
 }
 
-/** Every kind of line is drawn the same way, so which one this is comes from the sockets. */
-export async function connect(ctx: Edits, c: Connection) {
+/** Every kind of line is drawn the same way, so which one this is comes from the sockets.
+ *
+ *  Returns the button link it just made, when it made one, so the caller can open it. A cable
+ *  and a control binding carry nothing and return nothing — there is no question to ask about
+ *  them, which is the difference. */
+export async function connect(ctx: Edits, c: Connection): Promise<Link | undefined> {
   if (!c.sourceHandle || !c.targetHandle) return;
   const from = sourceOfHandle(c.sourceHandle);
   // A line into a gate, or out of one: the gate takes it and decides whether that finishes a
@@ -133,16 +137,25 @@ export async function connect(ctx: Edits, c: Connection) {
   }
 
   try {
-    let r: { error?: string };
+    let r: { error?: string; automation?: number };
     const to = targetOfHandle(c.targetHandle);
     if (from && to) {
-      // A new line toggles, which is what a button does when nobody has said otherwise;
-      // the rest is set by opening it. A room box says which command it is, so a line into
+      // A new line toggles, which is what a button does when nobody has said otherwise, and
+      // is a guess — so the line is saved and then handed back for its settings to be opened
+      // on the spot. Drawing a key onto a lamp is somebody saying "this does something to
+      // that"; *what* is the next thing they were going to say, and it used to mean finding
+      // the line again and clicking it. A room box says which command it is, so a line into
       // "all lights on" does that rather than whatever the room lists first.
       const fresh = newLink(from, to.target,
                             commandsFor(ctx.project, [to.target], ctx.roomCommands));
-      r = await saveLink(to.command ? { ...fresh, command: to.command } : fresh,
-                         sourceLabel(ctx.project, from));
+      const made = to.command ? { ...fresh, command: to.command } : fresh;
+      r = await saveLink(made, sourceLabel(ctx.project, from));
+      if (!r.error) {
+        await ctx.reload();
+        // With the id the save came back with: without one, opening it would write a second
+        // rule rather than settle the one just drawn.
+        return r.automation === undefined ? undefined : { ...made, id: r.automation };
+      }
     } else if (c.sourceHandle.startsWith("port-") && c.targetHandle.startsWith("ctl-")) {
       r = await api.wire(Number(c.target), Number(c.targetHandle.slice(4)),
                          Number(c.sourceHandle.slice(5)));

@@ -419,8 +419,6 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
     });
   }, [pending, write]);
 
-  const onConnect = useCallback(
-    (c: Connection) => void write((e) => connect(e, c)), [write]);
   const join = useCallback(
     (a: Socket, b: Socket, cut = false) => write((e) => joinSockets(e, a, b, cut)), [write]);
   const onDelete = useCallback(
@@ -431,6 +429,15 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
    *  screen. Signal and control lines carry nothing, so only a button line has anything to
    *  open. */
   const [editing, setEditing] = useState<Link | null>(null);
+  // A line drawn is half a sentence: this key does *something* to that lamp. What it does is
+  // the next thing somebody was going to say, and until this it meant finding the line again
+  // and clicking it — so a freshly drawn button link opens its own settings. Only a fresh one:
+  // `connect` returns nothing for a cable or a control binding, which carry no question.
+  const onConnect = useCallback((c: Connection) => void write(async (e) => {
+    const made = await connect(e, c);
+    if (made) setEditing(made);
+  }), [write]);
+
   const onEdgeClick = useCallback((_: unknown, edge: Edge) => {
     // What comes *out* of a gate is the line that sends something, so it opens the same way a
     // plain one does. The trigger and the conditions going in carry nothing to set.
