@@ -84,6 +84,9 @@ pub struct Io {
     /// bridge that reboots overnight must not leave the house deaf until somebody restarts the
     /// controller.
     reopen: BTreeMap<DeviceId, Vec<u8>>,
+    /// When each held line last carried anything, either way. What a declared `heartbeat` is
+    /// measured against — see `beat_quiet_lines`.
+    active: BTreeMap<DeviceId, std::time::Instant>,
     /// MQTT connections, held apart from `lines` for the same reason websockets are: the
     /// protocol owns the socket from the CONNECT onwards, and nothing above may write raw bytes
     /// to it.
@@ -325,6 +328,46 @@ impl Io {
             .collect()
     }
 
+    /// Held lines that have said nothing for longer than they are allowed to.
+    ///
+    /// `Instant::now()` is taken once and passed in, so every device in a round is judged
+    /// against the same moment rather than against how far down the list it is.
+    fn quiet_lines(&self, now: std::time::Instant) -> Vec<(DeviceId, Duration)> {
+        self.lines
+            .keys()
+            .copied()
+            // How long, not whether: the interval is per connection and lives in the manifest,
+            // which this side cannot reach. The caller has the runtime and decides.
+            .map(|device| {
+                let idle = self
+                    .active
+                    .get(&device)
+                    .map_or(Duration::ZERO, |last| now.duration_since(*last));
+                (device, idle)
+            })
+            .collect()
+    }
+
+    /// Write a heartbeat down one line, if it is still there. A failure drops it, which is
+    /// what makes the next `dropped_streams` dial it again — the beat that fails is itself the
+    /// discovery that the far side has gone.
+    fn beat(&mut self, device: DeviceId, payload: &str) {
+        let mut data = payload.to_string();
+        if !data.ends_with('\n') {
+            data.push('\n');
+        }
+        let Some(line) = self.lines.get_mut(&device) else {
+            return;
+        };
+        if let Err(e) = line.send(data.as_bytes()) {
+            tracing::debug!(device, "heartbeat failed, dropping the line: {e}");
+            self.lines.remove(&device);
+            self.active.remove(&device);
+            return;
+        }
+        self.active.insert(device, std::time::Instant::now());
+    }
+
     /// Whether a redialled connection needs its driver asked again what it wants on it.
     ///
     /// A stream or a websocket does not: the stored request *is* the subscription, replaying it
@@ -477,8 +520,10 @@ impl Io {
             .ok_or_else(|| "connection lost".to_string())?;
         if let Err(e) = line.send(data) {
             self.lines.remove(&device); // force a reconnect next time
+            self.active.remove(&device);
             return Err(e);
         }
+        self.active.insert(device, std::time::Instant::now());
 
         // A framed protocol reads bytes and frames them itself. Going through the text path
         // would do two things to it, either of which is fatal: `read_line` cuts a frame at the
@@ -663,6 +708,9 @@ impl Io {
                 continue;
             };
             let data = line.read_available(Duration::from_millis(50));
+            if !data.is_empty() {
+                self.active.insert(device, std::time::Instant::now());
+            }
             // Dropped rather than left half-open, so `dropped_streams` dials it again — the
             // same thing the websocket loop above does, and the thing this one never did.
             //
@@ -987,6 +1035,55 @@ tls = true
         assert!(line.read_available(Duration::from_millis(20)).is_empty());
     }
 
+    /// The same question of a TLS line, which is the one that matters: a LEAP bridge is the
+    /// device this was written for, and rustls buffers records of its own, so "the socket has
+    /// nothing on it" and "the connection has nothing for you" are not the same sentence.
+    #[test]
+    fn a_live_tls_line_does_not_report_itself_closed() {
+        crypto_provider();
+        let (_cert_pem, key_pem, cert_der) = self_signed();
+        let key_der =
+            <rustls_pki_types::PrivateKeyDer as rustls_pki_types::pem::PemObject>::from_pem_slice(
+                key_pem.as_bytes(),
+            )
+            .unwrap();
+        let (listener, port) = listen();
+        let hang_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiting = hang_up.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+            tls.write_all(b"hello\n").unwrap();
+            tls.flush().unwrap();
+            while !waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let mut line = Line::connect_secure("127.0.0.1", port).unwrap();
+        assert!(line.read_available(Duration::from_millis(1500)).contains("hello"));
+        // Quiet, repeatedly. This is the loop `listen` runs, and a false positive here is a
+        // reconnect every few seconds for ever.
+        for round in 0..5 {
+            assert!(line.read_available(Duration::from_millis(20)).is_empty());
+            assert!(!line.is_closed(), "a live TLS line called itself closed on round {round}");
+        }
+
+        hang_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !line.is_closed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(line.is_closed(), "and says so once the far side has gone");
+    }
+
     /// Presenting a client certificate is core's job — a bridge's authenticated port refuses
     /// the handshake without one, and that is transport, not protocol.
     #[test]
@@ -1034,6 +1131,10 @@ tls = true
 // ---------------------------------------------------------------------------------------
 // The pump
 // ---------------------------------------------------------------------------------------
+
+/// How long a held connection may be quiet before its declared heartbeat is sent, when the
+/// manifest does not say. Well inside the patience of everything that has needed one so far.
+const HEARTBEAT_SECS: u32 = 60;
 
 /// One level of chaining per round. A driver that answers its own request forever is a bug,
 /// not a workload — see `tests/pump.rs`.
@@ -1665,6 +1766,31 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
             if let Err(e) = rt.lock().bind_device(device) {
                 tracing::warn!(device, "re-binding after a redial: {e}");
             }
+        }
+    }
+
+    // Anything holding a connection that has gone quiet gets whatever its manifest says to
+    // say. A device that hangs up on an idle client is common and is not a fault — a Caséta
+    // bridge does it within minutes — and the redial that follows costs every push that
+    // happened in between. See `ControlDecl::heartbeat`.
+    let quiet = io.lock().quiet_lines(std::time::Instant::now());
+    let beats: Vec<(DeviceId, String)> = {
+        let rt = rt.lock();
+        quiet
+            .into_iter()
+            .filter_map(|(device, idle)| {
+                let control = transport_for(&rt, device)?;
+                let payload = control.heartbeat.clone()?;
+                let every =
+                    Duration::from_secs(u64::from(control.heartbeat_secs.unwrap_or(HEARTBEAT_SECS)));
+                (idle >= every).then_some((device, payload))
+            })
+            .collect()
+    };
+    if !beats.is_empty() {
+        let mut io = io.lock();
+        for (device, payload) in beats {
+            io.beat(device, &payload);
         }
     }
 
