@@ -18,6 +18,7 @@ import {
 import { CONTROL_PROXIES, roomName, sourceEdges } from "../../../lib/project";
 import { grid, type Spot } from "../../../lib/layout";
 import { gateEdgeId, roomKey, splitRoomKey, targetTag } from "./handles";
+import { joined } from "./scope";
 import { liveSignals } from "./live";
 import { termLabel, type DeviceData, type Socket } from "./sockets";
 
@@ -352,39 +353,6 @@ export function buildGraph({
   }
 
   return { nodes: [...nodes, ...roomNodes, ...gateNodes], edges };
-}
-
-/** Could a line ever run between these two?
- *
- *  The test is about *ends*, not about what is already drawn: a receiver and a television are
- *  compatible because one has an HDMI output and the other an HDMI input, whether or not a
- *  cable has been run. Anything already joined is compatible by definition — including a line
- *  drawn before somebody edited a manifest, which should not vanish from the picture just
- *  because the two ends stopped matching.
- */
-export function joined(
-  project: Project, wiring: Wiring, links: Link[], a: number, b: number,
-): boolean {
-  if (a === b) return true;
-  return wiring.signal_links.some((l) =>
-      (l.from_device === a && l.to_device === b) || (l.from_device === b && l.to_device === a))
-    || wiring.control_links.some((l) => {
-      const owner = project.devices.find((d) => d.bindings.some((x) => x.id === l.to))?.id;
-      return (l.device === a && owner === b) || (l.device === b && owner === a);
-    })
-    || links.some((l) => {
-      const from = project.devices
-        .find((d) => d.bindings.some((x) => x.id === l.source.binding))?.id;
-      const has = (id: number, binding: number) =>
-        !!project.devices.find((d) => d.id === id)?.bindings.some((x) => x.id === binding);
-      const drives = (id: number) => l.targets.some((t) => t.kind === "binding"
-        && has(id, t.id));
-      // A device that only supplies a condition is part of this line too — leave it out and
-      // the gate has a line coming into it from nowhere.
-      const asks = (id: number) => (l.gate?.terms ?? []).some((t) => has(id, t.binding));
-      return (from === a && (drives(b) || asks(b)))
-        || (from === b && (drives(a) || asks(a)));
-    });
 }
 
 /** Could a line ever run between these two? Used to tell somebody a device they are about to

@@ -14,8 +14,9 @@ import { useHouseEvents } from "../../../lib/ui";
 import {
   canSource, cutLink, linksOf, saveLink, type Link,
 } from "../../../lib/links";
-import { loadName, roomOf } from "../../../lib/project";
-import { buildGraph, compatible, joined, type PendingGate, type Wiring } from "./build";
+import { loadName } from "../../../lib/project";
+import { buildGraph, compatible, type PendingGate, type Wiring } from "./build";
+import { inRoom, joined } from "./scope";
 import { readGateEdge, roomKey } from "./handles";
 import {
   commitGate, connect, deleteSelection, editGate, joinSockets, type Edits,
@@ -253,13 +254,9 @@ export function ConnectionsGraph({ project, focus, room, onAddDriver }: {
   const inScope = useCallback((id: number) => {
     if (added.has(id)) return true;
     if (focus) return id === focus.id || (!!wiring && joined(project, wiring, links, focus.id, id));
-    if (room) {
-      // A room's drawing starts as what is actually wired in it — the rest is added by hand
-      // like anywhere else.
-      const mine = roomOf(project, project.devices.find((d) => d.id === id))?.id === room.id;
-      return mine && !!wiring && project.devices.some((d) =>
-        d.id !== id && joined(project, wiring, links, id, d.id));
-    }
+    // A room's drawing starts as what is actually wired in it — the rest is added by hand
+    // like anywhere else. See `inRoom` for what "wired in it" leaves out.
+    if (room) return !!wiring && inRoom(project, wiring, links, room.id, id);
     return false;
   }, [focus, room, project, wiring, links, added]);
 

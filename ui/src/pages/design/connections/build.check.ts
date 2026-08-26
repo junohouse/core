@@ -6,8 +6,10 @@
 
 import assert from "node:assert/strict";
 import type { Device, Project } from "../../../api/types.ts";
+import type { Link } from "../../../lib/links.ts";
 import { liveSignals } from "./live.ts";
 import type { Wiring } from "./build.ts";
+import { inRoom } from "./scope.ts";
 
 const device = (id: number, name: string, values: Record<string, unknown>): Device => ({
   id, name, bindings: [{ id: id * 10, name, kind: "tv", state: "", values }],
@@ -61,5 +63,50 @@ const bare = { devices: [
   device(4, "Television", { on: true, connection: 209 }),
 ] } as unknown as Project;
 assert.deepEqual([...liveSignals(bare, wiring)], []);
+
+/** A room's drawing: the kitchen keypad drives the den lamp, and the den keypad drives it too.
+ *
+ *  ┌ Kitchen ┐        ┌──── Den ────┐
+ *  │ keypad 1├───────▶│ lamp 3      │
+ *  └─────────┘  ┌────▶│             │
+ *    ┌ Den ─────┴┐    └─────────────┘
+ *    │ keypad 2  │
+ *    └───────────┘
+ */
+const house = {
+  rooms: [
+    { id: 1, title: "Kitchen", bindings: [10] },
+    { id: 2, title: "Den", bindings: [20, 30] },
+  ],
+  devices: [
+    { id: 1, name: "Kitchen keypad", bindings: [{ id: 10, kind: "keypad" }] },
+    { id: 2, name: "Den keypad", bindings: [{ id: 20, kind: "keypad" }] },
+    { id: 3, name: "Den lamp", bindings: [{ id: 30, kind: "light" }] },
+  ],
+} as unknown as Project;
+
+const link = (binding: number, target: number): Link => ({
+  source: { kind: "key", binding, key: 1, action: "press" },
+  command: "toggle", args: {}, targets: [{ kind: "binding", id: target }],
+});
+const unwired: Wiring = { devices: [], control_links: [], signal_links: [], layout: {} };
+
+// Both ends in the den: both are on the den's drawing.
+const inside = [link(20, 30)];
+assert.equal(inRoom(house, unwired, inside, 2, 2), true);
+assert.equal(inRoom(house, unwired, inside, 2, 3), true);
+
+// Driven from the kitchen instead, the lamp is a box with no line reaching it — the keypad
+// holding the other end is on the kitchen's drawing. Neither room draws half a line.
+const across = [link(10, 30)];
+assert.equal(inRoom(house, unwired, across, 2, 3), false);
+assert.equal(inRoom(house, unwired, across, 1, 1), false);
+
+// A lamp on a relay in a rack somewhere else stays: `buildGraph` draws the rack with it.
+const racked: Wiring = { ...unwired, control_links: [{ device: 3, control: 30, to: 99 }] };
+assert.equal(inRoom(house, racked, across, 2, 3), true);
+
+// And a device is never on another room's drawing, however it is wired.
+assert.equal(inRoom(house, racked, inside, 1, 3), false);
 
 console.log("build.check: ok");

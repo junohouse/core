@@ -54,6 +54,7 @@ pages/design/     System Design — the tree, the properties, the catalog
 pages/design/connections/
   ConnectionsGraph.tsx  state, gestures and the canvas itself
   build.ts          project + wiring → boxes and lines
+  scope.ts          who belongs on a drawing, and what can join what
   edits.ts          what a gesture writes back
   sockets.ts        what a box is made of, and what can join what
   handles.ts        the ids React Flow carries, and how to read them back
