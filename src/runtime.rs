@@ -3047,7 +3047,6 @@ impl Runtime {
             // Resolved, not the device's own: a hop behind a bridge keeps only its own id, and
             // the address it is reached on lives on the bridge.
             "property" => self
-                .project
                 .resolved_properties(device)
                 .get(path)
                 .cloned()
@@ -3510,7 +3509,6 @@ impl Runtime {
             .into_iter()
             .filter_map(|device| {
                 let seconds = self
-                    .project
                     .resolved_properties(device)
                     .get("Poll interval")
                     .and_then(Value::as_u64)
@@ -3746,9 +3744,43 @@ impl Runtime {
         }
     }
 
+    /// What a device's properties resolve to: its own, its bridge's, and its manifest's defaults.
+    ///
+    /// The last of those is why this exists rather than `Project::resolved_properties` being
+    /// used everywhere. `Project::install` seeds a manifest's defaults onto a device *at the
+    /// moment it is added*, so a property the manifest grows afterwards lands on new devices and
+    /// on no existing one — for ever, because nothing goes back.
+    ///
+    /// That is not a small gap. `Poll interval` is how a driver asks core to re-run `on_bind`,
+    /// which is the only way a television that pushes nothing is ever asked where it stands
+    /// again. Adding it to a manifest changed nothing for any set already in a house: they were
+    /// read once at start-up and then believed for ever, so a television turned on with its own
+    /// remote stayed "off" in every screen in the house while somebody stood in front of it.
+    ///
+    /// Read rather than written, deliberately. Backfilling the project on load is a migration,
+    /// and the rule here is that a saved house is not rewritten behind somebody's back — see
+    /// CLAUDE.md. A default is a thing a manifest *means*, not a value a device has to store,
+    /// and resolving it at the point of use makes an old device and a new one behave the same
+    /// without either of them being edited.
+    pub fn resolved_properties(&self, device: DeviceId) -> BTreeMap<String, Value> {
+        let mut out: BTreeMap<String, Value> = self
+            .manifest_of(device)
+            .map(|m| {
+                m.property
+                    .iter()
+                    .filter_map(|p| p.default.clone().map(|d| (p.name.clone(), d)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Underneath, so anything actually set — on the device or inherited from its bridge —
+        // wins. A default is only ever the answer where nobody has given one.
+        out.extend(self.project.resolved_properties(device));
+        out
+    }
+
     /// Rebuild a device's instance properties from the project, parent included.
     pub(crate) fn refresh_properties(&mut self, device: DeviceId) {
-        let resolved = self.project.resolved_properties(device);
+        let resolved = self.resolved_properties(device);
         if let Some(inst) = self.instances.get_mut(&device) {
             inst.properties = resolved;
         }

@@ -9879,7 +9879,10 @@ fn missing_setup(rt: &Runtime, device: &crate::house::project::Device) -> Vec<St
     let Some(manifest) = rt.manifest_of(device.id) else {
         return Vec::new();
     };
-    let answered = rt.project.resolved_properties(device.id);
+    // Through the runtime, so a manifest default counts as answered: a property added to a
+    // driver after a device was adopted is never stored on it, and reading only what is stored
+    // marks every existing device unfinished for a question its own manifest answers.
+    let answered = rt.resolved_properties(device.id);
     // Only what this device's own way in needs. A panel on the security protocol is not
     // unfinished for want of a client certificate it will never present, and flagging it would
     // hang a warning off the tree that nobody can clear.
