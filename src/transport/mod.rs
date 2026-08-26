@@ -84,6 +84,12 @@ pub struct Io {
     /// bridge that reboots overnight must not leave the house deaf until somebody restarts the
     /// controller.
     reopen: BTreeMap<DeviceId, Vec<u8>>,
+    /// Whose socket each device actually speaks over.
+    ///
+    /// Its own, normally. A child of a bridge that dials the same address and port speaks over
+    /// the bridge's — see `speaks_through`. Kept here rather than recomputed because
+    /// `send_and_hear` deliberately has no runtime to ask.
+    speaks_via: BTreeMap<DeviceId, DeviceId>,
     /// When each held line last carried anything, either way. What a declared `heartbeat` is
     /// measured against — see `beat_quiet_lines`.
     active: BTreeMap<DeviceId, std::time::Instant>,
@@ -382,6 +388,56 @@ impl Io {
         self.active.insert(device, std::time::Instant::now());
     }
 
+    /// Whose socket a device speaks over, remembering the answer.
+    ///
+    /// Everything behind one bridge shares an address and a port, and core held one connection
+    /// per *device* — so a Caséta bridge with a dimmer, three Picos and a shade behind it was
+    /// six connections to the same socket. That bridge stops accepting them at nine, measured:
+    /// the tenth is reset. A house of any size simply had devices that never connected, in
+    /// silence, because nothing in a controller counts other people's file descriptors.
+    ///
+    /// So a child whose parent already holds a line to the same place speaks over that one.
+    /// Reading is already shared — `also_behind` hands a frame to every device behind the one
+    /// that received it, which is how a Hue bulb and a Caséta dimmer have always heard their
+    /// bridge — and this is the writing half of the same arrangement.
+    ///
+    /// Only when the endpoint genuinely matches. A child reached somewhere else is a child with
+    /// its own socket, and a parent that holds none leaves everything exactly as it was.
+    fn speaks_through(&mut self, rt: &Runtime, device: DeviceId) -> DeviceId {
+        let Some(parent) = rt.project.device(device).and_then(|d| d.parent) else {
+            return device;
+        };
+        // Read off the project rather than off whichever socket happens to exist yet. A bridge
+        // and its children are bound in the same round, and every spec in a round is resolved
+        // before any of them runs — so asking "does the parent hold a line" answers no for all
+        // of them and every device opens its own, which is the bug this exists to fix.
+        let parents_own = rt
+            .connection_of(parent)
+            .filter(|c| c.kind.is_dialled())
+            .is_some();
+        let same_place = parents_own
+            && address_of(rt, device) == address_of(rt, parent)
+            && declared_port(rt, device) == declared_port(rt, parent);
+        if !same_place {
+            return device;
+        }
+        self.speaks_via.insert(device, parent);
+        parent
+    }
+
+    /// Everything that speaks over this device's socket, including itself. What has to be told
+    /// again after a redial: a child's subscriptions went out on that connection too.
+    fn speaking_through(&self, owner: DeviceId) -> Vec<DeviceId> {
+        std::iter::once(owner)
+            .chain(
+                self.speaks_via
+                    .iter()
+                    .filter(|(_, via)| **via == owner)
+                    .map(|(device, _)| *device),
+            )
+            .collect()
+    }
+
     /// Whether a redialled connection needs its driver asked again what it wants on it.
     ///
     /// A stream or a websocket does not: the stored request *is* the subscription, replaying it
@@ -415,7 +471,10 @@ impl Io {
     /// Everything a held connection needs in order to be opened, read out of the project
     /// while the runtime lock is held — so that opening it does not need the runtime, and the
     /// lock can be dropped before anything touches a socket.
-    fn spec_for(&self, rt: &Runtime, device: DeviceId) -> Result<Option<LineSpec>, String> {
+    fn spec_for(&mut self, rt: &Runtime, device: DeviceId) -> Result<Option<LineSpec>, String> {
+        // Whose socket this is, decided while the runtime is here to be asked and remembered
+        // for the writes that follow — see `speaks_via`.
+        let device = self.speaks_through(rt, device);
         if self.lines.contains_key(&device)
             || self.sockets.contains_key(&device)
             || self.mqtt.contains_key(&device)
@@ -472,6 +531,9 @@ impl Io {
         spec: Option<LineSpec>,
         data: &[u8],
     ) -> Result<Vec<Args>, String> {
+        // Whose socket, resolved when the spec was — this has no runtime to ask, which is the
+        // whole reason `speaks_via` is remembered rather than recomputed.
+        let device = self.speaks_via.get(&device).copied().unwrap_or(device);
         let text = String::from_utf8_lossy(data).into_owned();
 
         // Already a websocket: this is a message, not bytes to write. The protocol owns the
@@ -1353,7 +1415,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // is cheap to hold, so that opening the socket below does not need it.
         let specs: Vec<Result<Option<LineSpec>, String>> = {
             let rt = rt.lock();
-            let io = io.lock();
+            let mut io = io.lock();
             writes
                 .iter()
                 .map(|(device, _)| io.spec_for(&rt, *device))
@@ -1364,7 +1426,7 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
         // emulating a particular client has to say which.
         let mqtt_specs: Vec<(Result<Option<LineSpec>, String>, String)> = {
             let rt = rt.lock();
-            let io = io.lock();
+            let mut io = io.lock();
             says.iter()
                 .map(|(device, _, _)| {
                     let id = rt
@@ -1611,7 +1673,7 @@ fn hear_mqtt(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
     if !dropped.is_empty() {
         let specs: Vec<(DeviceId, Result<Option<LineSpec>, String>, String)> = {
             let rt = rt.lock();
-            let io = io.lock();
+            let mut io = io.lock();
             dropped
                 .into_iter()
                 .map(|d| {
@@ -1831,7 +1893,7 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
     if !dropped.is_empty() {
         let specs: Vec<(DeviceId, Option<LineSpec>)> = {
             let rt = rt.lock();
-            let io = io.lock();
+            let mut io = io.lock();
             dropped
                 .into_iter()
                 .map(|d| (d, io.spec_for(&rt, d).ok().flatten()))
@@ -1849,7 +1911,10 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
                     continue;
                 }
                 if io.rebind_after_redial(device) {
-                    rebind.push(device);
+                    // Everything that speaks over this socket, not only the device that owns
+                    // it. A bridge's children put their subscriptions on this connection too,
+                    // and a redial that only asked the bridge would leave them deaf.
+                    rebind.extend(io.speaking_through(device));
                 }
             }
         }
