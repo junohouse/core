@@ -215,18 +215,21 @@ export function summarize(l: Link, commands: Command[] = []): string {
   return `${action} · ${what}`;
 }
 
-/** The same, for a line on a canvas — where a link that carries no argument says nothing.
+/** The same, for a line on a canvas.
  *
- *  "Press · 60%" earns its place: the level is the only thing about that line not already
- *  drawn, and it is the reason the same key can run to the same lamp twice. A button that
- *  fires `all_lights_off` carries nothing to set, so its summary is a restatement of a line
- *  that is already pointing at the room — the label sat there implying there was something to
- *  read. Nothing to say, so nothing said.
+ *  What the press sends, because the drawing does not say it anywhere else: three keys of a
+ *  Pico running into one dimmer are three identical curves, and which of them is on, off and
+ *  toggle is the whole question somebody has in front of that picture. The argument comes with
+ *  it when there is one — "Press · 60%" is why the same key can run to the same lamp twice.
  *
- *  The link's *name*, which is what an automation is found by in a list of forty, still comes
- *  from `summarize` — an unnamed rule is a different problem from an over-labelled line. */
+ *  A line into a room is the exception: the box it lands on is already "Cinema · all lights
+ *  on", so the label would be reading it back. Unless it carries an argument, which the box
+ *  does not show.
+ */
 export function labelFor(l: Link, commands: Command[] = []): string {
-  return Object.keys(l.args ?? {}).length > 0 ? summarize(l, commands) : "";
+  const carries = Object.keys(l.args ?? {}).length > 0;
+  const toRooms = l.targets.length > 0 && l.targets.every((t) => t.kind === "room");
+  return !carries && toRooms ? "" : summarize(l, commands);
 }
 
 /** The rule a link is: one trigger, one action per thing it drives. */

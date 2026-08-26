@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Automation, Binding, Command, Project } from "../../../api";
 import {
   actionsFor, commandsFor, type Link, type Source,
@@ -122,6 +122,23 @@ export function LinkSettings({ link, source, from, to, project, automations, roo
 }) {
   const [draft, setDraft] = useState<Link>(link);
   const set = (patch: Partial<Link>) => setDraft({ ...draft, ...patch });
+
+  // Backspace or Delete cuts the line, the way it does on the canvas behind this. The dialog
+  // holds focus while it is open, so React Flow's own delete key never reaches it and the only
+  // way out was the button — a step nobody expects after selecting a line and reaching for the
+  // key. Not while somebody is typing: in a field those keys are for the field.
+  useEffect(() => {
+    if (link.id === undefined) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Backspace" && e.key !== "Delete") return;
+      const el = e.target as HTMLElement | null;
+      if (el?.tagName === "INPUT" || el?.tagName === "TEXTAREA" || el?.isContentEditable) return;
+      e.preventDefault();
+      onCut();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [link.id, onCut]);
   const actions = actionsFor(source);
   // What the far end can actually be asked — see `commandsFor`.
   const commands = commandsFor(project, draft.targets, roomCommands);
@@ -188,7 +205,8 @@ export function LinkSettings({ link, source, from, to, project, automations, roo
 
           <div className="wiz-foot">
             {link.id !== undefined && (
-              <button className="act danger skip" onClick={onCut}>Cut</button>
+              <button className="act danger skip" onClick={onCut}
+                      title="Cut this line — or press Delete">Cut</button>
             )}
             <button className="act" onClick={onClose}>Cancel</button>
             <button className="act primary" onClick={() => onSave(draft)}>Save</button>
