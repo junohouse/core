@@ -549,6 +549,13 @@ pub struct Runtime {
     /// cannot stall a command, and every path (voice, UI, a rule firing) gets its I/O
     /// performed without having to remember to ask.
     outbox: Vec<Event>,
+    /// Wake-ups a driver asked for, by device and by the driver's own note. See
+    /// [`Runtime::tick_wakeups`] and [`driver_sdk::HostCall::After`].
+    ///
+    /// Keyed on the note as well as the device so that one driver can have several clocks
+    /// running — a keypad with two keys down has two — while asking again with the same note
+    /// moves that one rather than queuing another.
+    wakeups: BTreeMap<(DeviceId, String), std::time::Instant>,
     /// When each polled device is next due. See [`Runtime::poll_due`].
     next_poll: BTreeMap<DeviceId, std::time::Instant>,
     /// Devices the controller could not reach, and when it noticed.
@@ -836,6 +843,7 @@ impl Runtime {
             next_session: 0,
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
+            wakeups: BTreeMap::new(),
             rebind_at: BTreeMap::new(),
             unreachable_since: BTreeMap::new(),
             poll_misses: BTreeMap::new(),
@@ -3484,6 +3492,42 @@ impl Runtime {
         for (at, _) in self.rebind_at.values_mut() {
             *at = now;
         }
+    }
+
+    /// Wake whatever asked to be woken, and is due.
+    ///
+    /// Driven from the same fifty-millisecond tick as the schedules, which is the resolution a
+    /// driver gets and is stated as such on [`driver_sdk::HostCall::After`]: this is for
+    /// human-scale timing — how long a button has been down — and not for anything that would
+    /// notice the difference.
+    pub fn tick_wakeups(&mut self) -> Vec<Event> {
+        let now = std::time::Instant::now();
+        let mut due: Vec<(DeviceId, String)> = self
+            .wakeups
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|((device, note), _)| (*device, note.clone()))
+            .collect();
+        // A stable order, so two keys coming due in the same tick are always resolved the same
+        // way rather than by however the map happened to be walked.
+        due.sort();
+
+        let mut events = Vec::new();
+        for (device, note) in due {
+            self.wakeups.remove(&(device, note.clone()));
+            let mut args = Args::new();
+            args.insert("note".into(), Value::String(note));
+            // Through the same path a frame takes. A wake-up is the house speaking for itself
+            // in exactly the way a sensor tripping is: nobody asked for it now.
+            match self.deliver(device, "timer", &args) {
+                Ok(more) => events.extend(more),
+                // A device removed while its clock was running. Not worth a warning: forgetting
+                // the device is what cancelled the timer, and saying so twice helps nobody.
+                Err(DispatchError::NoDriver(_)) => {}
+                Err(e) => tracing::warn!(device, "waking a driver: {e:?}"),
+            }
+        }
+        events
     }
 
     /// Re-bind every device whose poll interval has come due.
@@ -6452,6 +6496,14 @@ impl Runtime {
                     };
                     self.outbox.push(e.clone());
                     events.push(e);
+                }
+                HostCall::After { ms, note } => {
+                    // In-memory and not persisted, deliberately. A wake-up is about something
+                    // happening right now — a thumb on a button — and a controller that
+                    // restarts has forgotten the press along with the timer.
+                    let at = std::time::Instant::now()
+                        + std::time::Duration::from_millis(u64::from(ms));
+                    self.wakeups.insert((device, note), at);
                 }
                 HostCall::Wol { mac } => {
                     let e = Event::Wol { device, mac };

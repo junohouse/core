@@ -1384,6 +1384,9 @@ fn housekeeping_loop(
             // And one waiting for a room to stay empty has nothing to wait for but the room
             // staying empty.
             rt.tick_timers();
+            // A driver that asked to be woken — how long a keypad button has been held is a
+            // question no driver can answer on its own. See `HostCall::After`.
+            rt.tick_wakeups();
             // A person-requested one-shot action has the same clock owner, but is durable and
             // deliberately not represented as a standing automation.
             let scheduled_changed = rt.tick_scheduled_actions() | rt.tick_scheduled_tasks();
