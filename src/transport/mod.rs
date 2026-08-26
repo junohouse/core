@@ -1380,7 +1380,29 @@ pub fn pump(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) -> Ve
                     }
                 }
                 Err(e) => {
-                    problems.push(Problem::of(device, format!("{url}: {e}")));
+                    // `Http::request` already names the URL in its error, so adding it again
+                    // here is what produced log lines carrying the same address three times.
+                    problems.push(Problem::of(device, e.clone()));
+
+                    // Tell the driver. A request that failed at the transport used to reach it
+                    // as nothing at all — only a line in the log — which leaves a driver that
+                    // tracks a request in flight waiting for a reply that will never come. The
+                    // KLAP session in `tapo` is the case that showed it: a connection reset left
+                    // the session marked live and the command stranded until the next poll
+                    // happened to reset it, which is why a dimmer that failed at 23:54 came back
+                    // exactly thirty seconds later and not before.
+                    //
+                    // `status: 0` and a reason, which is precisely what `SetupStep::Fetch`
+                    // already hands a setup flow — "a failed request is data, not a crash". The
+                    // runtime path simply never agreed with it. Every driver already guards on
+                    // `body` being absent, so one arriving with none is a no-op for anything
+                    // that does not care.
+                    let mut args = Args::new();
+                    args.insert("status".into(), json!(0));
+                    args.insert("error".into(), json!(e));
+                    args.insert("url".into(), json!(url));
+                    args.insert("method".into(), json!(method));
+                    replies.push((device, "http_response", args));
                     // Refused, timed out, no route: the device is not there. Most drivers have
                     // no `online` key of their own, so without this a television unplugged at
                     // the wall goes on reading exactly like one that is switched off.

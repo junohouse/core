@@ -402,3 +402,101 @@ fn a_transport_problem_is_filed_under_the_device_s_driver() {
     );
     assert_eq!(newest[0].device, Some(device));
 }
+
+/// A request that fails at the transport reaches the driver, rather than only the log.
+///
+/// This used to be a silent hole. A connection reset, a refused port, a lost route: the driver
+/// was told nothing at all, so anything tracking a request in flight went on waiting for a
+/// reply that would never arrive. `tapo`'s KLAP session is the case that showed it — a reset
+/// left the session marked live and the command stranded until the next poll happened to clear
+/// it, which is why a dimmer that failed came back exactly one poll interval later and never
+/// sooner.
+///
+/// `SetupStep::Fetch` already worked this way ("a failed request is data, not a crash"); the
+/// runtime path simply never agreed with it.
+#[test]
+fn a_request_that_could_not_be_made_is_reported_to_the_driver() {
+    /// Answers its command with a request to a port nothing is listening on, and records what
+    /// it is told about the attempt.
+    struct Doomed {
+        port: u16,
+        heard: Arc<Mutex<Vec<(u64, String)>>>,
+    }
+
+    impl DriverModule for Doomed {
+        fn on_command(
+            &self,
+            _inst: &mut Instance,
+            _proxy: LocalId,
+            _cmd: &str,
+            _args: &Args,
+        ) -> Vec<HostCall> {
+            vec![HostCall::Http(junod::driver::host::HttpRequest {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:{}/gone", self.port),
+                headers: Vec::new(),
+                body: None,
+                ..Default::default()
+            })]
+        }
+
+        fn on_event(
+            &self,
+            _inst: &mut Instance,
+            _control: LocalId,
+            note: &str,
+            args: &Args,
+        ) -> Vec<HostCall> {
+            if note == "http_response" {
+                self.heard.lock().push((
+                    args.get("status").and_then(|v| v.as_u64()).unwrap_or(999),
+                    args.get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                ));
+            }
+            Vec::new()
+        }
+    }
+
+    // A port that was bound and then released, so connecting to it is refused rather than
+    // hanging on a firewall somewhere.
+    let dead = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = dead.local_addr().unwrap().port();
+    drop(dead);
+
+    let heard: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.load_driver(
+        Manifest::parse(CHAINER).unwrap(),
+        Arc::new(Doomed {
+            port,
+            heard: Arc::clone(&heard),
+        }),
+    )
+    .unwrap();
+    let device = rt.add_device("test.chainer", "Chainer").unwrap();
+    let binding = rt.project.binding_of(device, 1).unwrap();
+    rt.command(binding, "on", &Args::new()).expect("dispatched");
+
+    let rt = Mutex::new(rt);
+    let io = Mutex::new(junod::transport::Io::new());
+    let problems = junod::transport::pump(&rt, &io);
+
+    let told = heard.lock().clone();
+    assert_eq!(told.len(), 1, "the driver has to be told exactly once: {told:?}");
+    assert_eq!(told[0].0, 0, "status 0 is `it never got there`, not an answer");
+    assert!(told[0].1.ends_with("/gone"), "and which request it was: {:?}", told[0].1);
+
+    // Still a problem in the log — being told is in addition to that, not instead of it.
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    // And the address appears once. It used to be named by every layer that touched the error
+    // on the way up, so one failure read as the same URL three times over.
+    let complaint = format!("{:?}", problems[0]);
+    assert_eq!(
+        complaint.matches(&format!("127.0.0.1:{port}")).count(),
+        1,
+        "the address should be named once: {complaint}"
+    );
+}
