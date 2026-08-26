@@ -325,6 +325,22 @@ impl Io {
             .collect()
     }
 
+    /// Whether a redialled connection needs its driver asked again what it wants on it.
+    ///
+    /// A stream or a websocket does not: the stored request *is* the subscription, replaying it
+    /// is the whole reconnect, and sending a handshake down a socket that has already performed
+    /// one writes it as a message.
+    ///
+    /// A plain held line does, and this is the case that was broken. Only the last thing a
+    /// driver wrote is remembered — see `reopen` — which assumes a driver establishes itself in
+    /// one write. A Caséta Pico establishes itself in five, one `SubscribeRequest` per button,
+    /// so a redial brought back the last button and silently dropped the other four. Nothing
+    /// noticed, because a connection that is up and carrying nothing looks exactly like a
+    /// connection that is up.
+    fn rebind_after_redial(&self, device: DeviceId) -> bool {
+        self.lines.contains_key(&device) && !self.streams.contains_key(&device)
+    }
+
     /// Dial a dropped stream again and ask for it exactly as the driver first did.
     fn reopen_stream(&mut self, device: DeviceId, spec: Option<LineSpec>) -> Result<(), String> {
         let Some(request) = self.reopen.get(&device).cloned() else {
@@ -1526,10 +1542,29 @@ pub fn listen(rt: &parking_lot::Mutex<Runtime>, io: &parking_lot::Mutex<Io>) {
                 .map(|d| (d, io.spec_for(&rt, d).ok().flatten()))
                 .collect()
         };
-        let mut io = io.lock();
-        for (device, spec) in specs {
-            if let Err(e) = io.reopen_stream(device, spec) {
-                tracing::warn!(device, "reopening the event stream: {e}");
+        // Which of them will need `on_bind` running again once the socket is back. Collected
+        // rather than done here: `bind_device` takes the runtime lock, and holding this one
+        // across it is the freeze this whole module exists to avoid.
+        let mut rebind = Vec::new();
+        {
+            let mut io = io.lock();
+            for (device, spec) in specs {
+                if let Err(e) = io.reopen_stream(device, spec) {
+                    tracing::warn!(device, "reopening the event stream: {e}");
+                    continue;
+                }
+                if io.rebind_after_redial(device) {
+                    rebind.push(device);
+                }
+            }
+        }
+        // "Tell me where you stand" is the question a fresh socket asks, and `on_bind` is
+        // already that question — `poll_due` reuses it for the same reason. Until this, it was
+        // asked once at startup and never again, so everything a driver set up on a connection
+        // was established exactly once and lost with the first drop.
+        for device in rebind {
+            if let Err(e) = rt.lock().bind_device(device) {
+                tracing::warn!(device, "re-binding after a redial: {e}");
             }
         }
     }
