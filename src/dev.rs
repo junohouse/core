@@ -13,6 +13,7 @@
 //! ```text
 //!   GET  /dev/status   the branch, how far behind, what is waiting, and what is uncommitted
 //!   POST /dev/update   fast-forward, then exit 75 — `run.sh` builds and comes back up
+//!   POST /dev/restart  exit 75 without pulling, for a build already made here
 //! ```
 //!
 //! **Local work wins.** A pull is only ever offered when `git status` is empty. Anything
@@ -177,6 +178,17 @@ pub fn route(rt: &Arc<Mutex<Runtime>>, method: &str, path: &str) -> Option<Value
     match (method, path) {
         ("GET", "/dev/status") => Some(status()),
         ("POST", "/dev/update") => Some(update(rt)),
+        // Restart on what is here, rather than on what is upstream.
+        //
+        // `/dev/update` refuses while anything is uncommitted, which is right for a pull —
+        // nothing should merge somebody's afternoon — but it also means that on a shared
+        // checkout, where something is nearly always half-written, there is no way to restart
+        // the controller onto a build that was just made. Killing it is not the same thing:
+        // `run.sh` waits for exactly this code, so this comes back up and a kill does not.
+        ("POST", "/dev/restart") => {
+            restart(rt);
+            Some(json!({ "ok": true, "restarting": true }))
+        }
         _ => None,
     }
 }
