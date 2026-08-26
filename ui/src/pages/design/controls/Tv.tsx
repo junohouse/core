@@ -89,16 +89,17 @@ export function Tv({ binding, busy, send }: {
   const on = inputs.indexOf(String(binding.values.connection));
 
   // The set's own sources — AirPlay, a built-in free-TV app — drawn beside the jacks because
-  // that is where the television lists them and a set sitting on one should say so rather than
-  // looking like it is on nothing.
+  // that is where the television lists them.
   //
-  // Not selectable, and shown anyway. Nothing is wired to AirPlay and no command puts a set on
-  // it — a phone does that — so the tile explains itself instead of being hidden, which would
-  // leave a television showing something its own control surface has no word for. They are also
-  // deliberately not connections: see `tv.toml`, and the pathfinder that would otherwise solve
-  // a path to a socket that does not exist.
+  // Deliberately not connections: nothing is wired to one, so the pathfinder must never be
+  // handed one as a jack — it would solve a path to a socket that does not exist, and no room
+  // is ever *routed* to AirPlay. Switching to one from here is a different act, and it is why
+  // `select_source` exists beside `set_input`: somebody is standing in front of the television
+  // choosing it. A set whose driver cannot do that declares no `select_source` and these stay a
+  // readout, which is still worth drawing.
   const builtIn = (binding.values.built_in_sources as string[] | undefined) ?? [];
   const onSource = typeof binding.values.source === "string" ? binding.values.source : "";
+  const canSelect = names.includes("select_source");
 
   return (
     <>
@@ -143,13 +144,17 @@ export function Tv({ binding, busy, send }: {
           // The set's own are past the end of the jack list, and that index is what tells them
           // apart — a name comparison would break on a television with an HDMI port somebody
           // renamed "AirPlay".
-          why={(app, i) => (i < inputs.length
+          why={(app, i) => (i < inputs.length || canSelect
             ? null
-            : `${app} is one of this set's own sources. Nothing is wired to it and no command `
-              + "switches to it — a phone or the set's own remote does.")}
-          // By position, and back down the wire as the number it is. The contract says u32 and
-          // the controller refuses "1002" as the wrong type rather than guessing.
-          send={(_, i) => send("set_input", { connection: Number(inputs[i]) })}
+            : `${app} is one of this set's own sources. This driver cannot switch to it — a `
+              + "phone or the set's own remote does.")}
+          // Two commands, because they are two different things. A jack is a signal connection
+          // and goes by the number a project was wired against — the contract says u32, and the
+          // controller refuses "1002" as the wrong type rather than guessing. One of the set's
+          // own goes by the name the set draws, which is the same string it reports back.
+          send={(app, i) => (i < inputs.length
+            ? send("set_input", { connection: Number(inputs[i]) })
+            : send("select_source", { source: app }))}
         />
       )}
 

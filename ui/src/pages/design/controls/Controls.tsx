@@ -309,7 +309,7 @@ const CLAIMED: Record<string, string[]> = {
   tv: [
     "on", "off", "power_toggle",
     "volume_up", "volume_down", "mute_toggle", "set_mute", "set_volume",
-    "set_input", "pulse_input",
+    "set_input", "select_source", "pulse_input",
   ],
   thermostat: ["set_mode", "set_heat_setpoint", "set_cool_setpoint"],
   navigator: [
