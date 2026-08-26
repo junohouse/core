@@ -486,6 +486,7 @@ fn main() -> Result<()> {
                     id: m.driver.id.clone(),
                     name: m.driver.name.clone(),
                     manufacturer: m.driver.manufacturer.clone(),
+                    icon: m.driver.icon.clone(),
                     parent: m.driver.parent.clone(),
                     product: m.driver.product.clone(),
                     // Resolved, not copied — the far end must never have to guess a group out
