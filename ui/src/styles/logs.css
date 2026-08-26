@@ -1,4 +1,12 @@
 .logs-page { display:flex; min-height:0; height:100%; flex-direction:column; overflow:hidden; }
+/* The filter row and the sheet, as one column that fills its holder. Without it the grid sizes
+   to its rows wherever it is not already inside a flex column, and the footer — the row count
+   and Copy as CSV — sits under the last line with the rest of the pane empty below it. */
+.logs-sheet { display:flex; flex:1; min-height:0; flex-direction:column; }
+/* A device's own Logs tab. `.panel-body` is an ordinary scrolling block, which is right for a
+   properties form and wrong for a sheet that manages its own scrolling: it has to become the
+   column the sheet fills, and let the grid do the scrolling from there. */
+.panel-body:has(> .logs-sheet) { display:flex; flex-direction:column; overflow:hidden; }
 .logs-controls { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:7px 12px; border-bottom:1px solid var(--line); background:var(--bar); }
 .logs-controls button { display:inline-flex; align-items:center; gap:5px; border:1px solid var(--line); background:transparent; color:var(--dim); border-radius:5px; padding:3px 8px; font:inherit; font-size:11px; cursor:pointer; }.logs-controls button.on { color:var(--text); border-color:var(--accent); background:#6ea8ff19; }
 .logs-controls input { margin-left:auto; min-width:200px; max-width:320px; }

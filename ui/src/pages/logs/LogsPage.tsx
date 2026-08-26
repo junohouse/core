@@ -139,7 +139,11 @@ export function SystemLogs({ project, only }: { project: Project; only?: OnlyThi
     column.accessor("message", { header: "Message", size: 640 }),
   ], []);
 
-  return <>
+  // Its own column rather than a fragment: the sheet has to be told to fill whatever is holding
+  // it, or the grid sizes to its rows and the footer — the row count and Copy as CSV — floats
+  // in the middle of the pane with empty space under it. That is what a device's Logs tab
+  // looked like with four lines in it.
+  return <div className="logs-sheet">
     <div className="logs-controls">
       {/* What each driver is allowed to *say*, which is a different question from what this
           page is currently *showing*. Beside the filters rather than at the far end of the row:
@@ -187,7 +191,7 @@ export function SystemLogs({ project, only }: { project: Project; only?: OnlyThi
         <span className="grid-formula-key">{line.time} · {line.source} · {line.target}</span>
         <pre>{line.message}</pre>
       </>} />
-  </>;
+  </div>;
 }
 
 function normalLevel(level: string): Exclude<Filter, "all" | "raw"> {
