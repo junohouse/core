@@ -434,6 +434,10 @@ function ExecutionTrace({ turn }: { turn: AiTurn }) {
       <span>{route}</span>
       <span>{Number.isFinite(turn.seconds) ? `${turn.seconds.toFixed(2)}s` : "—"}</span>
       {timingSummary(turn).map((part) => <span key={part}>{part}</span>)}
+      {turn.completion_review && <span title={turn.completion_review.missing || turn.completion_review.reason}>
+        {turn.completion_review.complete === true ? "verified" :
+          turn.completion_review.complete === false ? "verification gap" : "verification unavailable"}
+      </span>}
     </div>
     {turn.tool_calls.length === 0
       ? <div className="command-no-calls">No Core tool calls.</div>
@@ -452,6 +456,7 @@ function ExecutionTrace({ turn }: { turn: AiTurn }) {
 
 function routeLabel(route: AiTurn["route"]) {
   if (route === "nlp") return "Deterministic NLP";
+  if (route === "nlp_repaired") return "NLP + verified repair";
   if (route === "small") return "Small LLM";
   if (route === "large") return "Large LLM";
   return route ? route.replaceAll("_", " ") : "LLM";

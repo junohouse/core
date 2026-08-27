@@ -554,6 +554,15 @@ export type AiTurn = {
   tier?: string;
   escalated?: boolean;
   escalation_reason?: string;
+  completion_review?: AiCompletionReview;
+};
+
+export type AiCompletionReview = {
+  checked: boolean;
+  complete: boolean | null;
+  missing?: string;
+  reason?: string;
+  seconds?: number;
 };
 
 /** A full Core-retained transcript. Unlike prompt history this management shape is not truncated;
@@ -573,6 +582,7 @@ export type AiConversationTurn = {
   escalated?: boolean;
   escalation_reason?: string;
   timing?: { parse?: number; small?: number; large?: number; review?: number; rounds?: number };
+  completion_review?: AiCompletionReview;
 };
 
 export type AiConversation = {

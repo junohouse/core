@@ -52,6 +52,10 @@ pub struct ConversationTurn {
     pub escalation_reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<ConversationTiming>,
+    /// Bounded tool-less model verdict over the original words and exact Core receipts. It is
+    /// operational evidence only and is deliberately omitted from prompt projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_review: Option<Value>,
 }
 
 /// Timings reported by the reasoning cascade. These are operational diagnostics, never private
@@ -109,6 +113,8 @@ pub struct ConversationWrite {
     pub escalation_reason: String,
     #[serde(default)]
     pub timing: Option<ConversationTiming>,
+    #[serde(default)]
+    pub completion_review: Option<Value>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -223,6 +229,7 @@ impl Conversation {
             escalated: write.escalated,
             escalation_reason,
             timing: write.timing,
+            completion_review: write.completion_review,
         });
         self.updated_at = now;
         self.learn_references(&write.tool_calls, &said, &room, now);

@@ -153,6 +153,12 @@
 .conversation-escalation { display:flex; align-items:flex-start; gap:7px; margin:9px 0 0 33px; padding:7px 9px;
   border:1px solid #ffb02e55; border-radius:7px; color:var(--warn); font-size:10.5px; }
 .conversation-escalation span { display:flex; flex-direction:column; }.conversation-escalation b { color:var(--text); }
+.conversation-verification { display:flex; align-items:flex-start; gap:7px; margin:9px 0 0 33px; padding:7px 9px;
+  border:1px solid var(--line); border-radius:7px; color:var(--dim); font-size:10.5px; }
+.conversation-verification span { display:flex; flex-direction:column; }.conversation-verification b { color:var(--text); }
+.conversation-verification.passed { border-color:#46c37b55; color:var(--on); }
+.conversation-verification.failed { border-color:#ff5b6655; color:var(--bad); }
+.conversation-verification.unchecked { border-color:#ffb02e55; color:var(--warn); }
 
 .conversation-tool-section { margin:12px 0 0 33px; }
 .conversation-tool-heading { display:flex; align-items:center; gap:6px; margin-bottom:6px; color:var(--dim); font-size:10px;

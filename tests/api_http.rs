@@ -460,6 +460,13 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
                 "review": 0.0,
                 "rounds": 1
             },
+            "completion_review": {
+                "checked": true,
+                "complete": true,
+                "missing": "",
+                "reason": "the complete plan and receipts match",
+                "seconds": 0.021
+            },
             "tool_calls": [{
                 "name": "create_automation",
                 "arguments": {"name": "Kitchen Night"},
@@ -509,6 +516,10 @@ fn conversations_survive_api_restart_until_explicitly_forgotten() {
     assert_eq!(
         conversations["conversations"][0]["turns"][0]["timing"]["small"],
         0.330
+    );
+    assert_eq!(
+        conversations["conversations"][0]["turns"][0]["completion_review"]["complete"],
+        true
     );
     assert_eq!(
         conversations["conversations"][0]["turns"][0]["tool_calls"][0]["seconds"],
@@ -992,6 +1003,8 @@ fn rooms_keep_the_legacy_count_and_offer_the_voice_device_directory() {
         "canonical names, spoken aliases and Core contract commands: {directory:?}"
     );
     assert!(named["scenes"].is_array(), "scene recall directory: {named}");
+    assert!(named["floor"].is_string(), "plural floor selector: {named}");
+    assert!(named["labels"].is_array(), "plural label selectors: {named}");
 
     let live = get_json(port, "/room?name=Kitchen");
     assert!(live["lighting"]["lights"].is_array(), "structured light state: {live}");

@@ -181,6 +181,19 @@ function TurnTrace({ turn, index, conversationId }: {
       <GitBranch size={13} /><span><b>Escalated</b>{turn.escalation_reason || "The lower tier deferred."}</span>
     </p>}
 
+    {turn.completion_review && <p className={`conversation-verification ${
+      turn.completion_review.complete === true ? "passed" :
+      turn.completion_review.complete === false ? "failed" : "unchecked"
+    }`}>
+      {turn.completion_review.complete === true
+        ? <CheckCircle2 size={13} /> : <CircleX size={13} />}
+      <span><b>{turn.completion_review.complete === true ? "Verified" :
+        turn.completion_review.complete === false ? "Verification gap" : "Verification unavailable"}</b>
+        {turn.completion_review.complete === false
+          ? turn.completion_review.missing || turn.completion_review.reason
+          : turn.completion_review.reason}</span>
+    </p>}
+
     <div className="conversation-tool-section">
       <div className="conversation-tool-heading">
         <Wrench size={13} /><b>Core tool calls</b><span>{calls.length}</span>
@@ -223,7 +236,7 @@ export function processingStages(turn: AiConversationTurn): Stage[] {
       : [];
   }
   const stages: Stage[] = [];
-  const routedThroughParser = ["nlp", "small", "small_deferred", "large", "learned"]
+  const routedThroughParser = ["nlp", "nlp_repaired", "small", "small_deferred", "large", "learned"]
     .includes(turn.route ?? "");
   if ((timing.parse ?? 0) > 0 || routedThroughParser) {
     stages.push({ label: "Deterministic parser", kind: "nlp", seconds: timing.parse });
@@ -262,6 +275,7 @@ function conversationTotal(conversation: AiConversation) {
 function routeLabel(route?: string) {
   const labels: Record<string, string> = {
     nlp: "Deterministic NLP",
+    nlp_repaired: "NLP + verified repair",
     small: "Small model",
     large: "Whole-house model",
     small_deferred: "Small model deferred",

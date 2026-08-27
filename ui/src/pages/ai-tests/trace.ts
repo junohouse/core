@@ -2,6 +2,7 @@ import type { AiTurn } from "../../api/types.ts";
 
 export function routeLabel(route: AiTurn["route"]) {
   if (route === "nlp") return "Deterministic NLP";
+  if (route === "nlp_repaired") return "NLP + verified repair";
   if (route === "small") return "Small model";
   if (route === "large") return "Whole-house model";
   if (route === "small_deferred") return "Small model deferred";

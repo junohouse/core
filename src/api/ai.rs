@@ -2426,6 +2426,11 @@ fn list_rooms(rt: &mut Runtime, a: &Value, _cx: &Ctx) -> Value {
             if detailed {
                 // The private /rooms directory feeds deterministic parsing. Keep its contracts,
                 // but do not make a model asking for twelve room names ingest every device schema.
+                // Floors and labels are plural selectors rather than aliases: they let NLP
+                // compile "every downstairs light" without pretending that "downstairs"
+                // identifies one arbitrary room.
+                result["floor"] = json!(room.floor);
+                result["labels"] = json!(room.labels);
                 result["device_names"] = json!(
                     room.bindings
                         .iter()
