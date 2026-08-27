@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { api, type AiConversation, type AiConversationTurn, type AiToolCall, type AiTurn,
   type Project } from "../../api";
 import { browserUuid } from "../../lib/uuid";
+import { aiCallOutcome, aiCallSummary } from "../../lib/ai-call";
 import { generatedScenario } from "../ai-tests/generated";
 import { appendAiTestScenario } from "../ai-tests/storage";
 
@@ -334,7 +335,13 @@ export function CommandTesterPage({ project, refresh, onOpenTests }: {
                   <div className="conversation-line user"><b>User</b><p>{turn.said}</p></div>
                   <div className="conversation-line ai"><b>Juno</b><p>{turn.reply || "No spoken reply."}</p></div>
                   {!!turn.tool_calls?.length && <div className="conversation-tools">
-                    {turn.tool_calls.map((call, index) => <code key={`${call.name}-${index}`}>{callSummary(call)}</code>)}
+                    {turn.tool_calls.map((call, index) => {
+                      const outcome = aiCallOutcome(call);
+                      return <code className={outcome.kind} title={outcome.detail}
+                        key={`${call.name}-${index}`}>
+                        <span>{aiCallSummary(call)}</span><b>{outcome.label}</b>
+                      </code>;
+                    })}
                   </div>}
                   <button className="act quiet conversation-import-turn" disabled={Boolean(importing)}
                     onClick={() => void importTurns(
@@ -432,7 +439,7 @@ function ExecutionTrace({ turn }: { turn: AiTurn }) {
       ? <div className="command-no-calls">No Core tool calls.</div>
       : turn.tool_calls.map((call, index) => <div className="command-call" key={`${call.name}-${index}`}>
           <div className="command-call-head">
-            <code>{callSummary(call)}</code>
+            <code>{aiCallSummary(call)}</code>
             <span className={call.result.error ? "failed" : "ok"}>
               {call.result.error ? "Failed" : call.result.reading === true ? "Read" : "Executed"}
             </span>
@@ -459,15 +466,6 @@ function timingSummary(turn: AiTurn) {
   if (typeof timing.large === "number" && timing.large > 0) parts.push(`large ${timing.large.toFixed(2)}s`);
   if (typeof timing.rounds === "number" && timing.rounds > 0) parts.push(`${timing.rounds} round${timing.rounds === 1 ? "" : "s"}`);
   return parts;
-}
-
-function callSummary(call: AiToolCall) {
-  const target = [call.arguments.device, call.arguments.room, call.arguments.automation]
-    .find((value) => typeof value === "string" || typeof value === "number");
-  const command = call.arguments.command;
-  return [call.name, target, command]
-    .filter((value) => typeof value === "string" || typeof value === "number")
-    .join(" · ");
 }
 
 function compactJson(value: unknown) {
