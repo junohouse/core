@@ -186,10 +186,10 @@ fn a_package_installs_starts_offers_adopts_and_routes() {
 
     let hall = rt.project.rooms[0].id;
     let sofa_device = rt
-        .adopt_node("test.fixture", coord, &sofa, hall)
+        .adopt_node("test.fixture", coord, &sofa, Some(hall))
         .expect("adopts");
     let porch_device = rt
-        .adopt_node("test.fixture", coord, &porch, hall)
+        .adopt_node("test.fixture", coord, &porch, Some(hall))
         .expect("adopts");
 
     // The node named a room of its own, so it went there and the room was created. The one

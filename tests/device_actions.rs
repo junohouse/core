@@ -168,7 +168,7 @@ fn an_action_belongs_to_the_devices_it_applies_to() {
     let mut adopted = std::collections::BTreeMap::new();
     for (c, node) in &offers {
         let id = rt
-            .adopt_node("test.scoped", *c, node, room)
+            .adopt_node("test.scoped", *c, node, Some(room))
             .expect("adopts");
         adopted.insert(node.node.clone(), id);
     }
@@ -236,7 +236,7 @@ fn dispatch_refuses_an_action_the_device_does_not_have() {
     let offers = rt.pending_nodes().get("test.scoped").cloned().unwrap();
     let contact = offers.iter().find(|(_, n)| n.node == "contact").unwrap();
     let device = rt
-        .adopt_node("test.scoped", contact.0, &contact.1, room)
+        .adopt_node("test.scoped", contact.0, &contact.1, Some(room))
         .expect("adopts");
 
     let mut events = Vec::new();
