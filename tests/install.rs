@@ -241,3 +241,48 @@ fn a_bundled_driver_is_not_somebodys_to_remove() {
     let id = ordinary.install_package(&built, "package").expect("installs");
     assert!(ordinary.remove_driver(&id).is_ok());
 }
+
+/// An extension (a core-pulzr converter, Control4's remotes) is code an adapter runs, not core.
+/// Installed, its tree is on disk where the adapter will look for it, its decoders are
+/// collected for the adapter, and it is a driver that can be listed and removed — with no
+/// device kind anybody could add.
+#[test]
+fn an_extension_is_unpacked_for_its_adapter_and_runs_nothing() {
+    let tmp = std::env::temp_dir().join(format!("juno-extension-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let src = tmp.join("src");
+    std::fs::create_dir_all(src.join("dist")).unwrap();
+    std::fs::create_dir_all(src.join("decoders")).unwrap();
+    std::fs::write(
+        src.join("manifest.toml"),
+        "[driver]\nid = \"test.converter\"\nname = \"Converter\"\nmanufacturer = \"Test\"\n\
+         version = \"1.0.0\"\nruntime = \"extension\"\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("dist/main.js"), "process.stdin.resume()").unwrap();
+    std::fs::write(
+        src.join("decoders/converter.json"),
+        r#"{ "pulzr": { "converter": { "driver": "test.converter", "exec": "node",
+             "args": ["dist/main.js"], "claim": { "ieee": ["000fff"] } } } }"#,
+    )
+    .unwrap();
+    let built = junod::driver::Package::build(&src, &tmp.join("out")).expect("packages");
+
+    let plugins = tmp.join("plugins");
+    let mut rt = junod::runtime::Runtime::new(ProxyRegistry::bundled().unwrap());
+    rt.set_plugin_dir(plugins.clone());
+    let id = rt.install_package(&built, "package").expect("installs");
+    assert_eq!(id, "test.converter");
+
+    assert!(
+        plugins.join("test.converter/dist/main.js").is_file(),
+        "what the adapter runs is where the decoder says"
+    );
+    assert!(
+        plugins.join(".decoders/converter.json").is_file(),
+        "and the adapter is told about it"
+    );
+    assert!(rt.available_drivers().iter().any(|d| d.driver_id == id));
+    assert!(rt.remove_driver(&id).is_ok());
+    let _ = std::fs::remove_dir_all(&tmp);
+}

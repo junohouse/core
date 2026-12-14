@@ -1747,7 +1747,12 @@ impl Runtime {
         // Once for the package, not once per driver: they share the tree, and unpacking
         // replaces the destination, so doing it per driver would delete the previous one's
         // files out from under it.
-        if all.iter().any(|m| m.driver.runtime == Runtime::Adapter) {
+        // An extension's tree is unpacked the same way: its code is run by an adapter, out of
+        // `<plugins>/<id>`, and is not on disk otherwise.
+        if all
+            .iter()
+            .any(|m| matches!(m.driver.runtime, Runtime::Adapter | Runtime::Extension))
+        {
             // Stop what is running out of this tree before replacing it.
             //
             // Unpacking moves the old directory aside and deletes it, and a child process does
@@ -1820,6 +1825,10 @@ impl Runtime {
                 // module to call and no socket to open. The driver exists to carry a contract
                 // and a table, which is what a `remote` on a radio actually is.
                 Runtime::Zigbee => Arc::new(crate::driver::Inert),
+                // Nothing for core to run either: an adapter runs it (a core-pulzr converter),
+                // and finds it through the decoders collected above. Loaded as a driver all the
+                // same, so the package shows as installed and can be updated and removed.
+                Runtime::Extension => Arc::new(crate::driver::Inert),
                 // Every driver in an adapter package addresses the same process; which one a
                 // frame is for is carried by `coord`, not by having a module each.
                 Runtime::Adapter => Arc::new(crate::driver::RemoteModule::new(
