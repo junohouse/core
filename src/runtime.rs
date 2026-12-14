@@ -595,6 +595,10 @@ pub struct Runtime {
     /// running — a keypad with two keys down has two — while asking again with the same note
     /// moves that one rather than queuing another.
     wakeups: BTreeMap<(DeviceId, String), std::time::Instant>,
+    /// Fades longer than the light can do alone, being stepped. See [`crate::house::ramp`].
+    pub(crate) ramps: Vec<crate::house::ramp::Ramp>,
+    /// Set while a ramp sends its own leg, so the leg is not mistaken for somebody touching it.
+    pub(crate) ramping: bool,
     /// When each polled device is next due. See [`Runtime::poll_due`].
     next_poll: BTreeMap<DeviceId, std::time::Instant>,
     /// Devices the controller could not reach, and when it noticed.
@@ -672,7 +676,7 @@ pub struct Runtime {
     /// Why whatever is happening right now is happening. Set for the duration of a call by
     /// [`Runtime::attributed`]; nested calls inherit it, so an automation's room command tags
     /// every device command it fans out to.
-    cause: Cause,
+    pub(crate) cause: Cause,
     /// Who is behind the current `cause`, where anybody said. Set and restored exactly like
     /// `cause` — see [`Runtime::as_person_from`] — so a room command fanning out to nine lights
     /// attributes all nine to the person who pressed the button.
@@ -883,6 +887,8 @@ impl Runtime {
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
             wakeups: BTreeMap::new(),
+            ramps: Vec::new(),
+            ramping: false,
             rebind_at: BTreeMap::new(),
             unreachable_since: BTreeMap::new(),
             poll_misses: BTreeMap::new(),
@@ -6145,6 +6151,13 @@ impl Runtime {
                 .map_err(|e| DispatchError::Rejected(binding, e))?;
         }
 
+        // Somebody else telling this light what to do has ended any fade it was in; a fade
+        // longer than it can do alone is stepped by core instead of clamped by the driver.
+        self.interrupt_ramp(binding);
+        if let Some(started) = self.begin_long_ramp(binding, cmd, args, events) {
+            return started;
+        }
+
         // Prefer one vendor-native group request when every member shares an opted-in bridge.
         // Refusal includes stale/mismatched vendor membership, and deliberately falls through to
         // the established per-member behavior so a Hue-side edit never makes the lights unusable.
@@ -6875,6 +6888,7 @@ impl Runtime {
         }
         let any_changed = !changed.is_empty();
         for (key, value) in changed {
+            self.ramp_heard(binding, &key, &value);
             self.journal_state(binding, &key, &value);
             events.push(Event::State {
                 binding,

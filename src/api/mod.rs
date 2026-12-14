@@ -1411,6 +1411,9 @@ fn housekeeping_loop(
             rt.tick_wakeups();
             // An announcement that nobody acknowledged comes down on its own.
             rt.expire_notifications();
+            // And a long fade has nothing to wait for but its next leg.
+            let legs = rt.tick_ramps();
+            rt.fire(&legs);
             // A person-requested one-shot action has the same clock owner, but is durable and
             // deliberately not represented as a standing automation.
             let scheduled_changed = rt.tick_scheduled_actions() | rt.tick_scheduled_tasks();

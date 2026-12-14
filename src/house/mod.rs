@@ -35,6 +35,7 @@ pub mod moment;
 pub mod notice;
 pub mod path;
 pub mod program;
+pub mod ramp;
 pub mod project;
 pub mod room;
 pub mod scene;
