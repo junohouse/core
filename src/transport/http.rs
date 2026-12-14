@@ -261,11 +261,24 @@ impl Http {
 
     /// Fetch a URL over TLS, following redirects, and return the body.
     pub fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
+        Self::fetch_url_with(url, &[])
+    }
+
+    /// The same, with request headers — what a private GitHub repository's release needs.
+    ///
+    /// Header *values* never reach an error: one of them is a token, and every error here ends
+    /// up in a log line or a toast. An `Authorization` header is not carried across a redirect
+    /// either — ureq's default, and the one that matters, because a release asset redirects to
+    /// a signed URL on another host that must never see the token.
+    pub fn fetch_url_with(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
         let url = url.trim();
         // Parsed for the error message rather than the host: this always goes out verified.
         host_of(url)?;
-        let mut response = registry()
-            .get(url)
+        let mut request = registry().get(url);
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let mut response = request
             .call()
             .map_err(|e| format!("{url}: {e}"))?;
         let status = response.status().as_u16();

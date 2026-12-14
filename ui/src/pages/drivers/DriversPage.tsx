@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, History, Pin, Trash2, Upload } from "lucide-react";
+import { Download, GitBranch, History, Pin, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Driver, type DriverUpdate } from "../../api";
 import { VersionsDialog } from "./VersionsDialog";
+import { GitHubDialog } from "./GitHubDialog";
 import { DataGrid, gridColumns, type GridColumns } from "../../components/DataGrid";
 import { useDialog } from "../../components/Dialogs";
 import { sharedName, withoutPrefix } from "../../lib/vendors";
@@ -37,6 +38,7 @@ export function DriversPage() {
   // The selected package, by key rather than by value: the rows are rebuilt from scratch after
   // every install and removal, and a held object would go on describing the list as it was.
   const [pickedKey, setPickedKey] = useState<string | null>(null);
+  const [github, setGithub] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const dialog = useDialog();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -192,6 +194,10 @@ export function DriversPage() {
                 onClick={() => fileRef.current?.click()}>
           <Upload size={13} strokeWidth={2} /> Upload…
         </button>
+        <button className="act" onClick={() => setGithub(true)}
+                title="Install and update drivers from GitHub repositories">
+          <GitBranch size={13} strokeWidth={2} /> GitHub…
+        </button>
         <span className="sub" style={{ marginLeft: "auto" }}>
           {rows.length} package{rows.length === 1 ? "" : "s"} · {drivers.length} drivers
           {staleRows.length > 0 && <> · <b>{staleRows.length} to update</b></>}
@@ -203,6 +209,8 @@ export function DriversPage() {
                  if (f) void upload(f);
                }} />
       </div>
+
+      {github && <GitHubDialog onClose={() => setGithub(false)} onChanged={() => void load()} />}
 
       {versionsFor && <VersionsDialog
         driver={versionsFor}
@@ -285,6 +293,7 @@ function packages(drivers: Driver[]): Pkg[] {
         // eighteen rows all reading "Juno", which is a list that answers nothing.
         name: d.name,
         origin: d.origin,
+        github: d.github ?? "",
         build: build(d),
         devices: d.devices,
         update: offered(d),
@@ -306,6 +315,8 @@ type Pkg = {
   key: string;
   name: string;
   origin: string;
+  /** The repository it follows, when it came from a GitHub link. */
+  github: string;
   build: string;
   devices: number;
   /** What the catalog is offering, when it is offering anything. */
@@ -336,6 +347,10 @@ function columns(
         {info.getValue()}
         {info.row.original.origin !== "package" &&
           <em title={`Origin: ${info.row.original.origin}`}>{info.row.original.origin}</em>}
+        {/* Where its next build comes from, when that is not the registry. Certified is a
+            claim about provenance, and a repository somebody linked makes none. */}
+        {info.row.original.github &&
+          <em className="gh" title={`Follows github.com/${info.row.original.github}`}>github</em>}
       </span>,
     }),
     column.accessor((row) => row.drivers.length, {

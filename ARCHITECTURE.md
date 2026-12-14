@@ -743,6 +743,56 @@ Version resolution belongs to core, not the registry: the index states each buil
 requirement and core picks the newest it can run. A registry that assumed every controller
 was current would strand exactly the installations least able to update.
 
+### Linked: drivers followed from GitHub
+
+A third way in, between the two: a driver somebody writes for their own house, in their own
+GitHub account, that is not ours to certify and should not have to be uploaded by hand on
+every build. Code: `driver::github` (reading GitHub), `api::github` (the routes and the
+hourly look), the Drivers page's **GitHub…** pane.
+
+| | Certified | Linked | Sideloaded |
+| --- | --- | --- | --- |
+| Source | The registry index | A repository's own releases | A `.junodrv` uploaded by hand |
+| Shown as | Normal | Marked `github` | Marked third-party |
+| Updates | From the index, at start | From the repository, at start and hourly | Never |
+
+**It does not go through the registry, and reuses all of it.** Indexing a personal or private
+repository in the registry would make "certified" mean less, and a private repository's
+release cannot be served to a house that has no token for it — the registry README's own TODO.
+So there is nothing new to build or publish: `driver-ci`'s public `driver.yml` already builds,
+validates and attaches the `.junodrv` to the repository's releases, for anyone. Core reads those
+releases and turns them into ordinary catalog `Entry` rows (`catalog_for` lays them over the
+registry's index), so the update rule, pins, the versions pane, rollback and the install
+pipeline are the registry's code, not a second copy.
+
+- **Link** an account or one repository: `owner` or `owner/repo`. An account link finds
+  repositories carrying the `juno-driver` topic (one search request, which sees what a token
+  can see); a repository linked by name needs none. Per link: stable or beta, and whether to
+  install what it finds or only offer it.
+- **Install**: newest build on the link's channel → download → SHA-256 against the digest
+  GitHub computed at upload (the `.sha256` beside it for older assets) → `Package::open`'s
+  manifest validation → `install_fetched`. Which repository and package each installed driver
+  follows is kept in `config.db` with the link, so a restore brings it back.
+- **Update**: the same `Update` rule as the registry — same major takes itself, a new major
+  waits with its release notes, a beta is told apart by commit. At start with everything else,
+  and hourly for linked drivers only: somebody pushing to their own driver should not need a
+  restart to see it arrive.
+- **Pin and roll back**: the Drivers page's Versions pane, unchanged. A build taken by name is
+  held there.
+- **Remove** a linked driver and it is remembered as declined, so the next look does not put it
+  back. **Unlink** removes nothing: installed drivers keep running and stop updating.
+- **Private repositories**: a fine-grained token with read-only *Contents*, per account, kept in
+  `config.db`'s `meta` beside the site seed, never returned by any route, never in an error or a
+  log line, and not carried across the redirect from GitHub's API to the asset's signed URL.
+- **No internet**: what is installed is on disk and runs. A link only does anything when GitHub
+  answers, and an unreachable GitHub is an `info` line, not a warning.
+
+What the verification proves is that the file is the one the repository published — not who
+wrote it. The trust is in whoever can publish releases on that repository, which for a link to
+somebody's own account is the point; the UI marks these rows so nobody mistakes one for
+certified. Not a GitHub App (Pulzr's model): an App needs a private key and a callback URL, and
+a controller in a cupboard has neither.
+
 ---
 
 ## 4. Discovery
