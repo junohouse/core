@@ -1261,26 +1261,44 @@ impl Runtime {
                 Ok(self.nudge(room, if command == "dim_up" { step } else { -step }))
             }
             "activate_scene" => {
-                let Some(name) = args.get("name").and_then(Value::as_str) else {
-                    return Err("which scene?".into());
-                };
+                let id = self.scene_arg(room, args.get("name"))?;
                 let mode = match args.get("mode").and_then(Value::as_str) {
                     Some("dynamic") => SceneRecall::Dynamic,
                     _ => SceneRecall::Static,
                 };
-                match self.project.scene_named(Some(room), name) {
-                    Some(id) => Ok(self.activate_scene_with_mode(id, mode)),
-                    None => {
-                        let known = crate::house::scene::titles(&self.project, room);
-                        Err(match known.is_empty() {
-                            true => format!("there is no scene called `{name}`, and none here yet"),
-                            false => format!(
-                                "there is no scene called `{name}` — there is {}",
-                                known.join(", ")
-                            ),
-                        })
+                Ok(self.activate_scene_with_mode(id, mode))
+            }
+            // A Pico's one button for a scene: on if the room is not showing it, otherwise off.
+            // Read from the lights rather than remembered from the last press — see
+            // `scene_showing` — so somebody who left the scene by hand gets it back on the next
+            // press instead of a room turned off underneath them.
+            "toggle_scene" => {
+                let id = self.scene_arg(room, args.get("name"))?;
+                if !self.scene_showing(id) {
+                    return Ok(self.activate_scene(id));
+                }
+                if args.contains_key("off") {
+                    let off = self.scene_arg(room, args.get("off"))?;
+                    return Ok(self.activate_scene(off));
+                }
+                // No off-scene: turn off what this one lit, and nothing else in the room.
+                let mut outcome = Outcome::default();
+                let lit: Vec<BindingId> = self
+                    .project
+                    .scene(id)
+                    .map(|s| s.steps.iter().filter(|s| s.command != "off").map(|s| s.binding).collect())
+                    .unwrap_or_default();
+                for binding in lit {
+                    let name = self.project.binding(binding).map(|b| b.name.clone()).unwrap_or_default();
+                    match self.command(binding, "off", &Args::new()) {
+                        Ok(events) => {
+                            outcome.steps.push(format!("{name}: off"));
+                            outcome.events.extend(events);
+                        }
+                        Err(e) => outcome.problems.push(format!("{name}: {e}")),
                     }
                 }
+                Ok(outcome)
             }
             "set_volume" | "volume_up" | "volume_down" | "set_mute" => {
                 self.volume(room, command, args)
@@ -1655,6 +1673,7 @@ impl Runtime {
         ("dim_up", "Dim up", &["step"]),
         ("dim_down", "Dim down", &["step"]),
         ("activate_scene", "Scene", &["name"]),
+        ("toggle_scene", "Toggle scene", &["name", "off"]),
         ("watch", "Watch", &["source"]),
         ("listen", "Listen", &["source"]),
         (
@@ -1759,6 +1778,80 @@ impl Runtime {
             }
         }
         outcome
+    }
+
+    /// The scene a room command's argument names, or why there is none.
+    fn scene_arg(
+        &self,
+        room: RoomId,
+        name: Option<&Value>,
+    ) -> Result<crate::house::scene::SceneId, String> {
+        let Some(name) = name.and_then(Value::as_str) else {
+            return Err("which scene?".into());
+        };
+        self.project.scene_named(Some(room), name).ok_or_else(|| {
+            let known = crate::house::scene::titles(&self.project, room);
+            match known.is_empty() {
+                true => format!("there is no scene called `{name}`, and none here yet"),
+                false => format!("there is no scene called `{name}` — there is {}", known.join(", ")),
+            }
+        })
+    }
+
+    /// Whether every light in a scene is where the scene puts it, near enough.
+    ///
+    /// Near enough because hardware rounds: a scene saying 40% reads back 39 from one dimmer and
+    /// 41 from another, and a colour temperature comes back through mireds. A step this cannot
+    /// judge (anything but on, off, level, colour temperature and colour) does not count against
+    /// it. A scene with nothing to judge is not showing — the press should do something.
+    pub fn scene_showing(&self, scene: crate::house::scene::SceneId) -> bool {
+        let Some(scene) = self.project.scene(scene) else {
+            return false;
+        };
+        let near = |state: &Args, key: &str, want: Option<&Value>, by: f64| {
+            match (state.get(key).and_then(Value::as_f64), want.and_then(Value::as_f64)) {
+                (Some(is), Some(want)) => (is - want).abs() <= by,
+                _ => false,
+            }
+        };
+        let on = |state: &Args| {
+            state.get("on").and_then(Value::as_bool).unwrap_or_else(|| {
+                state.get("level").and_then(Value::as_f64).is_some_and(|l| l > 0.0)
+            })
+        };
+        let mut judged = 0;
+        for step in &scene.steps {
+            if self.project.binding(step.binding).is_none() {
+                continue;
+            }
+            let state = self.state_of(step.binding).cloned().unwrap_or_default();
+            let holds = match step.command.as_str() {
+                "off" => !on(&state),
+                "on" => on(&state),
+                "set_level" => near(&state, "level", step.args.get("level"), 2.0),
+                "set_cct" => near(&state, "kelvin", step.args.get("kelvin"), 100.0),
+                // Hue is an angle: 359 and 1 are two degrees apart, not 358.
+                "set_color" => {
+                    let hue = match (
+                        state.get("hue").and_then(Value::as_f64),
+                        step.args.get("hue").and_then(Value::as_f64),
+                    ) {
+                        (Some(is), Some(want)) => {
+                            let d = (is - want).rem_euclid(360.0);
+                            d.min(360.0 - d) <= 3.0
+                        }
+                        _ => false,
+                    };
+                    hue && near(&state, "sat", step.args.get("sat"), 3.0)
+                }
+                _ => continue,
+            };
+            if !holds {
+                return false;
+            }
+            judged += 1;
+        }
+        judged > 0
     }
 
     /// The rooms that are one space with this one, worked out from the plan.
