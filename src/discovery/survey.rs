@@ -1455,9 +1455,14 @@ impl Runtime {
     }
 
     pub fn install_fetched(&mut self, fetched: Fetched) -> Result<Vec<String>, String> {
-        self.install_package(&fetched.package, "package")
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))?;
+        if let Err(e) = self.install_package(&fetched.package, "package") {
+            // Verified but would not load — a payload this controller cannot run, most often.
+            // Left in the drivers directory it fails again at every start, under a warning that
+            // names a file rather than the install that put it there. `/drivers/upload` already
+            // does this for the same reason.
+            let _ = std::fs::remove_file(&fetched.package);
+            return Err(format!("{e:#}"));
+        }
 
         // Which build this is. Recorded against every driver the package carried, because they
         // all came out of the same artifact and the question "is this current" is asked of each
