@@ -50,6 +50,8 @@ type AskOpts = {
   placeholder?: string;
   initial?: string;
   confirmLabel?: string;
+  /** A credential: masked as it is typed, and kept out of the browser's autofill. */
+  secret?: boolean;
   /** Turns the field into a combo box: type to filter, click or arrow-and-Enter to take one.
    *  A name that matches nothing is still returned — the caller decides whether that means
    *  "no" or "make it", because only the caller knows what the name is for. */
@@ -202,6 +204,8 @@ export function Dialogs({ children }: { children: React.ReactNode }) {
               <input
                 className="dlg-input"
                 value={value}
+                type={ask?.secret ? "password" : undefined}
+                autoComplete={ask?.secret ? "off" : undefined}
                 placeholder={ask?.placeholder}
                 role={ask?.options ? "combobox" : undefined}
                 aria-expanded={ask?.options ? matches.length > 0 : undefined}
