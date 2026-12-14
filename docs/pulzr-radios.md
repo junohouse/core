@@ -180,7 +180,14 @@ extension: **a child process that core-pulzr feeds protocol v1 for the devices i
   dispatches and answers with `cmd/res`. It also writes Juno `Present`/`Push` for its nodes. Juno
   commands for a claimed node go to the process instead of the standard mapping.
 - A device that fails the standard interview is still kept, and is offered to whichever
-  converter claims it. Today core-pulzr presents only a complete interview.
+  converter claims it. The standard mapping never describes one.
+
+This is built (core-pulzr `src/converter.rs`; the wire and the declaration are documented
+there and in its README). It is tested against `zigbee-sim` with a small example converter that
+claims a plug by address, drives it, and keeps it across a restart. What it does not have yet
+is the coordinator endpoints a converter declares: those wait for pulzr-edge's
+`[[zigbee.endpoint]]` (pulzar-net/pulzr-edge#1), and until then the adapter logs that they are
+not set.
 
 What the Control4 converter needs, and where each piece lives (checked against pulzr-edge v0.5.24
 and zigbee-host 0.4.2):
@@ -193,11 +200,13 @@ and zigbee-host 0.4.2):
 | 4. Raw send on any profile, including Home Automation, with an ack and a delivered/failed result | `zigbee.zcl` takes `profile` and `src_endpoint`, and answers `delivered`/`failed`, but `zcl_raw` overwrites the sequence number. That corrupts non-ZCL payloads and replies that must echo the device's sequence. | **zigbee-bridge:** a raw APS send that leaves the payload as given. **pulzr-edge:** `zigbee.aps {endpoint, src_endpoint, profile, cluster, payload, ack}`. |
 | 5. Route refresh, address lookup, bind to the coordinator, standard attribute reads | `zigbee.zdo` covers NWK/IEEE address requests and Bind_req; `zigbee.zcl` covers reads. | **Route refresh** (many-to-one or route discovery) has no op: **zigbee-bridge + pulzr-edge**, as a `zigbee.route` command. |
 | 6. Network snapshot plus joined, announce and left events | `topology` (passive and on `map`), `network.joined` and `network.left` exist. zigbee-host emits `DeviceAnnounced`, but pulzr-edge does not publish it. | **pulzr-edge:** a `network.announce` event. |
-| 7. Keep Control4 devices that fail the standard interview | pulzr-edge keeps them and publishes `state` with an incomplete interview. | **core-pulzr:** keep them, and offer them to a claiming converter (above). |
+| 7. Keep Control4 devices that fail the standard interview | pulzr-edge keeps them and publishes `state` with an incomplete interview. | **core-pulzr:** done. They are kept, and offered to a claiming converter. |
 
 Items 1–6 are generic stack changes in pulzar-net. The Control4-on-Pulzr session owns them; this
-work does not change zigbee-bridge or pulzr-edge. Item 7 and the converter seam are core-pulzr's.
-Until they land, the remotes stay where they are.
+work does not change zigbee-bridge or pulzr-edge. Their PRs are pulzar-net/zigbee-bridge#15 and
+pulzar-net/pulzr-edge#1. Item 7 and the converter seam are core-pulzr's, and are built. Until
+the stack changes are released and core-pulzr sets the endpoints, the remotes stay where they
+are.
 
 ## Which repository holds what
 

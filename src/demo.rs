@@ -166,6 +166,57 @@ impl Virtual {
         )]
     }
 
+    /// A fan. Whether it is on and what speed it was set to are remembered apart, so that
+    /// turning it back on returns to that speed rather than to the slowest.
+    fn fan(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
+        if cmd == "set_reverse" {
+            let reverse = args.get("reverse").cloned().unwrap_or(json!(false));
+            Self::put(inst, proxy, "reverse", reverse.clone());
+            return vec![HostCall::notify(
+                proxy,
+                "reverse_changed",
+                pair("reverse", reverse),
+            )];
+        }
+        let was = Self::flag(inst, proxy, "on");
+        let on = match cmd {
+            "on" | "set_speed" => true,
+            "off" => false,
+            "toggle" => !was,
+            _ => return Vec::new(),
+        };
+        let speed = Self::fan_speed(inst, proxy);
+        if let Some(to) = args.get("speed") {
+            Self::put(inst, proxy, "speed", to.clone());
+        }
+        Self::put(inst, proxy, "on", json!(on));
+        if on == was && Self::fan_speed(inst, proxy) == speed {
+            return Vec::new();
+        }
+        vec![Self::fan_report(inst, proxy)]
+    }
+
+    /// The speed it is set to, or the slowest if it has never been set.
+    fn fan_speed(inst: &Instance, proxy: LocalId) -> Value {
+        match Self::get(inst, proxy, "speed") {
+            Value::Null => json!("low"),
+            speed => speed,
+        }
+    }
+
+    fn fan_report(inst: &Instance, proxy: LocalId) -> HostCall {
+        HostCall::Notify {
+            proxy,
+            name: "speed_changed".into(),
+            args: [
+                ("speed".to_string(), Self::fan_speed(inst, proxy)),
+                ("on".to_string(), json!(Self::flag(inst, proxy, "on"))),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
     fn switch(&self, inst: &mut Instance, proxy: LocalId, cmd: &str) -> Vec<HostCall> {
         let was = Self::flag(inst, proxy, "on");
         let on = match cmd {
@@ -594,6 +645,22 @@ impl Virtual {
                     pair("on", json!(on)),
                 ));
             }
+            "fan" => {
+                calls.push(Self::fan_report(inst, proxy));
+                calls.push(HostCall::notify(
+                    proxy,
+                    "reverse_changed",
+                    pair("reverse", json!(Self::flag(inst, proxy, "reverse"))),
+                ));
+            }
+            // Nothing can be asked of an input, so all there is to say is what is plugged in.
+            "input" => {
+                calls.push(HostCall::notify(
+                    proxy,
+                    "kind_changed",
+                    pair("kind", json!("console")),
+                ));
+            }
             "blind" => {
                 let at = Self::num(inst, proxy, "position", 0.0);
                 calls.push(HostCall::notify(
@@ -763,6 +830,7 @@ impl DriverModule for Virtual {
         match self.proxy_type(proxy) {
             "light" => self.light(inst, proxy, cmd, args),
             "switch" => self.switch(inst, proxy, cmd),
+            "fan" => self.fan(inst, proxy, cmd, args),
             "tv" => self.tv(inst, proxy, cmd, args),
             "media_player" => self.player(inst, proxy, cmd, args),
             "thermostat" => self.thermostat(inst, proxy, cmd, args),
@@ -1142,6 +1210,43 @@ name = "IR 1"
 id = 5
 type = "serial_port"
 name = "Serial 1"
+"#,
+    },
+    Kind {
+        id: "juno.virtual.fan",
+        proxies: &[(1, "fan")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.fan"
+name = "Fan (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "fan"
+primary = true
+capabilities = { speeds = ["low", "medium", "high"], supports_reverse = true }
+"#,
+    },
+    Kind {
+        id: "juno.virtual.input",
+        proxies: &[(1, "input")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.input"
+name = "Input (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "input"
+primary = true
 "#,
     },
     Kind {
@@ -1556,6 +1661,30 @@ mod tests {
     #[test]
     fn it_comes_with_no_floorplan() {
         assert!(demo().project.floorplan.is_empty());
+    }
+
+    /// Through the runtime, so that what these two report is held to the real contracts.
+    #[test]
+    fn a_virtual_fan_keeps_its_speed_and_an_input_says_what_it_is() {
+        let mut rt = demo();
+        let hall = rt.project.rooms[4].id;
+        let fan = add(&mut rt, hall, "juno.virtual.fan", "Extractor").unwrap();
+        let input = add(&mut rt, hall, "juno.virtual.input", "Console").unwrap();
+        // An input takes no commands, so binding is the only time it says anything.
+        rt.bind_all().unwrap();
+        let fan = rt.project.binding_of(fan, 1).unwrap();
+        let input = rt.project.binding_of(input, 1).unwrap();
+
+        rt.command(fan, "set_speed", &args(&[("speed", json!("high"))]))
+            .unwrap();
+        rt.command(fan, "off", &Args::new()).unwrap();
+        assert_eq!(rt.state_of(fan).unwrap()["on"], json!(false));
+        // Back at the speed somebody chose, not at the slowest.
+        rt.command(fan, "on", &Args::new()).unwrap();
+        assert_eq!(rt.state_of(fan).unwrap()["on"], json!(true));
+        assert_eq!(rt.state_of(fan).unwrap()["speed"], json!("high"));
+
+        assert_eq!(rt.state_of(input).unwrap()["kind"], json!("console"));
     }
 
     #[test]
