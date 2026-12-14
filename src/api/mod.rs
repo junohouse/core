@@ -5481,10 +5481,16 @@ fn route(
                         "notes": r.notes,
                         "needs_core": r.core_req,
                         "runs_on": core.as_ref().is_some_and(|c| r.runs_on(c)),
-                        // The build in the house. By commit where there is one, because on
-                        // beta every build of an unreleased version reads the same number.
-                        "installed": r.version == version
-                            && (r.commit.is_empty() || commit.is_empty() || r.commit == commit),
+                        // The build in the house. By commit where both sides have one,
+                        // because on beta every build of an unreleased version reads the same
+                        // number — and the manifest of a beta build reads the release it
+                        // previews (`1.0.0`), not the build's own `1.0.0-beta.12`, so asking the
+                        // version too marked the installed beta as not installed.
+                        "installed": if r.commit.is_empty() || commit.is_empty() {
+                            r.version == version
+                        } else {
+                            r.commit == commit
+                        },
                         "update": core
                             .as_ref()
                             .map(|c| json!(r.update_from(&version, &commit, c))),
