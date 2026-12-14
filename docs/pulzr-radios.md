@@ -159,6 +159,46 @@ back to the one below it.
    a Juno driver is only the contract mapping on top. That is the "Juno driver as an extension
    of a Pulzr device type" the owner asked for, with Pulzr Net and Juno running the same codec.
 
+### Devices that do not speak standard Zigbee: Control4, and converters as processes
+
+Some devices cannot be described by a mapping table. Control4's SR-260/SR-250 remotes and its
+dimmers talk on private profiles (0xC25C carries ASCII text, not ZCL), expect the coordinator to
+hold endpoints on those profiles, and fail the standard interview. `control4-z2m` already knows
+how to drive them, as Node code. The owner's rule: the stack and the adapter get **generic**
+primitives, and everything Control4-specific stays in the converter (`pulzr-control4`, which
+hosts control4-z2m's runtime unmodified).
+
+That converter is the fourth extension layer, the equivalent of a Zigbee2MQTT external
+extension: **a child process that core-pulzr feeds protocol v1 for the devices it claims.**
+
+- A driver package declares the converter and its claim: the profiles it handles, or IEEE
+  prefixes. Core already delivers driver files to the adapter (`JUNO_DECODERS`), so the claim is
+  one more `pulzr` block, with an `exec` beside it.
+- core-pulzr starts the process and writes it, one JSON line each, the `up`, `state` and `event`
+  messages of claimed devices and of the coordinator, unchanged from the outbox.
+- The process writes back protocol v1 `cmd`s (`zigbee.aps`, `zigbee.zdo`, …), which core-pulzr
+  dispatches and answers with `cmd/res`. It also writes Juno `Present`/`Push` for its nodes. Juno
+  commands for a claimed node go to the process instead of the standard mapping.
+- A device that fails the standard interview is still kept, and is offered to whichever
+  converter claims it. Today core-pulzr presents only a complete interview.
+
+What the Control4 converter needs, and where each piece lives (checked against pulzr-edge v0.5.24
+and zigbee-host 0.4.2):
+
+| Need | Today | Gap, and where it goes |
+| --- | --- | --- |
+| 1. Coordinator endpoints on private profiles: 0xC25D on 2 and 0xC4, 0xC25C on 0xC5, 0xC25E for outlets | Only endpoint 1 on Home Automation (`ezsp_adapter.rs`). The NCP drops frames for endpoints it does not have. | **zigbee-bridge:** extra endpoints from the host config (Ember AddEndpoint; ZNP and deCONZ later). **pulzr-edge:** pass them through from the radio's config. Replaces the Control4-only `feat/control4-sr260` branch. |
+| 2. Every frame on those profiles up untouched, including non-ZCL text, with link details | `up.raw` plus `link.zigbee` already carry the frame, profile and endpoints, but zigbee-host drops a frame that does not parse as ZCL. | **zigbee-bridge:** emit `HostEvent::Frame` for non-ZCL application frames too. pulzr-edge's `up_body` already handles an unparsed frame. |
+| 3. Do not answer Control4 identity reads in the stack | zigbee-host answers every Read Attributes sent to the coordinator (`answer_read`). | **zigbee-bridge, generic:** answer reads and send Default Responses only on endpoints the stack owns. Reads to configured extra endpoints go up as frames like any other. That needs no "a runtime is attached" switch, because the endpoint's owner answers. |
+| 4. Raw send on any profile, including Home Automation, with an ack and a delivered/failed result | `zigbee.zcl` takes `profile` and `src_endpoint`, and answers `delivered`/`failed`, but `zcl_raw` overwrites the sequence number. That corrupts non-ZCL payloads and replies that must echo the device's sequence. | **zigbee-bridge:** a raw APS send that leaves the payload as given. **pulzr-edge:** `zigbee.aps {endpoint, src_endpoint, profile, cluster, payload, ack}`. |
+| 5. Route refresh, address lookup, bind to the coordinator, standard attribute reads | `zigbee.zdo` covers NWK/IEEE address requests and Bind_req; `zigbee.zcl` covers reads. | **Route refresh** (many-to-one or route discovery) has no op: **zigbee-bridge + pulzr-edge**, as a `zigbee.route` command. |
+| 6. Network snapshot plus joined, announce and left events | `topology` (passive and on `map`), `network.joined` and `network.left` exist. zigbee-host emits `DeviceAnnounced`, but pulzr-edge does not publish it. | **pulzr-edge:** a `network.announce` event. |
+| 7. Keep Control4 devices that fail the standard interview | pulzr-edge keeps them and publishes `state` with an incomplete interview. | **core-pulzr:** keep them, and offer them to a claiming converter (above). |
+
+Items 1–6 are generic stack changes in pulzar-net. The Control4-on-Pulzr session owns them; this
+work does not change zigbee-bridge or pulzr-edge. Item 7 and the converter seam are core-pulzr's.
+Until they land, the remotes stay where they are.
+
 ## Which repository holds what
 
 **junohouse**
@@ -180,7 +220,7 @@ back to the one below it.
 2. **Brightness, color and IAS contact in `zigbee-bridge::exposes`.** These are small and
    standard-cluster only. Until they land, the adapter decodes those few attributes itself from
    `up.raw`.
-3. **Control4 radios.** EM357 on the EA-1 and SR260 support exist only on zigbee-bridge's local
+3. **Control4 radios and devices.** See "Devices that do not speak standard Zigbee" above for the six generic stack changes. EM357 on the EA-1 and SR260 support exist only on zigbee-bridge's local
    branch `feat/control4-sr260`, whose remote branch is gone. They are not in v0.4.2, which is
    what pulzr-edge uses. The Control4-on-Pulzr session owns this.
 4. **pulzr-codec as a slim library.** It currently pulls axum, reqwest and tokio for its HTTP
