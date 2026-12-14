@@ -73,6 +73,45 @@ pub struct Notification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
     pub seen: bool,
+    /// How much it should interrupt. A phone decides from this whether to break through a focus
+    /// mode; a screen whether to take over or wait in the bell.
+    #[serde(default)]
+    pub severity: Severity,
+    /// What it is about, in the household's words — `garage`, `doorbell`. Lets a phone group
+    /// them and a person mute one kind without muting the rest. Free text: the list of things a
+    /// house wants to tell somebody about is the house's, not this file's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The camera this is about, so a screen can show what it sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<BindingId>,
+    /// A still from that camera, as it was when this was raised. Absent when the camera has not
+    /// said where one is — see [`Runtime::snapshot_of`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Put this in front of whoever is in these rooms, now — an announcement, rather than an
+    /// entry in a list somebody reads later. Screens in a listed room show it over whatever they
+    /// are showing until it is acknowledged (dismissed) or `until` passes. Empty means every room.
+    /// Absent means it is not an announcement at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<Vec<crate::house::project::RoomId>>,
+    /// Unix seconds after which it has stopped being true and is marked seen without anybody
+    /// reading it. "Someone is at the back garage" is not news an hour later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+}
+
+/// How much a [`Notification`] should interrupt.
+///
+/// Control4's three, because they are the three a household actually distinguishes: something to
+/// know about, something to act on, and something to act on *now*.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    #[default]
+    Info,
+    Alert,
+    Alarm,
 }
 
 /// Why something changed.
@@ -593,7 +632,7 @@ pub struct Runtime {
     /// only copy of anything — a bulb that was offered is still sitting on the hub afterwards,
     /// and browsing it finds the bulb again. Put them in the store when one of them becomes the
     /// record of something rather than a nudge towards it.
-    notifications: VecDeque<Notification>,
+    pub(crate) notifications: VecDeque<Notification>,
     next_notification: u64,
     /// The identities of recent Hue button reports, kept only to make reconnection replay safe.
     /// This is runtime state rather than project state: it is a delivery guard, not a record of
@@ -4059,6 +4098,12 @@ impl Runtime {
             body,
             about: None,
             seen: false,
+            severity: Severity::Info,
+            category: None,
+            camera: None,
+            image: None,
+            rooms: None,
+            until: None,
         });
         self.bump_revision();
         Some(id)

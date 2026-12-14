@@ -32,6 +32,7 @@ pub mod learned_intent;
 pub mod media;
 pub mod memory;
 pub mod moment;
+pub mod notice;
 pub mod path;
 pub mod program;
 pub mod project;
