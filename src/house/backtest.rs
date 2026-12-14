@@ -482,7 +482,7 @@ fn action_bindings(draft: &Automation) -> Vec<BindingId> {
         .iter()
         .filter_map(|a| match a {
             Action::Device { binding, .. } => Some(*binding),
-            Action::Room { .. } => None,
+            Action::Room { .. } | Action::Notify(_) => None,
         })
         .collect()
 }

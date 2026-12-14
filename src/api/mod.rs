@@ -1409,6 +1409,8 @@ fn housekeeping_loop(
             // A driver that asked to be woken — how long a keypad button has been held is a
             // question no driver can answer on its own. See `HostCall::After`.
             rt.tick_wakeups();
+            // An announcement that nobody acknowledged comes down on its own.
+            rt.expire_notifications();
             // A person-requested one-shot action has the same clock owner, but is durable and
             // deliberately not represented as a standing automation.
             let scheduled_changed = rt.tick_scheduled_actions() | rt.tick_scheduled_tasks();
