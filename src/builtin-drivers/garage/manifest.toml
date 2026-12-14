@@ -1,0 +1,59 @@
+[driver]
+id = "juno.garage_door"
+name = "Garage Door"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+primary = true
+# In the catalog beside everything else: a garage door on a relay board is something an installer
+# adds to a room, not plumbing.
+internal = false
+
+[[proxy]]
+id = 1
+type = "garage_door"
+primary = true
+
+# The opener's wall-button input, on whatever relay the installer wires it to — a Z-Wave relay,
+# a controller's relay bank, an ESP32 board. This driver never learns which.
+[[control]]
+id = 1
+kind = "relay"
+name = "Opener button"
+required = true
+
+# Required because without it `open` and `close` are both "press the button and hope" — see the
+# `garage_door` contract. A door with no sensor is a relay, and should be bound as one.
+[[control]]
+id = 2
+kind = "contact"
+name = "Position sensor"
+required = true
+
+[[property]]
+name = "Pulse ms"
+type = "ranged_int"
+min = 100
+max = 5000
+default = 500
+unit = "ms"
+tooltip = "How long to hold the opener's button. Most openers want a quarter to half a second."
+
+# Which way round the sensor is mounted. A reed switch at the bottom of the track is closed when
+# the door is shut; the same switch at the top is closed when it is open. Both are common, and
+# guessing wrong reports every state backwards.
+[[property]]
+name = "Sensor closed means"
+type = "string"
+values = ["door closed", "door open"]
+default = "door closed"
+tooltip = "What the position sensor's contact being closed means for this door."
+
+[[property]]
+name = "Travel seconds"
+type = "ranged_int"
+min = 5
+max = 120
+default = 30
+unit = "s"
+tooltip = "Longest the door takes to open or close. Still not there after this, and it reports itself stuck."

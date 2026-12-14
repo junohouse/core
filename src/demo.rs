@@ -966,6 +966,24 @@ capabilities = { has_battery = true }
 "#,
     },
     Kind {
+        id: "juno.virtual.garage_door",
+        proxies: &[(1, "garage_door")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.garage_door"
+name = "Garage Door (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "garage_door"
+primary = true
+"#,
+    },
+    Kind {
         id: "juno.virtual.security_partition",
         proxies: &[(1, "security_partition")],
         sensor: None,
