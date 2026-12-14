@@ -84,9 +84,16 @@ pub fn route(
                         && l.repo.as_deref().map(str::to_ascii_lowercase)
                             == repo.as_deref().map(str::to_ascii_lowercase)
                 })
-                .unwrap_or(Link { owner, repo, beta: false, auto: false });
+                .unwrap_or(Link {
+                    owner,
+                    repo,
+                    beta: false,
+                    auto: false,
+                });
             match github::repos(&link) {
-                Ok(repos) => json!({ "repos": repos.iter().map(|r| found(r, &link)).collect::<Vec<_>>() }),
+                Ok(repos) => {
+                    json!({ "repos": repos.iter().map(|r| found(r, &link)).collect::<Vec<_>>() })
+                }
                 Err(e) => json!({ "error": e }),
             }
         }
@@ -117,7 +124,9 @@ pub fn route(
                 return Some(json!({ "error": e }));
             }
             let saved = github::update(&store.lock(), |links| {
-                links.links.retain(|l| !(l.owner.eq_ignore_ascii_case(&link.owner) && same_repo(l, &link)));
+                links.links.retain(|l| {
+                    !(l.owner.eq_ignore_ascii_case(&link.owner) && same_repo(l, &link))
+                });
                 links.links.push(link.clone());
             });
             if let Err(e) = saved {
@@ -130,13 +139,22 @@ pub fn route(
             let Some(owner) = text("owner") else {
                 return Some(json!({ "error": "owner is required" }));
             };
-            let gone = Link { owner, repo: text("repo"), beta: false, auto: false };
+            let gone = Link {
+                owner,
+                repo: text("repo"),
+                beta: false,
+                auto: false,
+            };
             let saved = github::update(&store.lock(), |links| {
-                links.links.retain(|l| !(l.owner.eq_ignore_ascii_case(&gone.owner) && same_repo(l, &gone)));
+                links.links.retain(|l| {
+                    !(l.owner.eq_ignore_ascii_case(&gone.owner) && same_repo(l, &gone))
+                });
                 let still = links.links.clone();
                 // What nothing follows any more goes back to being an ordinary installed
                 // package: still there, still running, no longer updated.
-                links.installed.retain(|_, f| still.iter().any(|l| l.covers(&f.repo)));
+                links
+                    .installed
+                    .retain(|_, f| still.iter().any(|l| l.covers(&f.repo)));
             });
             match saved {
                 Ok(_) => json!({ "ok": true }),
@@ -165,11 +183,16 @@ pub fn route(
             let beta = github::beta_for(&links, &repo);
             let want = text("version");
             let (rt2, store2) = (Arc::clone(rt), Arc::clone(store));
-            let started = jobs.start(rt, "install", &format!("{repo}/{package}"), move |progress| {
-                progress.note(format!("fetching {package} from {repo}"));
-                let ids = install(&rt2, &store2, &repo, &package, beta, want.as_deref())?;
-                Ok(json!({ "installed": ids }))
-            });
+            let started = jobs.start(
+                rt,
+                "install",
+                &format!("{repo}/{package}"),
+                move |progress| {
+                    progress.note(format!("fetching {package} from {repo}"));
+                    let ids = install(&rt2, &store2, &repo, &package, beta, want.as_deref())?;
+                    Ok(json!({ "installed": ids }))
+                },
+            );
             json!({ "ok": true, "job": started })
         }
 
@@ -256,7 +279,10 @@ pub fn install(
         for id in &ids {
             links.installed.insert(
                 id.clone(),
-                Followed { repo: repo.to_string(), package: package.to_string() },
+                Followed {
+                    repo: repo.to_string(),
+                    package: package.to_string(),
+                },
             );
         }
         links.declined.remove(&github::declined_key(repo, package));
@@ -268,7 +294,10 @@ pub fn install(
 pub fn removed(store: Option<&Arc<Mutex<Store>>>, driver_ids: &[String]) {
     let Some(store) = store else { return };
     let links = github::links();
-    let gone: Vec<Followed> = driver_ids.iter().filter_map(|id| links.installed.get(id).cloned()).collect();
+    let gone: Vec<Followed> = driver_ids
+        .iter()
+        .filter_map(|id| links.installed.get(id).cloned())
+        .collect();
     if gone.is_empty() {
         return;
     }
@@ -277,12 +306,18 @@ pub fn removed(store: Option<&Arc<Mutex<Store>>>, driver_ids: &[String]) {
             links.installed.remove(id);
         }
         for f in &gone {
-            links.declined.insert(github::declined_key(&f.repo, &f.package));
+            links
+                .declined
+                .insert(github::declined_key(&f.repo, &f.package));
         }
     });
 }
 
-fn start_sync(rt: &Arc<Mutex<Runtime>>, jobs: &Arc<job::Jobs>, store: &Arc<Mutex<Store>>) -> job::JobId {
+fn start_sync(
+    rt: &Arc<Mutex<Runtime>>,
+    jobs: &Arc<job::Jobs>,
+    store: &Arc<Mutex<Store>>,
+) -> job::JobId {
     let (rt2, store2) = (Arc::clone(rt), Arc::clone(store));
     jobs.start(rt, "github", "sync", move |progress| {
         progress.note("looking at linked repositories");
@@ -311,14 +346,19 @@ pub fn sync(rt: &Arc<Mutex<Runtime>>, store: &Arc<Mutex<Store>>) -> Vec<String> 
             }
         };
         for repo in repos {
-            let Ok(builds) = github::builds(&repo.full_name) else { continue };
+            let Ok(builds) = github::builds(&repo.full_name) else {
+                continue;
+            };
             for package in github::packages(&builds) {
                 let links = github::links();
-                let taken = links.installed.values().any(|f| {
-                    f.repo.eq_ignore_ascii_case(&repo.full_name) && f.package == package
-                });
+                let taken = links
+                    .installed
+                    .values()
+                    .any(|f| f.repo.eq_ignore_ascii_case(&repo.full_name) && f.package == package);
                 if taken
-                    || links.declined.contains(&github::declined_key(&repo.full_name, &package))
+                    || links
+                        .declined
+                        .contains(&github::declined_key(&repo.full_name, &package))
                     || github::newest(&builds, &package, link.beta).is_none()
                 {
                     continue;
