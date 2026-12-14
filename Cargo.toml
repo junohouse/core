@@ -37,7 +37,7 @@ devtools = []
 # new driver command can be valid in the SDK and silently absent from the controller image.
 driver-sdk = { path = "../driver-sdk", features = ["pack"] }
 # SDDP: the sockets, the search and the parser. Pinned by commit; see `src/discovery/sddp.rs`.
-sddp = { git = "https://github.com/The1TrueJoe/sddp", rev = "ad42da77947e6bba71594fb0c56bfca234767fda" }
+sddp = { git = "https://github.com/The1TrueJoe/sddp", rev = "0bfade662ddb5a0adc935366e55b7545637a9471" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
