@@ -4,15 +4,19 @@
 //! port all push unsolicited status, so the socket has to stay up to hear a wall switch. The
 //! plain and TLS variants share one send/read_available contract, so nothing above this needs
 //! to know which one a device uses.
+//!
+//! A UDP control port fits the same contract: one socket per device, connected to its address,
+//! so `send` is one datagram and every datagram back reads like a line.
 
 use super::{READ_TIMEOUT, Tls, connect_tcp};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 pub enum Line {
     Plain(TcpStream),
     Tls(Tls),
+    Udp(UdpSocket),
 }
 
 impl Line {
@@ -20,6 +24,27 @@ impl Line {
         let stream = connect_tcp(host, port)?;
         stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
         Ok(Line::Plain(stream))
+    }
+
+    /// A datagram socket of this device's own, bound to an ephemeral port and connected to
+    /// `host:port` — so it hears only that device, which answers to the port it was sent from.
+    pub fn connect_udp(host: &str, port: u16) -> Result<Line, String> {
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve {host}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("cannot resolve {host}"))?;
+        let local = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(local).map_err(|e| format!("binding a UDP socket: {e}"))?;
+        socket
+            .connect(addr)
+            .map_err(|e| format!("cannot reach {host}:{port}: {e}"))?;
+        socket.set_read_timeout(Some(READ_TIMEOUT)).ok();
+        Ok(Line::Udp(socket))
     }
 
     /// TLS without presenting a client certificate — the pairing port of a bridge that has
@@ -72,6 +97,11 @@ impl Line {
         match self {
             Line::Plain(stream) => stream.write_all(data).map_err(|e| format!("writing: {e}")),
             Line::Tls(tls) => tls.write_all(data).map_err(|e| format!("writing: {e}")),
+            Line::Udp(socket) => match socket.send(data) {
+                Ok(n) if n == data.len() => Ok(()),
+                Ok(n) => Err(format!("writing: sent {n} of {} bytes", data.len())),
+                Err(e) => Err(format!("writing: {e}")),
+            },
         }
     }
 
@@ -103,6 +133,22 @@ impl Line {
                 out
             }
             Line::Tls(tls) => tls.read_available(wait),
+            Line::Udp(socket) => {
+                socket.set_read_timeout(Some(wait)).ok();
+                let mut out = String::new();
+                let mut buf = [0u8; 65_536];
+                for _ in 0..64 {
+                    match socket.recv(&mut buf) {
+                        Ok(n) => {
+                            out.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            // Same as the TCP arm: drain what is queued, do not idle again.
+                            socket.set_read_timeout(Some(Duration::from_millis(1))).ok();
+                        }
+                        Err(_) => break, // timeout, or an ICMP refusal: nothing to hear
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -121,6 +167,8 @@ impl Line {
                 matches!(stream.peek(&mut probe), Ok(0))
             }
             Line::Tls(tls) => tls.is_closed(),
+            // Nothing to hang up. A device that has gone shows as writes that fail.
+            Line::Udp(_) => false,
         }
     }
 
@@ -151,6 +199,9 @@ impl Line {
                 stream.set_read_timeout(Some(wait)).ok();
             }
             Line::Tls(tls) => tls.set_read_timeout(wait),
+            Line::Udp(socket) => {
+                socket.set_read_timeout(Some(wait)).ok();
+            }
         }
     }
 }
@@ -163,6 +214,7 @@ impl Read for Line {
         match self {
             Line::Plain(stream) => stream.read(buf),
             Line::Tls(tls) => tls.read(buf),
+            Line::Udp(socket) => socket.recv(buf),
         }
     }
 }
@@ -172,6 +224,7 @@ impl Write for Line {
         match self {
             Line::Plain(stream) => stream.write(buf),
             Line::Tls(tls) => tls.write(buf),
+            Line::Udp(socket) => socket.send(buf),
         }
     }
 
@@ -179,6 +232,7 @@ impl Write for Line {
         match self {
             Line::Plain(stream) => stream.flush(),
             Line::Tls(tls) => tls.flush(),
+            Line::Udp(_) => Ok(()),
         }
     }
 }

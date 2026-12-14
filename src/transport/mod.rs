@@ -154,6 +154,8 @@ struct LineSpec {
     keepalive: bool,
     /// This connection carries framed bytes, not lines of text. See [`Io::send_and_hear`].
     binary: bool,
+    /// Datagrams rather than a stream — see [`Line::connect_udp`].
+    udp: bool,
     /// The far end's TLS predates forward secrecy, so this one connection goes over the
     /// platform's stack instead of rustls — see [`driver_sdk::manifest::ControlDecl::legacy_tls`].
     legacy_tls: bool,
@@ -508,6 +510,7 @@ impl Io {
         };
         let keepalive = transport.is_some_and(|t| t.keepalive);
         let binary = transport.is_some_and(|t| t.binary);
+        let udp = transport.is_some_and(|t| t.kind == driver_sdk::manifest::ControlKind::Udp);
         // Declared, never guessed — see `ControlDecl::legacy_tls`.
         let legacy_tls = transport.is_some_and(|t| t.legacy_tls);
         let mqtt_auth = transport.and_then(|t| Some((t.username.clone()?, t.password.clone()?)));
@@ -517,6 +520,7 @@ impl Io {
             secure,
             keepalive,
             binary,
+            udp,
             legacy_tls,
             mqtt_auth,
         }))
@@ -567,6 +571,8 @@ impl Io {
                 self.binary.insert(device);
             }
             let line = match &spec.secure {
+                // The manifest refuses `tls` on `udp`, so there is nothing to wrap.
+                _ if spec.udp => Line::connect_udp(&spec.host, spec.port)?,
                 Secure::Mutual(cert, key) if spec.legacy_tls => {
                     Line::connect_tls_legacy(&spec.host, spec.port, cert, key)?
                 }
