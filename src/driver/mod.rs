@@ -22,6 +22,7 @@ pub mod catalog;
 pub mod declarative;
 pub mod docker;
 pub mod dummy;
+pub mod github;
 pub mod lint;
 pub use driver_sdk::manifest;
 pub use driver_sdk::package;

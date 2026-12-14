@@ -66,6 +66,8 @@ const OUTCOMES: &[(&str, &str, &str)] = &[
     ("off", "on", "false"),
     ("open", "position", "true"),
     ("close", "position", "false"),
+    ("open", "open", "true"),
+    ("close", "open", "false"),
     ("lock", "locked", "true"),
     ("unlock", "locked", "false"),
     ("mute", "mute", "true"),

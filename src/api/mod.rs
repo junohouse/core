@@ -102,6 +102,7 @@ pub mod assistant;
 /// as which port it listens on.
 pub const CONTROLLER_NAME: &str = "controller.name";
 mod geocode;
+pub mod github;
 pub mod job;
 pub mod mcp;
 pub mod site;
@@ -725,7 +726,28 @@ async fn serve_async(
     // starting, to answer a question nobody is waiting on.
     {
         let rt = Arc::clone(&rt);
-        std::thread::spawn(move || check_for_updates(&rt));
+        std::thread::spawn(move || check_for_updates(&rt, false));
+    }
+
+    // Repositories this house follows on GitHub, looked at hourly — see `github`. Read before
+    // the first look, and only with a store: a controller with nowhere to keep a link has none.
+    if let Some(store) = store.clone() {
+        crate::driver::github::load(&store.lock());
+        let rt = Arc::clone(&rt);
+        std::thread::spawn(move || {
+            // The first look only installs what is new: the check above is already taking
+            // newer builds of everything installed, linked or not, and two of them at once
+            // would be two downloads racing into one directory.
+            let mut first = true;
+            loop {
+                github::sync(&rt, &store);
+                if !first {
+                    check_for_updates(&rt, true);
+                }
+                first = false;
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        });
     }
 
     // Keep looking. A bridge is plugged in while nobody is on the Discovery pane, and until
@@ -1387,6 +1409,11 @@ fn housekeeping_loop(
             // A driver that asked to be woken — how long a keypad button has been held is a
             // question no driver can answer on its own. See `HostCall::After`.
             rt.tick_wakeups();
+            // An announcement that nobody acknowledged comes down on its own.
+            rt.expire_notifications();
+            // And a long fade has nothing to wait for but its next leg.
+            let legs = rt.tick_ramps();
+            rt.fire(&legs);
             // A person-requested one-shot action has the same clock owner, but is durable and
             // deliberately not represented as a standing automation.
             let scheduled_changed = rt.tick_scheduled_actions() | rt.tick_scheduled_tasks();
@@ -2532,6 +2559,10 @@ fn route(
     // own module: none of it is the house, and this function is long enough already. `None`
     // means it was not one of those, so the house gets asked as it always did.
     if let Some(answer) = site::route(store, method, path, param, body) {
+        return answer;
+    }
+    // Drivers followed from GitHub repositories — see `github`.
+    if let Some(answer) = github::route(rt, jobs, store, method, path, param, body) {
         return answer;
     }
 
@@ -5365,7 +5396,7 @@ fn route(
             // too old for the newest build has to be told that is why, and `best_for` on its
             // own cannot tell "nothing newer" from "the newer one is out of reach".
             let offered: std::collections::BTreeMap<String, crate::driver::catalog::Release> =
-                crate::driver::catalog::fetch_index(&channel.url())
+                crate::driver::catalog::catalog_for(channel)
                     .ok()
                     .map(|index| {
                         index
@@ -5376,12 +5407,18 @@ fn route(
                     })
                     .unwrap_or_default();
 
+            let followed = crate::driver::github::links().installed;
             let rt = rt.lock();
             let drivers: Vec<Value> = rt
                 .available_drivers()
                 .into_iter()
                 .map(|d| {
                     let mut out = serde_json::to_value(&d).unwrap_or(Value::Null);
+                    // The repository it follows, when it follows one. Said on the row because
+                    // it is where the next build of it will come from.
+                    if let (Some(obj), Some(f)) = (out.as_object_mut(), followed.get(&d.driver_id)) {
+                        obj.insert("github".into(), json!(f.repo));
+                    }
                     if let (Some(obj), Some(release), Some(core)) = (
                         out.as_object_mut(),
                         offered.get(&d.driver_id),
@@ -5424,7 +5461,7 @@ fn route(
                     None => (String::new(), String::new(), String::new()),
                 }
             };
-            let index = match crate::driver::catalog::fetch_index(&channel.url()) {
+            let index = match crate::driver::catalog::catalog_for(channel) {
                 Ok(index) => index,
                 Err(e) => return json!({ "error": e }),
             };
@@ -5449,10 +5486,16 @@ fn route(
                         "notes": r.notes,
                         "needs_core": r.core_req,
                         "runs_on": core.as_ref().is_some_and(|c| r.runs_on(c)),
-                        // The build in the house. By commit where there is one, because on
-                        // beta every build of an unreleased version reads the same number.
-                        "installed": r.version == version
-                            && (r.commit.is_empty() || commit.is_empty() || r.commit == commit),
+                        // The build in the house. By commit where both sides have one,
+                        // because on beta every build of an unreleased version reads the same
+                        // number — and the manifest of a beta build reads the release it
+                        // previews (`1.0.0`), not the build's own `1.0.0-beta.12`, so asking the
+                        // version too marked the installed beta as not installed.
+                        "installed": if r.commit.is_empty() || commit.is_empty() {
+                            r.version == version
+                        } else {
+                            r.commit == commit
+                        },
                         "update": core
                             .as_ref()
                             .map(|c| json!(r.update_from(&version, &commit, c))),
@@ -6070,7 +6113,11 @@ fn route(
             // that lied.
             let going = rt.removal_set(id);
             match rt.remove_driver(id) {
-                Ok(()) => json!({ "ok": true, "removed": going }),
+                Ok(()) => {
+                    drop(rt);
+                    github::removed(store, &going);
+                    json!({ "ok": true, "removed": going })
+                }
                 Err(e) => json!({ "error": e }),
             }
         }
@@ -8550,11 +8597,20 @@ fn route(
 /// Says nothing at all when everything is current. A notification is for something a person
 /// has to decide about, and "no news" is not one — see [`Runtime::notify_user`], which holds a
 /// repeat back but cannot un-say a message that should not have been sent.
-fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
+///
+/// `linked_only` is the hourly look at drivers followed from GitHub — see `github`. The registry
+/// is still asked once, at start, and no more: that is a decision about the catalog this change
+/// does not revisit. A repository somebody linked is one they are pushing to, and waiting for
+/// the next restart to see their own build arrive is the thing the link exists to stop.
+fn check_for_updates(rt: &Arc<Mutex<Runtime>>, linked_only: bool) {
     use crate::driver::catalog::Update;
 
     let channel = crate::driver::catalog::Channel::configured();
-    let Ok(index) = crate::driver::catalog::fetch_index(&channel.url()) else {
+    let followed = crate::driver::github::links().installed;
+    if linked_only && followed.is_empty() {
+        return;
+    }
+    let Ok(index) = crate::driver::catalog::catalog_for(channel) else {
         // Not a warning. A house on a network with no route out is a house that works, and a
         // controller that cannot reach the catalog has nothing wrong with it.
         tracing::info!("registry unreachable — not checking whether any driver is out of date");
@@ -8572,6 +8628,7 @@ fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
             .available_drivers()
             .into_iter()
             .filter(|d| d.pinned.is_empty())
+            .filter(|d| !linked_only || followed.contains_key(&d.driver_id))
             .filter_map(|d| {
                 let release = index.get(&d.driver_id)?.newest()?;
                 let update = release.update_from(&d.version, &d.commit, &core);
@@ -8580,6 +8637,9 @@ fn check_for_updates(rt: &Arc<Mutex<Runtime>>) {
             .collect();
         (rt.driver_dir(), wanted)
     };
+    if wanted.is_empty() && linked_only {
+        return;
+    }
     if wanted.is_empty() {
         // Said over what actually loaded, and only over that.
         //

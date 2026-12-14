@@ -533,6 +533,12 @@ a DB9 on the controller, a Global Caché iTach on the network, or a USB dongle �
 is byte-identical in all three cases and never learns which. Same for a fireplace on a
 relay, a legacy amp on an IR emitter, a garage door on a contact input.
 
+The built-in `juno.garage_door` is exactly that shape: a `relay` control for the opener's button
+and a `contact` for the track sensor, presenting the `garage_door` contract. It presses the button
+only when the door is not already where it was sent — the opener's one button reverses, so
+"close" on a shut door would open it — and reports `stuck` when the door has not arrived after its
+travel time. "Left open ten minutes" is then an ordinary `state_for` rule with a `notify`.
+
 ### Control connections
 
 | Class | Provider proxy | Standard interface |
@@ -743,6 +749,56 @@ Version resolution belongs to core, not the registry: the index states each buil
 requirement and core picks the newest it can run. A registry that assumed every controller
 was current would strand exactly the installations least able to update.
 
+### Linked: drivers followed from GitHub
+
+A third way in, between the two: a driver somebody writes for their own house, in their own
+GitHub account, that is not ours to certify and should not have to be uploaded by hand on
+every build. Code: `driver::github` (reading GitHub), `api::github` (the routes and the
+hourly look), the Drivers page's **GitHub…** pane.
+
+| | Certified | Linked | Sideloaded |
+| --- | --- | --- | --- |
+| Source | The registry index | A repository's own releases | A `.junodrv` uploaded by hand |
+| Shown as | Normal | Marked `github` | Marked third-party |
+| Updates | From the index, at start | From the repository, at start and hourly | Never |
+
+**It does not go through the registry, and reuses all of it.** Indexing a personal or private
+repository in the registry would make "certified" mean less, and a private repository's
+release cannot be served to a house that has no token for it — the registry README's own TODO.
+So there is nothing new to build or publish: `driver-ci`'s public `driver.yml` already builds,
+validates and attaches the `.junodrv` to the repository's releases, for anyone. Core reads those
+releases and turns them into ordinary catalog `Entry` rows (`catalog_for` lays them over the
+registry's index), so the update rule, pins, the versions pane, rollback and the install
+pipeline are the registry's code, not a second copy.
+
+- **Link** an account or one repository: `owner` or `owner/repo`. An account link finds
+  repositories carrying the `juno-driver` topic (one search request, which sees what a token
+  can see); a repository linked by name needs none. Per link: stable or beta, and whether to
+  install what it finds or only offer it.
+- **Install**: newest build on the link's channel → download → SHA-256 against the digest
+  GitHub computed at upload (the `.sha256` beside it for older assets) → `Package::open`'s
+  manifest validation → `install_fetched`. Which repository and package each installed driver
+  follows is kept in `config.db` with the link, so a restore brings it back.
+- **Update**: the same `Update` rule as the registry — same major takes itself, a new major
+  waits with its release notes, a beta is told apart by commit. At start with everything else,
+  and hourly for linked drivers only: somebody pushing to their own driver should not need a
+  restart to see it arrive.
+- **Pin and roll back**: the Drivers page's Versions pane, unchanged. A build taken by name is
+  held there.
+- **Remove** a linked driver and it is remembered as declined, so the next look does not put it
+  back. **Unlink** removes nothing: installed drivers keep running and stop updating.
+- **Private repositories**: a fine-grained token with read-only *Contents*, per account, kept in
+  `config.db`'s `meta` beside the site seed, never returned by any route, never in an error or a
+  log line, and not carried across the redirect from GitHub's API to the asset's signed URL.
+- **No internet**: what is installed is on disk and runs. A link only does anything when GitHub
+  answers, and an unreachable GitHub is an `info` line, not a warning.
+
+What the verification proves is that the file is the one the repository published — not who
+wrote it. The trust is in whoever can publish releases on that repository, which for a link to
+somebody's own account is the point; the UI marks these rows so nobody mistakes one for
+certified. Not a GitHub App (Pulzr's model): an App needs a private key and a callback URL, and
+a controller in a cupboard has neither.
+
 ---
 
 ## 4. Discovery
@@ -782,7 +838,7 @@ edges, and every existing room button re-solves itself.
 
 A room is a proxy, and it is the **primary handle** for both the user and the AI. Commands:
 `watch(source)` · `listen(source)` · `off` · `volume_up/down/set` · `mute` ·
-`activate_scene(name)`. Keypad and remote presses land on the *room*, which decides which
+`activate_scene(name)` · `toggle_scene(name, off?)` — a scene and its undoing on one button, decided from what the lights are actually doing. Keypad and remote presses land on the *room*, which decides which
 device sees them — Control4's model, and the reason nobody hand-programs a button.
 
 ### The floorplan
@@ -945,8 +1001,40 @@ command = "listen"
 args = { source = 41 }
 ```
 
-Triggers: `state` · `state_for` · `event` · `time` · `sun`. Conditions are pure predicates over
-current state, plus `time_range` and `sun_range`. Actions are proxy commands or room commands.
+Triggers: `state` · `state_for` · `event` · `time` · `sun` (with a minute `offset`, ±12 h —
+"two hours before sunrise" is `offset = -120`). Conditions are pure predicates over current
+state, plus `time_range` and `sun_range`. Actions are proxy commands, room commands, or `notify`.
+
+### Telling somebody: `notify`
+
+[`house::notice`](src/house/notice.rs). One action for both a notification and an announcement,
+because they are the same thing said in different places:
+
+```toml
+[[action]]
+kind = "notify"
+title = "Back Garage Door"
+body = "Someone is at the back garage"
+severity = "alert"          # info · alert · alarm
+category = "garage"
+camera = 31                 # a still goes with it
+rooms = [2, 7]              # announce here (empty = everywhere); absent = list only
+chime = "http://…/bell.mp3" # played on outputs ticked for announcements (`voice_out`)
+timeout_seconds = 30        # withdrawn unread after this
+```
+
+It lands in the notification list every client already reads — the phone raises it, the bell
+shows it, a screen in a listed room puts it in front of whoever is there — and acknowledging it
+is the dismiss that already exists. Core does not speak the text (speech is the voice switch's)
+and does not push (the phone reads the list over the LAN; see `mobile-ios`'s `Notices.swift` for
+what that cannot reach).
+
+### Long fades
+
+A `set_level` whose `ramp_ms` is past the light's `ramp_rate_max_ms` is walked by core in legs the
+light can do, each a hardware fade ([`house::ramp`](src/house/ramp.rs)). Any other command to the
+light, or a level reported from outside the leg in flight, ends it — a fade must never undo
+somebody reaching for the switch. A wake-up is a `time` rule with one long `set_level`.
 
 Declarative data, so the UI round-trips it losslessly and `create_automation(spec)` from the
 AI is validated against the same proxy contracts — **the AI cannot author a command a device

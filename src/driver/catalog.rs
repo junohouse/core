@@ -152,6 +152,34 @@ pub fn fetch_index(url: &str) -> Result<Index, String> {
     Ok(index)
 }
 
+/// What this controller installs from: the registry's catalog, with every driver followed from
+/// a linked GitHub repository laid over it — see [`super::github`].
+///
+/// One index rather than two, so that everything downstream of it — the update policy, pins,
+/// the versions pane, a rollback — is the same code whichever of the two a driver came from.
+/// A linked driver's entry *replaces* the registry's: somebody pointed this house at that
+/// repository, and following two sources for one driver is two answers to "is this current".
+///
+/// An unreachable registry is only an error when nothing is linked either. A house following
+/// its owner's own repositories should not stop updating them because driver.juno.house is
+/// down, and a house with no route out gets the same error it always did.
+pub fn catalog_for(channel: Channel) -> Result<Index, String> {
+    let mut index = match fetch_index(&channel.url()) {
+        Ok(index) => index,
+        Err(e) if !super::github::follows_any() => return Err(e),
+        Err(e) => {
+            tracing::info!("registry unreachable, following linked repositories only: {e}");
+            Index {
+                schema: SUPPORTED_SCHEMA,
+                generated: String::new(),
+                drivers: Vec::new(),
+            }
+        }
+    };
+    super::github::overlay(&mut index);
+    Ok(index)
+}
+
 /// Download a build into `dir` and return where it landed.
 ///
 /// The digest is checked before the file is written, not after: a package that failed
@@ -161,7 +189,10 @@ pub fn download_release(
     release: &Release,
     dir: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
-    let bytes = crate::transport::Http::fetch_url(&release.url)?;
+    let bytes = crate::transport::Http::fetch_url_with(
+        &release.url,
+        &super::github::download_headers(&release.url),
+    )?;
 
     if release.sha256.trim().is_empty() {
         // An index row without a digest is the registry's bug. Refusing is the only safe
@@ -188,7 +219,10 @@ pub fn download_release(
         .next()
         .filter(|n| n.ends_with(".junodrv"))
         .map(str::to_string)
-        .unwrap_or_else(|| format!("driver-{}.junodrv", release.version));
+        // A private repository's asset is addressed by number, not by name. The digest is in
+        // the fallback because the version alone is not unique: two linked drivers both at
+        // 1.0.0 would otherwise be written over each other.
+        .unwrap_or_else(|| format!("driver-{}-{}.junodrv", release.version, &got[..12]));
     let path = dir.join(name);
     std::fs::write(&path, &bytes).map_err(|e| format!("writing {}: {e}", path.display()))?;
     Ok(path)

@@ -814,6 +814,9 @@ pub fn stage_initial_setup(
                 ));
             }
             Action::Room { .. } => {}
+            Action::Notify(_) => {
+                return Err("initial floor-plan setup does not infer notifications".into());
+            }
         }
     }
 
@@ -963,6 +966,9 @@ pub fn revise_suggestion(
                     ));
                 }
                 Action::Room { .. } => {}
+                Action::Notify(_) => {
+                    return Err("initial floor-plan setup does not infer notifications".into());
+                }
             }
         }
     }
@@ -2183,6 +2189,8 @@ pub fn conflicts(rt: &Runtime, draft: &Automation) -> Vec<String> {
                         .unwrap_or_default();
                     Some((targets, value))
                 }
+                // Says something, changes nothing, so it cannot contradict another rule.
+                Action::Notify(_) => None,
             })
             .collect()
     };
@@ -2377,6 +2385,7 @@ fn describes(draft: &Automation, occasion: BindingId, response: BindingId) -> bo
         Action::Device { binding, .. } => *binding == response,
         // A room command plausibly includes it; not worth refusing a scene over.
         Action::Room { .. } => true,
+        Action::Notify(_) => false,
     });
     triggers_on && acts_on
 }
@@ -2614,6 +2623,7 @@ pub fn fingerprint(a: &Automation) -> String {
                 binding, command, ..
             } => format!("d{binding}.{command}"),
             Action::Room { room, command, .. } => format!("r{room}.{command}"),
+            Action::Notify(n) => format!("n.{}", n.title),
         });
     }
     parts.join("|")

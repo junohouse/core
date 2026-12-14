@@ -236,6 +236,9 @@ pub enum Action {
         #[serde(default)]
         args: Args,
     },
+    /// Tell somebody — a notification, or with `rooms` an announcement. See
+    /// [`crate::house::notice`].
+    Notify(crate::house::notice::Notice),
 }
 
 /// A one-shot group of actions owned by Core until its deadline.
@@ -648,6 +651,7 @@ impl Runtime {
                         problems.push(format!("{name}: {e}"));
                     }
                 }
+                Action::Notify(notice) => problems.extend(self.check_notice(notice)),
                 Action::Room { room, command, .. } => {
                     let Some(known) = self.project.room(*room) else {
                         problems.push(format!("action refers to unknown room {room}"));
@@ -794,6 +798,13 @@ impl Runtime {
                         command,
                         args,
                     },
+                    // Not a `Command`: nothing in the house changes, so there is nothing for a
+                    // replica to replay — it is said once, here.
+                    Action::Notify(notice) => {
+                        let raised = self.at_time(now, |rt| rt.raise_notice(&notice));
+                        problems.extend(raised.problems);
+                        continue;
+                    }
                 };
                 match Issued::new(command, Cause::Person(plan.surface), now).apply(self) {
                     Ok(outcome) => {
@@ -1055,6 +1066,12 @@ impl Runtime {
                         }
                         Err(e) => record.problems.push(format!("{name}: {e}")),
                     }
+                }
+                Action::Notify(notice) => {
+                    let raised = self.as_rule(id, |rt| rt.raise_notice(notice));
+                    record.actions.push(format!("notify: {}", notice.title));
+                    caused.extend(raised.events);
+                    record.problems.extend(raised.problems);
                 }
             }
         }
@@ -1350,6 +1367,7 @@ pub fn mentions(a: &Automation, bindings: &[BindingId]) -> bool {
     let action = a.actions.iter().any(|act| match act {
         Action::Device { binding, .. } => bindings.contains(binding),
         Action::Room { .. } => false,
+        Action::Notify(n) => n.camera.is_some_and(|c| bindings.contains(&c)),
     });
     let condition = a.conditions.iter().any(|c| mentions_condition(c, bindings));
     trigger || action || condition
@@ -1377,9 +1395,16 @@ pub fn forget_bindings(a: &mut Automation, bindings: &[BindingId]) -> bool {
         | Trigger::Event { binding, .. } => !bindings.contains(binding),
         Trigger::Time { .. } | Trigger::Sun { .. } => true,
     });
-    a.actions.retain(|act| match act {
+    a.actions.retain_mut(|act| match act {
         Action::Device { binding, .. } => !bindings.contains(binding),
         Action::Room { .. } => true,
+        // The camera went, not the news: still say it, without the picture.
+        Action::Notify(n) => {
+            if n.camera.is_some_and(|c| bindings.contains(&c)) {
+                n.camera = None;
+            }
+            true
+        }
     });
     a.conditions.retain_mut(|c| keep_condition(c, bindings));
     !a.triggers.is_empty() && !a.actions.is_empty()

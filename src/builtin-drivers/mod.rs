@@ -42,6 +42,7 @@
 //! `DriverModule` trait a plugin implements, the same contract validation, and the same
 //! discovery — a manifest here declaring `mdns` is scanned for exactly as a package's would be.
 
+pub mod garage;
 pub mod group;
 pub mod input;
 pub mod navigator;
@@ -52,6 +53,7 @@ pub mod voice;
 /// Order does not matter, but *timing* does: `restore` refuses a project whose drivers are
 /// missing, and a saved house names these, so they have to be in place first.
 pub fn load_all(rt: &mut crate::runtime::Runtime) -> Result<(), String> {
+    garage::load(rt)?;
     group::load(rt)?;
     input::load(rt)?;
     navigator::load(rt)?;

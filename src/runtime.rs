@@ -73,6 +73,45 @@ pub struct Notification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
     pub seen: bool,
+    /// How much it should interrupt. A phone decides from this whether to break through a focus
+    /// mode; a screen whether to take over or wait in the bell.
+    #[serde(default)]
+    pub severity: Severity,
+    /// What it is about, in the household's words — `garage`, `doorbell`. Lets a phone group
+    /// them and a person mute one kind without muting the rest. Free text: the list of things a
+    /// house wants to tell somebody about is the house's, not this file's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The camera this is about, so a screen can show what it sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<BindingId>,
+    /// A still from that camera, as it was when this was raised. Absent when the camera has not
+    /// said where one is — see [`Runtime::snapshot_of`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Put this in front of whoever is in these rooms, now — an announcement, rather than an
+    /// entry in a list somebody reads later. Screens in a listed room show it over whatever they
+    /// are showing until it is acknowledged (dismissed) or `until` passes. Empty means every room.
+    /// Absent means it is not an announcement at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<Vec<crate::house::project::RoomId>>,
+    /// Unix seconds after which it has stopped being true and is marked seen without anybody
+    /// reading it. "Someone is at the back garage" is not news an hour later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+}
+
+/// How much a [`Notification`] should interrupt.
+///
+/// Control4's three, because they are the three a household actually distinguishes: something to
+/// know about, something to act on, and something to act on *now*.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    #[default]
+    Info,
+    Alert,
+    Alarm,
 }
 
 /// Why something changed.
@@ -556,6 +595,10 @@ pub struct Runtime {
     /// running — a keypad with two keys down has two — while asking again with the same note
     /// moves that one rather than queuing another.
     wakeups: BTreeMap<(DeviceId, String), std::time::Instant>,
+    /// Fades longer than the light can do alone, being stepped. See [`crate::house::ramp`].
+    pub(crate) ramps: Vec<crate::house::ramp::Ramp>,
+    /// Set while a ramp sends its own leg, so the leg is not mistaken for somebody touching it.
+    pub(crate) ramping: bool,
     /// When each polled device is next due. See [`Runtime::poll_due`].
     next_poll: BTreeMap<DeviceId, std::time::Instant>,
     /// Devices the controller could not reach, and when it noticed.
@@ -593,7 +636,7 @@ pub struct Runtime {
     /// only copy of anything — a bulb that was offered is still sitting on the hub afterwards,
     /// and browsing it finds the bulb again. Put them in the store when one of them becomes the
     /// record of something rather than a nudge towards it.
-    notifications: VecDeque<Notification>,
+    pub(crate) notifications: VecDeque<Notification>,
     next_notification: u64,
     /// The identities of recent Hue button reports, kept only to make reconnection replay safe.
     /// This is runtime state rather than project state: it is a delivery guard, not a record of
@@ -633,7 +676,7 @@ pub struct Runtime {
     /// Why whatever is happening right now is happening. Set for the duration of a call by
     /// [`Runtime::attributed`]; nested calls inherit it, so an automation's room command tags
     /// every device command it fans out to.
-    cause: Cause,
+    pub(crate) cause: Cause,
     /// Who is behind the current `cause`, where anybody said. Set and restored exactly like
     /// `cause` — see [`Runtime::as_person_from`] — so a room command fanning out to nine lights
     /// attributes all nine to the person who pressed the button.
@@ -844,6 +887,8 @@ impl Runtime {
             outbox: Vec::new(),
             next_poll: BTreeMap::new(),
             wakeups: BTreeMap::new(),
+            ramps: Vec::new(),
+            ramping: false,
             rebind_at: BTreeMap::new(),
             unreachable_since: BTreeMap::new(),
             poll_misses: BTreeMap::new(),
@@ -4059,6 +4104,12 @@ impl Runtime {
             body,
             about: None,
             seen: false,
+            severity: Severity::Info,
+            category: None,
+            camera: None,
+            image: None,
+            rooms: None,
+            until: None,
         });
         self.bump_revision();
         Some(id)
@@ -6100,6 +6151,13 @@ impl Runtime {
                 .map_err(|e| DispatchError::Rejected(binding, e))?;
         }
 
+        // Somebody else telling this light what to do has ended any fade it was in; a fade
+        // longer than it can do alone is stepped by core instead of clamped by the driver.
+        self.interrupt_ramp(binding);
+        if let Some(started) = self.begin_long_ramp(binding, cmd, args, events) {
+            return started;
+        }
+
         // Prefer one vendor-native group request when every member shares an opted-in bridge.
         // Refusal includes stale/mismatched vendor membership, and deliberately falls through to
         // the established per-member behavior so a Hue-side edit never makes the lights unusable.
@@ -6830,6 +6888,7 @@ impl Runtime {
         }
         let any_changed = !changed.is_empty();
         for (key, value) in changed {
+            self.ramp_heard(binding, &key, &value);
             self.journal_state(binding, &key, &value);
             events.push(Event::State {
                 binding,

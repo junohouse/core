@@ -1455,9 +1455,14 @@ impl Runtime {
     }
 
     pub fn install_fetched(&mut self, fetched: Fetched) -> Result<Vec<String>, String> {
-        self.install_package(&fetched.package, "package")
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))?;
+        if let Err(e) = self.install_package(&fetched.package, "package") {
+            // Verified but would not load — a payload this controller cannot run, most often.
+            // Left in the drivers directory it fails again at every start, under a warning that
+            // names a file rather than the install that put it there. `/drivers/upload` already
+            // does this for the same reason.
+            let _ = std::fs::remove_file(&fetched.package);
+            return Err(format!("{e:#}"));
+        }
 
         // Which build this is. Recorded against every driver the package carried, because they
         // all came out of the same artifact and the question "is this current" is asked of each
@@ -1471,15 +1476,14 @@ impl Runtime {
             .map(|release| release.commit.clone())
             .unwrap_or_default();
 
-        let ids: Vec<String> = std::iter::once(fetched.entry_id.clone())
-            .chain(
-                fetched
-                    .index
-                    .drivers
-                    .iter()
-                    .filter(|d| d.versions.iter().any(|v| v.url == fetched.release_url))
-                    .map(|d| d.id.clone()),
-            )
+        // Read from the package rather than the index: the package is what was installed, and
+        // a repository followed from GitHub has no index row naming its drivers until after
+        // they are installed — see `driver::github`.
+        let package = crate::driver::Package::open(&fetched.package, &self.proxies)
+            .map_err(|e| format!("{e:#}"))?;
+        let ids: Vec<String> = std::iter::once(&package.manifest)
+            .chain(package.extra.iter())
+            .map(|m| m.driver.id.clone())
             .filter(|id| self.driver_loaded(id))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -1516,7 +1520,6 @@ pub struct Fetched {
     package: std::path::PathBuf,
     index: crate::driver::catalog::Index,
     release_url: String,
-    entry_id: String,
 }
 
 /// Everything a registry install does on the network, with no runtime in sight.
@@ -1536,10 +1539,25 @@ pub fn fetch_for_install(
     core_version: &str,
     want: Option<&str>,
 ) -> Result<Fetched, String> {
-    let index = catalog::fetch_index(&channel.url())?;
+    let index = catalog::catalog_for(channel)?;
+    fetch_from(index, driver_id, channel.name(), driver_dir, core_version, want)
+}
+
+/// [`fetch_for_install`] against an index the caller already has — a linked repository's
+/// releases, which are not in any catalog until something from them is installed.
+///
+/// `catalog` names where the index came from, for the errors.
+pub fn fetch_from(
+    index: crate::driver::catalog::Index,
+    driver_id: &str,
+    catalog: &str,
+    driver_dir: &std::path::Path,
+    core_version: &str,
+    want: Option<&str>,
+) -> Result<Fetched, String> {
     let entry = index
         .get(driver_id)
-        .ok_or_else(|| format!("no driver `{driver_id}` in the {} catalog", channel.name()))?;
+        .ok_or_else(|| format!("no driver `{driver_id}` in the {catalog} catalog"))?;
 
     let core_version = semver::Version::parse(core_version).map_err(|e| e.to_string())?;
     let release = match want {
@@ -1549,7 +1567,7 @@ pub fn fetch_for_install(
                 .iter()
                 .find(|r| r.version == version)
                 .ok_or_else(|| {
-                    format!("the {} catalog has no {driver_id} {version}", channel.name())
+                    format!("the {catalog} catalog has no {driver_id} {version}")
                 })?;
             if !release.runs_on(&core_version) {
                 return Err(format!(
@@ -1571,11 +1589,10 @@ pub fn fetch_for_install(
     };
 
     let package = catalog::download_release(release, driver_dir)?;
-    let (release_url, entry_id) = (release.url.clone(), entry.id.clone());
+    let release_url = release.url.clone();
     Ok(Fetched {
         package,
         index,
         release_url,
-        entry_id,
     })
 }

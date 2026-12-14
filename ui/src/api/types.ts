@@ -820,6 +820,47 @@ export type Driver = {
   /** The `.junodrv` it came out of, by file name — the same string for every driver in it.
    *  A package is a product line and can only be installed or removed whole. */
   package?: string;
+  /** The GitHub repository it follows, `owner/name`, when it came from a link — see
+   *  `GitHubState`. Its updates come from that repository's releases, not the registry. */
+  github?: string;
+};
+
+/** What this controller follows on GitHub — `GET /github`. */
+export type GitHubState = {
+  /** The topic an account link looks for on a repository. */
+  topic: string;
+  links: GitHubLink[];
+  /** Driver id → the repository and package it follows. */
+  installed: Record<string, { repo: string; package: string }>;
+};
+
+export type GitHubLink = {
+  owner: string;
+  /** One repository; absent, every repository of the account carrying the topic. */
+  repo?: string | null;
+  beta: boolean;
+  /** Install what is found without asking. */
+  auto: boolean;
+  /** Whether a token is kept for this account. The token itself is never sent back. */
+  token: boolean;
+};
+
+/** A repository a link found, with the newest build of each package in it. */
+export type GitHubRepo = {
+  full_name: string;
+  description: string;
+  private: boolean;
+  error?: string;
+  packages: {
+    package: string;
+    /** Absent when nothing is published on this link's channel. */
+    version?: string | null;
+    size?: number | null;
+    /** Driver ids installed from it. Empty: not installed. */
+    installed: string[];
+    /** Removed by somebody, so not reinstalled on its own. */
+    declined: boolean;
+  }[];
 };
 
 export type Automation = {

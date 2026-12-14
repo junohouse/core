@@ -8,7 +8,7 @@
 import type { Doc } from "../lib/doc";
 import type {
   Adapter, AdapterNode, Automation, Candidate, CatalogDriver, ControlConn, ControlLink,
-  DeviceWiring, Driver, DriverAction, DriverVersions, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
+  DeviceWiring, Driver, DriverAction, DriverVersions, GitHubRepo, GitHubState, InspectedPackage, Project, Regret, Session, Sighting, SignalConn,
   SignalEnds, SpatialPreview, Suggestion, Unreviewed, AutomationAudit,
   AutomationVerification, LogEntry, HistoryRow, DriverLogLevel, Notification, Floorplan,
   AiTurn, AiConversation, AiSystemDocument, AiSystemTool, ContextGraph, InitialAutomationSetup, SuggestionRevision, HouseSettings, AddressMatch,
@@ -394,6 +394,15 @@ async function awaitJob<T>(job: string): Promise<{ ok?: boolean; session?: T; er
   return { error: "the controller is taking too long to answer" };
 }
 
+/** Start a job that installs drivers and wait for the list of what it installed. */
+async function jobbed(path: string, body: unknown): Promise<{ ok?: boolean; installed?: string[]; error?: string }> {
+  const started = await post<{ job?: string; error?: string }>(path, body);
+  if (started.error || !started.job) return { error: started.error ?? "the controller started nothing" };
+  const done = await awaitJob<{ installed?: string[] }>(started.job);
+  if (done.error) return { error: done.error };
+  return { ok: true, installed: done.session?.installed ?? [] };
+}
+
 /** Start a setup step and wait for the session it produces. The three entry points differ only
  *  in what they post, so they are one function with three doors. */
 async function setupJob(path: string, body: unknown) {
@@ -719,6 +728,34 @@ export const api = {
     json<DriverVersions & { error?: string }>(
       `/drivers/versions?driver_id=${encodeURIComponent(driver_id)}`
       + (channel ? `&channel=${channel}` : "")),
+
+  /** What this controller follows on GitHub. */
+  github: () => json<GitHubState & { error?: string }>("/github"),
+
+  /** What one link finds: its repositories and the packages in each. A fetch per repository. */
+  githubRepos: (owner: string, repo?: string | null) =>
+    json<{ repos?: GitHubRepo[]; error?: string }>(
+      `/github/repos?owner=${encodeURIComponent(owner)}`
+      + (repo ? `&repo=${encodeURIComponent(repo)}` : "")),
+
+  /** Follow an account or a repository, and wait for the first look at it — which installs
+   *  what it finds when `auto` is on. `owner` may be `owner/repo`. */
+  githubLink: (link: { owner: string; repo?: string; beta: boolean; auto: boolean; token?: string }) =>
+    jobbed("/github/link", link),
+
+  githubUnlink: (owner: string, repo?: string | null) =>
+    post<{ ok?: boolean; error?: string }>("/github/unlink", { owner, repo: repo ?? undefined }),
+
+  /** Keep a token for an account, or forget it with an empty one. Never read back. */
+  githubToken: (owner: string, token: string) =>
+    post<{ ok?: boolean; token?: boolean; error?: string }>("/github/token", { owner, token }),
+
+  /** Install one package from a linked repository and wait for it. */
+  githubInstall: (repo: string, package_: string) =>
+    jobbed("/github/install", { repo, package: package_ }),
+
+  /** Install what is new and take what is newer, now rather than at the next hourly look. */
+  githubSync: () => jobbed("/github/sync", {}),
 
   /** Hold a driver at a version, or — with no version — let it follow the catalog again. */
   pinDriver: (driver_id: string, version?: string) =>

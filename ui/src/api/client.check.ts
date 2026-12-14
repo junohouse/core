@@ -59,5 +59,35 @@ await assert.rejects(api.reasoningHealth(), (e: Error) => {
   return true;
 });
 
+// Linking a GitHub repository starts a job, and the call is only done when the job is: the
+// toast that says what was installed has to be about what *was* installed, not that a request
+// was accepted. And a failed job's reason is what comes back, not a success with nothing in it.
+{
+  const polls: string[] = [];
+  let outcome: unknown = { state: "done", detail: { installed: ["sony.receiver"] } };
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url === "/github/link") {
+      assert.equal(init?.method, "POST");
+      assert.equal(JSON.parse(String(init?.body)).owner, "The1TrueJoe/sony-receiver");
+      return Response.json({ ok: true, job: "j1" });
+    }
+    if (url.startsWith("/job?id=j1")) {
+      polls.push(url);
+      return Response.json(polls.length < 2 ? { state: "running" } : outcome);
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const linked = await api.githubLink({ owner: "The1TrueJoe/sony-receiver", beta: false, auto: true });
+  assert.deepEqual(linked, { ok: true, installed: ["sony.receiver"] });
+  assert.ok(polls.length >= 2, "it waited for the job rather than taking the first answer");
+
+  polls.length = 0;
+  outcome = { state: "failed", detail: "does not match the digest GitHub published" };
+  const failed = await api.githubLink({ owner: "The1TrueJoe/sony-receiver", beta: false, auto: true });
+  assert.match(String(failed.error), /digest/);
+  globalThis.fetch = realFetch;
+}
+
 silent.close();
 console.log("client ok");

@@ -3770,6 +3770,7 @@ fn scheduled_action_result(rt: &Runtime, action: &Action) -> Value {
             "command": command,
             "args": args,
         }),
+        Action::Notify(notice) => json!({ "notify": notice }),
     }
 }
 
@@ -6498,6 +6499,7 @@ pub fn describe(rt: &Runtime, a: &crate::house::automation::Automation) -> Strin
                         .unwrap_or_default()
                 )
             }
+            Action::Notify(notice) => format!("tell you \"{}\"", notice.title),
         })
         .collect();
 
