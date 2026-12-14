@@ -919,6 +919,16 @@ pub fn state_summary(rt: &Runtime, binding: BindingId) -> String {
                 parts.push(if l { "locked" } else { "unlocked" }.into());
             }
         }
+        // Never the addresses. They are for the controller to fetch, and say nothing a person
+        // asked about; what the model can use is whether something is moving in front of it.
+        "camera" => {
+            if let Some(m) = get("motion").and_then(Value::as_bool) {
+                parts.push(if m { "motion" } else { "no motion" }.into());
+            }
+            if get("online").and_then(Value::as_bool) == Some(false) {
+                parts.push("offline".into());
+            }
+        }
         _ => {
             if let Some(on) = get("on").and_then(Value::as_bool) {
                 parts.push(if on { "on" } else { "off" }.into());

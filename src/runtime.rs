@@ -85,8 +85,10 @@ pub struct Notification {
     /// The camera this is about, so a screen can show what it sees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<BindingId>,
-    /// A still from that camera, as it was when this was raised. Absent when the camera has not
-    /// said where one is — see [`Runtime::snapshot_of`].
+    /// Where to fetch a still from that camera as it was when this was raised —
+    /// `/notifications/image?id=`, served by the controller with the camera's login, never the
+    /// camera's own address. Absent when the camera has not said where its picture is. See
+    /// [`Runtime::attach_snapshot`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Put this in front of whoever is in these rooms, now — an announcement, rather than an
@@ -4115,6 +4117,31 @@ impl Runtime {
         Some(id)
     }
 
+    /// Put this camera's picture with a notification, as it looks now.
+    ///
+    /// Taken now rather than when somebody opens it: "who rang" is a question about the moment
+    /// the bell went, and a picture fetched ten minutes later is of an empty porch. Fetched on its
+    /// own thread because this runs with the runtime locked, and a recorder can take a second to
+    /// answer. Until it has, or if it never does, the image route falls back to the camera as it
+    /// is now — late is better than nothing for a person looking at their phone.
+    pub fn attach_snapshot(&mut self, id: u64, camera: BindingId) {
+        let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) else {
+            return;
+        };
+        n.camera = Some(camera);
+        n.image = None;
+        if let Some(source) = crate::house::camera::snapshot(self, camera) {
+            if let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) {
+                n.image = Some(format!("/notifications/image?id={id}"));
+            }
+            std::thread::spawn(move || match crate::house::camera::fetch(&source) {
+                Ok((mime, bytes)) => crate::house::camera::keep(id, mime, bytes),
+                Err(e) => tracing::warn!("picture for notification {id}: {e}"),
+            });
+        }
+        self.bump_revision();
+    }
+
     /// Learn where each device is, and follow it when it moves.
     ///
     /// An address is a lease. Every house here runs DHCP, so the number a bridge answers on is
@@ -6840,6 +6867,31 @@ impl Runtime {
                 format!("{added} was added to {hub_name}"),
                 format!("It is paired to {hub_name} but is not part of the house yet."),
             );
+        }
+
+        // Somebody at the door. The one camera event worth interrupting a person for, and the
+        // one a picture belongs with — what the Control4 doorbell push did, and what this house
+        // replaces it with. Keyed on the contract's notification name, like `device_added` above,
+        // so every camera with a button gets it. Motion is deliberately not here: a camera facing
+        // a road would raise a prompt a minute, and somebody who wants one writes a rule.
+        if name == "doorbell_pressed"
+            && let Some(b) = self.project.binding(binding)
+        {
+            let at = self
+                .project
+                .device(b.device)
+                .map(|d| d.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| b.name.clone());
+            let device = b.device;
+            if let Some(id) = self.notify_user(
+                "doorbell",
+                Some(device),
+                format!("Someone is at the {at}"),
+                String::new(),
+            ) {
+                self.attach_snapshot(id, binding);
+            }
         }
 
         events.push(Event::Notification {
