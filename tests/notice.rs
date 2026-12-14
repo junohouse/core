@@ -45,8 +45,9 @@ fn house() -> House {
     let (lanai, _) = screen(&mut rt, "lanai", "Lanai", true);
     let (bedroom, bedroom_audio) = screen(&mut rt, "bedroom", "Bedroom", false);
 
-    // A stand-in until the camera contract lands. Only its binding id is used: no contract
-    // reports `snapshot_url` yet, so the still itself is not exercised here.
+    // Only the binding id matters here: a motion sensor has no picture, so the notice carries
+    // `camera` and no `image`. The still itself (`/notifications/image?id=`) is exercised in
+    // tests/camera.rs, against a stub camera that checks the login.
     let cam = rt.add_device("juno.virtual.motion", "Back Garage Camera").expect("camera");
     let camera = rt.project.bindings_of(cam).next().expect("binding").id;
     rt.bind_all().expect("binds");
