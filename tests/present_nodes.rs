@@ -203,7 +203,7 @@ fn a_node_command_reaches_the_parent_and_its_reply_reaches_the_node() {
         .find(|n| n.kind == "security_partition")
         .expect("a partition was offered");
     let device = rt
-        .adopt_node("test.panel", panel, &partition, hall)
+        .adopt_node("test.panel", panel, &partition, Some(hall))
         .expect("adopts");
     let binding = rt.project.bindings_of(device).next().unwrap().id;
 
@@ -249,7 +249,7 @@ fn a_node_action_reaches_the_parent_and_names_the_node() {
         .find(|node| node.kind == "sensor")
         .expect("a sensor was offered");
     let device = rt
-        .adopt_node("test.panel", panel, &sensor, hall)
+        .adopt_node("test.panel", panel, &sensor, Some(hall))
         .expect("adopts");
 
     let mut events = Vec::new();
