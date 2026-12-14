@@ -187,8 +187,8 @@ there and in its README). It is tested against `zigbee-sim` with a small example
 claims a plug by address, drives it, and keeps it across a restart. The coordinator endpoints
 a converter declares are added to the radio when it starts (pulzr-edge's `[[zigbee.endpoint]]`,
 pulzar-net/pulzr-edge#1), and a text frame a device sends to one on Control4's 0xC25C profile
-reaches the converter byte for byte. core-pulzr pins pulzr-edge to that merged commit until a
-release is tagged. Control4 is EmberZNet-only for now: Z-Stack allows one profile per endpoint.
+reaches the converter byte for byte. core-pulzr is on pulzr-edge v0.5.29, the first release
+with it. Control4 is EmberZNet-only for now: Z-Stack allows one profile per endpoint.
 
 What the Control4 converter needs, and where each piece lives (checked against pulzr-edge v0.5.24
 and zigbee-host 0.4.2):
