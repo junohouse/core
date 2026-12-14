@@ -166,6 +166,36 @@ fn returning_nothing_is_reported_not_dereferenced() {
     );
 }
 
+/// Rust 1.100's std imports `clock_time_get` into every wasip1 module. A driver built on
+/// current stable must load, and the clock it gets must be the real one: realtime after 2020,
+/// monotonic answering, and a CPU-time clock refused rather than faked. Any check that fails
+/// traps, which reports differently from the "returned nothing" this module ends on.
+#[test]
+fn the_clock_std_links_is_provided() {
+    let wat = r#"(module
+  (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "juno_abi_version") (result i32) (i32.const 1))
+  (func (export "juno_alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "juno_free") (param i32) (param i32))
+  (func (export "juno_call") (param i32) (param i32) (param i32) (result i32)
+    (if (call $clock (i32.const 0) (i64.const 0) (i32.const 4096)) (then unreachable))
+    ;; 1_577_836_800 s, 2020-01-01, in nanoseconds.
+    (if (i64.lt_u (i64.load (i32.const 4096)) (i64.const 1577836800000000000)) (then unreachable))
+    (if (call $clock (i32.const 1) (i64.const 0) (i32.const 4104)) (then unreachable))
+    (if (i32.ne (call $clock (i32.const 2) (i64.const 0) (i32.const 4112)) (i32.const 28)) (then unreachable))
+    (i32.const 0))
+)"#;
+    let driver =
+        load(&wat::parse_str(wat).unwrap(), "clock").expect("a module importing the clock loads");
+    let calls = driver.on_command(&mut Instance::new(1), 1, "on", &Args::new());
+    assert!(
+        matches!(&calls[0], HostCall::Log { msg, .. } if msg.contains("returned nothing")),
+        "the clock checks trapped: {:?}",
+        calls[0]
+    );
+}
+
 /// A driver built against a different ABI is refused at load, rather than half-understood.
 #[test]
 fn the_abi_version_is_checked_before_anything_is_called() {
