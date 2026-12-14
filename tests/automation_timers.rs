@@ -476,3 +476,39 @@ fn the_sun_event_names_are_the_ones_people_write() {
     let sunrise: SunEvent = serde_json::from_str("\"sunrise\"").unwrap();
     assert_eq!(sunrise, SunEvent::Sunrise);
 }
+
+/// "Two hours before sunrise" fires at that minute and no other. The wording test above shows an
+/// offset is accepted; this shows it is honoured, at the house's own clock — run it under a few
+/// `TZ`s, since the minute it means is local.
+#[test]
+fn a_sun_offset_fires_at_the_offset_minute() {
+    let mut hall = Hall::build(0);
+    // Tampa — the house this was checked for.
+    let (lat, lon) = (27.95, -82.46);
+    hall.rt.project.position = Some(Position { latitude: lat, longitude: lon });
+    let rule: Automation = serde_json::from_value(json!({
+        "name": "Before dawn",
+        "trigger": [{ "kind": "sun", "event": "sunrise", "offset": -120 }],
+        "action": [{ "kind": "device", "binding": hall.lamp, "command": "on" }],
+    }))
+    .unwrap();
+    hall.rt.add_automation(rule).expect("an offset of two hours is fine");
+
+    // A local midnight, then the minute that should fire, from the same sunrise the engine uses.
+    let day = 1_797_000_000 - 1_797_000_000 % 86_400;
+    let midnight = (day..day + 86_400)
+        .step_by(60)
+        .find(|t| junod::house::clock::minute_of_day(*t) == 0)
+        .expect("a local midnight");
+    let sunrise = junod::house::sun::times(lat, lon, midnight, junod::house::clock::offset_minutes(midnight))
+        .sunrise
+        .expect("Tampa has a sunrise");
+    let due = midnight + i64::from(sunrise - 120) * 60;
+
+    let ran = |rt: &mut junod::runtime::Runtime, at: i64| !rt.at_time_for_test(at, |rt| rt.tick_schedules()).is_empty();
+    ran(&mut hall.rt, due - 120); // the first tick only sets the clock
+    assert!(!ran(&mut hall.rt, due - 60), "not a minute early");
+    assert!(ran(&mut hall.rt, due), "on the minute");
+    assert!(!ran(&mut hall.rt, due + 120 * 60), "and not at sunrise itself");
+    assert_eq!(state(&hall.rt, hall.lamp, "on"), json!(true));
+}
