@@ -36,6 +36,8 @@ devtools = []
 # Juno workspace root as its context so it compiles these exact local contracts too; otherwise a
 # new driver command can be valid in the SDK and silently absent from the controller image.
 driver-sdk = { path = "../driver-sdk", features = ["pack"] }
+# SDDP: the sockets, the search and the parser. Pinned by commit; see `src/discovery/sddp.rs`.
+sddp = { git = "https://github.com/The1TrueJoe/sddp", rev = "ad42da77947e6bba71594fb0c56bfca234767fda" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
