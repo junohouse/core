@@ -23,6 +23,7 @@ pub mod apps;
 pub mod automation;
 pub mod backtest;
 pub mod bundle;
+pub mod camera;
 pub mod clock;
 pub mod command;
 pub mod context_graph;

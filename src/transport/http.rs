@@ -301,12 +301,21 @@ impl Http {
     /// HTTP: the things that serve artwork are devices on the LAN, and the callers that need
     /// TLS, LEAP, or HomeKit are drivers, which use `request`.
     pub fn fetch_binary(url: &str) -> Result<(u16, String, Vec<u8>), String> {
+        Self::fetch_binary_as(url, None)
+    }
+
+    /// The same, signed in: `authorization` is the whole header value, `Basic …`. For a camera,
+    /// whose login is a device property the controller holds — see `house::camera`.
+    pub fn fetch_binary_as(
+        url: &str,
+        authorization: Option<&str>,
+    ) -> Result<(u16, String, Vec<u8>), String> {
         let url = url.trim();
         let host = match url.strip_prefix("http://") {
             Some(_) => host_of(url)?,
             None => return Err(format!("`{url}` is not an http:// URL")),
         };
-        Self::binary(url, device(&host))
+        Self::binary(url, device(&host), authorization)
     }
 
     /// The same, for artwork that is published rather than served by a device: an app catalog
@@ -319,11 +328,19 @@ impl Http {
             return Err(format!("`{url}` is not an https:// URL"));
         }
         host_of(url)?;
-        Self::binary(url, registry())
+        Self::binary(url, registry(), None)
     }
 
-    fn binary(url: &str, agent: &ureq::Agent) -> Result<(u16, String, Vec<u8>), String> {
-        let mut response = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    fn binary(
+        url: &str,
+        agent: &ureq::Agent,
+        authorization: Option<&str>,
+    ) -> Result<(u16, String, Vec<u8>), String> {
+        let mut request = agent.get(url);
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let mut response = request.call().map_err(|e| format!("{url}: {e}"))?;
         let status = response.status().as_u16();
         let mime = response
             .headers()

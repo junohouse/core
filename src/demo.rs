@@ -684,6 +684,13 @@ impl Virtual {
                     pair("endpoint", json!("")),
                 ));
             }
+            // A demo house has no camera to point at, and says so: no picture rather than a stock
+            // photograph of a porch, which would read as a house watching somebody else's door.
+            "camera" => {
+                let mut args = pair("snapshot", json!(""));
+                args.insert("stream".into(), json!(""));
+                calls.push(HostCall::notify(proxy, "addresses_changed", args));
+            }
             "lock" => {
                 let locked = Self::flag(inst, proxy, "locked");
                 calls.push(HostCall::notify(
@@ -1048,6 +1055,24 @@ runtime = "builtin"
 [[proxy]]
 id = 1
 type = "garage_door"
+primary = true
+"#,
+    },
+    Kind {
+        id: "juno.virtual.camera",
+        proxies: &[(1, "camera")],
+        sensor: None,
+        manifest: r#"
+[driver]
+id = "juno.virtual.camera"
+name = "Camera (virtual)"
+manufacturer = "Juno"
+version = "1.0.0"
+runtime = "builtin"
+
+[[proxy]]
+id = 1
+type = "camera"
 primary = true
 "#,
     },

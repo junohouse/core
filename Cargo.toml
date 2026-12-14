@@ -82,6 +82,8 @@ num-bigint = "0.4"
 libc = "0.2"
 jiff = { version = "0.2.35", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 hex = "0.4"
+# A camera's login as a Basic `Authorization` header. Already in the tree through ureq.
+base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 form_urlencoded = "1"
 # 3.4 or newer, and that floor is load-bearing rather than tidiness.

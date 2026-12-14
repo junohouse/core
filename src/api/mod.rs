@@ -75,6 +75,8 @@
 //!   POST /media/transport       pause, resume or stop a whole session
 //!   GET  /artwork?binding=..&i=..  one channel logo, fetched from the device by us
 //!   GET  /artwork?app=Netflix       the same service's own artwork, whichever box is playing it
+//!   GET  /camera/snapshot?binding=  one camera's picture now, fetched by us with its login
+//!   GET  /notifications/image?id=   the picture taken when that notification was raised
 //!   GET  /room/background?room= the picture drawn behind one room; POST sets it, DELETE clears
 //!   GET  /apps/catalog          every service the catalog knows, for a shelf picker
 //!   GET  /apps/shelf            every room's shelf; POST adds or removes one app across rooms
@@ -781,6 +783,14 @@ async fn serve_async(
         .route("/events", axum::routing::get(events_route))
         .route("/control", axum::routing::get(control_route))
         .route("/artwork", axum::routing::get(artwork_route))
+        .route(
+            "/camera/snapshot",
+            axum::routing::get(camera_snapshot_route),
+        )
+        .route(
+            "/notifications/image",
+            axum::routing::get(notification_image_route),
+        )
         .route("/export", axum::routing::get(export_route))
         // Bytes, not JSON, so it cannot live in `route` — and a GET, so bypassing `settle` is
         // right rather than merely convenient: nothing about handing a picture back changes the
@@ -9149,6 +9159,59 @@ async fn artwork_route(
         ),
         Err(e) => cors((axum::http::StatusCode::BAD_GATEWAY, e).into_response()),
     }
+}
+
+/// One camera's picture, now. See [`crate::house::camera`].
+///
+/// A screen names a binding and never a URL — the same rule as `/artwork`, so this is not a way
+/// to fetch arbitrary things off the LAN. Not cached: a screen showing a camera reloads this to
+/// stay live, and a cached frame is a still of something that has moved on.
+async fn camera_snapshot_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let binding = q.get("binding").and_then(|b| b.parse::<u32>().ok());
+    let url = binding.and_then(|b| crate::house::camera::snapshot(&app.rt.lock(), b));
+    picture(in_the_house(move || url.map(|source| crate::house::camera::fetch(&source))).await)
+}
+
+/// The picture that goes with a notification: the one taken when it was raised, or — if that
+/// fetch has not finished or never worked — the camera as it is now.
+async fn notification_image_route(
+    axum::extract::State(app): axum::extract::State<App>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let Some(id) = q.get("id").and_then(|id| id.parse::<u64>().ok()) else {
+        return picture(None);
+    };
+    if let Some(kept) = crate::house::camera::kept(id) {
+        return picture(Some(Ok(kept)));
+    }
+    let url = {
+        let rt = app.rt.lock();
+        rt.notifications(true)
+            .into_iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.camera)
+            .and_then(|b| crate::house::camera::snapshot(&rt, b))
+    };
+    picture(in_the_house(move || url.map(|source| crate::house::camera::fetch(&source))).await)
+}
+
+fn picture(got: Option<Result<(String, Vec<u8>), String>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    cors(match got {
+        Some(Ok((mime, bytes))) => (
+            [
+                (axum::http::header::CONTENT_TYPE, mime),
+                (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Some(Err(e)) => (axum::http::StatusCode::BAD_GATEWAY, e).into_response(),
+        None => (axum::http::StatusCode::NOT_FOUND, "no picture there").into_response(),
+    })
 }
 
 /// Start a scan on its own thread, unless one is already running.

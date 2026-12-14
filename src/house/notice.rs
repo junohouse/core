@@ -26,7 +26,7 @@ use crate::driver::Args;
 use crate::house::project::{BindingId, RoomId};
 use crate::runtime::{Event, Notification, Runtime, Severity};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// The `kind` a rule's notification carries. Not in the phone's housekeeping list, so it is
 /// delivered as an alert — which is what somebody writing a rule to tell them something means.
@@ -114,16 +114,16 @@ impl Runtime {
         let Some(id) = raised.id else {
             return raised;
         };
-        let image = notice.camera.and_then(|c| self.snapshot_of(c));
         let until = notice.timeout_seconds.map(|t| self.now() + i64::from(t));
         if let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) {
-            let Notification { severity, category, camera, image: img, rooms, until: u, .. } = n;
+            let Notification { severity, category, rooms, until: u, .. } = n;
             *severity = notice.severity;
             *category = notice.category.clone();
-            *camera = notice.camera;
-            *img = image;
             *rooms = notice.rooms.clone();
             *u = until;
+        }
+        if let Some(camera) = notice.camera {
+            self.attach_snapshot(id, camera);
         }
 
         if let Some(url) = &notice.chime {
@@ -153,18 +153,6 @@ impl Runtime {
             self.dismiss_notification(Some(*id));
         }
         !due.is_empty()
-    }
-
-    /// Where a still from this camera can be fetched, if it has said.
-    ///
-    /// ponytail: reads a `snapshot_url` state key, the stub agreed while the camera contract is
-    /// being written elsewhere. Swap for whatever that contract names when it lands.
-    fn snapshot_of(&self, camera: BindingId) -> Option<String> {
-        self.state_of(camera)?
-            .get("snapshot_url")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
     }
 
     /// The outputs in these rooms (every room, when empty) that somebody allowed announcements
