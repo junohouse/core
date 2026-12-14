@@ -28,6 +28,11 @@ pub use driver_sdk::sddp::Found;
 /// the ones that answer a search and whatever happened to be announcing; longer finds more.
 ///
 /// Blocks. A network that cannot be searched yields nothing, and a line in the log saying why.
+///
+/// One gap: the crate's `SEARCH` names port 1902 in `From`, and some devices (a Denon AVR
+/// here) reply there rather than to the port the search came from. If another program on this
+/// machine also holds 1902, the kernel may hand it that reply, and the device is missed until
+/// it next announces.
 pub fn scan(window: Duration) -> Vec<Found> {
     // On its own thread, because the crate is async and a caller may already be inside a
     // runtime, where blocking on a second one panics.
