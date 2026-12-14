@@ -185,6 +185,28 @@ impl Virtual {
         )]
     }
 
+    /// A relay speaks `relay_changed { closed }`, not a switch's `switch_changed { on }` — it was
+    /// routed through [`Self::switch`] once, which made every house with a virtual I/O board fail
+    /// to bind on a notification its contract does not declare, and left `pulse` doing nothing.
+    fn relay(&self, inst: &mut Instance, proxy: LocalId, cmd: &str) -> Vec<HostCall> {
+        let was = Self::flag(inst, proxy, "closed");
+        let said = |closed: bool| HostCall::notify(proxy, "relay_changed", pair("closed", json!(closed)));
+        let closed = match cmd {
+            "close" => true,
+            "open" => false,
+            "toggle" => !was,
+            // Closed for the pulse and open again after it: both edges, because a consumer
+            // watching the relay is what a pulse exists to be seen by.
+            "pulse" => {
+                Self::put(inst, proxy, "closed", json!(false));
+                return vec![said(true), said(false)];
+            }
+            _ => return Vec::new(),
+        };
+        Self::put(inst, proxy, "closed", json!(closed));
+        if closed == was { Vec::new() } else { vec![said(closed)] }
+    }
+
     fn tv(&self, inst: &mut Instance, proxy: LocalId, cmd: &str, args: &Args) -> Vec<HostCall> {
         let on = Self::flag(inst, proxy, "on");
         let volume = Self::num(inst, proxy, "volume", 20.0);
@@ -556,7 +578,15 @@ impl Virtual {
                     pair("level", json!(level)),
                 ));
             }
-            "switch" | "relay" => {
+            "relay" => {
+                let closed = Self::flag(inst, proxy, "closed");
+                calls.push(HostCall::notify(
+                    proxy,
+                    "relay_changed",
+                    pair("closed", json!(closed)),
+                ));
+            }
+            "switch" => {
                 let on = Self::flag(inst, proxy, "on");
                 calls.push(HostCall::notify(
                     proxy,
@@ -733,8 +763,18 @@ impl DriverModule for Virtual {
             "lock" => self.lock(inst, proxy, cmd, args),
             "security_partition" => self.partition(inst, proxy, cmd, args),
             "av_switch" => self.matrix(inst, proxy, cmd, args),
-            // A relay is a switch with a different name on the contract, and behaves the same.
-            "relay" => self.switch(inst, proxy, cmd),
+            "relay" => self.relay(inst, proxy, cmd),
+            // Says what it was handed, so a demo house shows something playing and a test can see
+            // a chime arrive. There is no audio to make.
+            "media_output" if cmd == "play" => {
+                let mut now = Args::new();
+                for key in ["url", "title"] {
+                    if let Some(v) = args.get(key) {
+                        now.insert(key.into(), v.clone());
+                    }
+                }
+                vec![HostCall::notify(proxy, "now_playing_changed", now)]
+            }
             // A sensor is read-only. `POST /simulate` is how a demo makes one report.
             _ => Vec::new(),
         }
