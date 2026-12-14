@@ -9,20 +9,21 @@
 //! # The sandbox is what we did *not* write
 //!
 //! A wasm module can only call what the host hands it. Every driver in this tree — including
-//! the Apple TV one, which does SRP and ChaCha20-Poly1305 — imports exactly five functions, all
-//! of them Rust's own std reaching for things it will not find:
+//! the Apple TV one, which does SRP and ChaCha20-Poly1305 — imports at most these six, all of
+//! them Rust's own std reaching for things it will not find:
 //!
 //! ```text
 //! environ_get  environ_sizes_get   there are no environment variables
 //! fd_write                         a panic message on the way to stderr
 //! proc_exit                        std::process::abort, which is a trap here
 //! random_get                       entropy, which the host owns
+//! clock_time_get                   the time, which std links from Rust 1.100 on
 //! ```
 //!
 //! So there is no `wasmtime-wasi` here. Linking it would pull a filesystem, sockets and clocks
-//! into the build in order to then deny them by configuration; these five shims deny them by
+//! into the build in order to then deny them by configuration; these shims deny them by
 //! never existing. The list was measured from the built modules rather than guessed — if a
-//! driver ever needs a sixth, it fails to instantiate with the name of what it wanted, which is
+//! driver ever needs another, it fails to instantiate with the name of what it wanted, which is
 //! the right place to have that conversation.
 //!
 //! # One module, one instance, many drivers
@@ -170,7 +171,7 @@ fn engine() -> &'static Engine {
     })
 }
 
-/// The five imports, and nothing else. See the module docs for why this is written out rather
+/// The six imports, and nothing else. See the module docs for why this is written out rather
 /// than delegated to `wasmtime-wasi`.
 fn linker() -> &'static Linker<Host> {
     static LINKER: OnceLock<Linker<Host>> = OnceLock::new();
@@ -270,6 +271,42 @@ fn linker() -> &'static Linker<Host> {
                 },
             )
             .expect("random_get");
+
+        // The time. Rust 1.100's std links this into every wasip1 module whether or not the
+        // driver reads a clock, so a driver built on current stable failed to instantiate
+        // without it. Realtime and monotonic are what std asks for; the CPU-time clocks are
+        // refused with EINVAL rather than answered with a number that means something else.
+        // Knowing the time grants nothing — the sandbox is the absence of files and sockets.
+        linker
+            .func_wrap(
+                wasi,
+                "clock_time_get",
+                |mut caller: Caller<'_, Host>,
+                 id: u32,
+                 _precision: u64,
+                 out: u32|
+                 -> wasmtime::Result<u32> {
+                    static BASE: OnceLock<std::time::Instant> = OnceLock::new();
+                    let nanos = match id {
+                        0 => std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64,
+                        1 => BASE
+                            .get_or_init(std::time::Instant::now)
+                            .elapsed()
+                            .as_nanos() as u64,
+                        _ => return Ok(28), // EINVAL
+                    };
+                    let mem = memory_of(&mut caller)?;
+                    mem.write(&mut caller, out as usize, &nanos.to_le_bytes())
+                        .map_err(|e| {
+                            WasmError::msg(format!("clock_time_get out of bounds: {e}"))
+                        })?;
+                    Ok(0)
+                },
+            )
+            .expect("clock_time_get");
 
         linker
     })
