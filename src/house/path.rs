@@ -23,7 +23,7 @@
 
 use crate::driver::manifest::{ConnectionDecl, Direction, LocalId};
 use crate::driver::{Args, DeviceId};
-use crate::house::project::{BindingId, Project};
+use crate::house::project::{Binding, BindingId, Project};
 use crate::runtime::Runtime;
 use serde::Serialize;
 use serde_json::json;
@@ -500,8 +500,8 @@ pub fn route(
     chain.reverse();
 
     let hops = to_hops(rt, &chain);
-    let (steps, resolved) = to_steps(rt, &hops, signal);
-    let volume = volume_owner(rt, &hops);
+    let (steps, resolved) = to_steps(rt, &hops, sink_binding);
+    let volume = volume_owner(rt, &hops, sink_binding);
 
     Ok(Plan {
         signal,
@@ -568,10 +568,22 @@ fn control_resolved(rt: &Runtime, device: DeviceId) -> bool {
         })
 }
 
+/// A device's bindings, with the room's own sink binding first when it is one of them.
+///
+/// The first binding that can switch or set a volume wins, so on a device with several of them
+/// the order is the answer. An eight-zone amplifier has a `receiver` binding per zone, and a
+/// room whose sound ends there means *its* zone — not zone 1 for every room in the house.
+fn bindings_for(rt: &Runtime, device: DeviceId, sink: BindingId) -> Vec<&Binding> {
+    let (mut own, rest): (Vec<&Binding>, Vec<&Binding>) =
+        rt.project.bindings_of(device).partition(|b| b.id == sink);
+    own.extend(rest);
+    own
+}
+
 /// Turn a path into an ordered command list: power on, wait, switch inputs. The second half of
 /// the return is whether every hop that needed a switch command actually got one, on a device
 /// that is actually wired to send it — see [`Plan::resolved`].
-fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> (Vec<Step>, bool) {
+fn to_steps(rt: &Runtime, hops: &[Hop], sink: BindingId) -> (Vec<Step>, bool) {
     let mut steps = Vec::new();
 
     for hop in hops {
@@ -606,7 +618,7 @@ fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> (Vec<Step>, bool) {
         let Some(input) = hop.input else { continue };
         // The source has no input to select, and neither does a device we only pass out of.
         let mut switched = false;
-        for binding in rt.project.bindings_of(hop.device) {
+        for binding in bindings_for(rt, hop.device, sink) {
             let Some(contract) = rt.contract_of(binding.id) else {
                 continue;
             };
@@ -647,19 +659,21 @@ fn to_steps(rt: &Runtime, hops: &[Hop], signal: Signal) -> (Vec<Step>, bool) {
         if !switched || !control_resolved(rt, hop.device) {
             resolved = false;
         }
-        let _ = signal;
     }
     (steps, resolved)
 }
 
-/// The room's volume is the last thing on the path that can actually set one.
-fn volume_owner(rt: &Runtime, hops: &[Hop]) -> Option<BindingId> {
+/// The room's volume is the last thing on the path that can actually set one — and on a
+/// multi-zone device, the room's own zone of it.
+fn volume_owner(rt: &Runtime, hops: &[Hop], sink: BindingId) -> Option<BindingId> {
     hops.iter().rev().find_map(|hop| {
-        rt.project.bindings_of(hop.device).find_map(|b| {
-            let c = rt.contract_of(b.id)?;
-            let discrete = c.cap("has_discrete_volume").as_bool().unwrap_or(false);
-            (discrete || c.supports("volume_up")).then_some(b.id)
-        })
+        bindings_for(rt, hop.device, sink)
+            .into_iter()
+            .find_map(|b| {
+                let c = rt.contract_of(b.id)?;
+                let discrete = c.cap("has_discrete_volume").as_bool().unwrap_or(false);
+                (discrete || c.supports("volume_up")).then_some(b.id)
+            })
     })
 }
 

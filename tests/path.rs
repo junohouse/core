@@ -1166,3 +1166,107 @@ fn room_source_paths_lists_hops_and_can_be_hidden_without_unwiring() {
             .any(|i| i.binding == roku_binding)
     );
 }
+
+/// A matrix amplifier whose zones are each a `receiver` binding — the shape of a Control4
+/// matrix amp, cut down to two zones.
+const TWO_ZONE_AMP: &str = r#"
+[driver]
+id = "test.two_zone_amp"
+name = "Two-zone amp"
+version = "1.0.0"
+runtime = "wasm"
+
+[[proxy]]
+id = 1
+type = "av_switch"
+primary = true
+name = "Matrix"
+capabilities = { audio_consumer_count = 2, audio_provider_count = 2, is_matrix = true }
+
+[[proxy]]
+id = 2
+type = "receiver"
+name = "Zone 1"
+capabilities = { has_discrete_input = true, has_discrete_volume = true }
+
+[[proxy]]
+id = 3
+type = "receiver"
+name = "Zone 2"
+capabilities = { has_discrete_input = true, has_discrete_volume = true }
+
+[[connection]]
+id = 1
+proxy = 1
+dir = "consumer"
+class = "STEREO"
+name = "Input 1"
+
+[[connection]]
+id = 2
+proxy = 1
+dir = "consumer"
+class = "STEREO"
+name = "Input 2"
+
+[[connection]]
+id = 101
+proxy = 2
+dir = "provider"
+class = "SPEAKER"
+name = "Zone 1 Speakers"
+
+[[connection]]
+id = 102
+proxy = 3
+dir = "provider"
+class = "SPEAKER"
+name = "Zone 2 Speakers"
+"#;
+
+/// Two rooms on one amplifier, each the sink of its own zone. The input switch and the
+/// room's volume land on that room's zone — before, every room got zone 1, because it was the
+/// first binding on the device that could take either.
+#[test]
+fn each_room_on_a_multi_zone_amp_drives_its_own_zone() {
+    let mut rt = Runtime::new(ProxyRegistry::bundled().unwrap());
+    for src in [SOURCE, TWO_ZONE_AMP] {
+        rt.load_driver(Manifest::parse(src).unwrap(), Arc::new(Obedient))
+            .unwrap();
+    }
+    let streamer = rt.add_device("test.source", "Streamer").unwrap();
+    let amp = rt.add_device("test.two_zone_amp", "Amp").unwrap();
+    rt.project.link_signal(junod::house::project::SignalLink {
+        from_device: streamer,
+        from_connection: 1,
+        to_device: amp,
+        to_connection: 2,
+    });
+
+    let mut rooms = Vec::new();
+    for (key, title, proxy) in [("kitchen", "Kitchen", 2), ("patio", "Patio", 3)] {
+        let room = rt.project.add_room(key, title);
+        let zone = rt.project.binding_of(amp, proxy).unwrap();
+        rt.project.assign(room, zone);
+        rt.project
+            .rooms
+            .iter_mut()
+            .find(|r| r.id == room)
+            .unwrap()
+            .audio_sink = Some(zone);
+        rooms.push((room, zone));
+    }
+
+    for (room, zone) in rooms {
+        let plan = path::route(&rt, streamer, room, Signal::Audio).expect("a route exists");
+        let switch: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| s.command == "set_input")
+            .collect();
+        assert_eq!(switch.len(), 1, "{:#?}", plan.steps);
+        assert_eq!(switch[0].binding, zone, "the room's own zone switches");
+        assert_eq!(switch[0].args.get("input"), Some(&json!(2)));
+        assert_eq!(plan.volume, Some(zone), "and owns the room's volume");
+    }
+}
