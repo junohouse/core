@@ -1614,6 +1614,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-pki-types",
+ "sddp",
  "semver",
  "serde",
  "serde_json",
@@ -2480,6 +2481,16 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sddp"
+version = "0.1.0"
+source = "git+https://github.com/The1TrueJoe/sddp?rev=0bfade662ddb5a0adc935366e55b7545637a9471#0bfade662ddb5a0adc935366e55b7545637a9471"
+dependencies = [
+ "socket2",
+ "thiserror 2.0.19",
+ "tokio",
+]
 
 [[package]]
 name = "semver"
