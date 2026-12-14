@@ -184,10 +184,11 @@ extension: **a child process that core-pulzr feeds protocol v1 for the devices i
 
 This is built (core-pulzr `src/converter.rs`; the wire and the declaration are documented
 there and in its README). It is tested against `zigbee-sim` with a small example converter that
-claims a plug by address, drives it, and keeps it across a restart. What it does not have yet
-is the coordinator endpoints a converter declares: those wait for pulzr-edge's
-`[[zigbee.endpoint]]` (pulzar-net/pulzr-edge#1), and until then the adapter logs that they are
-not set.
+claims a plug by address, drives it, and keeps it across a restart. The coordinator endpoints
+a converter declares are added to the radio when it starts (pulzr-edge's `[[zigbee.endpoint]]`,
+pulzar-net/pulzr-edge#1), and a text frame a device sends to one on Control4's 0xC25C profile
+reaches the converter byte for byte. core-pulzr pins pulzr-edge to that merged commit until a
+release is tagged. Control4 is EmberZNet-only for now: Z-Stack allows one profile per endpoint.
 
 What the Control4 converter needs, and where each piece lives (checked against pulzr-edge v0.5.24
 and zigbee-host 0.4.2):
@@ -205,8 +206,8 @@ and zigbee-host 0.4.2):
 Items 1–6 are generic stack changes in pulzar-net. The Control4-on-Pulzr session owns them; this
 work does not change zigbee-bridge or pulzr-edge. Their PRs are pulzar-net/zigbee-bridge#15 and
 pulzar-net/pulzr-edge#1. Item 7 and the converter seam are core-pulzr's, and are built. Until
-the stack changes are released and core-pulzr sets the endpoints, the remotes stay where they
-are.
+the Control4 converter (`pulzr-control4`, a `runtime = "extension"` package) has run against a
+real radio, the remotes stay where they are.
 
 ## Which repository holds what
 
