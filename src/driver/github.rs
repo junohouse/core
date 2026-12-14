@@ -96,7 +96,10 @@ impl Link {
             return false;
         };
         self.owner.eq_ignore_ascii_case(owner)
-            && self.repo.as_deref().is_none_or(|r| r.eq_ignore_ascii_case(name))
+            && self
+                .repo
+                .as_deref()
+                .is_none_or(|r| r.eq_ignore_ascii_case(name))
     }
 }
 
@@ -160,10 +163,14 @@ pub fn set_token(
         t => next.insert(owner.to_ascii_lowercase(), t.to_string()),
     };
     let doc = serde_json::to_string(&next).map_err(|e| e.to_string())?;
-    store.set_meta(TOKENS_KEY, &doc).map_err(|e| e.to_string())?;
+    store
+        .set_meta(TOKENS_KEY, &doc)
+        .map_err(|e| e.to_string())?;
     *tokens = next;
     // What was read without the token is not what the token can see.
-    CACHE.lock().retain(|repo, _| !owner_of(repo).eq_ignore_ascii_case(owner));
+    CACHE
+        .lock()
+        .retain(|repo, _| !owner_of(repo).eq_ignore_ascii_case(owner));
     Ok(())
 }
 
@@ -209,8 +216,9 @@ pub fn download_headers(url: &str) -> Vec<(String, String)> {
 }
 
 fn get(owner: &str, url: &str) -> Result<Value, String> {
-    let body = crate::transport::Http::fetch_url_with(url, &headers(owner, "application/vnd.github+json"))
-        .map_err(|e| explain(owner, e))?;
+    let body =
+        crate::transport::Http::fetch_url_with(url, &headers(owner, "application/vnd.github+json"))
+            .map_err(|e| explain(owner, e))?;
     serde_json::from_slice(&body).map_err(|e| format!("{url}: {e}"))
 }
 
@@ -289,13 +297,17 @@ pub fn builds(full_name: &str) -> Result<Vec<Build>, String> {
     }
     let owner = owner_of(full_name);
     // ponytail: the newest hundred releases. Rolling back further than that is a hand upload.
-    let v = get(owner, &format!("{API}/repos/{full_name}/releases?per_page=100"))?;
+    let v = get(
+        owner,
+        &format!("{API}/repos/{full_name}/releases?per_page=100"),
+    )?;
     let mut builds = parse_releases(&v, has_token(owner));
     for build in builds.iter_mut().filter(|b| b.release.sha256.is_empty()) {
         // An asset uploaded before GitHub recorded digests. `driver-ci` puts a `.sha256` beside
         // every package for exactly this reader.
         let sidecar = format!("{}.sha256", build.release.url);
-        if let Ok(body) = crate::transport::Http::fetch_url_with(&sidecar, &download_headers(&sidecar))
+        if let Ok(body) =
+            crate::transport::Http::fetch_url_with(&sidecar, &download_headers(&sidecar))
         {
             build.release.sha256 = String::from_utf8_lossy(&body)
                 .split_whitespace()
@@ -304,7 +316,9 @@ pub fn builds(full_name: &str) -> Result<Vec<Build>, String> {
                 .to_string();
         }
     }
-    CACHE.lock().insert(full_name.to_string(), (Instant::now(), builds.clone()));
+    CACHE
+        .lock()
+        .insert(full_name.to_string(), (Instant::now(), builds.clone()));
     Ok(builds)
 }
 
@@ -335,7 +349,11 @@ pub fn parse_releases(v: &Value, private_url: bool) -> Vec<Build> {
             let Some((package, version)) = split_asset(name, tag) else {
                 continue;
             };
-            let url = if private_url { "url" } else { "browser_download_url" };
+            let url = if private_url {
+                "url"
+            } else {
+                "browser_download_url"
+            };
             out.push(Build {
                 package,
                 prerelease,
@@ -519,13 +537,25 @@ mod tests {
     #[test]
     fn an_asset_name_splits_at_the_version_whatever_the_repository_is_called() {
         let split = |n| split_asset(n, "");
-        assert_eq!(split("tapo-1.0.0-beta.16.junodrv"), Some(("tapo".into(), "1.0.0-beta.16".into())));
-        assert_eq!(split("ecobee-hap-1.0.0.junodrv"), Some(("ecobee-hap".into(), "1.0.0".into())));
+        assert_eq!(
+            split("tapo-1.0.0-beta.16.junodrv"),
+            Some(("tapo".into(), "1.0.0-beta.16".into()))
+        );
+        assert_eq!(
+            split("ecobee-hap-1.0.0.junodrv"),
+            Some(("ecobee-hap".into(), "1.0.0".into()))
+        );
         // Digits after a dash in the repository's own name are not a version.
-        assert_eq!(split("rti-zrp6-2-0.3.1.junodrv"), Some(("rti-zrp6-2".into(), "0.3.1".into())));
+        assert_eq!(
+            split("rti-zrp6-2-0.3.1.junodrv"),
+            Some(("rti-zrp6-2".into(), "0.3.1".into()))
+        );
         assert_eq!(split("tapo-1.0.0.junodrv.sha256"), None);
         // No version in the name: the tag says it.
-        assert_eq!(split_asset("leaf.junodrv", "v2.1.0"), Some(("leaf".into(), "2.1.0".into())));
+        assert_eq!(
+            split_asset("leaf.junodrv", "v2.1.0"),
+            Some(("leaf".into(), "2.1.0".into()))
+        );
         assert_eq!(split_asset("leaf.junodrv", "beta"), None);
     }
 
@@ -537,8 +567,14 @@ mod tests {
         let beta = &builds[0];
         assert!(beta.prerelease);
         assert_eq!(beta.release.sha256, "aa");
-        assert_eq!(beta.release.commit, "88c1d87ff7cb1a9492275935acd270d7930e6e8f");
-        assert!(beta.release.notes.is_empty(), "a rolling build carries no notes");
+        assert_eq!(
+            beta.release.commit,
+            "88c1d87ff7cb1a9492275935acd270d7930e6e8f"
+        );
+        assert!(
+            beta.release.notes.is_empty(),
+            "a rolling build carries no notes"
+        );
         assert!(beta.release.url.starts_with("https://github.com/"));
 
         let stable = &builds[1];
@@ -550,10 +586,17 @@ mod tests {
     #[test]
     fn a_private_repository_is_downloaded_through_the_api() {
         let builds = parse_releases(&listing(), true);
-        assert!(builds.iter().all(|b| b.release.url.starts_with("https://api.github.com/")));
+        assert!(
+            builds
+                .iter()
+                .all(|b| b.release.url.starts_with("https://api.github.com/"))
+        );
         // And that is the one place a download carries GitHub's headers.
-        assert!(download_headers(&builds[0].release.url).iter().any(|(k, v)| k == "accept"
-            && v == "application/octet-stream"));
+        assert!(
+            download_headers(&builds[0].release.url)
+                .iter()
+                .any(|(k, v)| k == "accept" && v == "application/octet-stream")
+        );
         assert!(download_headers("https://driver.juno.house/x.junodrv").is_empty());
     }
 
@@ -561,8 +604,14 @@ mod tests {
     #[test]
     fn the_channel_decides_which_builds_a_link_sees() {
         let builds = parse_releases(&listing(), false);
-        assert_eq!(newest(&builds, "sony-receiver", false).unwrap().version, "1.0.0");
-        assert_eq!(newest(&builds, "sony-receiver", true).unwrap().version, "1.1.0-beta.3");
+        assert_eq!(
+            newest(&builds, "sony-receiver", false).unwrap().version,
+            "1.0.0"
+        );
+        assert_eq!(
+            newest(&builds, "sony-receiver", true).unwrap().version,
+            "1.1.0-beta.3"
+        );
         let e = entry("sony.receiver", &builds, "sony-receiver", false, "o/r");
         assert_eq!(e.versions.len(), 1);
         assert_eq!(e.id, "sony.receiver");
@@ -576,21 +625,39 @@ mod tests {
         let core = semver::Version::new(0, 9, 0);
         let builds = parse_releases(&listing(), false);
         let stable = newest(&builds, "sony-receiver", false).unwrap();
-        assert!(matches!(stable.update_from("0.9.0", "", &core), Update::Manual { .. }));
+        assert!(matches!(
+            stable.update_from("0.9.0", "", &core),
+            Update::Manual { .. }
+        ));
         assert_eq!(stable.update_from("1.0.0", "", &core), Update::Current);
 
         let beta = newest(&builds, "sony-receiver", true).unwrap();
-        assert!(beta.update_from("1.1.0-beta.2", "0000000", &core).is_automatic());
+        assert!(
+            beta.update_from("1.1.0-beta.2", "0000000", &core)
+                .is_automatic()
+        );
         assert_eq!(
-            beta.update_from("1.1.0-beta.3", "88c1d87ff7cb1a9492275935acd270d7930e6e8f", &core),
+            beta.update_from(
+                "1.1.0-beta.3",
+                "88c1d87ff7cb1a9492275935acd270d7930e6e8f",
+                &core
+            ),
             Update::Current
         );
     }
 
     #[test]
     fn an_account_link_covers_its_repositories_and_a_repository_link_only_itself() {
-        let account = Link { owner: "The1TrueJoe".into(), repo: None, beta: false, auto: true };
-        let one = Link { repo: Some("leaf-matrix".into()), ..account.clone() };
+        let account = Link {
+            owner: "The1TrueJoe".into(),
+            repo: None,
+            beta: false,
+            auto: true,
+        };
+        let one = Link {
+            repo: Some("leaf-matrix".into()),
+            ..account.clone()
+        };
         assert!(account.covers("the1truejoe/anything"));
         assert!(one.covers("The1TrueJoe/Leaf-Matrix"));
         assert!(!one.covers("The1TrueJoe/other"));
@@ -606,12 +673,19 @@ mod tests {
             links: vec![],
             installed: [(
                 "sony.receiver".to_string(),
-                Followed { repo: "o/r".into(), package: "sony-receiver".into() },
+                Followed {
+                    repo: "o/r".into(),
+                    package: "sony-receiver".into(),
+                },
             )]
             .into(),
             declined: Default::default(),
         };
-        let mut index = Index { schema: 1, generated: String::new(), drivers: vec![] };
+        let mut index = Index {
+            schema: 1,
+            generated: String::new(),
+            drivers: vec![],
+        };
         overlay(&mut index);
         assert!(index.drivers.is_empty());
         *LINKS.write() = Links::default();
