@@ -49,7 +49,30 @@ use std::time::{Duration, Instant};
 /// A repository linked by name needs no topic.
 pub const TOPIC: &str = "juno-driver";
 
-const API: &str = "https://api.github.com";
+/// GitHub's API, or a fake one standing in for it in a test — the only way to check what is
+/// sent where without a real token on a real private repository.
+fn api() -> String {
+    #[cfg(test)]
+    if let Some(fake) = FAKE_API.read().clone() {
+        return fake;
+    }
+    "https://api.github.com".to_string()
+}
+
+#[cfg(test)]
+static FAKE_API: LazyLock<RwLock<Option<String>>> = LazyLock::new(Default::default);
+
+/// Whether a name can be an account or a repository on GitHub. Checked before either goes into
+/// an API path or a search query: a link is typed by a person, and `../` or a `+` in one would
+/// address something other than what they meant — with their token attached.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
 
 /// How long a repository's releases are believed. The Drivers page asks on every load, and a
 /// house checking hourly does not need an answer fresher than this.
@@ -207,7 +230,7 @@ fn headers(owner: &str, accept: &str) -> Vec<(String, String)> {
 /// is only addressed through the API when the repository needed a token to read.
 pub fn download_headers(url: &str) -> Vec<(String, String)> {
     match url
-        .strip_prefix("https://api.github.com/repos/")
+        .strip_prefix(&format!("{}/repos/", api()))
         .and_then(|rest| rest.split('/').next())
     {
         Some(owner) => headers(owner, "application/octet-stream"),
@@ -251,7 +274,7 @@ pub struct Repo {
 pub fn repos(link: &Link) -> Result<Vec<Repo>, String> {
     let owner = link.owner.trim();
     if let Some(name) = &link.repo {
-        let v = get(owner, &format!("{API}/repos/{owner}/{name}"))?;
+        let v = get(owner, &format!("{}/repos/{owner}/{name}", api()))?;
         return Ok(vec![repo_of(&v)]);
     }
     // Search rather than listing the account: `user:` covers an organization too, and the
@@ -261,7 +284,10 @@ pub fn repos(link: &Link) -> Result<Vec<Repo>, String> {
     // ponytail: the first hundred. An account with more driver repositories than that pages.
     let v = get(
         owner,
-        &format!("{API}/search/repositories?q=user:{owner}+topic:{TOPIC}+fork:true&per_page=100"),
+        &format!(
+            "{}/search/repositories?q=user:{owner}+topic:{TOPIC}+fork:true&per_page=100",
+            api()
+        ),
     )?;
     Ok(v["items"]
         .as_array()
@@ -286,6 +312,10 @@ pub struct Build {
     pub package: String,
     pub prerelease: bool,
     pub release: Release,
+    /// Where the `.sha256` published beside it is, if one was. Read only when GitHub recorded
+    /// no digest for the package itself.
+    #[serde(skip)]
+    pub sidecar: String,
 }
 
 /// Every build a repository has published, newest release first.
@@ -299,15 +329,21 @@ pub fn builds(full_name: &str) -> Result<Vec<Build>, String> {
     // ponytail: the newest hundred releases. Rolling back further than that is a hand upload.
     let v = get(
         owner,
-        &format!("{API}/repos/{full_name}/releases?per_page=100"),
+        &format!("{}/repos/{full_name}/releases?per_page=100", api()),
     )?;
     let mut builds = parse_releases(&v, has_token(owner));
     for build in builds.iter_mut().filter(|b| b.release.sha256.is_empty()) {
         // An asset uploaded before GitHub recorded digests. `driver-ci` puts a `.sha256` beside
         // every package for exactly this reader.
-        let sidecar = format!("{}.sha256", build.release.url);
+        //
+        // Found by name in the listing, not by appending to the package's URL: a private
+        // repository's assets are addressed by number, and `…/assets/123.sha256` is nothing.
+        let sidecar = &build.sidecar;
+        if sidecar.is_empty() {
+            continue;
+        }
         if let Ok(body) =
-            crate::transport::Http::fetch_url_with(&sidecar, &download_headers(&sidecar))
+            crate::transport::Http::fetch_url_with(sidecar, &download_headers(sidecar))
         {
             build.release.sha256 = String::from_utf8_lossy(&body)
                 .split_whitespace()
@@ -344,19 +380,27 @@ pub fn parse_releases(v: &Value, private_url: bool) -> Vec<Build> {
             .as_str()
             .filter(|c| c.len() == 40 && c.chars().all(|ch| ch.is_ascii_hexdigit()))
             .unwrap_or_default();
-        for asset in release["assets"].as_array().into_iter().flatten() {
+        let url = if private_url {
+            "url"
+        } else {
+            "browser_download_url"
+        };
+        let assets = release["assets"].as_array().cloned().unwrap_or_default();
+        for asset in &assets {
             let name = asset["name"].as_str().unwrap_or_default();
             let Some((package, version)) = split_asset(name, tag) else {
                 continue;
             };
-            let url = if private_url {
-                "url"
-            } else {
-                "browser_download_url"
-            };
+            let sidecar = assets
+                .iter()
+                .find(|a| a["name"].as_str() == Some(&format!("{name}.sha256")))
+                .and_then(|a| a[url].as_str())
+                .unwrap_or_default()
+                .to_string();
             out.push(Build {
                 package,
                 prerelease,
+                sidecar,
                 release: Release {
                     version,
                     core_req: String::new(),
@@ -504,6 +548,7 @@ pub fn declined_key(repo: &str, package: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
 
     fn listing() -> Value {
         json!([
@@ -591,13 +636,8 @@ mod tests {
                 .iter()
                 .all(|b| b.release.url.starts_with("https://api.github.com/"))
         );
-        // And that is the one place a download carries GitHub's headers.
-        assert!(
-            download_headers(&builds[0].release.url)
-                .iter()
-                .any(|(k, v)| k == "accept" && v == "application/octet-stream")
-        );
-        assert!(download_headers("https://driver.juno.house/x.junodrv").is_empty());
+        // What GitHub's headers are sent with, and where the token goes, is the fake-GitHub
+        // test below: it needs the API address, which only that test may change.
     }
 
     /// Stable follows tags and never a beta; beta takes the newest build of either.
@@ -689,5 +729,164 @@ mod tests {
         overlay(&mut index);
         assert!(index.drivers.is_empty());
         *LINKS.write() = Links::default();
+    }
+
+    #[test]
+    fn a_name_that_could_address_something_else_is_refused() {
+        assert!(
+            valid_name("The1TrueJoe") && valid_name("juno-c4-matrix-amp") && valid_name("a.b_c")
+        );
+        for bad in [
+            "",
+            "..",
+            "../victim",
+            "a/b",
+            "a+topic:x",
+            "a b",
+            ".hidden",
+            "a?x=1",
+        ] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    /// The private path, against a fake GitHub: the token goes to the API and nowhere else —
+    /// not to the host the asset redirects to — a build GitHub recorded no digest for is
+    /// checked against the `.sha256` beside it, and a build whose bytes do not match is
+    /// refused without the token appearing in the error.
+    #[test]
+    fn a_private_build_is_fetched_with_the_token_and_the_token_goes_nowhere_else() {
+        use sha2::Digest;
+        use std::io::{BufRead, BufReader, Write};
+
+        const TOKEN: &str = "test-token-not-a-real-one";
+        let blob = b"a package's bytes".to_vec();
+        let good = hex::encode(sha2::Sha256::digest(&blob));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // (path, the authorization header it arrived with)
+        let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Default::default();
+        {
+            let (seen, base, good) = (Arc::clone(&seen), base.clone(), good.clone());
+            let blob = blob.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut auth = None;
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        if h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':')
+                            && k.eq_ignore_ascii_case("authorization")
+                        {
+                            auth = Some(v.trim().to_string());
+                        }
+                    }
+                    seen.lock().push((path.clone(), auth));
+                    let asset = |n: u32, name: &str, digest: Option<&str>| {
+                        json!({ "name": name, "size": 17, "digest": digest,
+                                "url": format!("{base}/repos/o/r/releases/assets/{n}"),
+                                "browser_download_url": format!("{base}/public/{name}") })
+                    };
+                    let (status, extra, body): (&str, String, Vec<u8>) = match path.as_str() {
+                        "/repos/o/r/releases?per_page=100" => (
+                            "200 OK",
+                            String::new(),
+                            json!([
+                                { "tag_name": "beta", "draft": false, "prerelease": true,
+                                  "target_commitish": "main", "assets": [
+                                    asset(1, "pkg-1.0.0-beta.2.junodrv", None),
+                                    asset(2, "pkg-1.0.0-beta.2.junodrv.sha256", None),
+                                  ] },
+                                { "tag_name": "v0.9.0", "draft": false, "prerelease": false,
+                                  "assets": [asset(3, "pkg-0.9.0.junodrv",
+                                                   Some(&format!("sha256:{}", "0".repeat(64))))] }
+                            ])
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        "/repos/o/r/releases/assets/1" | "/repos/o/r/releases/assets/3" => (
+                            "302 Found",
+                            format!("location: {base}/signed/blob\r\n"),
+                            Vec::new(),
+                        ),
+                        "/repos/o/r/releases/assets/2" => (
+                            "200 OK",
+                            String::new(),
+                            format!("{good}  pkg.junodrv\n").into_bytes(),
+                        ),
+                        "/signed/blob" => ("200 OK", String::new(), blob.clone()),
+                        _ => ("404 Not Found", String::new(), Vec::new()),
+                    };
+                    let mut out = stream;
+                    let _ = write!(
+                        out,
+                        "HTTP/1.1 {status}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = out.write_all(&body);
+                }
+            });
+        }
+        *FAKE_API.write() = Some(base.clone());
+        TOKENS.write().insert("o".into(), TOKEN.into());
+        CACHE.lock().remove("o/r");
+
+        let builds = builds("o/r").expect("the fake listing reads");
+        let beta = builds.iter().find(|b| b.prerelease).unwrap();
+        assert!(
+            beta.release
+                .url
+                .starts_with(&format!("{base}/repos/o/r/releases/assets/")),
+            "with a token, assets are addressed through the API"
+        );
+        assert_eq!(
+            beta.release.sha256, good,
+            "no digest from GitHub: the sidecar answered"
+        );
+
+        let dir = std::env::temp_dir().join(format!("juno-gh-{}", std::process::id()));
+        let path = crate::driver::catalog::download_release(&beta.release, &dir).expect("verified");
+        assert_eq!(std::fs::read(&path).unwrap(), blob);
+
+        let stable = builds.iter().find(|b| !b.prerelease).unwrap();
+        let refused = crate::driver::catalog::download_release(&stable.release, &dir).unwrap_err();
+        assert!(refused.contains("does not match"), "{refused}");
+        assert!(!refused.contains(TOKEN));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let seen = seen.lock().clone();
+        let bearer = Some(format!("Bearer {TOKEN}"));
+        for (path, auth) in &seen {
+            if path.starts_with("/repos/") {
+                assert_eq!(
+                    auth, &bearer,
+                    "{path} is GitHub's API and carries the token"
+                );
+            } else {
+                assert_eq!(
+                    auth, &None,
+                    "{path} is where an asset redirected, and must not"
+                );
+            }
+        }
+        assert!(
+            seen.iter().any(|(p, _)| p == "/signed/blob"),
+            "the redirect was followed"
+        );
+
+        *FAKE_API.write() = None;
+        TOKENS.write().remove("o");
+        CACHE.lock().remove("o/r");
     }
 }

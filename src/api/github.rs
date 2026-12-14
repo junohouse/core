@@ -107,6 +107,13 @@ pub fn route(
                 Some((o, r)) => (o.to_string(), Some(r.to_string())),
                 None => (owner, text("repo")),
             };
+            if !github::valid_name(&owner)
+                || repo.as_deref().is_some_and(|r| !github::valid_name(r))
+            {
+                return Some(json!({
+                    "error": "an account or repository name is letters, digits, `-`, `_` and `.`"
+                }));
+            }
             let link = Link {
                 owner: owner.clone(),
                 repo,
